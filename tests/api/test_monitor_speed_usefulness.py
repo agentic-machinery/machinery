@@ -2263,3 +2263,299 @@ assert.doesNotMatch(fleetRender(ended), /Older failure/);
 assert.match(fleetRender(ended), /21 more tasks/);
 assert.match(fleetRender(ended), /latest 20 of 41/);
 """)
+
+
+def test_shared_detail_router_open_back_cross_page_reload_and_not_found():
+    """Defect class (#3973 app pattern): Machinery.createDetailRouter fails to open a detail view, restore scroll
+    and focus on back within a page or back to another page after async load, handle direct reload, render not found,
+    or return to overview on tapping the active menu item."""
+    _node(
+        _machinery_js_prelude()
+        + r"""
+const assert = require("node:assert/strict");
+
+function makeStorage() {
+  const m = new Map();
+  return {
+    getItem: k => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: k => m.delete(k),
+  };
+}
+
+function makeEnv({pathname = "/subscriptions", hash = "", storage = makeStorage(), historyLen = 2} = {}) {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const scrolls = [];
+  const historyStack = [{pathname, hash}];
+  let activeEl = null;
+
+  const win = {
+    scrollY: 0,
+    scrollTo(x, y) { this.scrollY = y; scrolls.push(y); },
+    location: {
+      pathname,
+      search: "",
+      _hash: hash,
+      get hash() { return this._hash; },
+      set hash(val) {
+        const next = val ? (val.startsWith("#") ? val : `#${val}`) : "";
+        if (next === this._hash) return;
+        this._hash = next;
+        historyStack.push({pathname: this.pathname, hash: next});
+        for (const fn of winListeners.get("hashchange") || []) fn();
+      },
+      href: `${pathname}${hash}`,
+    },
+    history: {
+      get length() { return Math.max(historyLen, historyStack.length); },
+      backCalled: 0,
+      back() {
+        this.backCalled += 1;
+        if (historyStack.length > 1) {
+          historyStack.pop();
+          const prev = historyStack[historyStack.length - 1];
+          win.location.pathname = prev.pathname;
+          win.location._hash = prev.hash;
+          for (const fn of winListeners.get("hashchange") || []) fn();
+        }
+      },
+      replaceState(_s, _t, url) {
+        const [p, h] = String(url).split("#");
+        win.location.pathname = p || win.location.pathname;
+        win.location._hash = h ? `#${h}` : "";
+      },
+    },
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      winListeners.set(type, (winListeners.get(type) || []).filter(f => f !== fn));
+    },
+  };
+
+  function makeBox(id) {
+    const listeners = new Map();
+    let titleNode = null;
+    let techNode = null;
+    return {
+      id,
+      hidden: false,
+      _html: "",
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v);
+        titleNode = this._html.includes("detail-title")
+          ? {focused: 0, focus() { this.focused += 1; activeEl = this; }}
+          : null;
+        techNode = this._html.includes("detail-tech") ? {open: false} : null;
+      },
+      get titleNode() { return titleNode; },
+      get techNode() { return techNode; },
+      contains(node) { return Boolean(node) && (node === titleNode || node === techNode); },
+      querySelector(sel) {
+        if (sel === ".detail-title") return titleNode;
+        if (sel === "details.detail-tech") return techNode;
+        return null;
+      },
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        listeners.set(type, (listeners.get(type) || []).filter(f => f !== fn));
+      },
+      clickBack() {
+        const btn = {closest: s => s === "[data-detail-back]" ? {} : null};
+        for (const fn of listeners.get("click") || []) fn({target: btn, preventDefault() {}});
+      },
+    };
+  }
+
+  const overview = makeBox("overview");
+  const detail = makeBox("detail");
+  const triggers = new Map();
+  const doc = {
+    get activeElement() { return activeEl; },
+    set activeElement(v) { activeEl = v; },
+    contains(node) { return [...triggers.values()].includes(node); },
+    getElementById: id => id === "overview" ? overview : id === "detail" ? detail : (triggers.get(id) || null),
+    querySelectorAll: () => [...triggers.values()],
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      docListeners.set(type, (docListeners.get(type) || []).filter(f => f !== fn));
+    },
+    fireClick(anchor) {
+      for (const fn of docListeners.get("click") || []) fn({target: {closest: () => anchor}, preventDefault() {}});
+    },
+    registerTrigger(id, href) {
+      const el = {
+        id,
+        dataset: {detailTrigger: href},
+        focused: 0,
+        getAttribute: k => k === "href" ? href : null,
+        focus() { this.focused += 1; activeEl = this; },
+      };
+      triggers.set(id, el);
+      return el;
+    },
+  };
+  return {win, doc, storage, overview, detail, scrolls};
+}
+
+// 1. detailHref + parseDetailHash round-trip and ignore non-detail hashes like #alerts.
+assert.equal(Machinery.detailHref("/subscriptions", "account", "codex:a"), "/subscriptions#account/codex%3Aa");
+assert.equal(Machinery.detailHref("/telemetry", "warning", "DiskHigh", "host-peer"), "/telemetry#warning/DiskHigh/host-peer");
+assert.deepEqual(Machinery.parseDetailHash("#account/codex%3Aa", ["account"]), {
+  kind: "account", parts: ["codex:a"], rawHash: "#account/codex%3Aa",
+});
+assert.equal(Machinery.parseDetailHash("#alerts", {account: () => null}), null);
+
+// 2. Open + back within a page: hides overview, focuses title, scrolls to 0, back restores scrollY + trigger focus.
+{
+  const env = makeEnv({pathname: "/subscriptions"});
+  const trigger = env.doc.registerTrigger("acct-codex-a", "#account/codex%3Aa");
+  const items = new Map([["codex:a", {title: "Codex a", summary: "Runs out about 11:20.", factsHtml: "<p>27% left</p>", technicalHtml: "<p>pool: codex:a</p>"}]]);
+  const router = Machinery.createDetailRouter({
+    pageUrl: "/subscriptions", pageLabel: "Budget", overview: env.overview, detail: env.detail,
+    win: env.win, doc: env.doc, storage: env.storage,
+    views: {account: ([id]) => items.get(id) || null},
+  });
+  assert.equal(env.overview.hidden, false);
+  assert.equal(env.detail.hidden, true);
+
+  env.win.scrollY = 420;
+  router.open("account", ["codex:a"], trigger);
+  assert.equal(env.win.location.hash, "#account/codex%3Aa");
+  assert.equal(env.overview.hidden, true);
+  assert.equal(env.detail.hidden, false);
+  assert.match(env.detail.innerHTML, /‹<\/span> Budget/);
+  assert.match(env.detail.innerHTML, /Codex a/);
+  assert.match(env.detail.innerHTML, /Runs out about 11:20\./);
+  assert.match(env.detail.innerHTML, /<details class="detail-tech"><summary>Technical details<\/summary>/);
+  assert.equal(env.win.scrollY, 0);
+  assert.equal(env.detail.titleNode.focused, 1);
+
+  // Clicking back calls history.back(), restores scrollY=420 and focuses the original trigger.
+  env.detail.clickBack();
+  assert.equal(env.win.history.backCalled, 1);
+  assert.equal(env.overview.hidden, false);
+  assert.equal(env.detail.hidden, true);
+  assert.equal(env.win.scrollY, 420);
+  assert.equal(trigger.focused, 1);
+
+  // Tapping active menu tab (toOverview) clears hash back to overview.
+  router.open("account", ["codex:a"], trigger);
+  assert.equal(env.overview.hidden, true);
+  router.toOverview();
+  assert.equal(env.win.location.hash, "");
+  assert.equal(env.overview.hidden, false);
+  assert.equal(env.detail.hidden, true);
+  router.destroy();
+}
+
+// 3. Back to another page: click on Home -> Budget detail shows "‹ Home"; back restores Home scrollY + focus after async render.
+{
+  const sharedStorage = makeStorage();
+  const homeEnv = makeEnv({pathname: "/machinery", storage: sharedStorage});
+  const homeTrigger = homeEnv.doc.registerTrigger("home-codex-a", "/subscriptions#account/codex%3Aa");
+  homeEnv.win.scrollY = 310;
+  // Simulate mountTopBar click tracking on Home.
+  const nav = {innerHTML: "", querySelectorAll: () => [], querySelector: () => null, addEventListener() {}, dataset: {}};
+  const homeDoc = {
+    ...homeEnv.doc,
+    getElementById: id => id === "machinery-nav" ? nav : homeEnv.doc.getElementById(id),
+    querySelector: () => null,
+  };
+  globalThis.window = homeEnv.win;
+  globalThis.sessionStorage = sharedStorage;
+  try {
+    Machinery.mountTopBar(homeDoc, "/machinery");
+    homeEnv.doc.fireClick(homeTrigger);
+  } finally {
+    delete globalThis.window;
+    delete globalThis.sessionStorage;
+  }
+
+  // Now open Budget directly on the target hash using the same sessionStorage.
+  const budgetEnv = makeEnv({pathname: "/subscriptions", hash: "#account/codex%3Aa", storage: sharedStorage});
+  const router = Machinery.createDetailRouter({
+    pageUrl: "/subscriptions", pageLabel: "Budget", overview: budgetEnv.overview, detail: budgetEnv.detail,
+    win: budgetEnv.win, doc: budgetEnv.doc, storage: sharedStorage,
+    views: {account: ([id]) => ({title: id, summary: "Summary."})},
+  });
+  assert.match(budgetEnv.detail.innerHTML, /‹<\/span> Home/);
+  budgetEnv.detail.clickBack();
+  assert.equal(budgetEnv.win.history.backCalled, 1);
+
+  // Home loads again asynchronously: before trigger renders, restore is not consumed; once rendered, scroll + focus restore.
+  const homeAfter = makeEnv({pathname: "/machinery", storage: sharedStorage});
+  assert.equal(Machinery.restoreReturnPosition(homeAfter.doc, homeAfter.win, sharedStorage), false);
+  const restoredTrigger = homeAfter.doc.registerTrigger("home-codex-a", "/subscriptions#account/codex%3Aa");
+  assert.equal(Machinery.restoreReturnPosition(homeAfter.doc, homeAfter.win, sharedStorage), true);
+  assert.equal(homeAfter.win.scrollY, 310);
+  assert.equal(restoredTrigger.focused, 1);
+  // Consumed once restored.
+  assert.equal(Machinery.restoreReturnPosition(homeAfter.doc, homeAfter.win, sharedStorage), false);
+  router.destroy();
+}
+
+// 4. Reload (direct open with empty storage) + live 30s update preserves open tech fold and does not steal focus.
+{
+  const env = makeEnv({pathname: "/subscriptions", hash: "#account/codex%3Aa", historyLen: 1});
+  let loaded = false;
+  const router = Machinery.createDetailRouter({
+    pageUrl: "/subscriptions", pageLabel: "Budget", overview: env.overview, detail: env.detail,
+    win: env.win, doc: env.doc, storage: env.storage,
+    views: {
+      account: ([id]) => (!loaded
+        ? {loading: true, title: id}
+        : {title: id, summary: "Updated summary.", technicalHtml: "<p>tech</p>"}),
+    },
+  });
+  assert.match(env.detail.innerHTML, /‹<\/span> Budget/);
+  assert.match(env.detail.innerHTML, /Reading the latest data\./);
+  loaded = true;
+  router.render();
+  assert.match(env.detail.innerHTML, /Updated summary\./);
+  // Open tech fold and move focus elsewhere; subsequent render preserves open fold and does not re-focus title.
+  env.detail.techNode.open = true;
+  const focusCountBefore = env.detail.titleNode.focused;
+  router.render();
+  assert.equal(env.detail.techNode.open, true);
+  assert.equal(env.detail.titleNode.focused, focusCountBefore);
+  // Direct open back button goes to page overview (not history.back off-site).
+  env.detail.clickBack();
+  assert.equal(env.win.history.backCalled, 0);
+  assert.equal(env.win.location.hash, "");
+  assert.equal(env.overview.hidden, false);
+  router.destroy();
+}
+
+// 5. Not found: missing item shows Not found + focuses title + offers working way back.
+{
+  const env = makeEnv({pathname: "/subscriptions", hash: "#account/deleted-account"});
+  const router = Machinery.createDetailRouter({
+    pageUrl: "/subscriptions", pageLabel: "Budget", overview: env.overview, detail: env.detail,
+    win: env.win, doc: env.doc, storage: env.storage,
+    views: {account: () => null},
+  });
+  assert.equal(env.overview.hidden, true);
+  assert.equal(env.detail.hidden, false);
+  assert.match(env.detail.innerHTML, /Not found/);
+  assert.match(env.detail.innerHTML, /Back to Budget/);
+  assert.equal(env.detail.titleNode.focused, 1);
+  env.detail.clickBack();
+  assert.equal(env.overview.hidden, false);
+  assert.equal(env.win.location.hash, "");
+  router.destroy();
+}
+"""
+    )

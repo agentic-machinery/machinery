@@ -688,16 +688,21 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
     assert summary["count"] == 4
     assert summary["urls"] == lead_urls
 
-    # Defect class (mobile cascade): desktop header selector must not out-specify @media (max-width: 640px) header { position: static; }.
+    # Defect class (mobile app chrome): phone <=700px keeps a sticky compact top line and fixed safe-area bottom bar.
     css_text = (dashboards_dir / "machinery.css").read_text(encoding="utf-8")
     assert "header.machinery-topbar" not in css_text, (
         "machinery.css must not use higher-specificity header.machinery-topbar selector that overrides mobile @media header rule"
     )
     assert re.search(
-        r"@media\s*\(max-width:\s*640px\)\s*\{\s*header\s*\{[^}]*position:\s*static",
+        r"@media\s*\(max-width:\s*700px\)\s*\{\s*header\s*\{[^}]*position:\s*sticky",
         css_text,
         re.DOTALL,
-    ), "machinery.css must preserve compact static mobile header rule at <=640px"
+    ), "machinery.css must keep compact sticky mobile top line at <=700px"
+    assert re.search(
+        r"#machinery-nav\s*\{[^}]*position:\s*fixed[^}]*bottom:\s*0[^}]*safe-area-inset-bottom",
+        css_text,
+        re.DOTALL,
+    ), "machinery.css must pin #machinery-nav to the bottom with safe-area-inset-bottom on phone"
 
 
 def test_fleet_owners_panel_attention_unowned_resting_and_ledger() -> None:

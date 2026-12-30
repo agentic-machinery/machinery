@@ -98,21 +98,66 @@
     return null;
   }
 
+  const CTO_URL = "https://claude.ai/code"; // not-a-parameter: owner-facing Talk to the CTO link
+  const NAV_RETURN_KEY = "machinery-nav-return";
+  const NAV_RESTORE_KEY = "machinery-scroll-restore";
+  const DETAIL_KINDS = Object.freeze(["project", "agent", "warning", "server", "failure", "account", "list"]);
+  const NAV_ICONS = Object.freeze({
+    home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    projects: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/>',
+    budget: '<path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-5"/><circle cx="12" cy="17" r="1.5"/>',
+    health: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
+  });
+  let activeDetailRouter = null;
+
+  function navIconSvg(groupKey) {
+    const paths = Object.hasOwn(NAV_ICONS, groupKey) ? NAV_ICONS[groupKey] : "";
+    if (!paths) return "";
+    return `<svg class="nav-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+  }
+
+  function pageLabelForPath(pathname) {
+    const norm = normalizeTopBarPath(pathname);
+    for (const group of TOPBAR_GROUPS) {
+      for (const page of group.pages) {
+        if (page.url === norm) return page.label;
+      }
+    }
+    return "Home";
+  }
+
   function renderTopBarNav(pathname, extraProductHtml = "") {
     const activeUrl = normalizeTopBarPath(pathname);
     const links = TOPBAR_GROUPS.map(group => {
       const lead = group.pages[0];
       const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
       const isCurrent = lead.url === activeUrl;
-      const attrs = [];
+      const attrs = [`data-nav-group="${escapeHtml(group.key)}"`];
       if (groupActive && !isCurrent) attrs.push('class="in-group"');
       if (isCurrent) attrs.push('aria-current="page"');
-      const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
+      const attrStr = ` ${attrs.join(" ")}`;
       const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-      return `<a href="${escapeHtml(lead.url)}"${attrStr}>${escapeHtml(group.label)}${sr}</a>`;
+      const icon = navIconSvg(group.key);
+      return `<a href="${escapeHtml(lead.url)}"${attrStr}>${icon}<span class="nav-label">${escapeHtml(group.label)}</span>${sr}</a>`;
     }).join("");
     const primary = `<span class="nav-row nav-primary">${links}</span>`;
     return extraProductHtml ? `${primary}${extraProductHtml}` : primary;
+  }
+
+  function ensureCtoLink(doc, header) {
+    if (!doc || !header || typeof doc.createElement !== "function" || typeof header.querySelector !== "function") return;
+    if (header.querySelector(".cto-btn")) return;
+    const topRow = header.querySelector(".header-top, .home-bar") || header;
+    if (!topRow || typeof topRow.insertBefore !== "function") return;
+    const link = doc.createElement("a");
+    link.className = "cto-btn";
+    link.href = CTO_URL;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Talk to the CTO";
+    const themeToggle = typeof topRow.querySelector === "function" ? topRow.querySelector("#theme-toggle") : null;
+    if (themeToggle && themeToggle.parentNode === topRow) topRow.insertBefore(link, themeToggle);
+    else if (typeof topRow.appendChild === "function") topRow.appendChild(link);
   }
 
   function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
@@ -126,6 +171,7 @@
         header.setAttribute("data-machinery-topbar", "");
         header.setAttribute("data-topbar-mounted", "true");
       }
+      ensureCtoLink(doc, header);
     }
     const nav = doc.getElementById("machinery-nav");
     if (!nav) return header;
@@ -142,13 +188,465 @@
       ? pathname
       : (typeof location === "object" && location && typeof location.pathname === "string" ? location.pathname : "");
     nav.innerHTML = renderTopBarNav(currentPath, preservedProduct);
+    if (typeof nav.addEventListener === "function" && !nav.dataset?.navOverviewBound) {
+      if (nav.dataset) nav.dataset.navOverviewBound = "1";
+      nav.addEventListener("click", event => {
+        const anchor = event?.target?.closest?.('a[aria-current="page"]');
+        if (anchor && activeDetailRouter && activeDetailRouter.current()) {
+          event.preventDefault();
+          activeDetailRouter.toOverview();
+        }
+      });
+    }
     if (typeof nav.querySelector === "function") {
       const active = nav.querySelector('a[aria-current="page"]');
       if (active && typeof active.scrollIntoView === "function") {
         try { active.scrollIntoView({inline: "nearest", block: "nearest"}); } catch {}
       }
     }
+    bindDetailLinkTracking(doc);
     return header;
+  }
+
+  // ---- Shared view/detail router (app pattern: #project/<name>, #account/<name>, #warning/..., #list/...) ----
+
+  function safeStorage(storage) {
+    if (storage) return storage;
+    try { return typeof sessionStorage === "object" && sessionStorage ? sessionStorage : null; } catch { return null; }
+  }
+
+  function readJsonStore(storage, key) {
+    const store = safeStorage(storage);
+    if (!store) return null;
+    try {
+      const raw = store.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeJsonStore(storage, key, value) {
+    const store = safeStorage(storage);
+    if (!store) return;
+    try {
+      if (value === null) store.removeItem(key);
+      else store.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  function detailHref(pageUrl, kind, ...parts) {
+    const base = typeof pageUrl === "string" ? pageUrl.split("#", 1)[0] : "";
+    const segs = [kind, ...parts]
+      .filter(p => p !== null && p !== undefined && String(p).trim() !== "")
+      .map(p => encodeURIComponent(String(p)));
+    return segs.length ? `${base}#${segs.join("/")}` : base;
+  }
+
+  function parseDetailHash(hash, allowedKinds = DETAIL_KINDS) {
+    const raw = typeof hash === "string" ? hash.replace(/^#/, "") : "";
+    if (!raw) return null;
+    const segments = raw.split("/");
+    const kind = segments[0];
+    const allowed = Array.isArray(allowedKinds)
+      ? allowedKinds.includes(kind)
+      : (allowedKinds && typeof allowedKinds === "object" && Object.hasOwn(allowedKinds, kind));
+    if (!allowed) return null;
+    const parts = segments.slice(1).map(seg => {
+      try { return decodeURIComponent(seg); } catch { return seg; }
+    });
+    return {kind, parts, rawHash: `#${raw}`};
+  }
+
+  function resolveHrefTarget(href, currentLocation) {
+    if (typeof href !== "string" || !href.includes("#")) return null;
+    const hashIdx = href.indexOf("#");
+    const pathPart = href.slice(0, hashIdx);
+    const hashPart = href.slice(hashIdx);
+    const parsed = parseDetailHash(hashPart, DETAIL_KINDS);
+    if (!parsed) return null;
+    const curPath = normalizeTopBarPath(currentLocation?.pathname || "/") || (currentLocation?.pathname || "/");
+    const targetPath = pathPart ? (normalizeTopBarPath(pathPart) || pathPart.split("?", 1)[0]) : curPath;
+    return {targetPath, rawHash: parsed.rawHash, samePage: targetPath === curPath, parsed};
+  }
+
+  function recordOutgoingDetailNav(anchor, win = typeof window === "object" ? window : null, storage = null) {
+    if (!anchor || !win?.location) return null;
+    const href = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : anchor.href;
+    const target = resolveHrefTarget(href, win.location);
+    if (!target) return null;
+    const fromPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
+    const fromUrl = `${fromPath}${win.location.search || ""}${win.location.hash || ""}`;
+    const entry = {
+      targetKey: `${target.targetPath}${target.rawHash}`,
+      fromUrl,
+      fromPath,
+      fromLabel: pageLabelForPath(fromPath),
+      scrollY: typeof win.scrollY === "number" ? win.scrollY : 0,
+      triggerId: anchor.id || null,
+      triggerKey: anchor.dataset?.detailTrigger || href || null,
+      savedAt: Date.now(),
+    };
+    const store = readJsonStore(storage, NAV_RETURN_KEY) || {};
+    store[entry.targetKey] = entry;
+    writeJsonStore(storage, NAV_RETURN_KEY, store);
+    // Also persist a pending restore for browser's own Back button when leaving this page.
+    if (!target.samePage) {
+      writeJsonStore(storage, NAV_RESTORE_KEY, {
+        url: fromUrl,
+        fromPath,
+        scrollY: entry.scrollY,
+        triggerId: entry.triggerId,
+        triggerKey: entry.triggerKey,
+        savedAt: entry.savedAt,
+      });
+    }
+    return entry;
+  }
+
+  function bindDetailLinkTracking(doc = typeof document === "object" ? document : null, win = typeof window === "object" ? window : null, storage = null) {
+    if (!doc || typeof doc.addEventListener !== "function") return;
+    if (doc._machineryDetailClickBound) return;
+    doc._machineryDetailClickBound = true;
+    doc.addEventListener("click", event => {
+      const anchor = event?.target?.closest?.("a[href]");
+      if (!anchor) return;
+      recordOutgoingDetailNav(anchor, win, storage);
+    }, true);
+  }
+
+  function findTriggerElement(doc, record) {
+    if (!doc || !record) return null;
+    if (record.triggerId && typeof doc.getElementById === "function") {
+      const byId = doc.getElementById(record.triggerId);
+      if (byId) return byId;
+    }
+    if (record.triggerKey && typeof doc.querySelectorAll === "function") {
+      for (const el of doc.querySelectorAll("a[href], button[data-detail-trigger], [data-detail-trigger]")) {
+        if (el.dataset?.detailTrigger === record.triggerKey || el.getAttribute?.("href") === record.triggerKey) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
+  function restoreReturnPosition(
+    doc = typeof document === "object" ? document : null,
+    win = typeof window === "object" ? window : null,
+    storage = null,
+  ) {
+    const pending = readJsonStore(storage, NAV_RESTORE_KEY);
+    if (!pending || !win?.location) return false;
+    const curPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
+    const curUrl = `${curPath}${win.location.search || ""}${win.location.hash || ""}`;
+    if (pending.url !== curUrl && pending.fromPath !== curPath) return false;
+    // Expire stale return records older than 30 minutes.
+    if (typeof pending.savedAt === "number" && Date.now() - pending.savedAt > 30 * 60 * 1000) {
+      writeJsonStore(storage, NAV_RESTORE_KEY, null);
+      return false;
+    }
+    const trigger = findTriggerElement(doc, pending);
+    const hasTrigger = Boolean(trigger);
+    const scrollTarget = typeof pending.scrollY === "number" && pending.scrollY > 0 ? pending.scrollY : 0;
+    if (typeof win.scrollTo === "function") win.scrollTo(0, scrollTarget);
+    if (trigger && typeof trigger.focus === "function") {
+      try { trigger.focus({preventScroll: true}); } catch { trigger.focus(); }
+    }
+    // Consume once we matched the trigger (or when there was no trigger key to wait for).
+    if (hasTrigger || (!pending.triggerId && !pending.triggerKey)) {
+      writeJsonStore(storage, NAV_RESTORE_KEY, null);
+      return true;
+    }
+    return false;
+  }
+
+  function createDetailRouter(config) {
+    const doc = config.doc || (typeof document === "object" ? document : null);
+    const win = config.win || (typeof window === "object" ? window : null);
+    const storage = safeStorage(config.storage);
+    const pageUrl = normalizeTopBarPath(config.pageUrl || win?.location?.pathname || "/") || (config.pageUrl || "/");
+    const pageLabel = config.pageLabel || pageLabelForPath(pageUrl);
+    const views = config.views && typeof config.views === "object" ? config.views : {};
+    const resolveEl = ref => (typeof ref === "string" ? doc?.getElementById?.(ref) : ref) || null;
+    let inPageReturn = null;
+    let crossPageReturn = null;
+    let lastRouteKey = null;
+    let lastRenderedDetail = null;
+    let lastData = undefined;
+    let closed = false;
+
+    function lookupCrossPageReturn(rawHash) {
+      const store = readJsonStore(storage, NAV_RETURN_KEY);
+      if (!store || typeof store !== "object") return null;
+      const key = `${pageUrl}${rawHash}`;
+      const hit = store[key];
+      if (!hit || hit.fromPath === pageUrl) return null;
+      if (typeof hit.savedAt === "number" && Date.now() - hit.savedAt > 30 * 60 * 1000) return null;
+      return hit;
+    }
+
+    function backLabelForCurrent() {
+      if (crossPageReturn?.fromLabel) return crossPageReturn.fromLabel;
+      return pageLabel;
+    }
+
+    function buildDetailHtml(spec, route) {
+      const backLabel = backLabelForCurrent();
+      const backHtml = `<div class="detail-bar"><button type="button" class="detail-back" data-detail-back>`
+        + `<span aria-hidden="true">\u2039</span> ${escapeHtml(backLabel)}</button></div>`;
+      if (spec && spec.loading) {
+        const title = spec.title || "Loading\u2026";
+        const msg = spec.message || "Reading the latest data.";
+        return `<article class="detail-shell">${backHtml}`
+          + `<h2 class="detail-title" tabindex="-1">${escapeHtml(title)}</h2>`
+          + `<p class="detail-summary muted">${escapeHtml(msg)}</p></article>`;
+      }
+      if (!spec || spec.notFound) {
+        const title = spec?.title || "Not found";
+        const msg = spec?.message || "This item may have finished or been removed.";
+        return `<article class="detail-shell detail-not-found">${backHtml}`
+          + `<h2 class="detail-title" tabindex="-1">${escapeHtml(title)}</h2>`
+          + `<p class="detail-summary">${escapeHtml(msg)}</p>`
+          + `<div class="detail-actions"><button type="button" class="detail-back-action" data-detail-back>`
+          + `Back to ${escapeHtml(backLabel)}</button></div></article>`;
+      }
+      const badge = spec.headingBadgeHtml ? `<span class="detail-badge">${spec.headingBadgeHtml}</span>` : "";
+      const summary = spec.summary ? `<p class="detail-summary">${escapeHtml(spec.summary)}</p>` : "";
+      const body = spec.bodyHtml
+        ? `<div class="detail-body">${spec.bodyHtml}</div>`
+        : (spec.factsHtml ? `<div class="detail-facts">${spec.factsHtml}</div>` : "");
+      const tech = spec.technicalHtml
+        ? `<details class="detail-tech"><summary>${escapeHtml(spec.technicalLabel || "Technical details")}</summary>`
+          + `<div class="detail-tech-body">${spec.technicalHtml}</div></details>`
+        : "";
+      return `<article class="detail-shell" data-detail-route="${escapeHtml(route.rawHash)}">${backHtml}`
+        + `<div class="detail-head"><h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || pageLabel)}</h2>${badge}</div>`
+        + `${summary}${body}${tech}</article>`;
+    }
+
+    function focusDetailTitle(detailEl) {
+      const heading = detailEl?.querySelector?.(".detail-title");
+      if (heading && typeof heading.focus === "function") {
+        try { heading.focus({preventScroll: true}); } catch { heading.focus(); }
+      }
+    }
+
+    function restoreInPageOverview() {
+      const saved = inPageReturn;
+      inPageReturn = null;
+      if (saved) {
+        if (typeof win?.scrollTo === "function") win.scrollTo(0, saved.scrollY || 0);
+        const target = (saved.triggerEl && (!doc?.contains || doc.contains(saved.triggerEl)))
+          ? saved.triggerEl
+          : findTriggerElement(doc, saved);
+        if (target && typeof target.focus === "function") {
+          try { target.focus({preventScroll: true}); } catch { target.focus(); }
+        }
+      } else {
+        restoreReturnPosition(doc, win, storage);
+      }
+    }
+
+    function sync(data = lastData) {
+      if (closed) return null;
+      if (arguments.length > 0) lastData = data;
+      const overviewEl = resolveEl(config.overview);
+      const detailEl = resolveEl(config.detail);
+      const route = parseDetailHash(win?.location?.hash || "", views);
+
+      if (!route) {
+        const wasDetail = lastRouteKey !== null;
+        lastRouteKey = null;
+        lastRenderedDetail = null;
+        crossPageReturn = null;
+        if (detailEl) {
+          detailEl.hidden = true;
+          detailEl.innerHTML = "";
+        }
+        if (overviewEl) overviewEl.hidden = false;
+        if (wasDetail) {
+          restoreInPageOverview();
+          if (typeof config.onRouteChange === "function") config.onRouteChange(null);
+        } else {
+          restoreReturnPosition(doc, win, storage);
+        }
+        return null;
+      }
+
+      const routeKey = route.rawHash;
+      const entering = routeKey !== lastRouteKey;
+      if (entering) {
+        crossPageReturn = inPageReturn ? null : lookupCrossPageReturn(route.rawHash);
+        lastRouteKey = routeKey;
+        lastRenderedDetail = null;
+      }
+
+      const renderer = views[route.kind];
+      const spec = typeof renderer === "function"
+        ? renderer(route.parts, {
+          route,
+          data: lastData,
+          backLabel: backLabelForCurrent(),
+          pageUrl,
+          pageLabel,
+          open,
+          back,
+          toOverview,
+        })
+        : null;
+      const html = buildDetailHtml(spec, route);
+
+      if (overviewEl) overviewEl.hidden = true;
+      if (detailEl) {
+        detailEl.hidden = false;
+        if (entering) {
+          detailEl.innerHTML = html;
+          lastRenderedDetail = html;
+          if (typeof win?.scrollTo === "function") win.scrollTo(0, 0);
+          focusDetailTitle(detailEl);
+        } else if (html !== lastRenderedDetail) {
+          // Live 30s update while reading: preserve focus and open <details> state.
+          const techWasOpen = Boolean(detailEl.querySelector?.("details.detail-tech")?.open);
+          if (typeof replaceHtmlPreservingFocus === "function" && doc && detailEl.contains?.(doc.activeElement)) {
+            replaceHtmlPreservingFocus(detailEl, html);
+          } else {
+            detailEl.innerHTML = html;
+          }
+          lastRenderedDetail = html;
+          if (techWasOpen) {
+            const techEl = detailEl.querySelector?.("details.detail-tech");
+            if (techEl) techEl.open = true;
+          }
+        }
+      }
+      if (entering && typeof config.onRouteChange === "function") config.onRouteChange(route);
+      return route;
+    }
+
+    function open(kind, parts = [], triggerEl = null) {
+      const targetHash = detailHref("", kind, ...(Array.isArray(parts) ? parts : [parts]));
+      if (!targetHash) return;
+      if (!lastRouteKey) {
+        inPageReturn = {
+          scrollY: typeof win?.scrollY === "number" ? win.scrollY : 0,
+          triggerEl,
+          triggerId: triggerEl?.id || null,
+          triggerKey: triggerEl?.dataset?.detailTrigger || triggerEl?.getAttribute?.("href") || targetHash,
+        };
+      }
+      if (win?.location) {
+        if (win.location.hash !== targetHash) win.location.hash = targetHash;
+        else sync();
+      }
+    }
+
+    function toOverview() {
+      crossPageReturn = null;
+      inPageReturn = null;
+      if (win?.location?.hash) {
+        if (typeof win.history?.replaceState === "function") {
+          win.history.replaceState(null, "", `${win.location.pathname || pageUrl}${win.location.search || ""}`);
+          sync();
+          if (typeof win.scrollTo === "function") win.scrollTo(0, 0);
+          return;
+        }
+        win.location.hash = "";
+      }
+      sync();
+      if (typeof win?.scrollTo === "function") win.scrollTo(0, 0);
+    }
+
+    function back() {
+      if (inPageReturn && typeof win?.history?.back === "function") {
+        win.history.back();
+        return;
+      }
+      if (crossPageReturn) {
+        const origin = crossPageReturn;
+        writeJsonStore(storage, NAV_RESTORE_KEY, {
+          url: origin.fromUrl,
+          fromPath: origin.fromPath,
+          scrollY: origin.scrollY,
+          triggerId: origin.triggerId,
+          triggerKey: origin.triggerKey,
+          savedAt: Date.now(),
+        });
+        if (typeof win?.history?.back === "function" && (win.history.length === undefined || win.history.length > 1)) {
+          win.history.back();
+          return;
+        }
+        if (win?.location) {
+          win.location.href = origin.fromUrl;
+          return;
+        }
+      }
+      toOverview();
+    }
+
+    function onHashChange() {
+      sync();
+    }
+
+    function onDetailClick(event) {
+      const btn = event?.target?.closest?.("[data-detail-back]");
+      if (btn) {
+        event.preventDefault();
+        back();
+      }
+    }
+
+    function onDocClick(event) {
+      const anchor = event?.target?.closest?.("a[href]");
+      if (!anchor || !win?.location) return;
+      const href = anchor.getAttribute?.("href") || "";
+      const target = resolveHrefTarget(href, win.location);
+      if (!target || !target.samePage || !Object.hasOwn(views, target.parsed.kind)) return;
+      if (!lastRouteKey) {
+        inPageReturn = {
+          scrollY: typeof win.scrollY === "number" ? win.scrollY : 0,
+          triggerEl: anchor,
+          triggerId: anchor.id || null,
+          triggerKey: anchor.dataset?.detailTrigger || href,
+        };
+      }
+    }
+
+    function onPageShow() {
+      if (!parseDetailHash(win?.location?.hash || "", views)) {
+        restoreReturnPosition(doc, win, storage);
+      }
+    }
+
+    const detailElInit = resolveEl(config.detail);
+    if (detailElInit && typeof detailElInit.addEventListener === "function") {
+      detailElInit.addEventListener("click", onDetailClick);
+    }
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("click", onDocClick, true);
+    }
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("hashchange", onHashChange);
+      win.addEventListener("pageshow", onPageShow);
+    }
+    const router = {
+      render: sync,
+      open,
+      back,
+      toOverview,
+      current: () => parseDetailHash(win?.location?.hash || "", views),
+      destroy: () => {
+        closed = true;
+        if (activeDetailRouter === router) activeDetailRouter = null;
+        detailElInit?.removeEventListener?.("click", onDetailClick);
+        doc?.removeEventListener?.("click", onDocClick, true);
+        win?.removeEventListener?.("hashchange", onHashChange);
+        win?.removeEventListener?.("pageshow", onPageShow);
+      },
+    };
+    activeDetailRouter = router;
+    sync();
+    return router;
   }
 
   function escapeHtml(value) {
@@ -2485,6 +2983,10 @@
     normalizeTopBarPath,
     renderTopBarNav,
     mountTopBar,
+    detailHref,
+    parseDetailHash,
+    restoreReturnPosition,
+    createDetailRouter,
     renderVersion,
     loadVersion,
     ownerWaitReading,

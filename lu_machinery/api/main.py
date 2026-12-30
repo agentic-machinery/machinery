@@ -2208,6 +2208,30 @@ def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContributio
     return None
 
 
+_NAV_ICONS: dict[str, str] = {
+    "home": '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    "projects": (
+        '<rect x="3" y="4" width="7" height="7" rx="1.5"/>'
+        '<rect x="14" y="4" width="7" height="7" rx="1.5"/>'
+        '<rect x="3" y="14" width="7" height="6" rx="1.5"/>'
+        '<rect x="14" y="14" width="7" height="6" rx="1.5"/>'
+    ),
+    "budget": '<path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-5"/><circle cx="12" cy="17" r="1.5"/>',
+    "health": '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
+}
+
+
+def _nav_icon_svg(group_key: str) -> str:
+    paths = _NAV_ICONS.get(group_key)
+    if not paths:
+        return ""
+    return (
+        '<svg class="nav-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" '
+        'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" '
+        f'aria-hidden="true">{paths}</svg>'
+    )
+
+
 def _machinery_nav_html(current_file: str | None) -> str:
     """The shared Monitor navigation: the four primary pages (Home, Projects, Budget, Health), nothing else.
 
@@ -2219,18 +2243,28 @@ def _machinery_nav_html(current_file: str | None) -> str:
     current_page = by_file.get(current_file) if current_file is not None else None
     active_group = current_page.nav_group if current_page is not None else None
 
-    def link(url: str, label: str, *, is_current: bool, in_group: bool = False) -> str:
-        attrs = []
+    def link(group_key: str, url: str, label: str, *, is_current: bool, in_group: bool = False) -> str:
+        attrs = [f'data-nav-group="{html.escape(group_key, quote=True)}"']
         if in_group and not is_current:
             attrs.append('class="in-group"')
         if is_current:
             attrs.append('aria-current="page"')
-        attr_str = f" {' '.join(attrs)}" if attrs else ""
+        attr_str = f" {' '.join(attrs)}"
         sr = '<span class="visually-hidden"> (current page)</span>' if is_current else ""
-        return f'<a href="{html.escape(url, quote=True)}"{attr_str}>{html.escape(label)}{sr}</a>'
+        icon = _nav_icon_svg(group_key)
+        return (
+            f'<a href="{html.escape(url, quote=True)}"{attr_str}>'
+            f'{icon}<span class="nav-label">{html.escape(label)}</span>{sr}</a>'
+        )
 
     primary = "".join(
-        link(by_file[lead_file].url, group_label, is_current=(lead_file == current_file), in_group=(active_group == group_key))
+        link(
+            group_key,
+            by_file[lead_file].url,
+            group_label,
+            is_current=(lead_file == current_file),
+            in_group=(active_group == group_key),
+        )
         for group_key, group_label, lead_file in NAV_GROUPS
     )
     return f'<span class="nav-row nav-primary">{primary}</span>'
