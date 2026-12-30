@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import sqlite3
+import stat
 import sys
 import textwrap
 import threading
@@ -41,6 +42,7 @@ _PROTOCOL = "2026-07-28"
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: bearer credentials must never leave IPv4 loopback
 _T3_DEPTH = 64  # not-a-parameter: parser bound for nested MCP, ACP and T3 projection objects
 _RECORD_BYTES = 4 << 20  # not-a-parameter: bound memory for a single task record or order
+_READS = 2000  # not-a-parameter: about eight times what two busy hours need, and 60 MB of records
 _FAILURES = {"failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"}
 _WORDS = {
     "api", "audit", "build", "check", "ci", "cleanup", "code", "docs", "feed", "fix", "git", "index", "lint",
@@ -66,7 +68,8 @@ def seconds(stamp: str) -> float:
 def worker(path: Path) -> Row | None:
     if path.is_symlink() or ".." in path.stem or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", path.stem):
         return None
-    record = read_cached_task_record(path, tasks_dir=path.parent, max_bytes=_RECORD_BYTES)
+    # This process lives for weeks, so it keeps no record.
+    record = read_cached_task_record(path, tasks_dir=path.parent, max_bytes=_RECORD_BYTES, retain=False)
     if (not record or record.get("schema_version") != 2 or record.get("task_id") != path.stem
             or record.get("mode") not in ("read-only", "workspace-write") or "orchestrator" in record
             or not re.fullmatch("[a-f0-9]{32}", record.get("run_nonce", ""))):
@@ -116,24 +119,24 @@ def heading(record: Row, tasks: Path) -> str:
     return ""
 
 
-def sendable(text: str, slug: str, private: tuple[str, ...]) -> bool:
-    """Whether a heading may leave the host whole. Unreadable private lists raise."""
-    if not text.isprintable() or _PERSONAL.search(text) or redact_text(text) != text:
-        return False
+def sendable(texts: set[str], slug: str, private: tuple[str, ...]) -> set[str]:
+    """The headings that may leave the host whole. Unreadable private lists raise."""
     names = "|".join(map(re.escape, (*private, *load_needles().run_users)))
-    if names and re.search(rf"(?<![^\W_])(?:{names})(?![^\W_])", text, re.IGNORECASE):
-        return False
+    clean = [text for text in texts if text.isprintable() and not _PERSONAL.search(text) and redact_text(text) == text
+             and not (names and re.search(rf"(?<![^\W_])(?:{names})(?![^\W_])", text, re.IGNORECASE))]
     try:
         prepublish.private_tooling().stat()
     except FileNotFoundError:
-        return True  # this server has no private rules
-    try:
-        prepublish.check_texts(slug, [text], environment={})
-    except prepublish.PublishBlocked as refusal:
-        if refusal.indices:
-            return False
-        raise  # the rules could not be read
-    return True
+        return set(clean)  # this server has no private rules
+    while clean:  # a refusal can name only the first kind of private word that it met, so ask about the rest again
+        try:
+            prepublish.check_texts(slug, clean, environment={})
+            break
+        except prepublish.PublishBlocked as refusal:
+            if not refusal.indices:
+                raise  # the rules could not be read
+            clean = [text for index, text in enumerate(clean) if index not in refusal.indices]
+    return set(clean)
 
 
 def data_classes(record: Row) -> list[str]:
@@ -150,21 +153,33 @@ def log_may_leave(record: Row) -> bool:
         return False
 
 
-def label(record: Row, tasks: Path) -> tuple[str, bool]:
-    """The title without its state, and whether it is final. Titles leave the host, so doubt stays neutral."""
-    name = neutral(record["task_id"])
-    try:
-        public, private = registry()
-        if record.get("repo") not in public or not all(c.startswith("public-") for c in data_classes(record)):
-            return name, True
-        project, slug = public[record["repo"]]
-        name = neutral(record["task_id"], project)
-        text = heading(record, tasks)
-        if text and sendable(text, slug, private):
-            name = textwrap.shorten(f"{project}: {text}", _TITLE, placeholder="…", break_on_hyphens=False)
-        return name, True
-    except _UNAVAILABLE:
-        return name, False
+def label(new: list[tuple[Row, Row]], tasks: Path) -> None:
+    """Give each row the title of its record, without the state, and say whether it is final.
+
+    Titles leave the host, so doubt stays neutral. One check for a project's headings loads the private rules once.
+    """
+    asked: dict[tuple[str, str], list[tuple[Row, str]]] = {}
+    for row, record in new:
+        row.update(name=neutral(record["task_id"]), plain=False)
+        try:
+            public, _ = registry()
+            if record.get("repo") in public and all(c.startswith("public-") for c in data_classes(record)):
+                row["name"] = neutral(record["task_id"], public[record["repo"]][0])
+                if text := heading(record, tasks):
+                    asked.setdefault(public[record["repo"]], []).append((row, text))
+                    continue
+            row["plain"] = True
+        except _UNAVAILABLE:
+            continue
+    for (project, slug), headings in asked.items():
+        try:
+            allowed = sendable({text for _, text in headings}, slug, registry()[1])
+        except _UNAVAILABLE:
+            continue
+        for row, text in headings:
+            row["plain"] = True
+            if text in allowed:
+                row["name"] = textwrap.shorten(f"{project}: {text}", _TITLE, placeholder="…", break_on_hyphens=False)
 
 
 def questions(root: Path) -> dict[str, float]:
@@ -177,15 +192,54 @@ def questions(root: Path) -> dict[str, float]:
             GROUP BY m.sender""")}
 
 
-def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> None:
+def listed(tasks: Path, since: float) -> tuple[set[str], list[str] | None]:
+    """The names of all records, and of those that may run or were written since then. A failed listing raises.
+
+    The store holds tens of thousands of settled records. The dispatcher keeps an index of them for its own count
+    of live workers. An unchanged record in that index is settled, any other one has to be read, however old it is.
+    Without the index nobody knows which records from before that time those are, and the second answer is None. A
+    small store never gets an index: the dispatcher reads it whole, and so does this.
+    """
+    from lu_machinery.orchestration import dispatch_admission, task_record_store
+
+    settled = dispatch_admission._load_terminal_cache(dispatch_admission._terminal_cache_path(tasks))
+    names, unsettled, indexed, unknown = set(), [], False, False
+    # The dispatcher's own listing calls a folder empty that it cannot read.
+    with os.scandir(tasks) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json") or entry.name.endswith(task_record_store._DISPATCHER_SIDECAR_SUFFIXES):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:  # just archived
+                continue
+            names.add(entry.name)
+            current = settled.get(entry.name, ())[:5] == (
+                info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+            indexed |= current
+            if stat.S_ISREG(info.st_mode) and (info.st_mtime >= since or not current):
+                unsettled.append(entry.name)
+                unknown |= info.st_mtime < since
+    # An index can also hold archived records alone, and then it says nothing about these.
+    missing = unknown and not indexed and len(names) >= dispatch_admission._TERMINAL_CACHE_MIN_FILES
+    return names, None if missing else unsettled
+
+
+def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: float) -> bool:
+    """Update the rows from their records and add new workers. False if new ones could not be looked for."""
     active = {}
-    paths = {p.stem: p for p in tasks.iterdir() if p.suffix == ".json"}
+    untitled: list[tuple[Row, Row]] = []
+    names, unsettled = listed(tasks, now - recent)
+    # Too many mean that the index is old. Reading them all once took 860 MB, so wait for the next index.
+    complete = unsettled is not None and len(unsettled) <= _READS
+    paths = {Path(name).stem: tasks / name for name in unsettled or ()} if complete else {}
     for row in rows.values():
         if "plain" not in row:  # titled before plain words
             row["name"] = neutral(row["task"])
         # An older map calls a cancelled run failed. Its record may be in the archive by now.
         if not row["finished"] or not row.get("plain") or (row["state"] == "failed" and not row.get("gone")):
-            paths.setdefault(row["task"], tasks / "archive" / (row["task"] + ".json"))
+            name = row["task"] + ".json"
+            paths.setdefault(row["task"], (tasks if name in names else tasks / "archive") / name)
     for path in paths.values():
         if path.parent != tasks and path.parent.is_symlink():
             continue
@@ -206,18 +260,20 @@ def scan(tasks: Path, rows: Row, pending: dict[str, float], now: float, recent: 
                 state = "asks" if pending.get(tid, 0) >= int(started) else "runs"
             row = rows.setdefault(key, dict(task=tid, nonce=nonce, started=started))
             if not row.get("plain"):
-                row["name"], row["plain"] = label(task, tasks)
+                untitled.append((row, task))
             row.update(state=state, finished=finished)
             if state == "failed":
                 row.setdefault("failed_since", now)
         except _UNAVAILABLE:
             continue
+    label(untitled, tasks)
     for key, row in rows.items():
         if key != active.get(row["task"]) and not row["finished"]:
             if row["task"] in active:
                 row.update(state="failed", finished=now)
             else:
                 row["state"] = "waits"
+    return complete
 
 
 @dataclass(frozen=True)
@@ -317,7 +373,7 @@ class Feed:
             except _UNAVAILABLE:
                 ok = False
                 pending = {r["task"]: r["started"] for r in rows.values() if r["state"] == "asks"}
-            scan(self.tasks, rows, pending, now, self.recent())
+            ok &= scan(self.tasks, rows, pending, now, self.recent())
         keep = self.shown(rows, now)
         for key in list(rows.keys() - keep):
             if key not in saved["rows"]:
