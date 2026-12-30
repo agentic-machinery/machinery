@@ -1865,10 +1865,12 @@ def test_monitor_brief_home_repairs_survive_25_planning_blockers_and_weekly_mete
     })
 
     brief = orient_steering.build_brief(ctx, now=_NOW)
-    # Legacy blocked.items[:20] is full of planning issues, but blocked.home_repairs still carries PR #77!
+    # Legacy blocked.items[:20] is full of planning issues, but blocked.home_repair_counts still counts PR #77
+    # without exposing an unredacted home_repairs list of PR titles/URLs beyond the 20-entry cap.
     assert len(brief["blocked"]["items"]) == 20
     assert all(i["kind"] == "issue" for i in brief["blocked"]["items"])
-    assert [i["ref_label"] for i in brief["blocked"]["home_repairs"] if i["kind"] == "pull_request"] == ["#77"]
+    assert "home_repairs" not in brief["blocked"]
+    assert brief["blocked"]["home_repair_counts"] == {"coordinators": 0, "pull_requests": 1}
     # Codex a has a fresh weekly meter (88% left) -> NOT unmeasured, but its forecast is still unknown -> counted in unforecast_primary_count.
     # Codex b has a stale meter -> unmeasured (and excluded from unforecast_primary_count so it is not double-counted).
     assert brief["running_out"]["unmeasured_weekly_accounts"] == ["Codex b"]
@@ -2051,12 +2053,13 @@ def test_monitor_brief_new_home_sections_and_unreadable_states(tmp_path, monkeyp
     assert len(brief["new_since_yesterday"]["items"]) == 25
     journal_rows = [i for i in brief["new_since_yesterday"]["items"] if i["kind"] == "journal"]
     assert journal_rows and journal_rows[0]["title"] == "Add lesson audio"  # commit prefix stripped
-    # Stands still: 2 areas without lead (with since + last_word) + exact 19 A1 lessons + 2 lives waiting via page-live pulls.
+    # Stands still: 2 areas without lead (owner_reason=None, no raw lead quote) + exact 19 A1 lessons + 2 lives waiting via page-live pulls.
     assert brief["stands_still"]["areas_without_lead_total"] == 2
     by_area = {a["name"]: a for a in brief["stands_still"]["areas_without_lead"]}
     assert by_area["Our films"]["since"] == "2026-12-29T11:00:00Z"
-    assert by_area["Our films"]["last_word"] == "Waiting for film list"
-    assert by_area["History and lives"]["last_word"] is None
+    assert by_area["Our films"]["owner_reason"] is None
+    assert "last_word" not in by_area["Our films"]
+    assert by_area["History and lives"]["owner_reason"] is None
     wl = brief["stands_still"]["waiting_lessons"]
     assert wl["total"] == 21
     assert [(g["kind"], g["count"], g["url"]) for g in wl["by_kind"]] == [
@@ -2254,6 +2257,163 @@ def test_monitor_brief_r1_security_cache_and_destination_contracts(tmp_path, mon
     brief2 = orient_steering.build_brief(ctx, now=_NOW)
     assert brief2["prompt_surprises"]["total"] == 1
     assert brief2["prompt_surprises"]["items"][0]["title"] == "Fresh surprise"
+
+
+def test_monitor_brief_r2_findings_and_private_work_area_wishes(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#3973 R2 + final wishes):
+    1. Silent peer sign-in check marks sign_ins partial while keeping confirmed rows; Gemini without expires_at does not drop rows.
+    2. blocked drops raw home_repairs list in favor of aggregate home_repair_counts.
+    3. Stale 24h journal keeps coverage_incomplete=True and total=None.
+    4. Waiting-page PR lookup isolates by content-repo slug and prefers Page Live titles over other repos.
+    5. Private running task with a telling title leaks zero words (stored or served) and exposes only its starter's public area."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import (
+        account_logins,
+        delegate_router,
+        fleet_workers_router,
+        page_life_router,
+        page_live,
+        session_streams_router,
+        snapshot_store,
+    )
+    from lu_machinery.api import config as api_config
+    from lu_machinery.orchestration import fleet_repos
+
+    ctx = fixture_context(tmp_path)
+    monitor = api_config.MonitorProjects(
+        named={
+            "public": fleet_repos.MonitorProject("lu", "Learn Ukrainian", "#e7ac32", ("pull_requests", "journal"), 10),
+            "machinery": fleet_repos.MonitorProject("machinery", "Machinery", "#3a7", ("pull_requests", "journal"), 20),
+        },
+        hidden=frozenset(), hidden_slugs=frozenset(),
+        active_slugs={
+            "public": "learn-ukrainian/learn-ukrainian.github.io",
+            "machinery": "agentic-machinery/machinery",
+        },
+        aggregate_keys={"public": "public", "machinery": "machinery"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    confirmed = frozenset({
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+        ("machinery", "agentic-machinery/machinery"),
+    })
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: confirmed)
+    # 1. Mixed Gemini (no expires_at) + Codex sign-ins AND silent peer in cached_snapshot -> partial, both rows kept!
+    monkeypatch.setattr(account_logins, "needed_sign_ins", lambda: (_NOW, [
+        {"account": "AGY Gemini", "server": "main", "logged_in": False},
+        {"account": "Codex a", "server": "main", "logged_in": False, "expires_at": _z(_NOW - timedelta(hours=1))},
+    ]))
+    monkeypatch.setattr(account_logins, "cached_snapshot", lambda _now: {
+        "accounts": [{"account": "Codex a", "logged_in": False}],
+        "servers": [{"server": "host-peer", "account": "Codex b", "logged_in": None, "error": "server_silent"}],
+    })
+    # 2. Private running work with a telling title below a Servers and security lead + another private task with unknown area.
+    telling = "Rotate prod billing secrets for Acme"
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, kind: (
+        {
+            "readable": True, "complete": True, "queue_readable": True, "total": 3, "waiting": 0,
+            "items": [
+                {"task_id": "turn-devops-lead1", "private": False, "repository": "machinery", "project": "Machinery",
+                 "title": "Servers and security", "title_withheld": False, "state": "working", "depth": 0, "started_at": _z(_NOW)},
+                {"task_id": "priv-1", "private": True, "repository": "infra-private", "project": "Private infrastructure",
+                 "title": telling, "title_withheld": False, "state": "working", "depth": 1, "started_at": _z(_NOW)},
+                {"task_id": "priv-unknown", "private": True, "repository": "other-private", "project": "Private",
+                 "title": "Another secret task", "title_withheld": False, "state": "working", "depth": 0, "started_at": _z(_NOW)},
+            ],
+        }, 5.0,
+    ) if kind == fleet_workers_router.RUNNING_WORK else None)
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: SimpleNamespace(read_stored=lambda wake=False: ({"tasks": []}, 5.0)))
+    # 3. Cross-repo PR number collision (#14899 in machinery is "source pack" 10d old; in public is "Write A1 lesson 11" 3d old).
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: ({
+        "status": "ok", "observed_at": _z(_NOW), "repositories": [
+            {
+                "key": "machinery", "name": "Machinery", "repository": "agentic-machinery/machinery",
+                "private": False, "status": "ok", "open_total": 2, "default_branch": {"ci": "success"},
+                "pull_requests": [
+                    {"number": 14899, "title": "A1 source pack collision", "draft": False, "ci": "failure", "merge_state": "clean",
+                     "created_at": _z(_NOW - timedelta(days=10)), "url": "https://github.com/agentic-machinery/machinery/pull/14899"},
+                ],
+            },
+            {
+                "key": "public", "name": "Learn Ukrainian", "repository": "learn-ukrainian/learn-ukrainian.github.io",
+                "private": False, "status": "ok", "open_total": 1, "default_branch": {"ci": "success"},
+                "pull_requests": [
+                    {"number": 14899, "title": "Write A1 lesson 11", "draft": True, "ci": "success", "merge_state": "clean",
+                     "created_at": _z(_NOW - timedelta(days=3)), "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14899"},
+                ],
+            },
+        ],
+    }, 5.0))
+    pages_snap = {"availability": "ok", "collected_at": _z(_NOW), "pages": {
+        "a1/offline-11": {"kind": "a1", "slug": "offline-11", "title": "Offline 11", "plan_status": "planned_without_files",
+                          "places": {"public_site": {"public": False, "state": "not_public"}}, "versions": {}, "steps": []},
+    }}
+    monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: (pages_snap, 5.0))
+    monkeypatch.setattr(page_live, "live", lambda _ctx: SimpleNamespace(
+        overview=lambda: {
+            "pulls": {"a1/offline-11": [14899]},
+            "github": {"id": "github", "state": "ok", "read_at": _z(_NOW)},
+            "activity": {"id": "tasks", "state": "ok", "read_at": _z(_NOW)},
+        },
+        _github=SimpleNamespace(pulls=(SimpleNamespace(number=14899, title="Write A1 lesson 11"),)),
+    ))
+    # 4. Stale 24h journal at 12:00 UTC keeps coverage_incomplete=True and total=None.
+    db = snapshot_store.snapshot_db_path(ctx)
+    writer = snapshot_store.SnapshotStoreWriter(db)
+    try:
+        stale_obs = _z(_NOW - timedelta(hours=3))
+        j_body = json.dumps({
+            "availability": "available", "observed_at": stale_obs, "monitor": {"status": "ok"}, "total": 0, "next_offset": None,
+            "projects": [{"key": "lu", "label": "Learn Ukrainian", "private": False}], "entries": [],
+        }).encode("utf-8")
+        writer.open()
+        writer.write_snapshot(
+            key="journal:monitor:24h:100", status_code=200, content_type="application/json", body=j_body,
+            headers={}, collected_at=_NOW.timestamp(), observed_at=(_NOW - timedelta(hours=3)).timestamp(), stale_after_s=300.0,
+        )
+    finally:
+        writer.close()
+    # 5. Stalled area WITH a lead (owner_state=silent) appears in stands_still.stalled_areas.
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda _req, _ctx: JSONResponse({
+        "registry_available": True, "reporting_policy_available": True,
+        "coordinators": [
+            {"name": "Folk stories", "owner_state": "silent", "owner_kind": "turn", "state": "running",
+             "last_report_at": "2026-12-29T10:00:00Z", "workers": []},
+        ],
+    }, headers={"x-snapshot-age-s": "5"}))
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    wire = json.dumps(brief)
+    # Telling private title must not appear anywhere (built OR after serve-time guard).
+    for word in ("Rotate", "billing", "secrets", "Acme", "Another secret"):
+        assert word not in wire
+    served = json.loads(wire)
+    snapshot_store._withhold_unconfirmed_titles(served, confirmed)
+    for word in ("Rotate", "billing", "secrets", "Acme", "Another secret"):
+        assert word not in json.dumps(served)
+    # Private running items carry ONLY public area from their starter (or None).
+    by_tid = {r["task_id"]: r for r in brief["running"]["items"]}
+    assert by_tid["priv-1"]["area"] == "Servers and security" and by_tid["priv-1"]["title"] is None
+    assert by_tid["priv-unknown"]["area"] is None and by_tid["priv-unknown"]["title"] is None
+    # Mixed Gemini + Codex sign-ins preserved AND partial coverage recorded.
+    assert brief["blocked"]["sources"]["sign_ins"]["state"] == "partial"
+    sign_in_accts = {i["account"] for i in brief["blocked"]["items"] if i["kind"] == "sign_in"}
+    assert sign_in_accts == {"AGY Gemini", "Codex a"}
+    # No raw home_repairs list; aggregate home_repair_counts emitted instead.
+    assert "home_repairs" not in brief["blocked"]
+    assert brief["blocked"]["home_repair_counts"] == {"coordinators": 0, "pull_requests": 1}
+    # Stale 24h journal keeps coverage_incomplete=True and suppresses exact total.
+    assert brief["new_since_yesterday"]["sources"]["journal"]["state"] == "stale"
+    assert brief["new_since_yesterday"]["sources"]["journal"]["coverage_incomplete"] is True
+    assert brief["new_since_yesterday"]["total"] is None
+    # Waiting lessons ignores machinery's #14899 source-pack collision and uses public's 3-day-old timestamp.
+    wl = brief["stands_still"]["waiting_lessons"]
+    assert wl["total"] == 1 and wl["oldest_at"] == _z(_NOW - timedelta(days=3))
+    # Stalled area with lead appears in stands_still.stalled_areas with owner_reason=None.
+    assert len(brief["stands_still"]["stalled_areas"]) == 1
+    assert brief["stands_still"]["stalled_areas"][0]["name"] == "Folk stories"
+    assert brief["stands_still"]["stalled_areas"][0]["owner_reason"] is None
 
 
 def test_monitor_brief_alerts_carry_owner_marks_and_suppress_duplicate_cto_incident(tmp_path, monkeypatch, clean_caches):

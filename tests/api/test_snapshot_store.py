@@ -1306,6 +1306,37 @@ def test_withhold_unconfirmed_titles_drops_unconfirmed_new_since_yesterday_journ
 
 
 @pytest.mark.usefixtures("public_registry")
+def test_withhold_unconfirmed_titles_drops_unconfirmed_blocked_prs_and_non_public_private_areas() -> None:
+    """Defect class (#3973 stored-home-repairs-visibility + private-work areas): serving a stored
+    monitor:brief:v1 snapshot leaks PR details from blocked.items / legacy blocked.home_repairs after
+    repository confirmation lapses, or preserves non-allowlisted area text on a private running row."""
+    confirmed = frozenset({("public", "learn-ukrainian/learn-ukrainian.github.io")})
+    brief = {
+        "running": {
+            "items": [
+                {"task_id": "p1", "private": True, "title": "Secret order", "area": "Servers and security", "repository": None, "project": None},
+                {"task_id": "p2", "private": True, "title": None, "area": "Leaked Private Project", "repository": None, "project": None},
+            ],
+        },
+        "blocked": {
+            "items": [
+                {"kind": "pull_request", "repository": "public", "title": "Public PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/1"},
+                {"kind": "pull_request", "repository": "machinery", "title": "Unconfirmed PR", "url": "https://github.com/agentic-machinery/machinery/pull/4185"},
+            ],
+            "home_repairs": [
+                {"kind": "pull_request", "repository": "machinery", "title": "Legacy home_repairs leak", "url": "https://github.com/agentic-machinery/machinery/pull/999"},
+            ],
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(brief, confirmed) is True
+    assert brief["running"]["items"][0]["title"] is None
+    assert brief["running"]["items"][0]["area"] == "Servers and security"
+    assert brief["running"]["items"][1]["area"] is None
+    assert [r["title"] for r in brief["blocked"]["items"]] == ["Public PR"]
+    assert brief["blocked"]["home_repairs"] == []
+
+
+@pytest.mark.usefixtures("public_registry")
 @pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
     ({"machinery", "kubedojo-labs"}, 5, False, True),
     ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public

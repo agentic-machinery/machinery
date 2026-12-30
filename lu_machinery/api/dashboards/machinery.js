@@ -66,25 +66,21 @@
   const formatLocalDayMonth = d => {
     try { return new Intl.DateTimeFormat("en-GB", {day: "numeric", month: "long"}).format(d); } catch { return `${d.getDate()} ${d.toLocaleString("en-GB", {month: "long"})}`; }
   };
+  const relativeDayWord = (dt, now) => {
+    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
+    return sameLocalDay(dt, ref) ? "today" : sameLocalDay(dt, yest) ? "yesterday" : sameLocalDay(dt, tom) ? "tomorrow" : "";
+  };
   function formatReaderClock(iso, now = Date.now()) {
     const dt = toDate(iso);
     if (!dt) return "";
-    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
-    if (sameLocalDay(dt, ref)) return `today, ${formatLocalHHMM(dt)}`;
-    if (sameLocalDay(dt, yest)) return `yesterday, ${formatLocalHHMM(dt)}`;
-    if (sameLocalDay(dt, tom)) return `tomorrow, ${formatLocalHHMM(dt)}`;
-    return formatLocalDayMonth(dt);
+    const w = relativeDayWord(dt, now);
+    return w ? `${w}, ${formatLocalHHMM(dt)}` : formatLocalDayMonth(dt);
   }
   function formatReaderDay(iso, now = Date.now()) {
     if (typeof iso !== "string" || !iso.trim()) return "";
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
     const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : toDate(iso.trim());
-    if (!dt || Number.isNaN(dt.getTime())) return "";
-    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
-    if (sameLocalDay(dt, ref)) return "today";
-    if (sameLocalDay(dt, yest)) return "yesterday";
-    if (sameLocalDay(dt, tom)) return "tomorrow";
-    return formatLocalDayMonth(dt);
+    return (!dt || Number.isNaN(dt.getTime())) ? "" : (relativeDayWord(dt, now) || formatLocalDayMonth(dt));
   }
   function formatOldReading(iso, now = Date.now()) {
     const stamp = formatReaderClock(iso, now);

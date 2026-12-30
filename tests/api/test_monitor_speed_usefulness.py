@@ -1999,6 +1999,16 @@ const needsListBody = latestRendered.needs?.rows?.length ? `${latestRendered.nee
 assert.match(needsListBody, /Could not read alerts/);
 assert.doesNotMatch(needsListBody, /Nothing waits/);
 
+const signInPartial = renderNeeds({
+  needs_answer: {...fresh, total: 0, items: []},
+  prompt_surprises: {...fresh, total: 0, items: []},
+  blocked: {sources: {sign_ins: {state: 'partial', age_s: 5, bound_s: 1200, reason: 'some_sign_ins_unreadable'}}, items: []},
+  machinery: {alerts: {...fresh, items: []}},
+}, null, now);
+assert.equal(signInPartial.heading, 'Needs you');
+assert.match(signInPartial.html, /Some account sign-ins could not be read\./);
+assert.doesNotMatch(signInPartial.html, /Nothing waits/);
+
 // Sign-in item without pool_id still links to clean account name (not "Codex a on main").
 const signInClean = renderNeeds({
   needs_answer: {...fresh, total: 0, items: []},
@@ -2047,18 +2057,21 @@ const obsNow = new Date(now - 5000).toISOString();
 const obs28h = new Date(now - 28 * 3600 * 1000).toISOString();
 const fresh = {state: 'fresh', age_s: 5, bound_s: 180, observed_at: obsNow};
 
-// 1. Stands still: areas without lead (since + one-line quote, "no reason written down" ONCE),
-//    one-line idle projects, and grouped waiting written pages line linking to /pages.
+// 1. Stands still: areas without lead say "The CTO still has to say why." (no lead quote, no "no reason written down");
+//    stalled areas with a lead say "Its lead still has to say why."; idle projects stay on one line; waiting lessons link to /pages.
 const stillOut = renderStandsStill({
   stands_still: {
     ...fresh,
     sources: {areas: fresh, projects: fresh, waiting_lessons: fresh},
     areas_without_lead: [
-      {name: 'History and lives', owner_state: 'unowned', reason: null, last_word: null, url: '/fleet#owners'},
-      {name: 'Folk stories', owner_state: 'unowned', reason: null, last_word: null, url: '/fleet#owners'},
-      {name: 'Our films', owner_state: 'ended_without_successor', since: '2026-12-29T10:00:00Z', last_word: 'Waiting for film list', url: '/fleet#owners'},
+      {name: 'History and lives', owner_state: 'unowned', owner_reason: null, url: '/fleet#owners'},
+      {name: 'Our films', owner_state: 'ended_without_successor', since: '2026-12-29T10:00:00Z', owner_reason: null, url: '/fleet#owners'},
     ],
-    areas_without_lead_total: 3,
+    areas_without_lead_total: 2,
+    stalled_areas: [
+      {name: 'Folk stories', owner_state: 'waits', has_lead: true, since: '2026-12-29T10:00:00Z', owner_reason: null, url: '/fleet#owners'},
+    ],
+    stalled_areas_total: 1,
     idle_projects: [
       {name: 'KubeDojo', reason: null},
       {name: 'kubedojo-labs', reason: null},
@@ -2074,8 +2087,10 @@ const stillOut = renderStandsStill({
     },
   },
 }, null, now);
-assert.match(stillOut.html, /Our films: no lead since yesterday<\/b><span class="home-who">\u201CWaiting for film list\u201D<\/span>/);
-assert.equal((stillOut.html.match(/no reason written down/g) || []).length, 1);
+assert.match(stillOut.html, /Our films: no lead since yesterday\.<\/b> <span class="home-who">The CTO still has to say why\.<\/span>/);
+assert.match(stillOut.html, /History and lives: no lead\.<\/b> <span class="home-who">The CTO still has to say why\.<\/span>/);
+assert.match(stillOut.html, /Folk stories: stands still since yesterday\.<\/b> <span class="home-who">Its lead still has to say why\.<\/span>/);
+assert.doesNotMatch(stillOut.html, /no reason written down|\u201C/);
 assert.match(stillOut.html, /href="\/projects#projects"[^>]*><span class="home-row-text">Nobody works on KubeDojo, KubeDojo labs, Ukrainian test for models/);
 assert.match(stillOut.html, /href="\/pages"[^>]*><span class="home-row-text"><b>19 written A1 lessons and 2 lives wait, the oldest since 27 December<\/b>/);
 
@@ -2132,6 +2147,18 @@ assert.equal(newUnread.heading, 'New since yesterday');
 assert.match(newUnread.html, /Could not read page history/);
 assert.doesNotMatch(newUnread.html, /:\s*0|Nothing new since yesterday/);
 
+// Aged empty partial journal stays incomplete and NEVER turns into "Nothing new since yesterday."
+const agedPartialNew = renderNewSinceYesterday({
+  new_since_yesterday: {
+    state: 'partial',
+    sources: {pages: fresh, journal: {state: 'partial', coverage_incomplete: true, age_s: 5, bound_s: 180, observed_at: obsNow}},
+    total: null, items: [],
+  },
+  unread_lessons: {...fresh, total: 0, url: '/pages'},
+}, {ageHeader: 500, receivedAt: now}, now);
+assert.equal(agedPartialNew.heading, 'New since yesterday');
+assert.doesNotMatch(agedPartialNew.html, /Nothing new since yesterday|:\s*0/);
+
 // 3. Accounts: up to 12 working single-line rows, trouble first, short names, Google credit says "end not known, see AI Studio" never a date!
 const acctsOut = renderAccounts({
   pace: {
@@ -2175,6 +2202,19 @@ assert.match(acctsOut.html, /Claude extra credit<\/b>: \$40 prepaid, ends 3 Janu
 const acctsUnread = renderAccounts({pace: {state: 'unknown'}, running_out: {state: 'unknown'}}, null, now);
 assert.match(acctsUnread.html, /Could not read accounts/);
 
+// Refill boundary aging: once resets_at passes, Home stops showing old 0% / exhausted balance (matches Accounts).
+const acctsRefilled = renderAccounts({
+  pace: {
+    ...fresh,
+    accounts: [
+      {pool: 'codex:a', account: 'Codex a', reading: {status: 'fresh', age_s: 5, read_at: obsNow},
+       used_pct: 100, exhausted: true, verdict: 'used_up', resets_at: new Date(now - 60 * 1000).toISOString()},
+    ],
+  },
+}, null, now);
+assert.match(acctsRefilled.html, /Codex a<\/span><span class="acct-p">—<\/span><span class="acct-s is-muted">refill passed<\/span>/);
+assert.doesNotMatch(acctsRefilled.html, /0%|empty|back /);
+
 // 4. Stale reading (28 hours old) uses shared formatOldReading sentence, never bare "stale".
 const staleRuns = renderRuns({
   running: {state: 'stale', age_s: 28 * 3600, bound_s: 180, observed_at: obs28h, total: 3, items: []},
@@ -2208,7 +2248,8 @@ const brief = {
     items: [
       {task_id: 'lu-1', project: 'Learn Ukrainian', private: false, title: 'Add voices', state: 'working'},
       {task_id: 'm-1', project: 'machinery', private: false, title: 'Tighten Home layout', state: 'working'},
-      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, title: 'SECRET TITLE', title_withheld: true, state: 'working'},
+      {task_id: 'priv-task-7', project: 'Private infrastructure', private: true, area: 'Servers and security', title: 'SECRET TITLE', title_withheld: true, state: 'working'},
+      {task_id: 'priv-task-8', project: 'Private infrastructure', private: true, area: null, title: null, title_withheld: false, state: 'working'},
       {task_id: 'infra-approved-1', project: 'machinery-infra', private: true, title: 'Renew host certificate', title_withheld: false, state: 'working'},
       {task_id: 'wait-1', project: 'machinery', private: false, title: 'Queued cleanup', state: 'waiting'},
       {task_id: 'fail-1', project: 'machinery', private: false, title: 'Repair check', state: 'working'},
@@ -2223,7 +2264,7 @@ assert.equal(out.heading, 'Works now: 5 agents');
 assert.doesNotMatch(out.html, /<details|SECRET TITLE/);
 assert.match(out.html, /href="\/projects#project-machinery"[^>]*><span class="home-row-text"><b>Machinery<\/b><span class="home-who">Repair check, Tighten Home layout<\/span><\/span><i class="home-num">2<\/i>/);
 assert.match(out.html, /href="\/projects#project-lu"[^>]*><span class="home-row-text"><b>Learn Ukrainian<\/b><span class="home-who">Add voices<\/span><\/span><i class="home-num">1<\/i>/);
-assert.match(out.html, /href="\/fleet"[^>]*><span class="home-row-text"><b>Private work<\/b><\/span><i class="home-num">1<\/i>/);
+assert.match(out.html, /href="\/fleet"[^>]*><span class="home-row-text"><b>Private work<\/b><span class="home-who">Servers and security 1, other private work 1<\/span><\/span><i class="home-num">2<\/i>/);
 assert.match(out.html, /href="\/projects#projects"[^>]*><span class="home-row-text"><b>machinery-infra<\/b><span class="home-who">Renew host certificate<\/span><\/span><i class="home-num">1<\/i>/);
 assert.match(out.html, /href="\/fleet"[^>]*><span class="home-row-text">Waiting to start<\/span><i class="home-num">1<\/i>/);
 assert.match(out.html, /A1 lessons starts today, /);

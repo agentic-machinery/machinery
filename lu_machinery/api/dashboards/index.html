@@ -72,7 +72,7 @@ const {
   escapeHtml, safeHttpUrl, safeOwnerWaitHref, toDate, fetchJson, snapshotClockStamp,
   isRefusal, failureSentence, sourceFreshness, detailHref, createDetailRouter,
   restoreReturnPosition, formatAreaName, formatReaderClock, formatReaderDay,
-  formatOldReading, shortAccountName,
+  formatOldReading, shortAccountName, accountRowsFromBriefPace,
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
@@ -231,10 +231,14 @@ function renderNeeds(brief, reading = null, now = Date.now()) {
   }
 
   const missing = [needsSrc.state === "unknown" && "questions waiting for you", promptsSrc.state === "unknown" && "regular prompt surprises", signInSrc.state === "unknown" && "account sign-ins", alertSrc.state === "unknown" && "alerts"].filter(Boolean);
-  const notes = missing.length ? [`<p class="home-note warn">Could not read ${escapeHtml(missing.join(", "))}.</p>`] : [];
+  const signInPartial = signInSrc.state === "partial" || signInRaw?.state === "partial";
+  const notes = [
+    missing.length ? `<p class="home-note warn">Could not read ${escapeHtml(missing.join(", "))}.</p>` : "",
+    signInPartial && signInSrc.state !== "unknown" ? '<p class="home-note warn">Some account sign-ins could not be read.</p>' : "",
+  ].filter(Boolean);
   const stale = [[brief?.needs_answer, needsSrc], [promptsRaw, promptsSrc], [signInRaw, signInSrc], [alertsRaw, alertSrc]].find(([, st]) => st.state === "stale");
   if (stale) notes.push(oldReadingNote(stale[0], stale[1], now));
-  const incomplete = missing.length > 0;
+  const incomplete = missing.length > 0 || signInPartial;
   const totalCount = rows.length;
   const heading = !incomplete && totalCount > 0 ? `Needs you: ${totalCount}` : "Needs you";
   if (!rows.length && !incomplete) return {heading, html: notes.join("") + '<p class="home-quiet">Nothing waits.</p>', notesHtml: notes.join(""), rows, totalCount, incomplete};
@@ -265,22 +269,20 @@ function renderStandsStill(brief, reading = null, now = Date.now()) {
   const areaSrc = sourceFreshness(sec?.sources?.areas, elapsed), projSrc = sourceFreshness(sec?.sources?.projects, elapsed);
   const wl = sec?.waiting_lessons, wlSrc = sourceFreshness(wl, elapsed);
   const items = [];
-  if (areaSrc.state !== "unknown" && Array.isArray(sec?.areas_without_lead)) {
-    const withReason = [], withoutReason = [];
-    for (const a of sec.areas_without_lead) {
+  if (areaSrc.state !== "unknown") {
+    for (const a of Array.isArray(sec?.areas_without_lead) ? sec.areas_without_lead : []) {
       if (!a) continue;
-      const word = typeof (a.last_word ?? a.reason) === "string" ? String(a.last_word ?? a.reason).trim() : "";
-      (word ? withReason : withoutReason).push({a, word});
-    }
-    for (const {a, word} of withReason) {
       const since = a.since ? ` since ${formatReaderDay(a.since, now)}` : "";
-      items.push(`<li>${rowLink(a.url || "/fleet#owners", `<span class="home-row-text"><b>${escapeHtml(`${a.name || "Area"}: no lead${since}`)}</b><span class="home-who">\u201C${escapeHtml(word)}\u201D</span></span>`)}</li>`);
+      const why = typeof a.owner_reason === "string" && a.owner_reason.trim() ? a.owner_reason.trim() : "The CTO still has to say why.";
+      items.push(`<li>${rowLink(a.url || "/fleet#owners", `<span class="home-row-text"><b>${escapeHtml(`${a.name || "Area"}: no lead${since}.`)}</b> <span class="home-who">${escapeHtml(why)}</span></span>`)}</li>`);
     }
-    withoutReason.forEach(({a}, idx) => {
+    for (const a of Array.isArray(sec?.stalled_areas) ? sec.stalled_areas : []) {
+      if (!a) continue;
       const since = a.since ? ` since ${formatReaderDay(a.since, now)}` : "";
-      const note = idx === withoutReason.length - 1 ? '<span class="home-who">no reason written down</span>' : "";
-      items.push(`<li>${rowLink(a.url || "/fleet#owners", `<span class="home-row-text"><b>${escapeHtml(`${a.name || "Area"}: no lead${since}`)}</b>${note}</span>`)}</li>`);
-    });
+      const stateWord = a.owner_state === "silent" ? "silent" : "stands still";
+      const why = typeof a.owner_reason === "string" && a.owner_reason.trim() ? a.owner_reason.trim() : "Its lead still has to say why.";
+      items.push(`<li>${rowLink(a.url || "/fleet#owners", `<span class="home-row-text"><b>${escapeHtml(`${a.name || "Area"}: ${stateWord}${since}.`)}</b> <span class="home-who">${escapeHtml(why)}</span></span>`)}</li>`);
+    }
   }
   if (projSrc.state !== "unknown" && Array.isArray(sec?.idle_projects) && sec.idle_projects.length) {
     const names = sec.idle_projects.map(p => formatProjectName(p?.name)).filter(Boolean);
@@ -327,15 +329,19 @@ function renderRuns(brief, reading = null, now = Date.now()) {
       if (typeof alias === "string" && alias.trim()) projectKeyByName.set(alias.trim().toLowerCase(), p.key.trim());
     }
   }
-  const byProject = new Map(), titlesByProject = new Map();
-  let waitingCount = 0;
+  const byProject = new Map(), titlesByProject = new Map(), privateByArea = new Map();
+  let waitingCount = 0, privateUnknownArea = 0;
   for (const item of Array.isArray(section.items) ? section.items : []) {
     if (!item || item.state === "gone") continue;
     if (item.state === "waiting" || item.state === "waiting_gone") { waitingCount += 1; continue; }
     const approvedPrivate = item.private === true && item.title_withheld === false && typeof item.title === "string" && item.title.trim() && !RUN_ID_RE.test(item.title.trim());
     const proj = (item.private === true && !approvedPrivate) ? "Private work" : formatProjectName(item.project);
     byProject.set(proj, (byProject.get(proj) || 0) + 1);
-    if (proj !== "Private work") {
+    if (proj === "Private work") {
+      const pubArea = typeof item.area === "string" && item.area.trim() ? formatAreaName(item.area) : "";
+      if (pubArea) privateByArea.set(pubArea, (privateByArea.get(pubArea) || 0) + 1);
+      else privateUnknownArea += 1;
+    } else {
       const rawTitle = typeof item.title === "string" && item.title.trim() && !RUN_ID_RE.test(item.title.trim()) ? item.title.trim() : formatAreaName(item.area || item.lane);
       if (rawTitle) {
         let tm = titlesByProject.get(proj);
@@ -346,9 +352,16 @@ function renderRuns(brief, reading = null, now = Date.now()) {
   }
   const groups = [...byProject.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const rows = groups.slice(0, MAX_RUN_LINES).map(([name, count]) => {
-    const tm = titlesByProject.get(name);
-    const ranked = tm ? [...tm.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])) : [];
-    const sub = ranked.length ? `<span class="home-who">${escapeHtml(ranked.slice(0, 3).map(e => e[0]).join(", ") + (ranked.length > 3 ? ", \u2026" : ""))}</span>` : "";
+    let sub = "";
+    if (name === "Private work") {
+      const parts = [...privateByArea.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([a, c]) => `${a} ${c}`);
+      if (privateUnknownArea > 0) parts.push(`other private work ${privateUnknownArea}`);
+      if (parts.length) sub = `<span class="home-who">${escapeHtml(parts.join(", "))}</span>`;
+    } else {
+      const tm = titlesByProject.get(name);
+      const ranked = tm ? [...tm.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])) : [];
+      if (ranked.length) sub = `<span class="home-who">${escapeHtml(ranked.slice(0, 3).map(e => e[0]).join(", ") + (ranked.length > 3 ? ", \u2026" : ""))}</span>`;
+    }
     const catalogKey = projectKeyByName.get(name.toLowerCase());
     const href = catalogKey ? `/projects#project-${encodeURIComponent(catalogKey)}` : (name === "Private work" ? "/fleet" : "/projects#projects");
     return `<li>${rowLink(href, `<span class="home-row-text"><b>${escapeHtml(name)}</b>${sub}</span>`, {right: `<i class="home-num">${count}</i>`})}</li>`;
@@ -377,8 +390,10 @@ function renderNewSinceYesterday(brief, reading = null, now = Date.now()) {
       : [item.project ? formatProjectName(item.project) : "", when].filter(Boolean).join(" · ");
     return `<li>${rowLink(url, `<span class="home-row-text"><b>${escapeHtml(item.title || "New item")}</b>${meta ? `<span class="home-who">${escapeHtml(meta)}</span>` : ""}</span>`, {ext: /^https?:\/\//i.test(url)})}</li>`;
   });
-  const incomplete = missing.length > 0 || journalSrc.state === "partial" || pagesSrc.state === "partial";
   const total = typeof section?.total === "number" ? section.total : null;
+  const incomplete = missing.length > 0 || journalSrc.state === "partial" || pagesSrc.state === "partial"
+    || section?.sources?.journal?.coverage_incomplete === true || section?.sources?.journal?.state === "partial"
+    || section?.sources?.pages?.state === "partial" || total === null;
   const heading = !incomplete && total !== null ? `New since yesterday: ${total}` : "New since yesterday";
   const countForAll = total !== null ? total : allRows.length;
   const more = countForAll > MAX_NEW_LINES ? `<a class="home-all-link" href="${escapeHtml(detailHref("", "list", "new-since-yesterday"))}">All ${countForAll} \u203A</a>` : "";
@@ -393,18 +408,20 @@ function renderNewSinceYesterday(brief, reading = null, now = Date.now()) {
 }
 
 // ---- Column 3A: Accounts ----
-function accountWorkingEntry(acct, now) {
-  const pool = String(acct.pool || acct.account || ""), name = shortAccountName(acct.account || pool);
-  const readingStatus = acct.reading_status || acct.reading?.status || (acct.used_pct != null ? "fresh" : "missing");
-  const fresh = readingStatus === "fresh", used = typeof acct.used_pct === "number" && Number.isFinite(acct.used_pct) ? acct.used_pct : null;
-  const left = fresh && used !== null ? Math.max(0, Math.round(100 - used)) : null;
-  const signedOut = Array.isArray(acct.sign_in?.servers) && acct.sign_in.servers.some(s => s && (s.logged_in === false || (toDate(s.expires_at)?.getTime() <= now)));
-  const exhausted = fresh && (acct.exhausted === true || acct.verdict === "used_up" || left === 0);
-  const outDt = fresh ? toDate(acct.runs_out_at) : null, resetIso = acct.announced_reset_at || acct.resets_at || null, verdict = String(acct.verdict || "");
+function accountWorkingEntry(row, raw, now) {
+  const pool = String(row.pool || row.account || ""), name = shortAccountName(row.account || pool);
+  const readingStatus = row.reading?.status || "unknown";
+  const fresh = readingStatus === "fresh" && !row.resetPassed;
+  const left = fresh && typeof row.leftPct === "number" && Number.isFinite(row.leftPct) ? Math.max(0, Math.round(row.leftPct)) : null;
+  const signedOut = Array.isArray(row.signIn?.servers) && row.signIn.servers.some(s => s && (s.loggedIn === false || (toDate(s.expiresAt)?.getTime() <= now)));
+  const exhausted = fresh && (row.verdict === "used_up" || left === 0);
+  const runsOutIso = fresh && row.verdict === "too_fast" ? (raw?.runs_out_at || null) : null;
+  const outDt = toDate(runsOutIso), resetIso = row.announcedResetAt || row.resetsAt || null, verdict = String(row.verdict || "");
   let tier = 4, sortAt = Infinity, status = "enough", cls = "is-ok";
   if (signedOut) { tier = 0; sortAt = 0; status = "signed out"; cls = "is-bad"; }
   else if (exhausted) { tier = 1; sortAt = 0; status = resetIso ? `back ${formatReaderDay(resetIso, now)}` : "empty"; cls = "is-bad"; }
-  else if (fresh && verdict === "too_fast") { tier = 2; sortAt = outDt ? outDt.getTime() : Infinity; status = outDt ? `out ${formatReaderDay(acct.runs_out_at, now)}` : "runs out"; cls = "is-warn"; }
+  else if (fresh && verdict === "too_fast") { tier = 2; sortAt = outDt ? outDt.getTime() : Infinity; status = outDt ? `out ${formatReaderDay(runsOutIso, now)}` : "runs out"; cls = "is-warn"; }
+  else if (row.resetPassed) { tier = 3; status = "refill passed"; cls = "is-muted"; }
   else if (!fresh || (verdict !== "ok" && verdict !== "too_slow")) { tier = 3; status = readingStatus === "missing" ? "not measured" : "not known"; cls = "is-muted"; }
   return {pool, name, leftText: left !== null ? `${left}%` : "—", status, cls, tier, sortAt};
 }
@@ -419,8 +436,18 @@ function renderAccounts(brief, reading = null, now = Date.now()) {
   const notes = [paceSt.state === "stale" ? oldReadingNote(pace, paceSt, now) : limSt.state === "stale" ? oldReadingNote(limits, limSt, now) : ""].filter(Boolean);
   let rows = [];
   if (Array.isArray(pace?.accounts) && paceSt.state !== "unknown") {
-    rows = pace.accounts.filter(a => a && a.kind !== "credit_only" && a.plan?.ended !== true && a.watch_only !== true)
-      .map(a => accountWorkingEntry(a, now)).sort((a, b) => a.tier - b.tier || a.sortAt - b.sortAt || a.name.localeCompare(b.name));
+    const normAccounts = pace.accounts.map(a => (a && !a.reading && a.reading_status
+      ? {...a, reading: {status: a.reading_status, age_s: typeof pace.age_s === "number" ? pace.age_s : 0, read_at: a.reading_status === "missing" ? null : (pace.observed_at || new Date(now).toISOString())}} : a));
+    const rawByPool = new Map(), rawByAcct = new Map();
+    for (const a of normAccounts) {
+      if (!a || typeof a !== "object") continue;
+      if (a.pool) rawByPool.set(a.pool, a);
+      if (a.account) rawByAcct.set(a.account, a);
+    }
+    const paceView = accountRowsFromBriefPace({...pace, state: paceSt.state === "stale" ? "stale" : pace.state, accounts: normAccounts}, reading, now, elapsed ?? 0);
+    rows = (paceView?.rows || []).filter(r => r && r.kind === "subscription" && r.plan?.ended !== true && r.watchOnly !== true)
+      .map(r => accountWorkingEntry(r, rawByPool.get(r.pool) || rawByAcct.get(r.account), now))
+      .sort((a, b) => a.tier - b.tier || a.sortAt - b.sortAt || a.name.localeCompare(b.name));
   } else {
     rows = (Array.isArray(limits?.items) ? limits.items : []).filter(i => i && i.window !== "credit" && i.routed_primary !== false).map(i => {
       const name = shortAccountName(i.account || i.pool_id || "Account"), ex = i.exhausted === true;
@@ -480,14 +507,21 @@ function renderProblems(brief, reading = null, now = Date.now()) {
       if (ownCheck) waitingProblems += 1;
     } else if (typeof alerts.firing === "number" && alerts.firing > 0) waitingProblems += 1;
   }
-  const blk = Array.isArray(brief?.blocked?.home_repairs) ? brief.blocked.home_repairs : (Array.isArray(brief?.blocked?.items) ? brief.blocked.items : []);
-  if (coordSt.state !== "unknown") for (const i of blk) if (i?.kind === "coordinator") waitingProblems += 1;
+  const repairCounts = brief?.blocked?.home_repair_counts;
+  const blk = Array.isArray(brief?.blocked?.items) ? brief.blocked.items : [];
+  if (coordSt.state !== "unknown") {
+    if (typeof repairCounts?.coordinators === "number") waitingProblems += repairCounts.coordinators;
+    else for (const i of blk) if (i?.kind === "coordinator") waitingProblems += 1;
+  }
   if (diskTracked && diskSt.state !== "unknown" && disk.problem === true) waitingProblems += 1;
   if (failSt.state !== "unknown" && typeof failSrc.failed_work === "number" && failSrc.failed_work > 0) waitingProblems += 1;
   if (prSt.state !== "unknown") {
-    const prGroups = new Set();
-    for (const i of blk) { if (i?.kind === "dependency_updates") waitingProblems += 1; else if (i?.kind === "pull_request") prGroups.add(`${i.project_name || ""}|${i.detail || "cannot merge"}`); }
-    waitingProblems += prGroups.size;
+    if (typeof repairCounts?.pull_requests === "number") waitingProblems += repairCounts.pull_requests;
+    else {
+      const prGroups = new Set();
+      for (const i of blk) { if (i?.kind === "dependency_updates") waitingProblems += 1; else if (i?.kind === "pull_request") prGroups.add(`${i.project_name || ""}|${i.detail || "cannot merge"}`); }
+      waitingProblems += prGroups.size;
+    }
   }
   const notMeasured = [
     alertSt.state === "unknown" ? "Alerts" : alerts?.heartbeat === false ? "Alert heartbeat" : alerts?.public_site_measured !== true ? "the learning site" : "",
