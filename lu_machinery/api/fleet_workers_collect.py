@@ -896,8 +896,8 @@ def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | Non
 def _private_title_repo(record: Mapping[str, Any], repos: Mapping[str, Any]) -> str | None:
     if not snapshot_store.LOCAL_BRIEF_TITLE_REPOS or record.get("ticket_source_private") is True:
         return None
-    opts = record.get("options") if isinstance(record.get("options"), Mapping) else {}
-    if record.get("data_class") is not None or opts.get("data_class") is not None:
+    raw_opts = record.get("options")
+    if record.get("data_class") is not None or (isinstance(raw_opts, Mapping) and raw_opts.get("data_class") is not None):
         return None
     claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
     key = next((k for k, r in repos.items() if claimed in (k, r.local_name) or (isinstance(claimed, str) and claimed.lower() in {s.lower() for s in r.slugs})), None)
