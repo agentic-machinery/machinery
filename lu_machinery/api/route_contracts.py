@@ -1243,15 +1243,16 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "subscriptions.html",
         "/subscriptions",
-        "Subscriptions: the same open account table as the brief, with weekly and 5-hour windows, credit, plan and sign-in. "
-        "Other limits, pool usage and folded Cursor and API details follow it, then the daily limits of the voice models.",
-        "GET /api/state/pace/v1 and /api/ai-accounts/v1 for the table. GET /api/state/routing-budget?include_subscriptions=true "
-        "and /api/runtime/logins for the summary, diagnostics and details. "
-        "GET /api/fleet/seats?view=own-computers for the computer-reported tokens beside each account. "
-        "GET /api/provider-limits/v1 for the daily voice limits.",
+        "Budget: attention-first two-line account rows (signed out, runs out, unknown, lasts) with run-out and refill times; "
+        "tapping an account opens its weekly and 5-hour windows, credit, plan and sign-in, while desktop shows all columns in one grid. "
+        "Closed lists below show prepaid API credits with figure ages, pool usage, daily voice limits, computer reports and Cursor details.",
+        "GET /api/state/pace/v1 and /api/ai-accounts/v1 for accounts and prepaid API credits. "
+        "GET /api/state/routing-budget?include_subscriptions=true and /api/runtime/logins for pool usage, details and header chips. "
+        "GET /api/fleet/seats?view=own-computers for computer-reported tokens. "
+        "GET /api/provider-limits/v1 for daily voice limits.",
         "HTTP reads every 30 seconds with a local one-second age clock; stale, lower-bound or unverified readings stay unknown with their reason.",
         ("humans", "operators"),
-        "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",
+        "Primary budget view; carries prepaid API credits in a closed list alongside /ai-accounts until /ai-accounts is retired.",
         "medium if a stale reading is read as current",
         "keep",
         label="Budget",

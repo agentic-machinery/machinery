@@ -664,6 +664,7 @@
     mountTopBar();
     mountTheme(preference);
     loadVersion();
+    if (typeof document === "object" && document.body?.hasAttribute?.("data-monitor-budget")) return;
     const external = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
     mountOwnerWaits(fetchJson, {external});
   }

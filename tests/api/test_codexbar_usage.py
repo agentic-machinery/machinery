@@ -2406,7 +2406,7 @@ def test_home_usage_missing_stale_and_unavailable_are_explicit():
     rendered = _render_home_usage(_home_subs(), budget)
     assert '77% left' in rendered and rendered.count('Unavailable (no current usage reading)') == 1
     cursor['age_s'] = 901
-    assert _render_home_usage(_home_subs(), budget).count('Unavailable (last reading is stale)') == 2
+    assert _render_home_usage(_home_subs(), budget).count('Unavailable (last reading is too old to show)') == 2
     cursor['age_s'] = 30
     cursor['login_state'] = 'NEED_LOGIN'
     assert _render_home_usage(_home_subs(), budget).count('Unavailable (sign-in required)') == 2
@@ -2439,7 +2439,7 @@ def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
     rendered = _render_home_usage(_home_subs(
         {'provider': 'grok', 'label': 'Grok', 'accounts': [_home_account('Grok bot', plan=ended)]},
         {'provider': 'codex', 'label': 'Codex', 'accounts': [_home_account('Codex b', plan=open_end)]}))
-    assert '<strong>Grok bot</strong>' not in rendered and 'Hidden, subscription ended: Grok bot (ended 2029-12-31)' in rendered
+    assert '<strong>Grok bot</strong>' not in rendered and 'Hidden, subscription ended: Grok bot (ended 31 December)' in rendered
     assert 'cancelled, end unknown' in _home_row(rendered, 'Codex b')
     # Both Gemini rows belong to one subscription and render plain Gemini display labels.
     agy = [_home_account('AGY Gemini', plan=ended), _home_account('AGY Claude/GPT', plan=ended)]
@@ -2447,8 +2447,8 @@ def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
     assert '<strong>Gemini account a (Gemini)</strong>' not in gone and '<strong>Gemini account a (Claude/GPT)</strong>' not in gone
     assert 'AGY Gemini' not in gone and 'AGY Claude/GPT' not in gone
     assert (
-        'Hidden, subscription ended: Gemini account a (Claude/GPT) (ended 2029-12-31), '
-        'Gemini account a (Gemini) (ended 2029-12-31)'
+        'Hidden, subscription ended: Gemini account a (Claude/GPT) (ended 31 December), '
+        'Gemini account a (Gemini) (ended 31 December)'
     ) in gone
     agy = [_home_account('AGY Gemini', plan=open_end), _home_account('AGY Claude/GPT', plan=open_end)]
     cancelled = _render_home_usage(_home_subs({'provider': 'agy', 'label': 'AGY', 'accounts': agy}))
