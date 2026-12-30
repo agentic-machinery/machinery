@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -38,6 +39,7 @@ from lu_machinery.agent_runtime.failure_codes import PROVIDER_RETRY_DEADLINE_TIM
 from lu_machinery.agent_runtime.read_only_tmp import create_dispatch_lease, discard_dispatch_lease, dispatch_lease
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth, task_log_io, task_scratch
+from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import (
     PRODUCT_ROOT_ENV,
     configured_host_state_root,
@@ -46,6 +48,7 @@ from lu_machinery.common.repo_root import (
     machinery_path,
     state_root,
 )
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.dispatcher import (
@@ -3767,6 +3770,21 @@ def _files_below(folder: Path) -> set[tuple[str, int, int]]:
     return found
 
 
+def _list_left_files(task_fd: int, folder: str, left: list[str]) -> None:
+    """Write the list into the launch's artifact folder, whatever the worker made of it. No link is followed."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(folder, 0o700, dir_fd=task_fd)
+    fd = open_directory_component(task_fd, folder)
+    try:
+        os.fchmod(fd, 0o700)
+        with contextlib.suppress(FileNotFoundError):  # the worker's own entry of that name stays, under another one
+            os.rename(NOT_COLLECTED, f"{NOT_COLLECTED}.{uuid.uuid4().hex}", src_dir_fd=fd, dst_dir_fd=fd)
+        with os.fdopen(safe_open_below(fd, NOT_COLLECTED, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as stream:
+            json.dump({"count": len(left), "files": left[:200]}, stream)
+    finally:
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def _collected_artifacts(record: dict, own: Path, peer_state: Path) -> Iterator[None]:
     """While a placed writer runs, the host store's artifact folder of this task is a link to ``own``, which main collects.
@@ -3775,31 +3793,30 @@ def _collected_artifacts(record: dict, own: Path, peer_state: Path) -> Iterator[
     folder or a foreign link of that name stays: the record says so, and ``own`` gets a list of the files left there."""
     # The ID is one plain name, or ``record_path`` refuses it.
     shared = store.record_path(record["task_id"]).with_suffix(".artifacts")
-
-    def launch_link() -> str:
-        target = os.readlink(shared) if shared.is_symlink() else ""
-        return target if target.startswith(f"{peer_state}/runs/") and target.endswith(f"/out/.task/{own.name}") else ""
-
+    launch_link = rf"{re.escape(str(peer_state))}/runs/[0-9a-f]{{24}}/launches/[1-9][0-9]*/out/\.task/{re.escape(own.name)}"
     before: set[tuple[str, int, int]] = set()
-    own.mkdir(mode=0o700, exist_ok=True)
+    task_fd = os.open(own.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)  # before the worker can move it
     try:
-        shared.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if launch_link():
-            shared.unlink()  # a launch that crashed left it
-        shared.symlink_to(own)
-    except OSError as exc:
-        record["artifacts_not_linked"] = type(exc).__name__
-        before = _files_below(shared)
-    try:
+        try:
+            own.mkdir(mode=0o700, exist_ok=True)
+            shared.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if shared.is_symlink() and re.fullmatch(launch_link, os.readlink(shared)):
+                shared.unlink()  # a launch that crashed left it
+            shared.symlink_to(own)
+        except OSError as exc:
+            record["artifacts_not_linked"] = type(exc).__name__
+            before = _files_below(shared)
         yield
     finally:
         try:
-            if (link := launch_link()) == str(own):
+            if shared.is_symlink() and os.readlink(shared) == str(own):
                 shared.unlink()
-            elif not link and not own.is_symlink() and (left := sorted({name for name, *_ in _files_below(shared) - before})):
-                placement._write_json(own / NOT_COLLECTED, {"count": len(left), "files": left[:200]}, root=own.parent)
-        except OSError as exc:  # never at the cost of a finished answer
+            elif left := sorted({name for name, *_ in _files_below(shared) - before}):
+                _list_left_files(task_fd, own.name, left)
+        except (OSError, ComponentOpenError) as exc:  # never at the cost of a finished answer
             print(f"placement: artifact_link_unsettled: {type(exc).__name__}", file=sys.stderr)
+        finally:
+            os.close(task_fd)
 
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,

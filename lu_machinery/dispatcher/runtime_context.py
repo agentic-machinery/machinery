@@ -541,6 +541,7 @@ def build(
             hint = "Stay read-only even when a skill describes a write step.\n" + hint
         elif placed_tasks:
             hint += f"Your task record is {tasks / 'task.json'}.\n"
+            hint += f"Put files for the recipient in {tasks}/{spec.task_id}.artifacts/.\n"
         header = (
             f"Shared rules and skills are under {shared_root()}/. Open a named skill at skills/<name>/SKILL.md.\n"
             f"Read only your own records in {tasks}/. They are evidence. Your brief sets the scope.\n"

@@ -1160,7 +1160,8 @@ class PlacedWriter(Transfer):
         assert status == 0, (out / "stderr").read_text()
         with self.run._locked() as record:
             record["current_launch"] = n
-        return json.loads((out / ".task" / "task.json").read_text())
+        path = out / ".task" / "task.json"
+        return json.loads(path.read_text()) if path.exists() else {}
 
 
 @pytest.fixture
@@ -1210,22 +1211,53 @@ def test_a_folder_put_in_place_of_the_link_is_reported(placed):
     assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
 
 
-@pytest.mark.parametrize("own", ["removed", "a link"])
-def test_the_list_survives_a_worker_that_damages_its_own_folder(placed, tmp_path, monkeypatch, own):
-    """Defect class: the list needs the launch's folder, or follows a link out of it, so left files go unreported."""
+_DAMAGE = {
+    "folder removed": "own.rmdir()",
+    "folder is a link": "own.rmdir(); own.symlink_to(outside)",
+    "parent is a link": "own.parent.rename(own.parent.with_name('moved')); own.parent.symlink_to(outside)",
+    "folder is read-only": "own.chmod(0o500)",
+    "name is taken": "(own / 'not-collected.json').mkdir()",
+}
+
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+def test_left_files_are_reported_whatever_the_worker_did_to_its_own_folder(placed, tmp_path, monkeypatch, damage):
+    """Defect class: a damaged launch folder loses the list, or a link in its path leads the list out of the launch."""
     placed.shared.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
-    damage = f"import os; os.rmdir({str(placed.source)!r})\n"
-    if own == "a link":
-        damage += f"os.symlink({str(outside)!r}, {str(placed.source)!r})\n"
-    placed.write(code=damage + _TOOL)
+    code = f"from pathlib import Path\nown, outside = Path({str(placed.source)!r}), Path({str(outside)!r})\n{_DAMAGE[damage]}\n"
+    placed.write(code=_TOOL + code)
     alert = Mock()
     monkeypatch.setattr(worker.change_audit, "_alert", alert)
     worker._collect_placed_artifacts(placed.run)
-    assert alert.call_count == 1 and tree_of(outside) == {}
-    if own == "removed":
+    assert alert.call_count == 1 and not [*outside.rglob("*.artifacts"), *outside.rglob("not-collected*")]
+    if "link" not in damage:  # main refuses a folder behind a link, and that is its alert
         assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+
+
+_NOT_A_LAUNCH = ["runs/../../elsewhere/out/.task", f"runs/{H}/launches/../../../../elsewhere/out/.task", "runs/fake/out/.task"]
+
+
+@pytest.mark.parametrize("target", _NOT_A_LAUNCH)
+def test_a_link_that_only_resembles_a_launch_link_is_foreign(placed, target):
+    """Defect class: a link that leaves the runs folder, or names no launch, is removed as if a crashed launch left it."""
+    link = f"{placed.peer.root}/{target}/{TASK}.artifacts"
+    placed.shared.parent.mkdir(parents=True)
+    placed.shared.symlink_to(link)
+    assert placed.write(code="")["artifacts_not_linked"] == "FileExistsError"
+    assert os.readlink(placed.shared) == link
+
+
+@pytest.mark.parametrize("target", ["runs/fake/out/.task", f"runs/{H}/launches/7/out/.task"])
+def test_files_behind_a_link_that_the_worker_changed_are_reported(placed, target):
+    """Defect class: a link that looks like another launch's hides the files that this worker wrote through it."""
+    other = placed.peer.root / target / f"{TASK}.artifacts"
+    swap = f"import os\nos.makedirs({str(other)!r}); os.unlink({str(placed.shared)!r}); os.symlink({str(other)!r}, {str(placed.shared)!r})\n"
+    placed.write(code=swap + _TOOL)
+    placed.run.collect_artifacts()
+    assert json.loads((placed.target / worker.NOT_COLLECTED).read_text())["files"] == ["handoff.md"]
+    assert (other / "handoff.md").read_text() == "only copy"
 
 
 @pytest.mark.parametrize("first", ["ended", "crashed"])
