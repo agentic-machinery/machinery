@@ -7,6 +7,9 @@ Environment variables:
   Unset or empty admits only the bound
   port's loopback aliases; any malformed entry fails closed with
   ``invalid_allowed_hosts_config``.
+- ``LU_MONITOR_PRIVATE_GATE_KEY_FILE`` and ``LU_MONITOR_PRIVATE_GATE_HOST``:
+  optional owner-only 64-char hex secret file and private host name enabling
+  ``GET``/``HEAD`` to ``PRIVATE_GATE_READ_PATHS`` via a local reverse proxy; off by default.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import asyncio
 import errno
 import functools
 import hashlib
+import hmac
 import importlib.util
 import inspect
 import ipaddress
@@ -1695,15 +1699,21 @@ def get_acp_conversation(conversation_id: str, *, ctx: MonitorContext) -> dict[s
 
 _ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
 MONITOR_ALLOWED_HOSTS_ENV = "LU_MONITOR_ALLOWED_HOSTS"
+MONITOR_PRIVATE_GATE_KEY_FILE_ENV = "LU_MONITOR_PRIVATE_GATE_KEY_FILE"
+MONITOR_PRIVATE_GATE_HOST_ENV = "LU_MONITOR_PRIVATE_GATE_HOST"
+PRIVATE_GATE_HEADER = "x-lu-private-gate"
+PRIVATE_GATE_READ_PATHS = ("/api/monitor/brief/v1",)
+_PRIVATE_GATE_METHODS = ("GET", "HEAD")
+_PRIVATE_GATE_KEY_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _LOOPBACK_HOST_ALIASES: tuple[str, ...] = ("localhost", "127.0.0.1", "[::1]")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_HOST_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$")
 _HTTP_PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 
 
-def _format_http_authority(authority_host: str, port: int | None) -> str:
-    """Format a canonical HTTP Host authority, omitting default port 80 (WHATWG)."""
-    if port is None or port == 80:
+def _format_http_authority(authority_host: str, port: int | None, *, default_port: int = 80) -> str:  # not-a-parameter: WHATWG default scheme port
+    """Format a canonical authority, omitting ``default_port`` (WHATWG)."""
+    if port is None or port == default_port:
         return authority_host
     return f"{authority_host}:{port}"
 
@@ -1715,8 +1725,8 @@ def _parse_http_port(raw_port: str) -> int | None:
     return port if 1 <= port <= 65535 else None
 
 
-def _parse_configured_allowed_host(entry: str) -> str | None:
-    """Validate and canonicalize one ``LU_MONITOR_ALLOWED_HOSTS`` ``host[:port]`` authority."""
+def _parse_configured_allowed_host(entry: str, *, default_port: int = 80) -> str | None:  # not-a-parameter: WHATWG default scheme port
+    """Validate and canonicalize one configured ``host[:port]`` authority."""
     if not entry or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in "/?#@\\%*" for ch in entry):
         return None
     port: int | None = None
@@ -1739,7 +1749,7 @@ def _parse_configured_allowed_host(entry: str) -> str | None:
         if ipv6.scope_id is not None:
             return None
         authority_host = f"[{_whatwg_ipv6_serialize(ipv6)}]"
-        return _format_http_authority(authority_host, port)
+        return _format_http_authority(authority_host, port, default_port=default_port)
 
     if "[" in entry or "]" in entry or entry.count(":") > 1:
         return None
@@ -1758,7 +1768,7 @@ def _parse_configured_allowed_host(entry: str) -> str | None:
     if ipv4 is not None:
         if raw_host != ipv4.compressed:
             return None
-        return _format_http_authority(ipv4.compressed, port)
+        return _format_http_authority(ipv4.compressed, port, default_port=default_port)
 
     lowered = raw_host.lower()
     if not lowered or len(lowered) > 253:
@@ -1768,7 +1778,31 @@ def _parse_configured_allowed_host(entry: str) -> str | None:
         return None
     if _NUMERIC_HOST_LABEL_RE.fullmatch(labels[-1]):
         return None
-    return _format_http_authority(lowered, port)
+    return _format_http_authority(lowered, port, default_port=default_port)
+
+
+def _configured_private_gate() -> tuple[str, bytes] | None:
+    """Load the configured private-gate host and owner-only 64-hex secret file, or ``None``."""
+    raw_host, raw_key_file = os.environ.get(MONITOR_PRIVATE_GATE_HOST_ENV), os.environ.get(MONITOR_PRIVATE_GATE_KEY_FILE_ENV)
+    host = _parse_configured_allowed_host(raw_host, default_port=443) if raw_host else None  # not-a-parameter: HTTPS default port
+    if host is None or not raw_key_file or "\x00" in raw_key_file or not os.path.isabs(raw_key_file):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(raw_key_file, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o7077) or not (64 <= st.st_size <= 66):  # not-a-parameter: 64-hex secret plus optional CRLF
+            return None
+        text = os.read(fd, 67).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    text = text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+    return (host, text.encode("ascii")) if _PRIVATE_GATE_KEY_RE.fullmatch(text) else None
 
 
 def _configured_allowed_body_read_hosts() -> frozenset[str] | None:
@@ -1800,18 +1834,13 @@ def _is_loopback_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
 
 
 def _direct_loopback_peer(request: Request) -> bool:
-    """Accept only a direct loopback peer addressed through a loopback host.
-
-    ``request.client`` is the accepted connection, not a forwarding header.
-    Requiring a loopback URL host closes DNS-rebinding from a non-local origin.
-    """
-    client_host = request.client.host if request.client else None
+    """Accept only a direct loopback peer addressed through a loopback host without forwarding headers."""
+    if any((n := raw.decode("latin-1").strip().lower()) == "forwarded" or n.startswith("x-forwarded-") for raw, _ in request.headers.raw):
+        return False
     url_host = request.url.hostname
-    if not isinstance(client_host, str) or not isinstance(url_host, str):
+    if not _is_loopback_peer(request) or not isinstance(url_host, str):
         return False
     try:
-        if not _is_loopback_ip(ipaddress.ip_address(client_host)):
-            return False
         return url_host == "localhost" or _is_loopback_ip(ipaddress.ip_address(url_host))  # not-a-parameter: loopback's name
     except ValueError:
         return False
@@ -1908,28 +1937,75 @@ def _bound_acp_listener(request: Request) -> tuple[str, int] | None:
     return authority_host, raw_port
 
 
-def _browser_header_access_refusal(request: Request, hosts: list[str]) -> str | None:
+def _browser_header_access_refusal(
+    request: Request, hosts: list[str], *, private_host: str | None = None
+) -> str | None:
     origins = request.headers.getlist("origin")
     if origins:
-        scheme = request.scope.get("scheme")
-        if len(origins) != 1 or len(hosts) != 1 or scheme not in {"http", "https"}:
-            return "invalid_origin"
-        if origins[0] != f"{scheme}://{hosts[0]}":
-            return "invalid_origin"
+        if private_host is not None:
+            if len(origins) != 1 or origins[0] != f"https://{private_host}":
+                return "invalid_origin"
+        else:
+            scheme = request.scope.get("scheme")
+            if len(origins) != 1 or len(hosts) != 1 or scheme not in {"http", "https"}:
+                return "invalid_origin"
+            if origins[0] != f"{scheme}://{hosts[0]}":
+                return "invalid_origin"
     fetch_sites = request.headers.getlist("sec-fetch-site")
     if fetch_sites and (len(fetch_sites) != 1 or fetch_sites[0] not in _ALLOWED_FETCH_SITES):
         return "cross_site_request"
     return None
 
 
-def _monitor_host_access_refusal(hosts: list[str], listener: tuple[str, int]) -> str | None:
+def _monitor_host_access_refusal(
+    hosts: list[str], listener: tuple[str, int], *, private_host: str | None = None
+) -> str | None:
     configured_hosts = _configured_allowed_body_read_hosts()
     if configured_hosts is None:
         return "invalid_allowed_hosts_config"
-    allowed_hosts = _loopback_allowed_hosts(*listener) | configured_hosts
+    allowed_hosts = _loopback_allowed_hosts(*listener) | (
+        {private_host} if private_host is not None else configured_hosts
+    )
     if len(hosts) != 1 or hosts[0] not in allowed_hosts:
         return "invalid_host"
     return None
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    client_host = request.client.host if request.client else None
+    if not isinstance(client_host, str):
+        return False
+    try:
+        client_address = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    return not (isinstance(client_address, ipaddress.IPv6Address) and client_address.scope_id is not None) and _is_loopback_ip(client_address)
+
+
+def _authorized_private_gate_host(request: Request) -> str | None:
+    path, raw_path = request.scope.get("path"), request.scope.get("raw_path")
+    if (
+        not isinstance(path, str) or path not in PRIVATE_GATE_READ_PATHS
+        or request.scope.get("method") not in _PRIVATE_GATE_METHODS or request.scope.get("scheme") != "http"
+        or (raw_path is not None and raw_path != path.encode("ascii"))
+        or request.scope.get("query_string") or request.scope.get("root_path") or not _is_loopback_peer(request)
+    ):
+        return None
+    f_hosts, f_protos, secrets = [], [], []
+    for raw_name, raw_value in request.headers.raw:
+        name = raw_name.decode("latin-1").strip().lower()
+        if name == "forwarded":
+            return None
+        if name == "x-forwarded-host":
+            f_hosts.append(raw_value.decode("latin-1"))
+        elif name == "x-forwarded-proto":
+            f_protos.append(raw_value.decode("latin-1"))
+        elif name == PRIVATE_GATE_HEADER:
+            secrets.append(raw_value)
+    if len(secrets) != 1 or len(f_hosts) != 1 or f_protos != ["https"] or (configured := _configured_private_gate()) is None:
+        return None
+    private_host, expected_secret = configured
+    return private_host if hmac.compare_digest(secrets[0], expected_secret) and f_hosts[0] == private_host else None
 
 
 def browser_request_access_refusal(request: Request) -> str | None:
@@ -1938,7 +2014,10 @@ def browser_request_access_refusal(request: Request) -> str | None:
     if listener is None:
         return "invalid_listener"
     hosts = request.headers.getlist("host")
-    return _monitor_host_access_refusal(hosts, listener) or _browser_header_access_refusal(request, hosts)
+    private_host = _authorized_private_gate_host(request)
+    return _monitor_host_access_refusal(hosts, listener, private_host=private_host) or _browser_header_access_refusal(
+        request, hosts, private_host=private_host
+    )
 
 
 def local_body_read_access_refusal(request: Request) -> str | None:
@@ -1946,43 +2025,40 @@ def local_body_read_access_refusal(request: Request) -> str | None:
 
     Returns ``None`` only when:
     - the bound ASGI listener in ``scope["server"]`` is a valid loopback HTTP listener,
-    - no ``Forwarded`` or ``X-Forwarded-*`` header is present,
+    - no ``Forwarded`` or ``X-Forwarded-*`` header is present (unless the configured
+      private-gate exception matches ``PRIVATE_GATE_READ_PATHS``),
     - ``request.client`` is a direct loopback IP,
     - the request scheme is ``http``,
     - ``LU_MONITOR_ALLOWED_HOSTS`` (if set) parses cleanly without malformed entries,
-    - exactly one raw ``Host`` matches either a loopback alias of the bound port
-      (``localhost``, ``127.0.0.1``, ``[::1]``, or the bound listener's canonical
-      loopback authority) or an entry from ``LU_MONITOR_ALLOWED_HOSTS``,
-    - any ``Origin`` header is singular and equals ``http://<accepted Host>``, and
+    - exactly one raw ``Host`` matches a bound loopback alias or an entry from
+      ``LU_MONITOR_ALLOWED_HOSTS`` (or the private-gate host when that exception holds),
+    - any ``Origin`` header is singular and matches ``http://<Host>`` (or ``https://<private-gate host>``), and
     - any ``Sec-Fetch-Site`` header is singular and in ``{"same-origin", "none"}``.
     """
     listener = _bound_acp_listener(request)
     if listener is None:
         return "invalid_listener"
     hosts: list[str] = []
+    has_forwarding = False
     for raw_name, raw_value in request.headers.raw:
         name = raw_name.decode("latin-1").strip().lower()
         if name == "forwarded" or name.startswith("x-forwarded-"):
-            return "forwarding_header_present"
-        if name == "host":
+            has_forwarding = True
+        elif name == "host":
             hosts.append(raw_value.decode("latin-1"))
 
-    client = request.client
-    client_host = client.host if client else None
-    if not isinstance(client_host, str):
+    if has_forwarding and request.scope.get("path") not in PRIVATE_GATE_READ_PATHS:
+        return "forwarding_header_present"
+    if not _is_loopback_peer(request):
         return "non_loopback_peer"
-    try:
-        client_address = ipaddress.ip_address(client_host)
-    except ValueError:
-        return "non_loopback_peer"
-    if isinstance(client_address, ipaddress.IPv6Address) and client_address.scope_id is not None:
-        return "non_loopback_peer"
-    if not _is_loopback_ip(client_address):
-        return "non_loopback_peer"
-
     if request.scope.get("scheme") != "http":
         return "invalid_scheme"
-    return _monitor_host_access_refusal(hosts, listener) or _browser_header_access_refusal(request, hosts)
+    private_host = _authorized_private_gate_host(request) if has_forwarding else None
+    if has_forwarding and private_host is None:
+        return "forwarding_header_present"
+    return _monitor_host_access_refusal(hosts, listener, private_host=private_host) or _browser_header_access_refusal(
+        request, hosts, private_host=private_host
+    )
 
 
 def local_body_read_refusal_response(request: Request) -> JSONResponse | None:
