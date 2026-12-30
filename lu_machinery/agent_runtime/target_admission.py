@@ -60,7 +60,7 @@ ACPX_PARTICIPANT_CATALOG_TRANSPORTS: dict[str, str] = {
     "grok": "native_grok",
     "claude": "native_claude",
     "cursor": "cursor",
-    "pool": "opencode",
+    "pool": "opencode",  # not-a-parameter: catalog transport tag implemented by the ACP pool adapter
     "agy": "agy",
     "glm": "opencode",
     "gemma": "opencode",

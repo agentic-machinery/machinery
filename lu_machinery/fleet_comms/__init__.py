@@ -1,6 +1,5 @@
 """Fleet Communications System v1 contracts, storage, and request plane."""
 
-from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -58,38 +57,38 @@ __all__ = [
     "resolve_plane_mode",
 ]
 
-# Python executes this package even for the one-shot SSH command. Keep
-# the public imports without loading every store and adapter on startup.
-_EXPORTS = {
-    "adapter_conformance": ("CaptureInput", "conform"),
-    "artifacts": ("ArtifactRecord", "ArtifactStore"),
-    "authority": (
-        "AuthorityChannel",
-        "AuthorityDelivery",
-        "AuthorityDeliveryLease",
-        "AuthorityJob",
-        "AuthorityJobLease",
-        "AuthorityMessage",
-        "AuthorityService",
-        "AuthorityServiceError",
-        "AuthorityStaleLeaseError",
-        "ContextRevision",
-        "HistoricalImportResult",
-        "open_authority_service",
-    ),
-    "contracts": ("AssistantSegment", "CompletionState", "ResponseEnvelope", "new_id"),
-    "message_plane": ("MessagePlane", "open_message_plane", "read_plane_status", "resolve_plane_mode"),
-    "request_executor": ("RequestExecutor", "RequestRecord"),
-}
-
 
 def __getattr__(name: str) -> Any:
-    for module, names in _EXPORTS.items():
-        if name in names:
-            value = getattr(import_module(f".{module}", __name__), name)
-            globals()[name] = value
-            return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    """Load each public contract only when requested, including from the SSH command."""
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name in {"CaptureInput", "conform"}:
+        from . import adapter_conformance
+
+        value = getattr(adapter_conformance, name)
+    elif name in {"ArtifactRecord", "ArtifactStore"}:
+        from . import artifacts
+
+        value = getattr(artifacts, name)
+    elif name in {"AssistantSegment", "CompletionState", "ResponseEnvelope", "new_id"}:
+        from . import contracts
+
+        value = getattr(contracts, name)
+    elif name in {"MessagePlane", "open_message_plane", "read_plane_status", "resolve_plane_mode"}:
+        from . import message_plane
+
+        value = getattr(message_plane, name)
+    elif name in {"RequestExecutor", "RequestRecord"}:
+        from . import request_executor
+
+        value = getattr(request_executor, name)
+    else:
+        from . import authority
+
+        value = getattr(authority, name)
+
+    globals()[name] = value
+    return value
 
 
 def __dir__() -> list[str]:
