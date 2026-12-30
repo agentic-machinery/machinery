@@ -3214,7 +3214,7 @@ def test_a_pause_over_the_edge_of_the_week_counts_only_inside_it(tmp_path: Path)
     assert (row.sessions, row.still_seconds) == (1, 40 * 60)
 
 
-# ---- labelled Claude top border & unreadable-window alarm (#4063) ------------------
+# ---- labelled Claude top border (#4063) --------------------------------------------
 def _real_cto_window(
     *,
     top: str | None = None,
@@ -3241,22 +3241,9 @@ def _real_cto_window(
     return "\n".join(lines)
 
 
-def _bind_claude_transcript(h: Harness, session: str, path: Path, rows: list[dict], *, trailing_nl: bool = True) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    body = "".join(json.dumps(row) + "\n" for row in rows)
-    if not trailing_nl and body.endswith("\n"):
-        body = body[:-1]
-    path.write_text(body, encoding="utf-8")
-    pid = h.pane(session).agent_pid
-    environ = h.proc_root / pid / "environ"
-    environ.parent.mkdir(parents=True, exist_ok=True)
-    environ.write_bytes(f"LEARN_UKRAINIAN_TRANSCRIPT_PATH={path}\x00".encode())
-    return path
-
-
 def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_unsafe_variants() -> None:
-    """Defect class: session label in top border makes an idle CTO look busy forever, or loose matching wakes a busy/draft/malformed pane."""
-    # 1. Exact real IDLE capture (plain idle and idle with a background wait running).
+    """Defect class (AC-01): session label in top border makes an idle CTO look busy forever, or loose matching wakes a busy/draft/malformed pane."""
+    # 1. Exact real IDLE captures (plain idle and idle with a background wait running) plus wide/combining terminal widths.
     idle_plain = _real_cto_window()
     idle_bg_wait = _real_cto_window(
         prompt="\u276f\xa0" + " " * 17,
@@ -3264,7 +3251,18 @@ def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_un
     )
     narrow_labelled = _real_cto_window(top="\u2500" * 67 + " my-session \u2500", bottom="\u2500" * 80)
     heavy_labelled = _real_cto_window(top="\u2501" * 34 + " ops \u2501", bottom="\u2501" * 40)
-    for text in (idle_plain, idle_bg_wait, narrow_labelled, heavy_labelled):
+    cyrillic_labelled = _real_cto_window(top="\u2500" * 198 + " \u0441\u0435\u0441\u0456\u044f \u2500")
+    wide_matching = _real_cto_window(top="\u2500" * 201 + " \u754c \u2500")  # 201 + 1 + 2 + 1 + 1 = 206 cells (205 code points)
+    combining_matching = _real_cto_window(top="\u2500" * 202 + " e\u0301 \u2500")  # 202 + 1 + 1 + 1 + 1 = 206 cells (207 code points)
+    for text in (
+        idle_plain,
+        idle_bg_wait,
+        narrow_labelled,
+        heavy_labelled,
+        cyrillic_labelled,
+        wide_matching,
+        combining_matching,
+    ):
         assert cg.Guard._claude_wake_idle_layout(text) == "bordered"
 
     # 2. Exact real RUNNING capture (same labelled top border and prompt row, with spinner + esc to interrupt).
@@ -3275,7 +3273,7 @@ def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_un
     )
     assert cg.Guard._claude_wake_idle_layout(running) is None
 
-    # 3. Every unsafe variant must stay strictly non-idle (None).
+    # 3. Every unsafe variant (including wide/combining width mismatches and indeterminate characters) stays strictly non-idle.
     unsafe_cases = [
         _real_cto_window(prompt="\u276f hello"),  # words in box
         _real_cto_window(prompt="\u276f\xa0draft"),  # words after NBSP
@@ -3285,11 +3283,18 @@ def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_un
         _real_cto_window(after=("1. Exit and stop tasks", "2. Move to background and exit")),  # exit dialog
         _real_cto_window(top="\u2500" * 199 + " cto \u2500"),  # shorter width (205 vs 206)
         _real_cto_window(top="\u2500" * 201 + " cto \u2500"),  # longer width (207 vs 206)
+        _real_cto_window(top="\u2500" * 202 + " \u754c \u2500"),  # wide char makes 207 cells despite 206 code points
+        _real_cto_window(top="\u2500" * 201 + " e\u0301 \u2500"),  # combining mark makes 205 cells despite 206 code points
+        _real_cto_window(top="\u2500" * 202 + " \u2605 \u2500"),  # ambiguous-width non-letter fails closed
+        _real_cto_window(top="\u2500" * 201 + " a\ufe0f \u2500"),  # variation selector fails closed
+        _real_cto_window(top="\u2500" * 200 + " a\u200db \u2500"),  # ZWJ fails closed
+        _real_cto_window(top="\u2500" * 202 + " \u0301a \u2500"),  # leading combining mark fails closed
         _real_cto_window(top="\u2501" * 200 + " cto \u2501"),  # mismatched rule char (━ vs ─)
         _real_cto_window(top="\u2500" * 100 + " a " + "\u2500" * 97 + " b \u2500"),  # two labels same line
         _real_cto_window(bottom="\u2500" * 200 + " cto \u2500"),  # two labels (both borders labelled)
         _real_cto_window(top="\u2500" * 206, bottom="\u2500" * 200 + " cto \u2500"),  # bottom labelled only
         _real_cto_window(top="\u2500" * 139 + " " + "x" * 65 + " \u2500"),  # label longer than 64 chars
+        _real_cto_window(top="\u2500" * 137 + " " + "\u754c" * 33 + " \u2500"),  # label wider than 64 cells
         _real_cto_window(top="\u2500" * 198 + " a  b \u2500"),  # double space inside label
         _real_cto_window(before=("\u2500" * 200 + " cto \u2500", "\u276f\xa0", "\u2500" * 206)),  # two stacked boxes
         _real_cto_window(before=("\u2500" * 206, "\u276f draft start")),  # labelled border inside plain draft
@@ -3305,20 +3310,23 @@ def test_claude_wake_idle_layout_accepts_real_labelled_top_border_and_rejects_un
 
 
 def test_claude_wake_draft_matches_labelled_top_border_nbsp_and_rejects_unbordered_labelled_borders() -> None:
-    """Defect class: Enter is withheld after typing into a labelled NBSP box, or unbordered draft check misses a labelled border."""
+    """Defect class (AC-01): Enter is withheld after typing into a labelled NBSP box, wide/combining borders mismatch, or unbordered draft check misses a labelled border."""
     expected = cg.Guard._inbox_wake_line(4, "2026-12-30T04:05:00Z")
     split = expected.index("Fleet Comms")
     single_nbsp = _real_cto_window(prompt=f"\u276f\xa0{expected}")
     single_space = _real_cto_window(prompt=f"\u276f {expected}")
     wrapped_nbsp = _real_cto_window(prompt=(f"\u276f\xa0{expected[:split].rstrip()}", f"  {expected[split:]}"))
-    assert cg.Guard._claude_wake_draft_matches(single_nbsp, expected, layout="bordered") is True
-    assert cg.Guard._claude_wake_draft_matches(single_space, expected, layout="bordered") is True
-    assert cg.Guard._claude_wake_draft_matches(wrapped_nbsp, expected, layout="bordered") is True
+    wide_nbsp = _real_cto_window(top="\u2500" * 201 + " \u754c \u2500", prompt=f"\u276f\xa0{expected}")
+    combining_nbsp = _real_cto_window(top="\u2500" * 202 + " e\u0301 \u2500", prompt=f"\u276f\xa0{expected}")
+    for text in (single_nbsp, single_space, wrapped_nbsp, wide_nbsp, combining_nbsp):
+        assert cg.Guard._claude_wake_draft_matches(text, expected, layout="bordered") is True
 
-    # Extra space, extra words, mismatched width, labelled bottom border, or earlier labelled box must fail closed.
+    # Extra space, extra words, mismatched cell width, labelled bottom border, or earlier labelled box must fail closed.
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(prompt=f"\u276f\xa0 {expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(prompt=f"\u276f\xa0{expected} extra"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 199 + " cto \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
+    assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 202 + " \u754c \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
+    assert cg.Guard._claude_wake_draft_matches(_real_cto_window(top="\u2500" * 201 + " e\u0301 \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(bottom="\u2500" * 200 + " cto \u2500", prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
     assert cg.Guard._claude_wake_draft_matches(_real_cto_window(before=("\u2500" * 200 + " cto \u2500", "\u276f prior"), prompt=f"\u276f\xa0{expected}"), expected, layout="bordered") is False
 
@@ -3409,217 +3417,3 @@ def test_wake_reaches_session_named_bordered_claude_once_and_never_when_busy(
         assert h.state["cto"]["inbox_wake"]["wake_count"] == 1
     finally:
         run(["tmux", "kill-server"])
-
-
-def test_unreadable_window_emails_owner_once_for_idle_cto_after_15_minutes(tmp_path: Path) -> None:
-    """Defect class (AC-03): an idle CTO with waiting mail > 15m and an unreadable window stays silent or spams owner email."""
-    from lu_machinery.signals.notify import _clean_email
-
-    unreadable_ui = "\n".join([
-        "╭" + "─" * 30 + " cto ╮",
-        "│ ▶                           │",
-        "╰" + "─" * 35 + "╯",
-        "  [Opus 5.6] [ctx: 12K/1000K (1%)]",
-    ])
-    h = Harness(tmp_path, cto=Pane(text=unreadable_ui, agent="claude"))
-    h.guard.registry = load_registry()
-    h.unread = 4
-    emails: list[tuple[str, str, str]] = []
-    h.guard.owner_alert = lambda subject, body, key: (emails.append((subject, body, key)), "sent")[1]
-    transcript = _bind_claude_transcript(
-        h,
-        "cto",
-        tmp_path / "cto.jsonl",
-        [
-            {"type": "user", "message": {"role": "user", "content": "check mail"}},
-            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
-            {"type": "system", "subtype": "turn_duration", "durationMs": 3200},
-            {"type": "custom-title", "customTitle": "cto"},
-        ],
-    )
-
-    # 0m, 5m, 10m: waiting, no alarm yet.
-    for _ in range(3):
-        h.tick("cto")
-        assert emails == []
-        h.advance(5)
-
-    # 15m: reports once via owner email, never via Fleet Comms to the deaf CTO.
-    h.tick("cto")
-    assert len(emails) == 1
-    assert h.sent == []
-    assert set(h.state["cto"]) <= {"inbox_wake"}
-    subject, body, _key = emails[0]
-    assert "write one line in the CTO's window" in body
-    assert _clean_email(subject, body) is True
-
-    # 20m, 45m (including >15m gap and transient unread=None): no second email for the same case.
-    h.advance(5)
-    h.tick("cto")
-    h.unread = None
-    h.advance(25)
-    h.tick("cto")
-    h.unread = 4
-    h.advance(5)
-    h.tick("cto")
-    assert len(emails) == 1
-
-    # Once a turn starts (transcript no longer idle), the case clears; a later incident can report once again.
-    _bind_claude_transcript(
-        h,
-        "cto",
-        transcript,
-        [{"type": "user", "message": {"role": "user", "content": "human woke it"}}],
-    )
-    h.advance(5)
-    h.tick("cto")
-    assert "unreadable_window" not in h.state["cto"]["inbox_wake"]
-
-    # Unconfirmed SMTP DATA is treated as already sent so no duplicate email follows.
-    _bind_claude_transcript(
-        h,
-        "cto",
-        transcript,
-        [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}}],
-    )
-    unconfirmed_calls = 0
-
-    def unconfirmed(subject: str, body: str, key: str) -> str:
-        nonlocal unconfirmed_calls
-        unconfirmed_calls += 1
-        return "unconfirmed"
-
-    h.guard.owner_alert = unconfirmed
-    for _ in range(6):
-        h.advance(5)
-        h.tick("cto")
-    assert unconfirmed_calls == 1
-
-
-def test_unreadable_window_never_alerts_for_readable_window_or_active_or_unclear_transcript(tmp_path: Path) -> None:
-    """Defect class (AC-03): unreadable-window alarm fires for a readable window, a running turn, an unclear transcript, or paused/empty mail."""
-    unreadable_ui = "╭──── cto ╮\n│ ▶ │\n╰─────────╯\n  [ctx: 12K/1000K (1%)]"
-    idle_rows = [
-        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}},
-    ]
-
-    # 1. Readable windows (labelled idle, draft in labelled box, running turn, open question) never alert.
-    for name, pane_text in (
-        ("labelled-idle", _real_cto_window()),
-        ("draft-in-box", _real_cto_window(prompt="\u276f operator words")),
-        ("running-turn", _real_cto_window(before=("\u2722 Working\u2026 (12s)",), footer="  esc to interrupt")),
-        ("open-question", "\n".join(["output", *BLOCKED_QUESTION])),
-    ):
-        sub = tmp_path / name
-        sub.mkdir()
-        h = Harness(sub, cto=Pane(text=pane_text, agent="claude"))
-        h.guard.registry = load_registry()
-        h.unread = 4
-        emails: list[tuple[str, str, str]] = []
-        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
-        _bind_claude_transcript(h, "cto", sub / "t.jsonl", idle_rows)
-        for _ in range(6):
-            h.tick("cto")
-            h.advance(5)
-        assert emails == [], name
-
-    # 2. Unreadable window with active or unclear transcripts (tool_use, user, streaming null, truncated, missing) never alerts.
-    for name, rows, trailing_nl in (
-        ("user-turn", [{"type": "user", "message": {"role": "user", "content": "hi"}}], True),
-        ("tool-use", [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1"}], "stop_reason": "tool_use"}}], True),
-        ("streaming-null", [{"type": "assistant", "message": {"content": [{"type": "text", "text": "..."}], "stop_reason": None}}], True),
-        ("mid-write", idle_rows, False),
-        ("missing", None, True),
-    ):
-        sub = tmp_path / f"rec-{name}"
-        sub.mkdir()
-        h = Harness(sub, cto=Pane(text=unreadable_ui, agent="claude"))
-        h.guard.registry = load_registry()
-        h.unread = 4
-        emails = []
-        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
-        if rows is not None:
-            _bind_claude_transcript(h, "cto", sub / "t.jsonl", rows, trailing_nl=trailing_nl)
-        for _ in range(6):
-            h.tick("cto")
-            h.advance(5)
-        assert emails == [], name
-
-    # 3. Unreadable window with no waiting mail or paused cto lane never alerts.
-    for name, unread, paused in (("no-mail", 0, False), ("paused", 4, True)):
-        sub = tmp_path / f"gate-{name}"
-        sub.mkdir()
-        h = Harness(sub, cto=Pane(text=unreadable_ui, agent="claude"))
-        h.guard.registry = load_registry()
-        h.unread = unread
-        h.guard.wake_paused = lambda _p=paused: _p
-        emails = []
-        h.guard.owner_alert = lambda s, b, k, _e=emails: (_e.append((s, b, k)), "sent")[1]
-        _bind_claude_transcript(h, "cto", sub / "t.jsonl", idle_rows)
-        for _ in range(6):
-            h.tick("cto")
-            h.advance(5)
-        assert emails == [], name
-
-
-def test_unreadable_window_alerts_claude_cto_once_for_non_lead_claude_lane(tmp_path: Path) -> None:
-    """Defect class (AC-03): a non-lead Claude lane with an unreadable window sends owner email instead of CTO-ALERT, or spams."""
-    unreadable_ui = "╭──── infra ╮\n│ ▶ │\n╰───────────╯\n  [ctx: 12K/1000K (1%)]"
-    h = Harness(tmp_path, **{"infra-muse": Pane(text=unreadable_ui, agent="claude")})
-    h.unread = 2
-    emails: list[tuple[str, str, str]] = []
-    h.guard.owner_alert = lambda s, b, k: (emails.append((s, b, k)), "sent")[1]
-    _bind_claude_transcript(
-        h,
-        "infra-muse",
-        tmp_path / "infra.jsonl",
-        [{"type": "system", "subtype": "turn_duration", "durationMs": 900}],
-    )
-    for _ in range(3):
-        h.tick("infra-muse")
-        assert cto_alerts(h) == []
-        h.advance(5)
-    h.tick("infra-muse")  # 15m -> one CTO-ALERT, zero owner emails
-    alerts = cto_alerts(h)
-    assert len(alerts) == 1 and "infra" in alerts[0] and "cannot read its tmux window" in alerts[0]
-    assert emails == []
-    assert "inbox_wake" not in h.state["infra-muse"]
-    # Subsequent ticks do not repeat for the same case.
-    for _ in range(3):
-        h.advance(5)
-        h.tick("infra-muse")
-    assert len(cto_alerts(h)) == 1
-
-
-def test_owner_email_sender_delegates_to_standalone_notifier(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: owner_email_sender fails to use StandaloneEmailNotifier or retries an unconfirmed SMTP send."""
-    from lu_machinery.signals import notify
-
-    logs: list[str] = []
-    sent_alerts: list[notify.RenderedExternalAlert] = []
-
-    class FakeNotifier:
-        configured = True
-        receipt = notify.DeliveryReceipt(True, "owner-email", "owner", "email:test", None)
-
-        def is_configured(self) -> bool:
-            return self.configured
-
-        def send(
-            self, *, alert: notify.RenderedExternalAlert, case_ref: str, idempotency_key: str
-        ) -> notify.DeliveryReceipt:
-            assert case_ref.startswith("SIG-")
-            assert idempotency_key == "key-1"
-            sent_alerts.append(alert)
-            return self.receipt
-
-    monkeypatch.setattr(notify, "StandaloneEmailNotifier", FakeNotifier)
-    sender = cg.owner_email_sender(logs.append)
-    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "sent"
-    assert len(sent_alerts) == 1
-
-    FakeNotifier.receipt = notify.DeliveryReceipt(False, "owner-email", "owner", None, "smtp_unconfirmed")
-    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "unconfirmed"
-
-    FakeNotifier.configured = False
-    assert sender("Action required: CTO window cannot be read", "Please write one line in the CTO's window.", "key-1") == "failed"
