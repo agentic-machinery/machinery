@@ -6,7 +6,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -366,7 +365,7 @@ class App:
     """T3 Code's side: the ACP program on pipes, and the one MCP question that the program asks."""
 
     def __init__(self, root):
-        self.root, self.programs, self.stop_recorded, self.turn = root, [], False, "run"
+        self.root, self.programs, self.stop_recorded, self.turn, self.asked = root, [], False, "run", []
         self.page = lambda args: {"items": [{"type": "user_message", "runId": "run"}, *(
             [{"type": "run_interrupt_request", "runId": self.turn, "status": "completed"}] if self.stop_recorded else [])]}
         self.launch = root / "runs" / KEY[:24] / "launches" / "1"
@@ -380,6 +379,7 @@ class App:
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                app.asked.append(request["params"]["name"])
                 if app.stop_recorded is None:
                     self.wfile.write(b"not HTTP\r\n\r\n")
                     return
@@ -602,8 +602,8 @@ def test_only_the_proved_conversation_shows_and_stops_a_worker(app):
     app.gate("/")
     app.output("one")
     stranger, own = (app.open(f"Dispatch {KEY}", thread=thread) for thread in ("mcp:launch:" + "f" * 64, THREAD))
-    time.sleep(0.5)  # both wait: nothing says yet whose worker it is
-    assert not (app.root / "t3" / f"{KEY}.json").exists()
+    wait_until(lambda: len(app.asked) == 2, timeout=20, message="both conversations")
+    assert not (app.root / "t3" / f"{KEY}.json").exists()  # nothing says yet whose worker it is
     app.prove(THREAD)
     assert "one\n\n" in app.until(own, "one")[0]
     said, answer = app.until(stranger)
