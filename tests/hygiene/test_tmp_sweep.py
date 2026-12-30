@@ -1152,7 +1152,7 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
 
         # Control 4: a bound socket in an unrecorded task dir still preserves as special_file.
         with_bound = make_task_dir("task-bound-socket", record_scratch=False)
-        bound_sock = _bind(with_bound / "sock", socket.SOCK_STREAM)
+        bound_sock = _bind(with_bound / "bound.sock", socket.SOCK_STREAM)
         age_tree(with_bound)
 
         # Control 5: a dead FIFO and closed socket in unrecorded ended task dirs now reclaim.
@@ -1161,7 +1161,7 @@ def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preservi
         age_tree(with_fifo)
 
         with_socket = make_task_dir("task-socket", record_scratch=False)
-        _bind(with_socket / "sock", socket.SOCK_STREAM).close()
+        _bind(with_socket / "dead.sock", socket.SOCK_STREAM).close()
         age_tree(with_socket)
 
         try:
@@ -1819,6 +1819,7 @@ def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_st
     held_listen = make_dir("unattr-held-listen")
     held_dgram = make_dir("unattr-held-dgram")
     held_conn = make_dir("unattr-held-connected")
+    held_rel_conn = make_dir("unattr-held-rel-connected")
     held_pipe = make_dir("unattr-held-pipe")
     os.mkfifo(held_pipe / "p")
 
@@ -1860,6 +1861,14 @@ def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_st
     s_acc, _ = s_srv.accept()
     s_srv.close()
 
+    # Relative-bound connected socket whose listener closed: still listed in /proc/net/unix by relative name.
+    s_rel_srv = _bind(held_rel_conn / "rel-conn.sock", socket.SOCK_STREAM)
+    s_rel_srv.listen(1)
+    s_rel_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_rel_cli.connect(str(held_rel_conn / "rel-conn.sock"))
+    s_rel_acc, _ = s_rel_srv.accept()
+    s_rel_srv.close()
+
     # Real held pipe: opened in this process and discovered via the real /proc/<pid>/fd scan.
     pipe_fd = os.open(held_pipe / "p", os.O_RDONLY | os.O_NONBLOCK)
     try:
@@ -1892,6 +1901,7 @@ def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_st
         assert dry_rows["unattr-held-listen"] == ("preserve", "live_socket")
         assert dry_rows["unattr-held-dgram"] == ("preserve", "special_file")
         assert dry_rows["unattr-held-connected"] == ("preserve", "special_file")
+        assert dry_rows["unattr-held-rel-connected"] == ("preserve", "special_file")
         assert dry_rows["unattr-held-pipe"] == ("preserve", "live_process")
         assert os.getpid() in next(r["live_pids"] for r in dry["rows"] if r["name"] == "unattr-held-pipe")
         assert dry_rows["unattr-linked-pipe"] == ("preserve", "special_file")
@@ -1902,7 +1912,7 @@ def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_st
         assert applied["errors"] == 0
         assert applied["quarantined_entries"] == 2
         assert not dead_sock.exists() and not dead_pipe.exists()
-        assert all(p.is_dir() for p in (held_listen, held_dgram, held_conn, held_pipe, linked_pipe, device_dir, collected_dead))
+        assert all(p.is_dir() for p in (held_listen, held_dgram, held_conn, held_rel_conn, held_pipe, linked_pipe, device_dir, collected_dead))
 
         # Restore verifies cleanly on a quarantined unattributed folder with a dead socket, then re-quarantine & purge.
         sock_lid = next(r["ledger_id"] for r in applied["rows"] if r["name"] == "unattr-dead-sock")
@@ -1914,7 +1924,7 @@ def test_dead_socket_and_pipe_reclaim_while_held_device_collected_and_unclear_st
         assert purged["errors"] == 0 and purged["purged_entries"] == 1 and not dead_pipe.exists()
     finally:
         os.close(pipe_fd)
-        for sock in (s_listen, s_dgram, s_acc, s_cli):
+        for sock in (s_listen, s_dgram, s_acc, s_cli, s_rel_acc, s_rel_cli):
             sock.close()
 
 

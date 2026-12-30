@@ -857,7 +857,7 @@ def _process_state(entry: Path) -> str | None:
 
 
 def _unix_socket_tables(net_unix: Path | None = None) -> tuple[frozenset[str], frozenset[str]] | None:
-    """Return ``(listening, active_abs)`` bound paths from ``/proc/net/unix``, or ``None`` when unknown."""
+    """Return ``(listening, active)`` bound paths from ``/proc/net/unix``, or ``None`` when unknown."""
     source = _NET_UNIX if net_unix is None else net_unix
     try:
         raw = source.read_bytes()
@@ -877,8 +877,9 @@ def _unix_socket_tables(net_unix: Path | None = None) -> tuple[frozenset[str], f
         bound = row.group(8)
         if not bound:
             continue
+        active.add(bound)
         if bound.startswith("/"):
-            active.update((bound, os.path.realpath(bound)))
+            active.add(os.path.realpath(bound))
         if not int(row.group(4), 16) & _SO_ACCEPTCON:
             continue
         paths.add(bound)
@@ -1476,7 +1477,7 @@ def tree_facts(
                     if not unbound and unix_tables is not None and socket_node_listening(sock_path, unix_tables[0]):
                         reason = reason or "live_socket"
                     elif dead_endpoints and info.st_nlink == 1 and unbound and unix_tables is not None:
-                        dead = str(sock_path) not in unix_tables[1] and os.path.realpath(sock_path) not in unix_tables[1]
+                        dead = not socket_node_listening(sock_path, unix_tables[1])
                 if not dead:
                     reason = reason or "special_file"
             if info.st_uid != owner:
