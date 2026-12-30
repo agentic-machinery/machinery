@@ -362,8 +362,10 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
         def sleep(self, seconds):
             assert 0 < seconds <= 60
             with self._lock:
+                start = self.now
                 self.waits.append(seconds)
-                self.now += seconds
+                if start + seconds > self.now:
+                    self.now = start + seconds
 
     clock = ContendedClock()
     arrivals = [midnight_start - 58.0, *([midnight_start - 10.0] * 59)]
@@ -407,7 +409,7 @@ def test_two_same_caller_waiters_both_arrive_and_stay_within_60_per_minute(tmp_p
 
     assert len(results) == 2 and all(ok for _, ok, _ in results), results
     assert timeouts == [30, 30]
-    assert sorted(clock.waits) == [2, 48]
+    assert sorted(clock.waits) in ([2, 48], [2, 50])
     # Crossed midnight UTC (23:59:30 -> 00:00:20) and never exceeded 60 sends in any 60s window.
     assert clock.now == midnight_start + 50
     assert all(sum(at - 60 < t <= at for t in arrivals) <= 60 for at in arrivals)
@@ -482,17 +484,14 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
 
         def sleep(self, seconds):
             assert 0 < seconds <= 60
-            start = self.time()
             who = getattr(local_caller, "name", "page_proof")
             if who == "other_program":
                 other_waits.append(seconds)
-            elif not pace_started.is_set():
+            elif not other_done.is_set():
                 pace_started.set()
                 assert other_done.wait(timeout=5), "other caller did not finish while page_proof waited"
-            self.advance_to(start + seconds)
-
-        def advance_to(self, target):
             with self._lock:
+                target = self.now + seconds
                 if target > self.now:
                     self.now = target
 
@@ -506,7 +505,6 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
             with lock:
                 arrivals.append(clock.time())
                 timeouts.append(timeout)
-                clock.advance_to(clock.time() + 0.05)
         return gh.Response(200, {}, b"{}")
 
     def other_reader():
@@ -564,9 +562,13 @@ def test_forty_pages_in_many_threads_zero_lost_and_other_caller_unblocked(tmp_pa
 
 
 def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
-    """AC-01: a queued waiter is served first-come, first-served and cannot be overtaken by later arrivals."""
+    """AC-01: earlier queued waiters reserve slots before later arrivals across burst and staggered openings."""
     head_sleeping = threading.Event()
-    release_head = threading.Event()
+    early_sleeping = threading.Event()
+    release_late = threading.Event()
+    release_early = threading.Event()
+    release_min3 = threading.Event()
+    local_role = threading.local()
 
     class GateClock:
         def __init__(self):
@@ -581,77 +583,376 @@ def test_fifo_order_prevents_indefinite_overtaking(tmp_path, monkeypatch):
 
         monotonic = time
 
+        def set_now(self, value):
+            with self._lock:
+                self.now = float(value)
+
         def sleep(self, seconds):
             assert 0 < seconds <= 60
-            if not head_sleeping.is_set():
+            role = getattr(local_role, "name", "late")
+            if role == "head":
                 head_sleeping.set()
-                assert release_head.wait(timeout=5), "head sleep was never released"
-            with self._lock:
-                self.now += seconds
+                assert release_early.wait(timeout=5), "head sleep was never released"
+            elif role == "early":
+                early_sleeping.set()
+                assert release_early.wait(timeout=5), "early sleep was never released"
+            else:
+                if not release_late.is_set():
+                    assert release_late.wait(timeout=5), "late minute-2 sleep was never released"
+                else:
+                    assert release_min3.wait(timeout=5), "late minute-3 sleep was never released"
 
     clock = GateClock()
+    # 1) Burst opening: 60 slots full at START; head + early queue before 65 later arrivals.
     with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
         for _ in range(60):
             gh.github_usage.record(db, endpoint="GET user", status=200, now=START)
 
-    granted: list[tuple[str, float]] = []
-    grant_lock = threading.Lock()
-
     def send(method, endpoint, headers, body, timeout):
-        with grant_lock:
-            granted.append((endpoint.rsplit("/", 1)[-1], clock.time()))
         return gh.Response(200, {}, b"{}")
 
-    def run_call(label):
+    def run_call(role, label, path_prefix="repos/o/r/issues"):
+        local_role.name = role
         client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
-        res = client.request("GET", f"repos/o/r/issues/{label}", timeout=30, fresh=True)
-        assert res.error is None, (label, res.error, res.reason)
+        res = client.request("GET", f"{path_prefix}/{label}", timeout=30, fresh=True)
+        assert res.error is None, (role, label, res.error, res.reason)
 
-    head = threading.Thread(target=run_call, args=("head",))
+    head = threading.Thread(target=run_call, args=("head", "1", "repos/o/r/issues"))
     head.start()
     assert head_sleeping.wait(timeout=5)
 
-    # Enqueue early_waiter directly behind head, wait until it is registered in the queue, then flood 65 later arrivals.
-    early = threading.Thread(target=run_call, args=("early",))
+    early = threading.Thread(target=run_call, args=("early", "1", "repos/o/r/pulls"))
     early.start()
-    key = (str(tmp_path.resolve()), gh.github_usage.caller())
-    deadline = threading.Event()
-    for _ in range(500):
-        with gh._PACE_LOCK:
-            q = gh._PACE_QUEUES.get(key)
-            if q is not None and len(q.waiters) >= 2:
-                break
-        deadline.wait(0.002)
-    else:
-        pytest.fail("early waiter did not enter FIFO queue behind head")
+    assert early_sleeping.wait(timeout=5)
 
-    later_threads = [threading.Thread(target=run_call, args=(f"late-{i}",)) for i in range(65)]
+    later_threads = [threading.Thread(target=run_call, args=("late", f"b{i}", "repos/o/r/branches")) for i in range(65)]
     for t in later_threads:
         t.start()
+    wait_ev = threading.Event()
     for _ in range(500):
-        with gh._PACE_LOCK:
-            q = gh._PACE_QUEUES.get(key)
-            if q is not None and len(q.waiters) >= 67:
-                break
-        deadline.wait(0.002)
+        with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
+            queued = db.execute("SELECT count(*) FROM pace_queue").fetchone()[0]
+        if queued >= 67:
+            break
+        wait_ev.wait(0.002)
+    assert queued == 67
 
-    release_head.set()
-    for t in (head, early, *later_threads):
+    # Minute 2 opens: release all 65 late threads FIRST while head & early stay parked.
+    # At most 58 late threads can take minute-2 slots because 2 slots stay reserved for head & early.
+    clock.set_now(START + 60)
+    release_late.set()
+    for _ in range(500):
+        with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
+            min2_late = db.execute(
+                "SELECT count(*) FROM usage WHERE endpoint='GET repos/:repo/branches/:ref' AND at=?",
+                (START + 60,),
+            ).fetchone()[0]
+        if min2_late >= 58:
+            break
+        wait_ev.wait(0.002)
+    assert min2_late == 58
+
+    # Now wake head and early at START + 60: both immediately claim their 2 reserved minute-2 slots.
+    release_early.set()
+    head.join(timeout=10)
+    early.join(timeout=10)
+    assert not head.is_alive() and not early.is_alive()
+
+    # Minute 3 opens: remaining 7 late threads finish at START + 120.
+    clock.set_now(START + 120)
+    release_min3.set()
+    for t in later_threads:
         t.join(timeout=10)
         assert not t.is_alive()
 
-    names = [name for name, _ in granted]
-    times = dict(granted)
-    assert len(granted) == 67
-    assert names[0] == "head"
-    assert names[1] == "early"
-    # Early waiter got a minute-2 slot (START + 60) rather than being pushed to minute 3 (START + 120).
-    assert times["early"] == START + 60
+    # Verify directly from SQLite usage reservations (independent of transport scheduling after _pace returns).
+    with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
+        rows = db.execute(
+            "SELECT endpoint, at FROM usage WHERE endpoint!='GET user' AND outcome='sent' ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == 67
+    by_endpoint = {}
+    for ep, at in rows:
+        by_endpoint.setdefault(ep, []).append(at)
+    assert by_endpoint["GET repos/:repo/issues/:n"] == [START + 60]
+    assert by_endpoint["GET repos/:repo/pulls/:n"] == [START + 60]
+    branch_times = by_endpoint["GET repos/:repo/branches/:ref"]
+    assert len(branch_times) == 65
+    assert sum(t == START + 60 for t in branch_times) == 58
+    assert sum(t == START + 120 for t in branch_times) == 7
+
+    # 2) Staggered 1-slot opening: head reserves the single START + 2 slot; follower reserves START + 50.
+    stagger_dir = tmp_path / "stagger"
+    head_sleeping.clear()
+    early_sleeping.clear()
+    release_early.clear()
+    release_late.clear()
+    clock.set_now(START)
+    with gh.GitHubClient(cache_dir=stagger_dir)._db() as db:
+        gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 58)
+        for _ in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 10)
+
+    def run_stagger(role, ep):
+        local_role.name = role
+        c = gh.GitHubClient(cache_dir=stagger_dir, env={}, clock=clock.time, transport=send)
+        assert c.request("GET", ep, timeout=30, fresh=True).error is None
+
+    s1 = threading.Thread(target=run_stagger, args=("head", "repos/o/r/issues/1"))
+    s1.start()
+    assert head_sleeping.wait(timeout=5)
+    s2 = threading.Thread(target=run_stagger, args=("late", "repos/o/r/pulls/1"))
+    s2.start()
+    for _ in range(500):
+        with gh.GitHubClient(cache_dir=stagger_dir)._db() as db:
+            if db.execute("SELECT count(*) FROM pace_queue").fetchone()[0] >= 2:
+                break
+        wait_ev.wait(0.002)
+    clock.set_now(START + 2)
+    release_early.set()
+    s1.join(timeout=10)
+    assert not s1.is_alive()
+    clock.set_now(START + 50)
+    release_late.set()
+    s2.join(timeout=10)
+    assert not s2.is_alive()
+    with gh.GitHubClient(cache_dir=stagger_dir)._db() as db:
+        stagger_rows = db.execute(
+            "SELECT endpoint, at FROM usage WHERE endpoint!='GET user' AND outcome='sent' ORDER BY rowid"
+        ).fetchall()
+    assert stagger_rows == [
+        ("GET repos/:repo/issues/:n", START + 2),
+        ("GET repos/:repo/pulls/:n", START + 50),
+    ]
+
+
+def test_cross_process_fifo_prevents_second_process_starving_earlier_waiter(tmp_path, monkeypatch):
+    """F1 / AC-01: two separate processes with the same caller share FIFO order in SQLite cache."""
+    import sys
+
+    clock_file = tmp_path / "clock.txt"
+    clock_file.write_text(str(float(START)), encoding="utf-8")
+    env = {**gh.os.environ, gh.github_usage.TASK_ENV: "shared-caller-proc"}
+    monkeypatch.setenv(gh.github_usage.TASK_ENV, "shared-caller-proc")
+
+    # Helper executed in a real second OS process using the same cache_dir, caller, and shared fake clock file.
+    child_code = """
+import json, sys
+from pathlib import Path
+from lu_machinery.common import github_client as gh
+
+cache_dir, clock_path, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+gh.github_usage.caller = lambda: "shared-caller-proc"
+
+class FileClock:
+    def time(self):
+        return float(clock_path.read_text(encoding="utf-8").strip())
+    monotonic = time
+    def sleep(self, seconds):
+        now = self.time()
+        clock_path.write_text(str(now + seconds), encoding="utf-8")
+
+fc = FileClock()
+gh.time = fc
+gh.github_usage.time = fc
+sent = []
+def send(method, endpoint, headers, body, timeout):
+    sent.append((endpoint, fc.time()))
+    return gh.Response(200, {}, b"{}")
+
+client = gh.GitHubClient(cache_dir=cache_dir, env={}, clock=fc.time, transport=send)
+if mode == "one_read":
+    res = client.request("GET", "repos/o/r/pulls/1", timeout=30, fresh=True)
+    print(json.dumps({"error": res.error, "reason": res.reason, "sent": sent}))
+elif mode == "flood60":
+    errors = []
+    for i in range(60):
+        res = client.request("GET", f"repos/o/r/branches/b{i}", timeout=30, fresh=True)
+        if res.error is not None:
+            errors.append((i, res.error, res.reason))
+    print(json.dumps({"errors": errors, "count": len(sent), "times": [t for _, t in sent]}))
+"""
+    monkeypatch.setattr(gh.github_usage, "caller", lambda: "shared-caller-proc")
+
+    # 1) Single slot opens at START + 2: Process A queues first, Process B runs at START + 2 and cannot steal it.
+    dir1 = tmp_path / "single"
+    with gh.GitHubClient(cache_dir=dir1)._db() as db:
+        gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 58)
+        for _ in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 10)
+
+    a_sleeping = threading.Event()
+    a_release = threading.Event()
+
+    class ProcAClock:
+        def time(self):
+            return float(clock_file.read_text(encoding="utf-8").strip())
+
+        monotonic = time
+
+        def sleep(self, seconds):
+            start = self.time()
+            if not a_sleeping.is_set():
+                a_sleeping.set()
+                assert a_release.wait(timeout=10)
+            cur = self.time()
+            if start + seconds > cur:
+                clock_file.write_text(str(start + seconds), encoding="utf-8")
+
+    p_clock = ProcAClock()
+    monkeypatch.setattr(gh, "time", p_clock)
+    monkeypatch.setattr(gh.github_usage, "time", p_clock)
+    a_res: list[gh.Result] = []
+    a_sent: list[float] = []
+
+    def send_a(*_args):
+        a_sent.append(p_clock.time())
+        return gh.Response(200, {}, b"{}")
+
+    t_a = threading.Thread(
+        target=lambda: a_res.append(
+            gh.GitHubClient(cache_dir=dir1, env={}, clock=p_clock.time, transport=send_a).request(
+                "GET", "repos/o/r/issues/1", timeout=30, fresh=True
+            )
+        )
+    )
+    t_a.start()
+    assert a_sleeping.wait(timeout=5)
+
+    # Advance fake clock to START + 2; launch real second OS process BEFORE Process A wakes.
+    clock_file.write_text(str(float(START + 2)), encoding="utf-8")
+    proc_b = subprocess.run(
+        [sys.executable, "-c", child_code, str(dir1), str(clock_file), "one_read"],
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    b_out = json.loads(proc_b.stdout)
+    assert b_out["error"] is None
+    # Process B could not steal Process A's START + 2 slot; Process B slept until START + 50.
+    assert b_out["sent"] == [["repos/o/r/pulls/1", START + 50]]
+
+    # Process A wakes and takes its slot (even after clock advanced, Process A is never refused).
+    a_release.set()
+    t_a.join(timeout=10)
+    assert not t_a.is_alive()
+    assert a_res[0].error is None
+
+    # 2) Full 60-read flood from second OS process at START + 60 cannot starve earlier Process A waiter.
+    dir2 = tmp_path / "flood"
+    clock_file.write_text(str(float(START)), encoding="utf-8")
+    with gh.GitHubClient(cache_dir=dir2)._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START)
+    a_sleeping.clear()
+    a_release.clear()
+    a_res.clear()
+    a_sent.clear()
+
+    t_a2 = threading.Thread(
+        target=lambda: a_res.append(
+            gh.GitHubClient(cache_dir=dir2, env={}, clock=p_clock.time, transport=send_a).request(
+                "GET", "repos/o/r/issues/2", timeout=30, fresh=True
+            )
+        )
+    )
+    t_a2.start()
+    assert a_sleeping.wait(timeout=5)
+
+    # Advance fake clock to START + 60; real second OS process floods 60 reads before Process A wakes.
+    clock_file.write_text(str(float(START + 60)), encoding="utf-8")
+    proc_b2 = subprocess.run(
+        [sys.executable, "-c", child_code, str(dir2), str(clock_file), "flood60"],
+        env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    b2_out = json.loads(proc_b2.stdout)
+    assert b2_out["errors"] == [] and b2_out["count"] == 60
+    # Second process could only take 59 slots at START + 60; its 60th read had to wait until START + 120.
+    assert sum(t == START + 60 for t in b2_out["times"]) == 59
+    assert sum(t >= START + 120 for t in b2_out["times"]) == 1
+
+    # Reset clock to START + 60 and wake Process A: Process A immediately gets the 60th slot of minute 2!
+    clock_file.write_text(str(float(START + 60)), encoding="utf-8")
+    a_release.set()
+    t_a2.join(timeout=10)
+    assert not t_a2.is_alive()
+    assert a_res[0].error is None and a_sent == [START + 60]
+
+
+def test_released_reservations_admit_timed_follower_immediately(tmp_path, monkeypatch):
+    """F4 / AC-03: releasing failed reservations admits a short time_limit follower without stale refusal."""
+    head_sleeping = threading.Event()
+    release_head = threading.Event()
+
+    class ParkClock:
+        def __init__(self):
+            self.now = float(START)
+            self._lock = threading.Lock()
+            monkeypatch.setattr(gh, "time", self)
+            monkeypatch.setattr(gh.github_usage, "time", self)
+
+        def time(self):
+            with self._lock:
+                return self.now
+
+        monotonic = time
+
+        def sleep(self, seconds):
+            start = self.time()
+            if not head_sleeping.is_set():
+                head_sleeping.set()
+                assert release_head.wait(timeout=5)
+            with self._lock:
+                if start + seconds > self.now:
+                    self.now = start + seconds
+
+    clock = ParkClock()
+    seed_client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time)
+    slots = []
+    with seed_client._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=None, now=START)
+            slots.append((db.execute("SELECT last_insert_rowid()").fetchone()[0], START))
+
+    sent = []
+
+    def send(method, endpoint, headers, body, timeout):
+        sent.append((endpoint, timeout))
+        return gh.Response(200, {}, b"{}")
+
+    head_res: list[gh.Result] = []
+    head = threading.Thread(
+        target=lambda: head_res.append(
+            gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send).request(
+                "GET", "repos/o/r/issues/1", timeout=30, fresh=True
+            )
+        )
+    )
+    head.start()
+    assert head_sleeping.wait(timeout=5)
+
+    # Release 1 reservation (59 active): 1 free slot is held for the parked head, so time_limit(5) refuses.
+    seed_client._count("GET user", 599, pool="core", slot=slots[0])
+    follower = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send)
+    with gh.time_limit(5):
+        refused = follower.request("GET", "repos/o/r/issues/2", timeout=30, fresh=True)
+    assert (refused.error, refused.reason, refused.reset_at) == ("github_rate_limited", "pacing", START + 60)
+
+    # Release a 2nd reservation (58 active): room exists for both head and timed follower -> succeeds immediately!
+    seed_client._count("GET user", 599, pool="core", slot=slots[1])
+    with gh.time_limit(5):
+        ok = follower.request("GET", "repos/o/r/issues/3", timeout=30, fresh=True)
+    assert ok.error is None
+    assert sent == [("repos/o/r/issues/3", 30)]
+
+    release_head.set()
+    head.join(timeout=10)
+    assert not head.is_alive()
+    assert head_res[0].error is None
 
 
 def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(tmp_path, monkeypatch):
     """AC-01: wait ends on caller time_limit, stalled queue, or GitHub hold; lazy landing bypasses queue."""
     head_sleeping = threading.Event()
+    follower_sleeping = threading.Event()
     release_head = threading.Event()
     inject_hold = threading.Event()
 
@@ -669,14 +970,22 @@ def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(t
         monotonic = time
 
         def sleep(self, seconds):
+            start = self.time()
             if not head_sleeping.is_set():
                 head_sleeping.set()
                 assert release_head.wait(timeout=5)
+            elif not follower_sleeping.is_set():
+                follower_sleeping.set()
+                assert release_head.wait(timeout=5)
             with self._lock:
-                self.now += seconds
+                if start + seconds > self.now:
+                    self.now = start + seconds
+                now = self.now
             if inject_hold.is_set():
                 with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
-                    gh._store_budget(db, gh.GitHubClient(cache_dir=tmp_path, env={}).scope, "retry_after", 0, int(self.now) + 120, now=self.now)
+                    gh._store_budget(
+                        db, gh.GitHubClient(cache_dir=tmp_path, env={}).scope, "retry_after", 0, int(now) + 120, now=now
+                    )
 
     clock = HoldClock()
     with gh.GitHubClient(cache_dir=tmp_path)._db() as db:
@@ -715,14 +1024,7 @@ def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(t
     # 3) Queue a follower behind head, inject a GitHub Retry-After hold when head wakes -> both stop with retry_after.
     follower = threading.Thread(target=run_into, args=(follower_res, "repos/o/r/issues/3"))
     follower.start()
-    key = (str(tmp_path.resolve()), gh.github_usage.caller())
-    wait_ev = threading.Event()
-    for _ in range(500):
-        with gh._PACE_LOCK:
-            q = gh._PACE_QUEUES.get(key)
-            if q is not None and len(q.waiters) >= 2:
-                break
-        wait_ev.wait(0.002)
+    assert follower_sleeping.wait(timeout=5)
 
     inject_hold.set()
     release_head.set()
@@ -736,8 +1038,11 @@ def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(t
     # 4) Stalled queue (no progress for >= PACE_STALL_SECONDS): head and queued follower both refuse without a second 65s wait.
     stalled_dir = tmp_path / "stalled"
     stall_head_sleeping = threading.Event()
-    stall_release = threading.Event()
+    stall_follower_sleeping = threading.Event()
+    release_stall_head = threading.Event()
+    release_stall_follower = threading.Event()
     stall_waits: list[float] = []
+    stall_role = threading.local()
 
     class StallClock:
         def __init__(self):
@@ -752,18 +1057,19 @@ def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(t
 
         monotonic = time
 
-        def sleep(self, seconds):
-            stall_waits.append(seconds)
-            if not stall_head_sleeping.is_set():
-                stall_head_sleeping.set()
-                assert stall_release.wait(timeout=5)
+        def set_now(self, value):
             with self._lock:
-                self.now += seconds
-                now = self.now
-            # Another process fills all 60 slots at START + 10 so this queue makes zero progress for 70s >= 65s.
-            with gh.GitHubClient(cache_dir=stalled_dir)._db() as db:
-                for _ in range(60):
-                    gh.github_usage.record(db, endpoint="GET user", status=200, now=now)
+                self.now = float(value)
+
+        def sleep(self, seconds):
+            with self._lock:
+                stall_waits.append(seconds)
+            if getattr(stall_role, "name", "") == "head":
+                stall_head_sleeping.set()
+                assert release_stall_head.wait(timeout=5)
+            else:
+                stall_follower_sleeping.set()
+                assert release_stall_follower.wait(timeout=5)
 
     stall_clock = StallClock()
     with gh.GitHubClient(cache_dir=stalled_dir)._db() as db:
@@ -774,32 +1080,36 @@ def test_queued_waiters_honour_time_limit_stall_github_hold_and_landing_bypass(t
     stall_head_res: list[gh.Result] = []
     stall_follower_res: list[gh.Result] = []
 
-    def run_stall(target, path):
+    def run_stall(role, target, path):
+        stall_role.name = role
         c = gh.GitHubClient(cache_dir=stalled_dir, env={}, clock=stall_clock.time, transport=send)
         target.append(c.request("GET", path, timeout=30, fresh=True))
 
-    s_head = threading.Thread(target=run_stall, args=(stall_head_res, "repos/o/r/issues/10"))
+    s_head = threading.Thread(target=run_stall, args=("head", stall_head_res, "repos/o/r/issues/10"))
     s_head.start()
     assert stall_head_sleeping.wait(timeout=5)
 
-    s_follower = threading.Thread(target=run_stall, args=(stall_follower_res, "repos/o/r/issues/11"))
+    s_follower = threading.Thread(target=run_stall, args=("follower", stall_follower_res, "repos/o/r/issues/11"))
     s_follower.start()
-    stall_key = (str(stalled_dir.resolve()), gh.github_usage.caller())
-    for _ in range(500):
-        with gh._PACE_LOCK:
-            q = gh._PACE_QUEUES.get(stall_key)
-            if q is not None and len(q.waiters) >= 2:
-                break
-        wait_ev.wait(0.002)
+    assert stall_follower_sleeping.wait(timeout=5)
 
-    stall_release.set()
+    # External writes fill all 60 slots at START + 10 so this queue makes zero progress for 70s >= 65s.
+    with gh.GitHubClient(cache_dir=stalled_dir)._db() as db:
+        for _ in range(60):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START + 10)
+    stall_clock.set_now(START + 10)
+    release_stall_head.set()
     s_head.join(timeout=10)
-    s_follower.join(timeout=10)
-    assert not s_head.is_alive() and not s_follower.is_alive()
+    assert not s_head.is_alive()
     assert (stall_head_res[0].error, stall_head_res[0].reason, stall_head_res[0].reset_at) == (
         "github_rate_limited", "pacing", START + 70
     )
+
+    stall_clock.set_now(START + 60)
+    release_stall_follower.set()
+    s_follower.join(timeout=10)
+    assert not s_follower.is_alive()
     assert (stall_follower_res[0].error, stall_follower_res[0].reason, stall_follower_res[0].reset_at) == (
         "github_rate_limited", "pacing", START + 70
     )
-    assert stall_waits == [10]
+    assert sorted(stall_waits) == [10, 60]

@@ -1724,66 +1724,18 @@ class _HTTPSState:
             previous[1].close()
 
 
-class _PaceQueue:
-    def __init__(self, lock: threading.Lock, started: float) -> None:
-        self.cond, self.last_progress = threading.Condition(lock), started
-        self.waiters: deque[object] = deque()
-        self.next_open: tuple[float, float] | None = None
-
-
 _HTTPS = _HTTPSState()
 _PACE_LOCK = threading.Lock()
-_PACE_QUEUES: dict[tuple[Any, str], _PaceQueue] = {}
-
-
-@contextmanager
-def _pace_turn(key, request, requests_end, clock):
-    """Hold the FIFO head of ``key`` until exit; yield ``(queue, waited, refusal)``."""
-    ticket, waited, inspected = object(), False, False
-    while True:
-        with _PACE_LOCK:
-            queue = _PACE_QUEUES.get(key)
-            if queue is None or inspected or request.inspect is None:
-                queue = queue or _PACE_QUEUES.setdefault(key, _PaceQueue(_PACE_LOCK, time.monotonic()))
-                queue.waiters.append(ticket)
-                break
-        if request.inspect():
-            yield None, False, None
-            return
-        inspected = True
-    try:
-        refusal = None
-        with _PACE_LOCK:
-            while queue.waiters[0] is not ticket:
-                waited = True
-                if requests_end is not None:
-                    if queue.next_open and queue.next_open[0] >= requests_end:
-                        refusal = ("pacing", math.ceil(queue.next_open[1]))
-                        break
-                    if (left := requests_end - time.monotonic()) <= 0:
-                        refusal = ("pacing", math.ceil(clock() + 1))
-                        break
-                queue.cond.wait(timeout=None if requests_end is None else left)
-        yield queue, waited, refusal
-    finally:
-        with _PACE_LOCK:
-            if queue.waiters[0] is ticket:
-                queue.next_open = None
-            queue.waiters.remove(ticket)
-            if queue.waiters:
-                queue.cond.notify_all()
-            elif _PACE_QUEUES.get(key) is queue:
-                del _PACE_QUEUES[key]
 
 
 def _after_fork():
-    global _HTTPS, _PACE_LOCK, _PACE_QUEUES
+    global _HTTPS, _PACE_LOCK
     # Neither a lock held by a vanished thread nor the parent's TLS stream
     # can be used in the child. Never shutdown() the parent's socket here.
     if _HTTPS.idle:
         _HTTPS.idle[1].close()
     _HTTPS = _HTTPSState()
-    _PACE_LOCK, _PACE_QUEUES = threading.Lock(), {}
+    _PACE_LOCK = threading.Lock()
 
 
 os.register_at_fork(after_in_child=_after_fork)
@@ -2289,56 +2241,89 @@ class GitHubClient:
                 self.cache_dir = None
 
     def _pace(self, request, endpoint, pool, timeout):
-        """Reserve a send in usage before I/O, FIFO per caller. Never sleep with SQLite open."""
-        if request.call_class == "landing":
-            return timeout, None, None
-        caller = github_usage.caller()
-        key = (os.path.realpath(self.cache_dir) if self.cache_dir is not None else id(self), caller)
-        requests_end = _REQUESTS_END.get()
-        with _pace_turn(key, request, requests_end, self.clock) as (queue, waited, refusal):
-            if refusal or queue is None:
-                return timeout, None, refusal
-            return self._pace_head(queue, caller, request, endpoint, pool, timeout, requests_end, waited)
-
-    def _pace_head(self, queue, caller, request, endpoint, pool, timeout, requests_end, waited):
-        slot = None
-        while True:
-            if waited:
+        """Reserve a send in usage before I/O, FIFO per caller across processes. Never sleep with SQLite open."""
+        requests_end, caller = _REQUESTS_END.get(), github_usage.caller()
+        waited, slot, ticket, inspected = False, None, None, False
+        best_ahead, last_granted, progress_at = None, None, time.monotonic()
+        try:
+            while request.call_class != "landing":
+                kept = self.cache_dir, self._memory_db
+                wait, refusal = 0.0, None
+                try:
+                    with _PACE_LOCK, self._db(quick=True) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        at = time.time()
+                        db.execute("CREATE TABLE IF NOT EXISTS pace_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, caller TEXT, expires REAL)")
+                        db.execute("CREATE TABLE IF NOT EXISTS pace_progress (caller TEXT PRIMARY KEY, granted INTEGER NOT NULL)")
+                        db.execute("DELETE FROM pace_queue WHERE expires<=?", (at,))
+                        if ticket is None:
+                            ahead = db.execute("SELECT count(*) FROM pace_queue WHERE caller=?", (caller,)).fetchone()[0]
+                        else:
+                            ahead = db.execute("SELECT count(*) FROM pace_queue WHERE caller=? AND id<?", (caller, ticket)).fetchone()[0]
+                        db.execute("SAVEPOINT pace_try")
+                        github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
+                        rowid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        prior = [r[0] for r in db.execute(
+                            "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
+                            "AND rowid!=? ORDER BY at ASC", (at - 60, at, caller, rowid),
+                        ).fetchall()]
+                        # Earlier tickets in pace_queue each reserve a slot ahead of this caller.
+                        if len(prior) + ahead < CALLS_PER_MINUTE:
+                            slot = rowid, at
+                            db.execute("INSERT INTO pace_progress(caller, granted) VALUES(?,1) ON CONFLICT(caller) DO UPDATE SET granted=granted+1", (caller,))
+                            if ticket is not None:
+                                db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                                ticket = None
+                            db.execute("RELEASE pace_try")
+                            break
+                        db.execute("ROLLBACK TO pace_try")
+                        db.execute("RELEASE pace_try")
+                        granted = (db.execute("SELECT granted FROM pace_progress WHERE caller=?", (caller,)).fetchone() or (0,))[0]
+                        now_mono = time.monotonic()
+                        if best_ahead is None or (ahead < best_ahead and granted > last_granted):
+                            best_ahead, last_granted, progress_at = ahead, granted, now_mono
+                        need = len(prior) + ahead - CALLS_PER_MINUTE + 1
+                        wait = max(0.0, prior[min(need, len(prior)) - 1] + 60 - at) if prior else 0.05  # not-a-parameter: yield for open slot claim
+                        stall_end = progress_at + PACE_STALL_SECONDS
+                        wait_end = stall_end if requests_end is None else min(stall_end, requests_end)
+                        if now_mono + wait >= wait_end:
+                            if ticket is not None:
+                                db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                                ticket = None
+                            refusal = ("pacing", math.ceil(self.clock() + (wait or 1)))
+                        elif request.inspect is None or inspected:
+                            expires = at + wait + 30
+                            if ticket is None:
+                                ticket = db.execute("INSERT INTO pace_queue(caller, expires) VALUES(?,?)", (caller, expires)).lastrowid
+                            elif not db.execute("UPDATE pace_queue SET expires=? WHERE id=?", (expires, ticket)).rowcount:
+                                db.execute("INSERT OR IGNORE INTO pace_queue(id, caller, expires) VALUES(?,?,?)", (ticket, caller, expires))
+                except (sqlite3.Error, OSError):
+                    slot = None  # Usage is best effort, independently of admission and budget observations.
+                    break
+                finally:
+                    self.cache_dir, self._memory_db = kept
+                if request.inspect is not None and not inspected:
+                    if request.inspect():
+                        break
+                    inspected = True
+                    if refusal is None:
+                        continue
+                if refusal:
+                    return timeout, None, refusal
+                if wait:
+                    time.sleep(wait)
+                waited = True
                 refusal = self._read(lambda db: _admit(db, self.scope, request, self.clock(), caller_budget=self._effective_budget()))
                 if refusal:
                     return timeout, None, refusal
-            kept = self.cache_dir, self._memory_db
-            try:
-                with self._db(quick=True) as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    at = time.time()
-                    github_usage.record(db, endpoint=endpoint, status=None, pool=pool, now=at)
-                    # Include the provisional row. The next slot opens when the 60th prior send expires.
-                    row = db.execute(
-                        "SELECT at FROM usage WHERE at>? AND at<=? AND caller=? AND coalesce(outcome,'sent')='sent' "
-                        "ORDER BY at DESC LIMIT 1 OFFSET ?", (at - 60, at, caller, CALLS_PER_MINUTE),
-                    ).fetchone()
-                    if row is None:
-                        slot = db.execute("SELECT last_insert_rowid()").fetchone()[0], at
-                        break
-                    db.rollback()
-            except (sqlite3.Error, OSError):
-                slot = None  # Usage is best effort, independently of admission and budget observations.
-                break
-            finally:
-                self.cache_dir, self._memory_db = kept
-            if request.inspect is not None and request.inspect():
-                return timeout, None, None
-            wait, now_mono = max(0.0, row[0] + 60 - time.time()), time.monotonic()
-            stall_end = queue.last_progress + PACE_STALL_SECONDS
-            if now_mono + wait >= (stall_end if requests_end is None else min(stall_end, requests_end)):
-                return timeout, None, ("pacing", math.ceil(self.clock() + (wait or 1)))
-            with _PACE_LOCK:
-                queue.next_open = (now_mono + wait, self.clock() + (wait or 1))
-                queue.cond.notify_all()
-            if wait:
-                time.sleep(wait)
-            waited = True
+        finally:
+            if ticket is not None:
+                kept = self.cache_dir, self._memory_db
+                try:
+                    with suppress(sqlite3.Error, OSError), _PACE_LOCK, self._db(quick=True) as db:
+                        db.execute("DELETE FROM pace_queue WHERE id=?", (ticket,))
+                finally:
+                    self.cache_dir, self._memory_db = kept
         if waited and requests_end is not None:
             left = requests_end - time.monotonic()
             if left <= 0:
@@ -2346,7 +2331,6 @@ class GitHubClient:
                     self._count(endpoint, 599, pool=pool, slot=slot)
                 return timeout, None, ("pacing", math.ceil(self.clock() + 1))
             timeout = left if timeout is None else min(timeout, left)
-        queue.last_progress = time.monotonic()
         return timeout, slot, None
 
     def _count(self, endpoint, status, *, pool, outcome="sent", limit=None, slot=None):
