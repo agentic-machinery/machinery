@@ -468,6 +468,38 @@ def test_settled_stopped_or_failed_conversation_renews_and_wakes(seat, status):
     assert gate.start(THREAD, lease.holder.instance_id, resume=True).lease_id == lease.lease_id
 
 
+def test_a_background_command_after_the_turn_keeps_the_claim_and_a_new_turn_starts(seat):
+    """T3 says "waiting" while only a background command still works. The keeper refused it and the claim ran out."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.rows[THREAD].update(status="waiting", activeRunId=None, pendingRequestCount=0)
+    for _ in range(8):
+        native.now += timedelta(minutes=5)
+        assert gate.renew(lease)
+        assert parse_timestamp(gate.store.lease_projection(STREAM)[0].expires_at) > native.now
+    assert not gate.adapter.observe(THREAD).running  # a long idle time is no quiet turn
+    assert not native.alerts
+    gate.drained(lease)
+    with pytest.raises(T3ReadError):
+        gate.start(THREAD, str(uuid4()))  # no turn asks for a Claude
+    native.turn(THREAD, 2)
+    assert gate.start(THREAD, lease.holder.instance_id, resume=True).lease_id == lease.lease_id
+
+
+def test_an_open_question_is_a_running_turn_that_keeps_the_claim(seat):
+    """T3 says "waiting" here too, but names the run. Taken for an ended turn it would invite a second Claude."""
+    gate, native = seat
+    lease = gate.start(THREAD, str(uuid4()))
+    native.rows[THREAD].update(status="waiting", pendingRequestCount=1)
+    native.now += timedelta(minutes=5)
+    assert gate.renew(lease)
+    snapshot = gate.adapter.observe(THREAD)
+    assert snapshot.running and snapshot.questions == 1
+    native.rows[THREAD].update(settled=True)
+    with pytest.raises(T3ReadError, match="contradictory"):
+        gate.adapter.observe(THREAD)
+
+
 def test_archived_conversation_stops_after_drain_even_when_list_hides_it(seat):
     """T3 omits archived threads from the list but still reports their terminal state."""
     gate, native = seat
@@ -693,6 +725,28 @@ def test_settings_probe_has_a_deadline(seat, monkeypatch, tmp_path):
             gate, unit, tmp_path / "claude", tmp_path, "a", {}, ["--no-session-persistence", "--strict-mcp-config"]
         )
     assert gate.store.lease_projection(STREAM) is None
+
+
+def test_the_account_probe_runs_in_the_folder_of_t3_and_a_seat_does_not(tmp_path, monkeypatch, capsys):
+    """The page showed a fault for good, because T3 asks for the account outside the project folder."""
+    project, other = tmp_path / "project", tmp_path / "t3"
+    project.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(other)
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+    calls = []
+    monkeypatch.setattr(subprocess, "call", lambda argv, **_: calls.append(argv) or 0)
+    seat_words = ["--stream", STREAM, "--sign-in", "a", "--claude", "/claude", "--t3", "/t3", "--project", str(project)]
+    seat_words += ["--database", str(tmp_path / "store.db"), "--"]
+    probe = ["--no-session-persistence", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}']
+    monkeypatch.setattr(sys, "argv", ["t3_code", *seat_words, *probe])
+    assert t3_code.main() == 0
+    assert calls == [["claude", *probe]]
+    for words in (["--session-id", str(uuid4())], [*probe, "--model=m"], [*probe, f"--resume={uuid4()}"]):
+        monkeypatch.setattr(sys, "argv", ["t3_code", *seat_words, *words])
+        assert t3_code.main() == 2
+        assert "works in its project folder" in capsys.readouterr().err
+    assert len(calls) == 1
 
 
 def test_hook_contract_and_unreadable_store(seat, monkeypatch, capsys, tmp_path):
