@@ -1114,18 +1114,68 @@ def _host_worktrees(worktree_root: Path, *, include_host_repos: bool) -> tuple[s
 
 _Alternates = tuple[list[tuple[Path, Path]], bool]
 _BorrowerCheck = _Alternates | Callable[[], _Alternates] | None
+_BorrowerCache = dict[frozenset[Path], tuple[_Alternates, float, list[str]]]
+_EMPTY_DIR_LINK_FS = frozenset({"ext4", "xfs", "tmpfs"})
+_BORROWER_UNREADABLE: list[str] = []
+
+
+def _read_alternates(alt: Path) -> list[tuple[Path, Path]]:
+    if not stat.S_ISREG(alt.lstat().st_mode):
+        raise OSError("non-regular alternates")
+    base = alt.parent.parent
+    return [
+        (alt.resolve(), f)
+        for s in (ln.strip().strip('"') for ln in alt.read_text(errors="surrogateescape").splitlines() if ln.strip() and not ln.strip().startswith("#"))
+        for f in _reference_forms(str(Path(s) if os.path.isabs(s) else base / s))
+    ]
+
+
+def _provably_empty_unreadable_dir(path: str, owner: int, fs_types: dict[int, str | None]) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_nlink != 2 or Path(path).name in {"objects", "info"}:
+        return False
+    if st.st_dev not in fs_types:
+        fs_types[st.st_dev] = topology._fs_type_for_path(Path(path))
+    return fs_types[st.st_dev] in _EMPTY_DIR_LINK_FS
+
+
+def _recheck_borrowers(cached: _Alternates, *, host_alt: tuple[Path, ...] = ()) -> tuple[_Alternates, list[str]]:
+    """Re-read discovered and host alternates files right before removing one folder."""
+    if not cached[1]:
+        return cached, []
+    pairs = list(cached[0])
+    seen = set(pairs)
+    complete, unreadable = True, []
+    for alt in sorted({a for a, _ in cached[0]} | {g / "objects" / "info" / "alternates" for g in host_alt}):
+        try:
+            for item in _read_alternates(alt):
+                if item not in seen:
+                    seen.add(item)
+                    pairs.append(item)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            complete = False
+            unreadable.append(os.fspath(alt))
+    return (pairs, complete), unreadable
 
 
 def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> tuple[list[tuple[Path, Path]], bool]:
     """Read ``objects/info/alternates`` below ``root`` and ``extra_roots``; unreadable own-user entries fail closed."""
+    _BORROWER_UNREADABLE.clear()
     pairs: list[tuple[Path, Path]] = []
     complete, owner = True, os.geteuid()
+    fs_types: dict[int, str | None] = {}
     for scan_root in (root, *extra_roots):
         try:
             dev, pending = scan_root.lstat().st_dev, [os.fspath(scan_root)]
             while pending:
+                current = pending.pop()
                 try:
-                    with os.scandir(pending.pop()) as entries:
+                    with os.scandir(current) as entries:
                         for e in entries:
                             try:
                                 # Use the directory entry type to skip ordinary files. Only
@@ -1136,16 +1186,33 @@ def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> t
                                 if stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_uid == owner:
                                     if e.name != "objects":
                                         pending.append(e.path)
-                                    elif os.path.lexists(alt := Path(e.path) / "info" / "alternates"):
-                                        if not stat.S_ISREG(alt.lstat().st_mode):
-                                            raise OSError("non-regular alternates")
-                                        pairs.extend((alt.resolve(), f) for s in (ln.strip().strip('"') for ln in alt.read_text(errors="surrogateescape").splitlines() if ln.strip() and not ln.strip().startswith("#")) for f in _reference_forms(str(Path(s) if os.path.isabs(s) else Path(e.path) / s)))
+                                    else:
+                                        alt = Path(e.path) / "info" / "alternates"
+                                        try:
+                                            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                                                pairs.extend(_read_alternates(alt))
+                                        except OSError:
+                                            complete = False
+                                            _BORROWER_UNREADABLE.append(os.fspath(alt))
                             except OSError as exc:
-                                complete &= isinstance(exc, FileNotFoundError)
+                                if not isinstance(exc, FileNotFoundError):
+                                    complete = False
+                                    _BORROWER_UNREADABLE.append(e.path)
                 except OSError as exc:
-                    complete &= isinstance(exc, FileNotFoundError)
+                    if isinstance(exc, FileNotFoundError):
+                        continue
+                    if (
+                        isinstance(exc, PermissionError)
+                        and current != os.fspath(scan_root)
+                        and _provably_empty_unreadable_dir(current, owner, fs_types)
+                    ):
+                        continue
+                    complete = False
+                    _BORROWER_UNREADABLE.append(current)
         except OSError as exc:
-            complete &= isinstance(exc, FileNotFoundError)
+            if not isinstance(exc, FileNotFoundError):
+                complete = False
+                _BORROWER_UNREADABLE.append(os.fspath(scan_root))
     return pairs, complete
 def _is_borrowed(resolved: Path, alternates: tuple[list[tuple[Path, Path]], bool] | None) -> bool:
     return alternates is not None and any(not _path_under(a, resolved) and (_path_under(t, resolved) or _path_under(resolved, t)) for a, t in alternates[0])
@@ -2820,6 +2887,8 @@ class _PurgeBatch:
     holders: tuple[list[tuple[int, Path]], bool, HolderProbe] | None = None
     started: float | None = None
     covered: bool = False
+    host_alt: tuple[Path, ...] = ()
+    unreadable: set[str] = field(default_factory=set)
 
     def expired(self) -> bool:
         return self.started is None or monotonic() - self.started >= PURGE_BATCH_S
@@ -2832,6 +2901,9 @@ class _PurgeBatch:
             self.started = monotonic()
             self.holders = None
             self.covered = covered
+        if self.targets is not None:
+            self.targets, extra_bad = _recheck_borrowers(self.targets, host_alt=self.host_alt)
+            self.unreadable.update(extra_bad)
         if entry.intent.get("git_checked") is True and self.targets and not self.targets[1]:
             return "purge_borrowed_objects_unknown"
         if _is_borrowed(location.resolve(), self.targets) or _is_borrowed(entry.original.resolve(), self.targets):
@@ -3064,6 +3136,8 @@ def purge_quarantine(
     repo_root: Path,
     apply: bool,
     alternates: _BorrowerCheck = None,
+    _host_alt: tuple[Path, ...] = (),
+    _unreadable: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Delete retained entries past the window that pass ``purge_problem``; returns ``(rows, errors)``.
 
@@ -3095,7 +3169,7 @@ def purge_quarantine(
         reason = "purge_kept_ambiguous" if entry.state == "purge_kept_ambiguous" else _purge_screen(entry, task_root)
         due.append((entry, reason))
 
-    batch = _PurgeBatch(alternates)
+    batch = _PurgeBatch(alternates, host_alt=_host_alt, unreadable=_unreadable if _unreadable is not None else set())
     for entry, hold in due:
         identity = entry.identity
         reason = hold or purge_problem(entry, task_root, batch=batch)
@@ -3138,10 +3212,11 @@ def purge_quarantine(
 def _offload_quarantine(
     entries: dict[str, Entry], rows: list[dict[str, Any]], ledger: Ledger, run_id: str, *,
     apply: bool, tasks: Path, repo_root: Path, alternates: _BorrowerCheck,
+    _host_alt: tuple[Path, ...] = (), _unreadable: set[str] | None = None,
 ) -> int:
     """Move new and pre-existing holds. Expired entries already handled by purge stay under its decision."""
     indexed = {row["ledger_id"]: row for row in rows if "ledger_id" in row}
-    batch = _PurgeBatch(alternates)
+    batch = _PurgeBatch(alternates, host_alt=_host_alt, unreadable=_unreadable if _unreadable is not None else set())
     planned = sum(row["bytes"] for row in rows if row.get("to_disk"))
     errors = 0
     for entry in entries.values():
@@ -3210,7 +3285,7 @@ def sweep(
     agy: bool = False,
     _skip_held_trees: bool = False,
     _prefix: LedgerPrefix | None = None,
-    _preview: dict[frozenset[Path], _Alternates] | None = None,
+    _preview: _BorrowerCache | None = None,
 ) -> dict[str, Any]:
     """Inventory top-level unmanaged entries; on ``apply``, purge expired quarantine, then quarantine proven ones.
 
@@ -3286,6 +3361,10 @@ def sweep(
                         raise ValueError("recovery under session root")
                     part = run(brain, agy=True)
                     report["errors"] += part["errors"]
+                    if part.get("borrowed_objects_unreadable"):
+                        report["borrowed_objects_unreadable"] = sorted(
+                            set(report.get("borrowed_objects_unreadable", ())) | set(part["borrowed_objects_unreadable"])
+                        )
                     purged += part["purged_entries"]
                     count += sum(item["decision"] in {"would_reap", "quarantined"} for item in part["rows"])
                     size += part["bytes_quarantined" if apply else "bytes_reclaimable"]
@@ -3326,7 +3405,7 @@ def _sweep_locked(
     *,
     tasks: Path,
     repo_root: Path,
-    preview: dict[frozenset[Path], _Alternates],
+    preview: _BorrowerCache,
     skip_held_trees: bool,
     worktree_root: Path,
     include_host_repos: bool = False,
@@ -3367,18 +3446,21 @@ def _sweep_locked(
         worktrees, host_alt = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
         sa = {x.resolve() for x in SYSTEM_TEMP_AREAS if x.is_dir()}
         extra_alt = (*host_alt, *(a for a in sorted(sa) if root in sa and a != root))
+        borrower_unreadable: set[str] = set()
 
         def check_borrowers() -> _Alternates:
             if batch_state:
                 return [], True
-            if apply:
-                return borrowed_object_targets(root, extra_alt)
-            # The two system temp roots cover each other. Share only dry-run
-            # answers for identical coverage, never proof for a mutation.
             roots = frozenset((root, *extra_alt))
-            if roots not in preview:
-                preview[roots] = borrowed_object_targets(root, extra_alt)
-            return preview[roots]
+            cached = preview.get(roots)
+            if cached is None or monotonic() - cached[1] >= PURGE_BATCH_S:
+                _BORROWER_UNREADABLE.clear()
+                result = borrowed_object_targets(root, extra_alt)
+                cached = (result, monotonic(), list(_BORROWER_UNREADABLE))
+                preview[roots] = cached
+            if not cached[0][1] and cached[2]:
+                borrower_unreadable.update(cached[2])
+            return cached[0]
 
         purge_entries = (
             {key: entry for key, entry in local.items() if entry.intent.get("reason") == "dead_attributed_task"}
@@ -3394,6 +3476,8 @@ def _sweep_locked(
             repo_root=repo_root,
             apply=apply,
             alternates=check_borrowers,
+            _host_alt=host_alt,
+            _unreadable=borrower_unreadable,
         )
         rows += purged
         errors += purge_errors
@@ -3454,10 +3538,14 @@ def _sweep_locked(
             # any write after it differs at the post-rename comparison.
             fresh_alt = check_borrowers() if any(row["kind"] == "directory" for _, _, row, _ in batch) else None
             fresh_refs, fresh_complete, _probe = liveness_snapshot(root)
-            fresh_worktrees, _ = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
+            fresh_worktrees, fresh_host_alt = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
             moved: list[tuple[int, Path, dict[str, tuple[Any, ...]], str | None]] = []
             for index, path, row, before in batch:
-                if pending is not None and row.get("git_repos") and fresh_alt and not fresh_alt[1]:
+                cand_alt = fresh_alt
+                if cand_alt is not None and row["kind"] == "directory":
+                    cand_alt, extra_bad = _recheck_borrowers(cand_alt, host_alt=fresh_host_alt)
+                    borrower_unreadable.update(extra_bad)
+                if pending is not None and row.get("git_repos") and cand_alt and not cand_alt[1]:
                     rows[index] = row | {"decision": "preserve", "reason": "borrowed_objects_unknown"}
                     continue
                 try:
@@ -3472,7 +3560,7 @@ def _sweep_locked(
                         min_age_s=min_age_s,
                         scratch=scratch, agy=agy,
                         batch_state=batch_state,
-                        alternates=fresh_alt, transfer=offload,
+                        alternates=cand_alt, transfer=offload,
                     )
                     if fresh["reason"] in {"borrowed_objects_unknown", "borrowed_git_objects"}:
                         rows[index] = fresh
@@ -3510,8 +3598,11 @@ def _sweep_locked(
             if apply:
                 retained = {key: entry for key, entry in ledger.entries()[0].items()
                             if entry.original.parent == root and (key in purge_entries or entry.intent["run_id"] == run_id)}
-            errors += _offload_quarantine(retained, rows, ledger, run_id, apply=apply, tasks=tasks,
-                                          repo_root=repo_root, alternates=check_borrowers)
+            errors += _offload_quarantine(
+                retained, rows, ledger, run_id, apply=apply, tasks=tasks,
+                repo_root=repo_root, alternates=check_borrowers,
+                _host_alt=host_alt, _unreadable=borrower_unreadable,
+            )
         if recovery_dir is not None and not batch_state and not agy:
             rec_refs, rec_complete = liveness_snapshot(recovery_dir)[:2] if os.path.lexists(recovery_dir) else (references, complete)
             errors += (recovery_summary := expire_recovery_dir(recovery_dir, now=time.time(), retention_s=RECOVERY_RETENTION_S, tasks=load_tasks(tasks), references=rec_refs, process_complete=rec_complete, repo_root=repo_root, apply=apply))["errors"]
@@ -3559,6 +3650,7 @@ def _sweep_locked(
         "free_bytes": free,
         "bytes_to_disk": to_disk,
         "projected_free_bytes": free + purgeable_here + (0 if apply else to_disk),
+        **({"borrowed_objects_unreadable": sorted(borrower_unreadable)} if borrower_unreadable else {}),
         **({"recovery_retention": recovery_summary} if recovery_summary is not None else {}),
     }
     report["digest"] = plan_digest(report)
@@ -3568,7 +3660,7 @@ def _sweep_locked(
 def summarize(report: dict[str, Any]) -> dict[str, Any]:
     """Counts and byte totals, no entry names; ``collected_files`` names the tasks whose folder waits for a decision.
 
-    The ledger path is shown relative to the home directory (``~/...``).
+    The ledger path and any ``borrowed_objects_unreadable`` paths are shown relative to the home directory (``~/...``).
     """
     summary = {key: value for key, value in report.items() if key != "rows"}
     if "pytest_retention" in summary:
@@ -3578,6 +3670,11 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     home = str(Path.home())
     if summary["ledger_path"].startswith(home + "/"):
         summary["ledger_path"] = "~" + summary["ledger_path"][len(home) :]
+    if "borrowed_objects_unreadable" in summary:
+        summary["borrowed_objects_unreadable"] = [
+            "~" + p[len(home) :] if p.startswith(home + "/") else p
+            for p in summary["borrowed_objects_unreadable"]
+        ]
     summary["by_decision"] = dict(sorted(Counter(row["decision"] for row in report["rows"]).items()))
     summary["by_reason"] = dict(sorted(Counter(row["reason"] for row in report["rows"]).items()))
     summary["bytes_by_reason"] = {
@@ -4042,7 +4139,7 @@ def _scheduled_passes(args: argparse.Namespace, prefix: LedgerPrefix) -> int:
 
     # Keep one full inventory for held-byte readings and overlapping reasons.
     skip_held = datetime.fromtimestamp(time.time(), UTC).hour != DEFAULT_NIGHTLY_HOUR_UTC
-    preview: dict[frozenset[Path], _Alternates] = {}
+    preview: _BorrowerCache = {}
     failed = False
     week = 7 * 86400
     passes: dict[str, dict[str, Any]] = {

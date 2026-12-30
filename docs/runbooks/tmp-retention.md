@@ -97,8 +97,14 @@ from HEAD, config and the local objects and refs directories. A linked
 worktree, shared metadata or an unfamiliar layout still needs Git.
 A symbolic HEAD covers an unborn branch. A detached HEAD still needs
 revision verification. Every eligible Git tree gets the full Git and
-worktree checks before a positive preview or rename. Discovering
-borrowers still checks alternates even outside recognizable repositories.
+worktree checks before a positive preview or rename. Discovering borrowers still checks `objects/info/alternates` even outside
+recognizable repositories. One run walks each root set at most once per
+10-minute window and re-reads discovered and host `alternates` files right
+before removing a folder. An unreadable own-user directory with link count 2 on
+`ext4`, `xfs` or `tmpfs` (outside `objects`/`info`) proves it holds no
+subdirectories and does not spoil completeness; any other unreadable path still
+fails closed (`borrowed_objects_unknown` / `purge_borrowed_objects_unknown`) and
+is listed under `borrowed_objects_unreadable` in the report and summary.
 
 When `held_trees_skipped` is true the command stops at the first sufficient
 reason to keep a directory. Its `bytes_by_reason` counts only measured
