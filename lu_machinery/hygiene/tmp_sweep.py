@@ -17,7 +17,8 @@ instead of deleting it. Each step is recorded in the append-only ledger of
 leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window has passed and
 the same checks still hold. The default is 24 hours on tmpfs and 7 days
-elsewhere. The recorded scratch of a settled task that was quiet for 12
+elsewhere. A confirmed tmpfs hold is copied to disk under the same ledger
+ID without restarting that window. The recorded scratch of a settled task that was quiet for 12
 hours has no such window (#3169, operator decision 2026-12-25). The next run
 purges it. One that holds collected files (``collected_files``) stays where it
 is, named with its task.
@@ -2182,7 +2183,7 @@ def _rename_path(src: Path, dst: Path) -> None:
 
 
 def _drop_empty_quarantine(location: Path) -> None:
-    if location.parent.name.startswith(QUARANTINE_PREFIX):
+    if location.parent.name.startswith((QUARANTINE_PREFIX, _TRANSFER_PREFIX)):
         with contextlib.suppress(OSError):
             os.rmdir(location.parent)
 
@@ -2241,10 +2242,186 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
     }
 
 
+# Separate from legacy quarantine names: even an older /var/tmp sweep
+# recovering an unknown directory must never publish a partial copy.
+_TRANSFER_PREFIX = ".lu-tmp-sweep-transfer-"
+
+
+def _disk_problem(size: int) -> str | None:
+    try:
+        if (_VAR_TMP.is_symlink() or topology.store_locality(_VAR_TMP) != "local"
+                or topology._fs_type_for_path(_VAR_TMP) in {"tmpfs", "ramfs"}):
+            return "disk_unavailable"
+        usage = shutil.disk_usage(_VAR_TMP)
+    except OSError:
+        return "disk_unavailable"
+    if usage.total <= 0 or (usage.free - size) * 100 < usage.total * 15:
+        return "disk_space_low"
+    return None
+
+
+def _identity(path: Path) -> list[int]:
+    info = path.lstat()
+    return [info.st_dev, info.st_ino]
+
+
+def _copy_digest(path: Path, *, sync: bool = False) -> str:
+    """Compare every byte, including files over the ledger limit, and the metadata cp must retain."""
+    digest = hashlib.sha256()
+    device = path.lstat().st_dev
+    links: dict[int, str] = {}
+    mounts = mount_points()
+    pending = [path]
+    while pending:
+        node = pending.pop()
+        info = node.lstat()
+        if info.st_dev != device or info.st_uid != os.geteuid() or mounts is None or str(node) in mounts:
+            raise OSError(errno.ESTALE, "copy crosses a mount or owner boundary")
+        relative = str(node.relative_to(path))
+        attrs = [(key, os.getxattr(node, key, follow_symlinks=False))
+                 for key in sorted(os.listxattr(node, follow_symlinks=False))]
+        digest.update(repr((relative, info.st_mode, info.st_gid, info.st_mtime_ns, attrs)).encode())
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(sorted(node.iterdir()))
+            if sync:
+                sync_directory(node)
+            continue
+        if info.st_nlink > 1:
+            digest.update(repr((info.st_nlink, links.setdefault(info.st_ino, relative))).encode())
+        if stat.S_ISREG(info.st_mode):
+            digest.update(_reg_digest(node, sync=sync)[0].encode())
+        elif stat.S_ISLNK(info.st_mode):
+            digest.update(repr(os.readlink(node)).encode())
+        elif not stat.S_ISFIFO(info.st_mode):
+            raise OSError(errno.ENOTSUP, "unsupported copy node")
+    return digest.hexdigest()
+
+
+def _remove_copy(path: Path, identity: list[int], repo_root: Path) -> None:
+    reap_attributed_temp(path, repo_root=repo_root, temp_root=path.parent,
+                         expected_dev=identity[0], expected_ino=identity[1])
+    if os.path.lexists(path):
+        raise OSError(errno.ENOTEMPTY, "copy removal left residue")
+    sync_directory(path.parent)
+    _drop_empty_quarantine(path)
+
+
+def _discard_stage(record: dict[str, Any], repo_root: Path) -> None:
+    stage = Path(record["stage"])
+    if not stage.parent.name.startswith(_TRANSFER_PREFIX) or not _identity_at(stage.parent, record["parent_identity"]):
+        if os.path.lexists(stage.parent):
+            raise OSError(errno.ESTALE, "copy directory changed")
+        return
+    if os.path.lexists(stage):
+        _remove_copy(stage, record.get("identity") or _identity(stage), repo_root)
+    else:
+        _drop_empty_quarantine(stage)
+
+
+def _transfer_entry(
+    entry: Entry, ledger: Ledger, run_id: str, repo_root: Path, *, restoring: bool = False,
+) -> dict[str, Any]:
+    """Stage privately, sync and prove both trees, then commit before removing the source."""
+    src = entry.location
+    dest_root = entry.original.parent if restoring else _VAR_TMP
+    parent = dest_root / (_TRANSFER_PREFIX + secrets.token_hex(12))
+    stage = parent / src.name
+    try:
+        parent.mkdir(mode=0o700)
+        sync_directory(dest_root)
+        record = ledger.append(_event(entry.ledger_id, run_id, "restore" if restoring else "copy",
+                                      stage=str(stage), parent_identity=_identity(parent)))
+    except OSError as error:
+        return {"reason": "disk_space_low" if error.errno == errno.ENOSPC else "copy_failed"}
+    try:
+        before = tree_fingerprint(src)
+        if before is None or not _identity_at(src, entry.identity):
+            raise OSError(errno.ESTALE, "source changed")
+        if not restoring and _purge_manifest_problem(entry, entry.confirmed_at or 0):
+            raise OSError(errno.ESTALE, "source changed since confirmation")
+        subprocess.run(["cp", "-a", "--one-file-system", "-T", "--", str(src), str(stage)],
+                       check=True, timeout=PURGE_BATCH_S, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proof = _copy_digest(stage, sync=True)
+        sync_directory(parent)
+        if proof != _copy_digest(src) or tree_fingerprint(src) != before:
+            raise OSError(errno.ESTALE, "copy did not match source")
+        if not restoring and (problem := _disk_problem(0)):
+            raise OSError(errno.ENOSPC if problem == "disk_space_low" else errno.EIO, problem)
+        record = ledger.append(_event(entry.ledger_id, run_id, "restore_ready" if restoring else "copied",
+                                      stage=str(stage), identity=_identity(stage), proof=proof,
+                                      parent_identity=record["parent_identity"]))
+        if restoring:
+            _rename_path(stage, entry.original)
+            _drop_empty_quarantine(stage)
+    except (OSError, subprocess.SubprocessError) as error:
+        if not _identity_at(src, entry.identity):
+            raise LedgerError("copy source changed identity") from error
+        _discard_stage(record, repo_root)
+        reason = "copy_failed"
+        if isinstance(error, OSError) and error.errno == errno.EEXIST:
+            reason = "original_path_exists"
+        elif (isinstance(error, OSError) and error.errno == errno.ENOSPC) or (not restoring and _disk_problem(0)):
+            reason = "disk_space_low"
+        ledger.append(_event(entry.ledger_id, run_id, "restore_failed" if restoring else "copy_failed", reason=reason))
+        return {"reason": reason}
+    # Once removal starts a failure can mean a partial tree. Never discard the proven copy.
+    target = entry.original if restoring else stage
+    if (not _identity_at(target, record["identity"]) or _copy_digest(target) != proof
+            or tree_fingerprint(src) != before):
+        raise LedgerError("copy changed before removal")
+    _remove_copy(src, entry.identity, repo_root)
+    return _confirm_transfer(entry, record, ledger, run_id)
+
+
+def _confirm_transfer(
+    entry: Entry, record: dict[str, Any], ledger: Ledger, run_id: str, *, residue: bool = False,
+) -> dict[str, Any]:
+    if record["event"] == "restore_ready":
+        result = verify_restored(entry, entry.original)
+        ledger.append(_event(entry.ledger_id, run_id, "restored", **result))
+        return {"restored": True, **result}
+    ledger.append(_event(entry.ledger_id, run_id, "relocated", quarantine_path=record["stage"],
+                         identity=record["identity"], at=record["at"], residue=residue))
+    return {"quarantine": Path(record["stage"]).parent.name}
+
+
+def _recover_transfer(entry: Entry, ledger: Ledger, run_id: str, repo_root: Path) -> None:
+    """Before commitment the original wins. After publication only remove a proven duplicate."""
+    record = entry.transfer
+    assert record is not None
+    restoring = entry.state == "restoring"
+    published = restoring and record["event"] == "restore_ready" and _identity_at(entry.original, record["identity"])
+    source = _identity_at(entry.location, entry.identity)
+    if not published and source:
+        if record["event"] == "copied" and _copy_digest(entry.location) != record["proof"]:
+            # The reaper may have stopped halfway. Keep the surviving source
+            # out of legacy recovery and make the complete copy restorable.
+            stage = Path(record["stage"])
+            if not _identity_at(stage, record["identity"]) or _copy_digest(stage) != record["proof"]:
+                raise OSError(errno.ESTALE, "partial removal, keep both copies")
+            _confirm_transfer(entry, record, ledger, run_id, residue=True)
+            return
+        _discard_stage(record, repo_root)
+        ledger.append(_event(entry.ledger_id, run_id, "restore_failed" if restoring else "copy_failed", reconciled=True))
+        return
+    dest = entry.original if published else Path(record["stage"])
+    if (not published and record["event"] != "copied") or not _identity_at(dest, record["identity"]):
+        raise OSError(errno.ESTALE, "missing copy")
+    _resync_entry(entry)
+    sync_directory(dest.parent)
+    if source:
+        if _copy_digest(dest) != record["proof"] or _copy_digest(entry.location) != record["proof"]:
+            raise OSError(errno.ESTALE, "interrupted restore changed")
+        _remove_copy(entry.location, entry.identity, repo_root)
+    _drop_empty_quarantine(entry.location)
+    _drop_empty_quarantine(Path(record["stage"]))
+    _confirm_transfer(entry, record, ledger, run_id)
+
+
 def reconcile_ledger(
-    entries: dict[str, Entry], ledger: Ledger, run_id: str, *, apply: bool
+    entries: dict[str, Entry], ledger: Ledger, run_id: str, *, apply: bool, repo_root: Path | None = None
 ) -> tuple[list[dict[str, Any]], int]:
-    """Resolve every entry a crashed step left unconfirmed; delete nothing. Returns ``(rows, errors)``.
+    """Resolve interrupted steps, removing only staging data or proven duplicates. Returns ``(rows, errors)``.
 
     Where the entry is decides: still in quarantine, back at its original
     path (the same inode), or gone. A ``quarantine`` record with no follow-up
@@ -2262,7 +2439,17 @@ def reconcile_ledger(
     for entry in entries.values():
         if entry.state in TERMINAL_STATES:
             continue
-        identity = entry.intent["identity"]
+        if entry.transfer:
+            if not apply:
+                rows.append(_entry_row(entry, "preserve", "ledger_unreconciled", state=entry.state))
+            else:
+                try:
+                    _recover_transfer(entry, ledger, run_id, repo_root or state_root())
+                except (OSError, ValueError, TaskScratchError):
+                    rows.append(_entry_row(entry, "preserve", "copy_unresolved"))
+                    errors += 1
+            continue
+        identity = entry.identity
         try:
             held = _identity_at(entry.location, identity)
             at_origin = not held and _identity_at(entry.original, identity)
@@ -2579,7 +2766,7 @@ class _PurgeBatch:
         return None
 
 
-def _purge_screen(entry: Entry, task_root: Path) -> str | None:
+def _purge_screen(entry: Entry, task_root: Path, *, transfer_row: dict[str, Any] | None = None) -> str | None:
     """Find independent holds before starting the batch's costly live probes."""
     location = entry.location
     if problem := _purge_task_problem(entry, task_root):
@@ -2597,7 +2784,7 @@ def _purge_screen(entry: Entry, task_root: Path) -> str | None:
             if root is None or root.get("mtime_ns") != info.st_mtime_ns:
                 return "purge_recent_write"
     recorded_scratch = _is_recorded_task_scratch_entry(entry)
-    _, _, changed, tree_reason = tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
+    size, _, changed, tree_reason = tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
     git_checked = entry.intent.get("git_checked") is True
     if tree_reason == "git_metadata" and git_checked:
         # Check suspected deep writes before Git. A changed ctime alone can
@@ -2610,6 +2797,11 @@ def _purge_screen(entry: Entry, task_root: Path) -> str | None:
         return "purge_kept_ambiguous"
     if tree_reason:
         return f"purge_{tree_reason}"
+    if transfer_row is not None:
+        # A system cleaner can thin an old hold. Reserve only the bytes
+        # still present. A transfer keeps collected files under their hold.
+        transfer_row["bytes"] = size
+        return None
     if not entry.intent.get("expiry") and entry.intent.get("kind") == "directory":
         try:
             if not entry.intent.get("agy_session") and collected_files(location):
@@ -2808,11 +3000,11 @@ def purge_quarantine(
     errors = 0
     due: list[tuple[Entry, str | None]] = []
     for entry in sorted(entries.values(), key=lambda item: item.quarantined_at):
-        if entry.state not in {"quarantined", "purging", "purge_kept_ambiguous"}:
+        if entry.transfer or entry.state not in {"quarantined", "purging", "purge_kept_ambiguous"}:
             continue
         if now < _purge_after(entry, quarantine_s):
             continue
-        identity = entry.intent["identity"]
+        identity = entry.identity
         try:
             if not _identity_at(entry.location, identity):
                 continue  # reconciliation reports it
@@ -2823,7 +3015,7 @@ def purge_quarantine(
 
     batch = _PurgeBatch(alternates)
     for entry, hold in due:
-        identity = entry.intent["identity"]
+        identity = entry.identity
         reason = hold or purge_problem(entry, task_root, batch=batch)
         if reason == "purge_kept_ambiguous":
             if apply and entry.state != "purge_kept_ambiguous":
@@ -2859,6 +3051,55 @@ def purge_quarantine(
         _drop_empty_quarantine(entry.location)
         rows.append(_entry_row(entry, "purged", "quarantine_expired"))
     return rows, errors
+
+
+def _offload_quarantine(
+    entries: dict[str, Entry], rows: list[dict[str, Any]], ledger: Ledger, run_id: str, *,
+    apply: bool, tasks: Path, repo_root: Path, alternates: _BorrowerCheck,
+) -> int:
+    """Move new and pre-existing holds. Expired entries already handled by purge stay under its decision."""
+    indexed = {row["ledger_id"]: row for row in rows if "ledger_id" in row}
+    batch = _PurgeBatch(alternates)
+    planned = sum(row["bytes"] for row in rows if row.get("to_disk"))
+    errors = 0
+    for entry in entries.values():
+        if entry.state != "quarantined" or entry.relocation or entry.transfer:
+            continue
+        row = indexed.get(entry.ledger_id)
+        if row and row["decision"] != "quarantined" and row["reason"] != "purge_collected_files":
+            continue
+        if row is None:
+            row = _entry_row(entry, "would_move" if not apply else "moved_to_disk", "memory_quarantine")
+            rows.append(row)
+        fresh = row["decision"] == "quarantined"
+        problem = None if fresh else _purge_screen(entry, tasks, transfer_row=row)
+        problem = problem or _disk_problem(row["bytes"] + planned)
+        if not fresh and not problem:
+            problem = purge_problem(entry, tasks, batch=batch)
+        try:
+            if not problem and apply:
+                result = _transfer_entry(entry, ledger, run_id, repo_root)
+                problem = result.get("reason")
+                row.update(result)
+            if problem:
+                if fresh and _identity_at(entry.location, entry.identity):
+                    try:
+                        _rename_path(entry.location, entry.original)
+                    except OSError:
+                        ledger.append(_event(entry.ledger_id, run_id, "return_blocked", found=problem))
+                        problem = "restore_blocked"
+                        errors += 1
+                    else:
+                        ledger.append(_event(entry.ledger_id, run_id, "returned", found=problem))
+                row.update(decision="preserve", reason=problem)
+            else:
+                row["to_disk"] = True
+                if not apply:
+                    planned += row["bytes"]
+        except (OSError, ValueError, TaskScratchError):
+            row.update(decision="preserve", reason="copy_unresolved")
+            errors += 1
+    return errors
 
 
 def _quarantine_totals(entries: dict[str, Entry], root: Path) -> dict[str, int]:
@@ -3019,6 +3260,7 @@ def _sweep_locked(
     recovery_dir: Path | None = None,
     agy: bool = False,
 ) -> dict[str, Any]:
+    offload = not (batch_state or agy) and topology._fs_type_for_path(root) == "tmpfs"
     quarantine_s = _quarantine_window(root, quarantine_s)
     root_fd = os.open(root, _DIR_FLAGS)
     quarantine: Quarantine | None = None
@@ -3027,11 +3269,16 @@ def _sweep_locked(
         entries, malformed = ledger.entries()
         local = {key: entry for key, entry in entries.items() if (entry.original.parent.parent if agy and entry.intent.get("agy_session") else entry.original.parent) == root}
         # Reconcile, restore unledgered leftovers and purge first, so every probe below sees the result.
-        rows, errors = reconcile_ledger(local, ledger, run_id, apply=apply)
+        rows, errors = reconcile_ledger(local, ledger, run_id, apply=apply, repo_root=repo_root)
         if apply:
             entries, malformed = ledger.entries()
             local = {key: entry for key, entry in entries.items() if (entry.original.parent.parent if agy and entry.intent.get("agy_session") else entry.original.parent) == root}
-        known = frozenset(entry.location for entry in local.values() if entry.state in HELD_STATES)
+        residue = {Path(entry.intent["quarantine_path"]) for entry in local.values()
+                   if entry.relocation and entry.relocation.get("residue") and os.path.lexists(entry.intent["quarantine_path"])}
+        for path in residue:
+            rows.append(_bare_row(path.name, "copy_residue", quarantine=path.parent.name))
+            errors += 1
+        known = frozenset(entry.location for entry in local.values() if entry.state in HELD_STATES) | residue
         recovered, restored, recover_errors = ([], 0, 0) if agy else recover_quarantines(root, root_fd, apply=apply, known=known)
         rows += recovered
         errors += recover_errors
@@ -3085,7 +3332,7 @@ def _sweep_locked(
 
         inspected = []
         for path in sorted(agy_scratch_paths(root) if agy else root.iterdir()):
-            if path.name.startswith(QUARANTINE_PREFIX):
+            if path.name.startswith((QUARANTINE_PREFIX, _TRANSFER_PREFIX)):
                 continue
             try:
                 if not (path.is_symlink() or path.is_dir() or (scratch is not None and path.is_file())):
@@ -3097,6 +3344,7 @@ def _sweep_locked(
                 errors += 1
                 rows.append(_bare_row(path.name, "scan_or_reap_error"))
         proven = _git_blob_in_clones(set(pending.values()), local_git_clones()) if pending else set()
+        planned = 0
         for index, path in inspected:
             row = rows[index]
             # Complete a backed tree's file inventory. Preview candidates
@@ -3110,6 +3358,13 @@ def _sweep_locked(
                     errors += 1
                     rows[index] = _bare_row(path.name, "scan_or_reap_error")
                     continue
+            if offload and row["decision"] == "would_reap":
+                if problem := _disk_problem(row["bytes"] + planned):
+                    rows[index] = row | {"decision": "preserve", "reason": problem}
+                    continue
+                if not apply:
+                    planned += row["bytes"]
+                    row["to_disk"] = True
             if apply and row["decision"] == "would_reap":
                 candidates.append((index, path, row))
         for batch in _batches(candidates):
@@ -3168,6 +3423,13 @@ def _sweep_locked(
                 except (OSError, ValueError, TaskScratchError):
                     errors += 1
                     rows[index] = _bare_row(held.name, "scan_or_reap_error")
+        if offload:
+            retained = purge_entries
+            if apply:
+                retained = {key: entry for key, entry in ledger.entries()[0].items()
+                            if entry.original.parent == root and (key in purge_entries or entry.intent["run_id"] == run_id)}
+            errors += _offload_quarantine(retained, rows, ledger, run_id, apply=apply, tasks=tasks,
+                                          repo_root=repo_root, alternates=check_borrowers)
         if recovery_dir is not None and not batch_state and not agy:
             rec_refs, rec_complete = liveness_snapshot(recovery_dir)[:2] if os.path.lexists(recovery_dir) else (references, complete)
             errors += (recovery_summary := expire_recovery_dir(recovery_dir, now=time.time(), retention_s=RECOVERY_RETENTION_S, tasks=load_tasks(tasks), references=rec_refs, process_complete=rec_complete, repo_root=repo_root, apply=apply))["errors"]
@@ -3178,6 +3440,9 @@ def _sweep_locked(
     if apply:
         entries, malformed = ledger.entries()
     free = shutil.disk_usage(root).free
+    to_disk = sum(row["bytes"] for row in rows if row.get("to_disk"))
+    purgeable_here = sum(row["bytes"] for row in rows if row["decision"] == "would_purge"
+                          and not entries[row["ledger_id"]].relocation)
     reclaimable = sum(row["bytes"] for row in rows if row["decision"] == "would_reap")
     purgeable = sum(row["bytes"] for row in rows if row["decision"] == "would_purge")
     quarantined = [row for row in rows if row["decision"] == "quarantined"]
@@ -3210,7 +3475,8 @@ def _sweep_locked(
         "bytes_purgeable": purgeable,
         "bytes_reclaimed": sum(row["bytes"] for row in purged_rows),
         "free_bytes": free,
-        "projected_free_bytes": free + purgeable,
+        "bytes_to_disk": to_disk,
+        "projected_free_bytes": free + purgeable_here + (0 if apply else to_disk),
         **({"recovery_retention": recovery_summary} if recovery_summary is not None else {}),
     }
     report["digest"] = plan_digest(report)
@@ -3244,7 +3510,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def restore(ledger: Ledger, entry_id: str) -> dict[str, Any]:
-    """Rename one retained entry back to its original path, never replacing anything, and verify it.
+    """Restore a retained entry to its original path, never replacing anything, and verify it.
 
     Raises ``KeyError`` for an unknown ledger id and ``LedgerError`` while a
     sweep holds the ledger. The ``restore`` record precedes the rename; the
@@ -3263,11 +3529,18 @@ def restore(ledger: Ledger, entry_id: str) -> dict[str, Any]:
         result: dict[str, Any] = {"ledger_id": entry_id, "original_path": str(entry.original), "restored": False}
         if entry.state not in {"pending", "quarantined", "return_blocked", "purging", "purge_kept_ambiguous"}:
             return result | {"reason": f"state_{entry.state}"}
-        if not _identity_at(entry.location, entry.intent["identity"]):
+        if entry.transfer:
+            return result | {"reason": "copy_unresolved"}
+        if not _identity_at(entry.location, entry.identity):
             return result | {"reason": "quarantine_location_missing"}
         if os.path.lexists(entry.original):
             return result | {"reason": "original_path_exists"}
         run_id = new_run_id(time.time())
+        if entry.relocation:
+            try:
+                return result | _transfer_entry(entry, ledger, run_id, state_root(), restoring=True)
+            except (OSError, ValueError, TaskScratchError) as error:
+                raise LedgerError("interrupted restore needs reconciliation") from error
         ledger.append(_event(entry_id, run_id, "restore"))
         try:
             _rename_path(entry.location, entry.original)
@@ -3334,9 +3607,10 @@ def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float | None) -
         if entry.state not in HELD_STATES:
             continue
         try:
-            present = _identity_at(entry.location, entry.intent["identity"])
+            present = _identity_at(entry.location, entry.identity)
         except OSError:
             present = None
+        root = entry.original.parent if entry.relocation else entry.location.parent.parent
         rows.append(
             {
                 "ledger_id": entry.ledger_id,
@@ -3345,7 +3619,7 @@ def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float | None) -
                 "quarantine_path": str(entry.location),
                 "quarantined_at": entry.intent["at"],
                 "age_days": round((now - entry.quarantined_at) / 86400, 2),
-                "purge_after": utc_iso(_purge_after(entry, window(entry.location.parent.parent, quarantine_s))),
+                "purge_after": utc_iso(_purge_after(entry, window(root, quarantine_s))),
                 "allocated_bytes": entry.intent.get("allocated_bytes"),
                 "file_count": entry.intent.get("file_count"),
                 "present": present,
@@ -3394,7 +3668,7 @@ def build_ledger_parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} ledger --path my-scratch --since 2026-10-01\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} quarantine --json\n"
             f"  .venv/bin/python -m {_mod('hygiene', 'tmp_sweep')} restore 3f9c2a7b1d04\n"
-            "Outputs: stdout table or JSON; restore renames one entry back and appends ledger records.\n"
+            "Outputs: stdout table or JSON; restore puts one entry back and appends ledger records.\n"
             "Exit codes: 0 success; 1 restore refused, failed or different, or ledger unavailable; "
             "2 invalid arguments or unknown ledger id; 3 restored, but files above the digest limit "
             "matched by size and mtime only (unverified).\n"
@@ -3448,9 +3722,9 @@ def build_ledger_parser() -> argparse.ArgumentParser:
     _state_dir_argument(quarantine)
     restore_parser = commands.add_parser(
         "restore",
-        help="Rename one quarantined entry back to its original path.",
+        help="Restore one quarantined entry to its original path.",
         description=(
-            "Rename a quarantined entry back atomically, never replacing an existing path, "
+            "Publish the restored entry atomically, never replacing an existing path, "
             "then verify it against its recorded manifest.\n"
             "Use for an entry still held in quarantine (see `quarantine`); not for purged entries, "
             "which are gone, or for anything the sweep never moved."
@@ -3474,7 +3748,7 @@ def build_ledger_parser() -> argparse.ArgumentParser:
 def ledger_main(argv: list[str]) -> int:
     parser = build_ledger_parser()
     args = parser.parse_args(argv)
-    ledger = Ledger((args.state_dir or default_state_dir()).expanduser())
+    ledger = Ledger((args.state_dir or default_state_dir()).expanduser(), prefix=LedgerPrefix())
     try:
         if args.command == "restore":
             try:
@@ -3772,7 +4046,7 @@ def main(argv: list[str] | None = None) -> int:
             f"purgeable={report['purgeable_entries']} purged={report['purged_entries']} ledger={report['ledger_path']}"
         )
         print(
-            f"bytes_reclaimable={report['bytes_reclaimable']} bytes_reclaimed={report['bytes_reclaimed']} free_bytes={report['free_bytes']} projected_free_bytes={report['projected_free_bytes']}"
+            f"bytes_to_disk={report['bytes_to_disk']} bytes_reclaimable={report['bytes_reclaimable']} bytes_reclaimed={report['bytes_reclaimed']} free_bytes={report['free_bytes']} projected_free_bytes={report['projected_free_bytes']}"
         )
         if "agy_scratch" in report:
             print("agy_scratch=" + json.dumps(report["agy_scratch"]))
