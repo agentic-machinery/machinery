@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -1962,33 +1962,8 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-# Registry keys of private repositories whose title line may be shown in the local-only brief.
-# Owner/CTO decision (claude-cto, 30 December 2026): infra-private alone; every other private repository stays empty.
-LOCAL_BRIEF_TITLE_REPOS: frozenset[str] = frozenset({"infra-private"})
-
-
-def may_show_brief_title(repository: str | None, confirmed: Collection[str]) -> bool:
-    """Single gate for whether a task's title line may appear in the local-only brief.
-
-    A public repository needs GitHub's latest public confirmation (``confirmed``). A private
-    repository is allowed only when its registry key is in :data:`LOCAL_BRIEF_TITLE_REPOS`,
-    and only for its title line in the local brief — never progress, results,
-    peer reports, or any public route.
-    """
-    return isinstance(repository, str) and bool(repository) and (
-        repository in confirmed or repository in LOCAL_BRIEF_TITLE_REPOS
-    )
-
-
-def _withhold_unconfirmed_titles(
-    brief: dict[str, Any], confirmed: PublicPairs, *, allow_private_titles: bool = False,
-) -> bool:
-    """Drop the titles, project names, progress and results of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
-
-    ``allow_private_titles`` is enabled only at the local Monitor brief serving gate; all other callers (such as
-    ``seat_view``) keep strictly confirmed-public titles and strip private rows even if confirmation arrives later.
-    True when one was dropped.
-    """
+def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+    """Drop the titles, project names, progress and results of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers. True when one was dropped."""
     sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
     dropped = False
@@ -2000,16 +1975,13 @@ def _withhold_unconfirmed_titles(
         has_progress = item.get("progress") is not None
         has_results = bool(item.get("results"))
         if is_private:
-            keep_title = allow_private_titles and may_show_brief_title(
-                repo if isinstance(repo, str) else None, frozenset(),
-            )
             updates: dict[str, Any] = {}
-            if not keep_title and titled:
+            if titled:
                 updates["title"] = None
                 updates["title_withheld"] = bool(item.get("title_withheld"))
-            if not keep_title and not repo_confirmed and (titled or has_progress or has_results or repo is not None):
+            if not repo_confirmed and (titled or has_progress or has_results or repo is not None):
                 updates["title"] = None
-                updates["title_withheld"] = bool(item.get("title_withheld")) if not allow_private_titles else (titled or item.get("title_withheld"))
+                updates["title_withheld"] = bool(item.get("title_withheld"))
                 updates["repository"] = None
                 updates["project"] = None
             if has_progress and "progress" in item:
@@ -2081,9 +2053,7 @@ def _apply_dynamic_aging(
 
     if spec.aging_kind == "monitor_brief":
         data = _load_json_dict(record.body)
-        if data is None or not _withhold_unconfirmed_titles(
-            data, options.get("confirmed_public") or frozenset(), allow_private_titles=True,
-        ):
+        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset()):
             return record.body, record.etag, False
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), False

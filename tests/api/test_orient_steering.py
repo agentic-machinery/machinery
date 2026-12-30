@@ -1803,8 +1803,7 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     assert [[item[name] for name in ("title", "repository", "project", "code")] for item in ended["items"]] == [
         ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, "pub", "Pub", None], [None, None, "Private project", None]]
 
-    # Opted-in infra-private ended row keeps ONLY its title in the local brief (never progress/results)
-    # and NEVER forwards its private title or unconfirmed repository into seat_ended (F4).
+    # Private ended rows never expose titles, progress, or results in either the local brief or seat_ended (F4).
     infra_row = {
         "task_id": "infra-done", "title": "Rotate infra keys", "repository": "infra-private",
         "project": "Private infrastructure", "private": True, "title_withheld": False,
@@ -1817,8 +1816,8 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     seat_rows: list[dict[str, object]] = []
     req = SimpleNamespace(scope={"seat_ended": seat_rows})
     priv_ended = orient_steering.build_brief(ctx, now=_NOW, request=req)["ended"]["items"]
-    assert (priv_ended[0]["title"], priv_ended[0]["progress"], priv_ended[0]["results"]) == ("Rotate infra keys", None, [])
-    assert (priv_ended[1]["title"], priv_ended[1]["repository"], priv_ended[1]["progress"], priv_ended[1]["results"]) == (None, None, None, [])
+    for item_row in priv_ended:
+        assert (item_row["title"], item_row["repository"], item_row["progress"], item_row["results"]) == (None, None, None, [])
     assert [(r["task_id"], r["title"], r["repository"]) for r in seat_rows] == [
         ("infra-done", None, None), ("other-priv", None, None),
     ]

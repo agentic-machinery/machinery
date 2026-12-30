@@ -548,20 +548,17 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
 
 def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
     """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
-    from . import snapshot_store  # noqa: PLC0415 - server reader only
-
     confirmed_keys = {key for key, _slug in confirmed}
     is_private = item.get("private") is True
     repo = item["repository"]
     repo_public = repo in confirmed_keys
     public = not is_private and repo_public
-    title_ok = snapshot_store.may_show_brief_title(repo, frozenset()) if is_private else repo_public
-    withheld = item["title_withheld"] or (item["title"] is not None and not title_ok)
+    withheld = item["title_withheld"] or (item["title"] is not None and not public)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
     return {
         **item,
-        "repository": repo if (repo_public or (is_private and title_ok)) else None,
-        "project": item["project"] if (repo_public or repo is None or (is_private and title_ok)) else None,
+        "repository": repo if repo_public else None,
+        "project": item["project"] if (repo_public or repo is None) else None,
         "title": None if withheld else _clean_text(item["title"], readers),
         "title_withheld": withheld,
         **({"progress": None} if not public and "progress" in item else {}),

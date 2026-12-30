@@ -22,7 +22,7 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 
-from lu_machinery.api import config, delegate_router, git_hygiene_router, opsec_sanitize, panel_values, snapshot_store
+from lu_machinery.api import config, delegate_router, git_hygiene_router, opsec_sanitize, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
@@ -833,10 +833,9 @@ _GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za
 _SAFE_TASK_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _RULES_BLOCK_RE = re.compile(r"(?is)<(rules(?:-[a-z0-9_-]+)?)\b[^>]*>.*?(?:</\1>|\Z)")
 _HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
-_PROMPT_HEADER_LINE_RE = re.compile(r"^(?:X-[A-Za-z0-9-]{1,32}|Task-ID|Card|Delivery|Repo|Repository|Branch|Base|PR|Owner|Seat|Agent|Model|Mode|Effort|Priority|Risk|Ticket|Epic|Stream|Parent|Scope|Target):[ \t]*\S", re.IGNORECASE)
 _APPENDED_DOCS_MARKER = "## Delivered Onboarding and Runbooks ("
 _SKIP_H1 = frozenset({"welcome", "rules core", "how you work", "how we work", "outcome", "cleanup"})
-_INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page", "_title_repo"})
+_INTERNAL_ROW_KEYS = frozenset({"card", "order_title", "stream", "_branches", "_prs", "_merged", "_page"})
 
 
 def _area_names() -> dict[str, str]:
@@ -865,7 +864,7 @@ def _clean_brief_title(value: object) -> str | None:
 
 
 @lru_cache(maxsize=2048)
-def _read_brief_title(path: Path, _stamp: tuple[int, int, int], *, private: bool = False) -> tuple[str, str | None] | None:
+def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, str | None] | None:
     """Hash ``path`` once per file version (bounded) and take its top-level CommonMark ATX H1 from ``_BRIEF_HEAD_BYTES``."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -880,26 +879,21 @@ def _read_brief_title(path: Path, _stamp: tuple[int, int, int], *, private: bool
                 digest.update(chunk)
     except OSError:
         return None
-    raw = head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0]
-    text = raw if private else _RULES_BLOCK_RE.sub("", raw)
+    text = _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0])
     parser = MarkdownIt("commonmark")
-    tokens, max_nesting, lines = parser.parse(text), parser.options["maxNesting"], re.split(r"\r\n|\n|\r", text)
+    tokens, max_nesting = parser.parse(text), parser.options["maxNesting"]
     for idx, token in enumerate(tokens):
         if token.type in {"list_item_open", "blockquote_open"} and token.level + 1 >= max_nesting:
             return digest.hexdigest(), None
         if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.markup == "#" and idx + 1 < len(tokens) and tokens[idx + 1].type == "inline":
-            if private and (not token.map or not all(not ln.strip() or _PROMPT_HEADER_LINE_RE.match(ln) for ln in lines[: token.map[0]])):
-                return digest.hexdigest(), None
             heading = _HTML_COMMENT_RE.sub("", tokens[idx + 1].content).strip()
             norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
             if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
                 return digest.hexdigest(), cleaned
-            if private:
-                return digest.hexdigest(), None
     return digest.hexdigest(), None
 
 
-def _order_title(record: Mapping[str, Any], tasks_dir: Path | None, *, private: bool = False) -> str | None:
+def _order_title(record: Mapping[str, Any], tasks_dir: Path | None) -> str | None:
     task_id, sha = record.get("task_id"), record.get("prompt_sha256")
     if tasks_dir is None or not isinstance(task_id, str) or not _SAFE_TASK_STEM_RE.fullmatch(task_id) or not isinstance(sha, str) or not _SHA64_RE.fullmatch(sha):
         return None
@@ -910,19 +904,8 @@ def _order_title(record: Mapping[str, Any], tasks_dir: Path | None, *, private: 
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_size > _BRIEF_MAX_BYTES:
         return None
-    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino), private=private)
+    found = _read_brief_title(brief, (info.st_mtime_ns, info.st_size, info.st_ino))
     return found[1] if found is not None and found[0] == sha else None
-
-
-def _private_title_repo(record: Mapping[str, Any], repos: Mapping[str, Any]) -> str | None:
-    if not snapshot_store.LOCAL_BRIEF_TITLE_REPOS or record.get("ticket_source_private") is True:
-        return None
-    raw_opts = record.get("options")
-    if record.get("data_class") is not None or (isinstance(raw_opts, Mapping) and raw_opts.get("data_class") is not None):
-        return None
-    claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
-    key = next((k for k, r in repos.items() if claimed in (k, r.local_name) or (isinstance(claimed, str) and claimed.lower() in {s.lower() for s in r.slugs})), None)
-    return key if key in snapshot_store.LOCAL_BRIEF_TITLE_REPOS else None
 
 
 def _task_pr_numbers(record: Mapping[str, Any], repo_slugs: frozenset[str]) -> list[int]:
@@ -1007,13 +990,12 @@ def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]
         shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
         private, card = record_visibility(record, repos=repos) != PUBLIC, record.get("ticket")
         repo_key = next((k for k, r in repos.items() if r.local_name == shown["repo"] and r.authorized_visibility == "public"), None)
-        title_repo = _private_title_repo(record, repos) if private else None
         try:
             stream = None if (private or review) else orchestrator_stream(record)
         except ValueError:
             stream = None
-        may_read = (not queued) and not review and ((not private and stream is None) or title_repo is not None)
-        order_title = _order_title(record, tasks_dir, private=private) if may_read else None
+        may_read = (not private) and (not queued) and not review and stream is None
+        order_title = _order_title(record, tasks_dir) if may_read else None
         slugs = frozenset(s.lower() for s in repos[repo_key].slugs if s.isascii()) if repo_key in repos else frozenset()
         prs = [] if (private or review or not slugs) else _task_pr_numbers(record, slugs)
         branches = [b for b in dict.fromkeys((record.get("publish_branch"), record.get("worktree_branch"))) if isinstance(b, str) and b and len(b) <= 512] if not private else []
@@ -1033,7 +1015,7 @@ def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]
             "started_at": panel_values.timestamp(record.get("started_at")),
             "order_title": order_title, "stream": stream,
             "_branches": branches, "_prs": prs, "_merged": False if (private or review) else _record_is_merged(record, prs),
-            "_page": None if (private or review) else telemetry_emit.page_reference(record.get("page")), "_title_repo": title_repo,
+            "_page": None if (private or review) else telemetry_emit.page_reference(record.get("page")),
         }
 
     return row
@@ -1085,22 +1067,18 @@ def _titled(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
 
     def titled(row: dict[str, Any], *, mode: str = "cloud", result: str | None = None) -> dict[str, Any]:
         private, repo_key = row["private"], row["repository"]
-        title_repo = row.get("_title_repo") if private else repo_key
         area_title = areas.get(stream) if isinstance(stream := row.get("stream"), str) else None
-        raw_title = (row.get("order_title") if isinstance(title_repo, str) else None) if private else (
-            row["title"] or area_title or row.get("order_title") or issue_title(row.get("card"), repo_key)
-        )
+        raw_title = None if private else (row["title"] or area_title or row.get("order_title") or issue_title(row.get("card"), repo_key))
         title = _clean_brief_title(raw_title) if isinstance(raw_title, str) else None
-        title_allowed = snapshot_store.may_show_brief_title(title_repo, confirmed)
-        withheld = title is not None and not title_allowed
+        confirmed_public = (not private) and isinstance(repo_key, str) and repo_key in confirmed
+        withheld = title is not None and not confirmed_public
         out: dict[str, Any] = {
             **{k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS},
-            "repository": title_repo if (private and title_allowed and title is not None) else repo_key,
             "title": None if withheld else title, "title_withheld": withheld,
         }
         if mode not in ("running", "ended"):
             return out
-        if private or not isinstance(repo_key, str) or repo_key not in confirmed or (mode == "ended" and result in ("deferred", "not_started")):
+        if not confirmed_public or (mode == "ended" and result in ("deferred", "not_started")):
             return {**out, "progress": None, "results": []}
         state = row.get("state")
         if row.get("review"):

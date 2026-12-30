@@ -1369,9 +1369,9 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
 
 
 def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results(work_store, monkeypatch) -> None:
-    """Defect class: private tasks or unconfirmed repositories leak order headings, progress or results, or
-    LOCAL_BRIEF_TITLE_REPOS leaks outside the local brief, to peer reports, or to other private repositories."""
-    from lu_machinery.api import git_hygiene_router, snapshot_store
+    """Defect class: any private task (including infra-private) or unconfirmed public repository opens a private
+    prompt file or leaks order headings, progress, or results into the brief or public routes."""
+    from lu_machinery.api import git_hygiene_router
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     repos = load_fleet_repos()
@@ -1402,32 +1402,14 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     }, 1.0))
 
     work_store.add("infra-task", 1, repo="infra-private", worktree_branch="agy/infra-task", page="a1/lesson-01")
-    _write_bound_prompt(
-        work_store, "infra-task",
-        "X-Agent: agy/infra-task\nTask-ID: infra-task\nCard: org/infra#1\nDelivery: full-stop\n\n# Rotate infra backups\n",
-    )
-    work_store.add("infra-pre-before-h1", 7, repo="infra-private")
-    _write_bound_prompt(work_store, "infra-pre-before-h1", "<pre>\n# shell example\n</pre>\n\n# Rotate infra backups\n")
-    work_store.add("infra-html-before-h1", 8, repo="infra-private")
-    _write_bound_prompt(work_store, "infra-html-before-h1", "<div>\ninternal note\n</div>\n\n# Rotate infra backups\n")
-    work_store.add("infra-sentence-before-h1", 9, repo="infra-private")
-    _write_bound_prompt(work_store, "infra-sentence-before-h1", "Please check the vault first.\n\n# Rotate infra backups\n")
-    work_store.add("infra-fence-before-h1", 10, repo="infra-private")
-    _write_bound_prompt(work_store, "infra-fence-before-h1", "```bash\n# shell example\n```\n\n# Rotate infra backups\n")
-    work_store.add("infra-placed", 2, repo="infra-private", server="host-peer")
-    _write_bound_prompt(work_store, "infra-placed", "# Placed infra task from main prompt\n")
-    work_store.add("infra-placed-noprompt", 3, repo="infra-private", server="host-peer")
-    work_store.add("other-priv", 4, repo=other_private, worktree_branch="agy/other-priv", page="a1/lesson-01")
+    _write_bound_prompt(work_store, "infra-task", "X-Agent: agy/infra-task\n\n# Rotate infra backups\n")
+    work_store.add("other-priv", 2, repo=other_private, worktree_branch="agy/other-priv", page="a1/lesson-01")
     _write_bound_prompt(work_store, "other-priv", "# Secret other private heading\n")
-    work_store.add("priv-marked", 5, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
+    work_store.add("priv-marked", 3, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
     _write_bound_prompt(work_store, "priv-marked", "# Private marked heading\n")
-    work_store.add("unconf-task", 6, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
+    work_store.add("unconf-task", 4, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
     _write_bound_prompt(work_store, "unconf-task", "# Unconfirmed public heading\n")
 
-    # Default: ONLY infra-private is opted in for the local brief title line (claude-cto decision, 30 Dec 2026);
-    # every other private repo stays unopened and empty, and infra-private never exposes progress/results or leaves main.
-    # For a private repo, a heading counts ONLY when nothing but header lines and blank lines stands before it (F8).
-    assert set(snapshot_store.LOCAL_BRIEF_TITLE_REPOS) == {"infra-private"}
     opened: list[str] = []
     real_open = os.open
 
@@ -1441,40 +1423,17 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
         patch.setattr(os, "open", spy_open)
         work = workers_collect.running_work(work_store.ctx)
     rows = {row["task_id"]: row for row in work["items"]}
-    assert "other-priv.prompt" not in opened and "priv-marked.prompt" not in opened
-    assert (rows["infra-task"]["title"], rows["infra-task"]["private"], rows["infra-task"]["progress"], rows["infra-task"]["results"]) == (
-        "Rotate infra backups", True, None, [],
-    )
-    for rejected_id in ("infra-pre-before-h1", "infra-html-before-h1", "infra-sentence-before-h1", "infra-fence-before-h1"):
-        assert (rows[rejected_id]["title"], rows[rejected_id]["repository"], rows[rejected_id]["progress"], rows[rejected_id]["results"]) == (
-            None, None, None, [],
-        ), rejected_id
-    assert (rows["infra-placed"]["title"], rows["infra-placed"]["server"], rows["infra-placed"]["progress"], rows["infra-placed"]["results"]) == (
-        "Placed infra task from main prompt", "host-peer", None, [],
-    )
-    assert (rows["infra-placed-noprompt"]["title"], rows["infra-placed-noprompt"]["repository"], rows["infra-placed-noprompt"]["progress"], rows["infra-placed-noprompt"]["results"]) == (
-        None, None, None, [],
-    )
-    assert (rows["other-priv"]["title"], rows["other-priv"]["progress"], rows["other-priv"]["results"]) == (None, None, [])
-    assert (rows["priv-marked"]["title"], rows["priv-marked"]["progress"], rows["priv-marked"]["results"]) == (None, None, [])
+    for priv_prompt in ("infra-task.prompt", "other-priv.prompt", "priv-marked.prompt"):
+        assert priv_prompt not in opened, priv_prompt
+    for priv_id in ("infra-task", "other-priv", "priv-marked"):
+        assert (rows[priv_id]["title"], rows[priv_id]["progress"], rows[priv_id]["results"]) == (None, None, []), priv_id
+    assert (rows["infra-task"]["repository"], rows["other-priv"]["repository"]) == (None, None)
     assert (rows["unconf-task"]["title"], rows["unconf-task"]["title_withheld"], rows["unconf-task"]["progress"], rows["unconf-task"]["results"]) == (None, True, None, [])
 
     with _snapshot_client(work_store.ctx) as client:
         public_text = client.get("/api/fleet/workers/v1").text + client.get("/api/fleet/projects/v1").text
-    for secret in ("Rotate infra backups", "Placed infra task from main prompt", "Secret other private heading", "Private marked heading"):
+    for secret in ("Rotate infra backups", "Secret other private heading", "Private marked heading", "Unconfirmed public heading"):
         assert secret not in public_text
-
-    # With an empty allowlist, even infra-private prompts are never opened and stay empty.
-    monkeypatch.setattr(snapshot_store, "LOCAL_BRIEF_TITLE_REPOS", frozenset())
-    opened.clear()
-    workers_collect.reset_workers_payload_cache()
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "open", spy_open)
-        empty_rows = {row["task_id"]: row for row in workers_collect.running_work(work_store.ctx)["items"]}
-    assert "infra-task.prompt" not in opened and "infra-placed.prompt" not in opened
-    assert (empty_rows["infra-task"]["title"], empty_rows["infra-task"]["repository"], empty_rows["infra-task"]["progress"], empty_rows["infra-task"]["results"]) == (
-        None, None, None, [],
-    )
 
 
 def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_store, monkeypatch) -> None:
@@ -1649,5 +1608,5 @@ def test_running_work_tracks_placed_tasks_across_three_servers_from_main_store(w
     assert (rows["peer-pub"]["title"], rows["peer-pub"]["server"], rows["peer-pub"]["progress"]) == ("Clean the peer cache", "host-peer", "working")
     assert (rows["third-pub"]["title"], rows["third-pub"]["server"], rows["third-pub"]["progress"]) == ("Clean the third server cache", "host-third", "working")
     assert (rows["third-priv"]["title"], rows["third-priv"]["server"], rows["third-priv"]["progress"], rows["third-priv"]["results"]) == (
-        "Infra work on third server", "host-third", None, [],
+        None, "host-third", None, [],
     )
