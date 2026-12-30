@@ -1061,7 +1061,7 @@ def _write_live_owner_record(task_id: str, *, mode: object = "workspace-write", 
 
 def test_monitor_distinguishes_owner_places_from_queue_order(tmp_path, monkeypatch, configured_roots):
     """The two Monitor lists give an owner wait the same reason as an ordinary start behind another."""
-    from lu_machinery.api import delegate_router, fleet_workers_collect
+    from lu_machinery.api import delegate_router, fleet_workers_collect, monitor_context
     from lu_machinery.dispatcher import store
 
     host = _isolated_queue(tmp_path, monkeypatch)
@@ -1086,7 +1086,7 @@ def test_monitor_distinguishes_owner_places_from_queue_order(tmp_path, monkeypat
     later = _queue_submit("later", brief=b"later")
     assert isinstance(later, queue.Queued) and later.ticket["limits"] == ["queue_order"]
 
-    for rows in (delegate_router._panel_queue(None), fleet_workers_collect.own_work()["items"]):
+    for rows in (delegate_router._panel_queue(None), fleet_workers_collect.running_work(monitor_context.fixture_context(tmp_path).with_roots(batch_state_dir=host.tasks.parent))["items"]):
         by_id = {row["task_id"]: row for row in rows}
         assert by_id["owner-5"]["owner_place"] == {"holders": holders, "since": since}
         assert "owner_place" not in by_id["later"]

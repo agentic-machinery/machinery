@@ -697,9 +697,7 @@ def _stored_work_sources(
             return None
         work = {**reading[0], "items": [dict(item) for item in reading[0].get("items") or () if isinstance(item, Mapping)]}
         snapshot_store._withhold_unconfirmed_titles({"running": work}, confirmed)
-        # ``complete`` speaks of this server's own store. A server that did not report, or not in full, is a gap too.
-        reports_whole = all(report.get("complete") is True for report in work.get("server_reports") or ())
-        work["complete"] = work.get("complete") is True and not work.get("unseen_servers") and reports_whole
+        work["complete"] = work.get("complete") is True
         return work, reading[1]
 
     return stored(fleet_workers_router.RUNNING_WORK), stored(fleet_workers_router.ENDED_WORK), default_bound

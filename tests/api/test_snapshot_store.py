@@ -1148,11 +1148,17 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
         writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
     if withdrawn:
         writer.publish_visibility(None)
-    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
+    item = {
+        "task_id": "job", "title": "Repair the queue", "title_withheld": False,
+        "repository": "machinery", "project": "Machinery",
+        "progress": "approved",
+        "results": [{"kind": "pull_request", "url": "https://github.com/agentic-machinery/machinery/pull/42", "label": "PR #42"}],
+    }
+    older_item = {"task_id": "legacy", "title": "Older row", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
     brief = {
-        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
-        "ended": {"items": [item, {**item, "title": None}]},
-        "cloud": {"items": [item]},
+        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None, "progress": None, "results": []}]},
+        "ended": {"items": [item, {**item, "title": None, "progress": None, "results": []}, older_item]},
+        "cloud": {"items": [older_item]},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
@@ -1165,12 +1171,41 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
     first, second = response.json()["running"]["items"]
     ended = response.json()["ended"]
     [cloud] = response.json()["cloud"]["items"]
-    for row in (first, ended["items"][0], cloud):
+    for row in (first, ended["items"][0]):
         assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+        assert row["progress"] == ("approved" if shown else None)
+        assert row["results"] == (item["results"] if shown else [])
+    assert (cloud["title"], cloud["title_withheld"]) == (("Older row", False) if shown else (None, True))
+    assert "progress" not in cloud and "results" not in cloud
     for row in (first, *ended["items"], cloud):
         assert (row["repository"], row["project"]) == (("machinery", "Machinery") if shown else (None, None))
     assert ended["items"][1]["title_withheld"] is False
     assert second["title_withheld"] is False
+
+
+def test_withhold_unconfirmed_titles_always_strips_private_rows_even_if_repo_later_confirms() -> None:
+    """Defect class (F4): a stored brief row collected with private=True leaks its title, progress, or results if
+    public confirmation later arrives for that repository key."""
+    brief = {
+        "running": {
+            "items": [
+                {
+                    "task_id": "infra-job", "title": "Rotate infra keys", "title_withheld": False,
+                    "repository": "infra-private", "project": "Private infrastructure", "private": True,
+                    "progress": "working", "results": [{"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"}],
+                },
+                {
+                    "task_id": "other-private", "title": "Other secret work", "title_withheld": False,
+                    "repository": "other-private", "project": "Private repository", "private": True,
+                    "progress": "working", "results": [],
+                },
+            ],
+        },
+    }
+    assert snapshot_store._withhold_unconfirmed_titles(brief, frozenset({("infra-private", "org/infra")})) is True
+    infra, other = brief["running"]["items"]
+    assert (infra["title"], infra["progress"], infra["results"]) == (None, None, [])
+    assert (other["title"], other["progress"], other["results"], other["repository"]) == (None, None, [], None)
 
 
 @pytest.mark.usefixtures("public_registry")

@@ -1522,8 +1522,7 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     monkeypatch.setattr(milestones_router, "stored_milestones", lambda *a, **kw: {
         "history": {"status": "ok", "observed_at": stamp, "repositories": []},
     })
-    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
-            "items": [], "unseen_servers": [], "server_reports": [{"server": "peer", "age_s": 5, "complete": True}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     cloud = {"readable": True, "unreadable": 0, "branches_age_s": 1, "items": []}
     ended = {"readable": True, "complete": True, "read_at": stamp, "window_hours": 24, "other_servers": [],
              "total": 0, "failed": 0, "items": []}
@@ -1602,13 +1601,11 @@ def test_brief_verdict_distinguishes_unforecastable_limits_from_failed_readings(
     journal["observed_at"] = stamp
     work["readable"] = False
     fault("Running agents", "unknown", "task_store_unreadable")
-    work.update(readable=True, unseen_servers=["peer"], server_reports=[])
-    fault("Running agents", "partial", "peer_task_report_missing")
-    work.update(unseen_servers=[], server_reports=[{"server": "peer", "age_s": 1, "complete": False}])
-    fault("Running agents", "partial", "peer_task_report_incomplete")
-    work["server_reports"][0].update(complete=True, age_s=3600)
-    fault("Running agents", "partial", "peer_task_report_stale")
-    work["server_reports"][0]["age_s"] = 5
+    work.update(readable=True, complete=False)
+    fault("Running agents", "partial", "some_task_records_unreadable")
+    work.update(complete=True, queue_readable=False)
+    fault("Running agents", "partial", "waiting_starts_unreadable")
+    work["queue_readable"] = True
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (stores[which], 1.0) if which != fleet_workers_router.CLOUD_WORK else None)
     fault("Cloud agents", "unknown", "cloud_agents_not_read_yet")
 
@@ -1717,8 +1714,7 @@ def test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it(t
 
     schedule = snapshot_store.SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
     ctx, age = fixture_context(tmp_path), 15.0
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "server_reports": [], "total": 0,
-            "waiting": 0, "items": []}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0, "items": []}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, age) if which == fleet_workers_router.RUNNING_WORK else None)
     monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
         "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=age)), "heartbeat": True, "alerts": []})
@@ -1751,23 +1747,24 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
-            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
-            "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
+            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub",
+            "title_withheld": False, "progress": "approved",
+            "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
-    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
+    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project", "progress", "results")] == [
+        None, True, None, None, None, []]
 
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
+    assert "server_reports" not in running and "unseen_servers" not in running
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
+    assert (running["items"][0]["progress"], running["items"][0]["results"]) == ("approved", item["results"])
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "peer_task_report_incomplete"),
-                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "peer_task_report_missing"),
-                        ({"queue_readable": False}, "waiting_starts_unreadable"),
+    for gap, reason in (({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)
         partial = orient_steering.build_brief(ctx, now=_NOW)["running"]
@@ -1787,21 +1784,45 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     empty = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
 
-    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False, "title_withheld": False}
-    private = {**row, "title": None, "private": True, "result": "finished", "code": None}  # private work in a public repository
+    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False,
+           "title_withheld": False, "progress": "merged",
+           "results": [{"kind": "pull_request", "url": "https://github.com/own/pub/pull/12", "label": "PR #12"}]}
+    private = {**row, "title": None, "private": True, "progress": None, "results": [], "result": "finished", "code": None}  # private work in a public repository
     elsewhere = {**private, "repository": None, "project": "Private project"}
     work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
             "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private, elsewhere]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
     held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
-    shown = ("title", "title_withheld", "repository", "project")
+    shown = ("title", "title_withheld", "repository", "project", "progress", "results")
     assert [[item[name] for name in shown] for item in held["items"]] == [
-        [None, True, None, None], [None, False, None, None], [None, False, None, None], [None, False, None, "Private project"]]
+        [None, True, None, None, None, []], [None, False, None, None, None, []],
+        [None, False, None, None, None, []], [None, False, None, "Private project", None, []]]
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
     assert [[item[name] for name in ("title", "repository", "project", "code")] for item in ended["items"]] == [
         ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, "pub", "Pub", None], [None, None, "Private project", None]]
+
+    # Private ended rows never expose titles, progress, or results in either the local brief or seat_ended (F4).
+    infra_row = {
+        "task_id": "infra-done", "title": "Rotate infra keys", "repository": "infra-private",
+        "project": "Private infrastructure", "private": True, "title_withheld": False,
+        "progress": "merged", "results": [{"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"}],
+        "result": "finished", "code": None, "agent": "agy", "model": "m", "ended_at": _NOW.isoformat(),
+    }
+    other_priv_row = {**infra_row, "task_id": "other-priv", "title": "Secret other", "repository": "hramatka"}
+    work_priv = {**work, "items": [infra_row, other_priv_row]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work_priv, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
+    seat_rows: list[dict[str, object]] = []
+    req = SimpleNamespace(scope={"seat_ended": seat_rows})
+    priv_ended = orient_steering.build_brief(ctx, now=_NOW, request=req)["ended"]["items"]
+    for item_row in priv_ended:
+        assert (item_row["title"], item_row["repository"], item_row["progress"], item_row["results"]) == (None, None, None, [])
+    assert [(r["task_id"], r["title"], r["repository"]) for r in seat_rows] == [
+        ("infra-done", None, None), ("other-priv", None, None),
+    ]
+    # Restore original work fixture for staleness/error assertions below.
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
 
     bound = timedelta(seconds=fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     kept = orient_steering.build_brief(ctx, now=_NOW + bound * 2)["ended"]

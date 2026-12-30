@@ -553,15 +553,7 @@ def work_store(tmp_path: Path, monkeypatch):
     return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, card=card, public=public, hidden=hidden, unconfirmed=unconfirmed)
 
 
-def _own_report(store, monkeypatch) -> dict:
-    """What this store's server would report of it, as the main server receives it."""
-    from lu_machinery.api import config
-
-    monkeypatch.setattr(config, "BATCH_STATE_DIR", store.tasks.parent)
-    return json.loads(json.dumps(workers_collect.own_work()))
-
-
-def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) -> None:
+def test_own_active_records_skips_only_verified_inactive_files(work_store, monkeypatch) -> None:
     """Reopening the whole store wastes a timer tick, but stale rows must not hide starts or damage."""
     from lu_machinery.orchestration import task_record_store
 
@@ -569,9 +561,8 @@ def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) ->
         work_store.add(f"old-{n}", 1, status="done")
         os.utime(work_store.tasks / f"old-{n}.json", (1, 1))
     work_store.add("live", 2)
-    work_store.wait("queued", 3)
-    cold = _own_report(work_store, monkeypatch)
-    assert cold["complete"] and [item["id"] for item in cold["items"]] == ["live", "queued"]
+    cold, complete = workers_collect._own_active_records(work_store.tasks)
+    assert complete and [rec["task_id"] for _p, rec in cold] == ["live"]
 
     opened = []
     real_open = os.open
@@ -582,19 +573,20 @@ def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) ->
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", track)
-    assert _own_report(work_store, monkeypatch) == cold
+    warm, warm_complete = workers_collect._own_active_records(work_store.tasks)
+    assert warm_complete and [rec["task_id"] for _p, rec in warm] == ["live"]
     assert opened == ["live.json"]
 
     work_store.add("old-1", 4, status="spawning")
     os.utime(work_store.tasks / "old-1.json", (1, 1))
     for raw in ('{"task_id":"old-2"}', '{"task_id":"old-2","status":[]}', "{"):
         (work_store.tasks / "old-2.json").write_text(raw, encoding="utf-8")
-        report = _own_report(work_store, monkeypatch)
-        assert not report["complete"]
-        assert [item["id"] for item in report["items"]] == ["live", "old-1", "queued"]
+        active, ok = workers_collect._own_active_records(work_store.tasks)
+        assert not ok
+        assert sorted(rec["task_id"] for _p, rec in active) == ["live", "old-1"]
 
 
-def test_own_work_does_not_follow_a_link_swapped_in_after_stat(work_store, monkeypatch) -> None:
+def test_own_active_records_does_not_follow_a_link_swapped_in_after_stat(work_store, monkeypatch) -> None:
     """A task replaced with a link during a cache miss must not expose an outside record."""
     path = work_store.tasks / "swapped.json"
     outside = work_store.tasks.parent / "outside.json"
@@ -610,16 +602,9 @@ def test_own_work_does_not_follow_a_link_swapped_in_after_stat(work_store, monke
         return real_open(candidate, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", swap)
-    report = _own_report(work_store, monkeypatch)
+    active, ok = workers_collect._own_active_records(work_store.tasks)
     assert path.is_symlink()
-    assert report["complete"] and report["items"] == []
-
-
-def _peer_report(store, running_work: object) -> None:
-    upsert_report({
-        "host_id": "host-peer", "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "workers": [], "running_work": running_work,
-    }, store=store.ctx.stores.report_store)
+    assert ok and active == []
 
 
 def test_running_work_names_every_active_record_below_its_starter(work_store) -> None:
@@ -651,7 +636,8 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
         public_text = running.get("/api/fleet/workers/v1").text
     assert stored is not None
     work = stored[0]
-    assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, ["host-peer"])
+    assert (work["readable"], work["complete"], work["queue_readable"]) == (True, True, True)
+    assert "unseen_servers" not in work and "server_reports" not in work
     assert (work["total"], work["waiting"]) == (8, 5)
     assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
         ("Repair the queue", False, "in_review", "main", 0),
@@ -938,73 +924,6 @@ def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None
     assert (work["total"], len(work["items"])) == (count, count)
 
 
-def test_running_work_has_the_tasks_that_another_server_started_itself(work_store, monkeypatch) -> None:
-    """Defect class: a helper or a waiting start in the other server's own store is missing, has no title, stands on the
-    wrong server or not below its starter; its report carries the card of private work or words of a brief, or the page
-    shows a title that GitHub has not confirmed; a public route serves the list; a task that this server knows is shown
-    twice or as still running."""
-    long_id = "helper-" + "x" * 90
-    work_store.add(long_id, 2, "Find the slow test", parent_task_id="starter", server=None)
-    work_store.add("their-review", 3, parent_task_id="starter", pr=78, server=None)
-    hidden_card = work_store.card("Rotate the vault", work_store.hidden)
-    work_store.add("secret", 4, repo=work_store.hidden, ticket=hidden_card)
-    work_store.add("unconfirmed", 5, pr=79, repo=work_store.unconfirmed)
-    work_store.add("ended", 6, "Ended meanwhile")
-    work_store.add("starter", 7, "The other copy")
-    work_store.wait("next", 8, review=False, ticket=work_store.card("Sort the shelves"), submitter=long_id)
-    report = _own_report(work_store, monkeypatch)
-    assert (report["complete"], report["queue_readable"], len(report["items"])) == (True, True, 7)
-    assert not any(words in json.dumps(report) for words in (hidden_card, "Rotate the vault", "How you work"))
-    for path in work_store.tasks.rglob("*.*"):
-        path.unlink()
-    work_store.add("starter", 1, "Repair the queue")
-    work_store.add("ended", 6, status="done")
-    _peer_report(work_store, report)
-
-    with _snapshot_client(work_store.ctx) as running:
-        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
-        public_text = running.get("/api/fleet/workers/v1").text + running.get("/api/fleet/projects/v1").text
-    assert stored is not None
-    work = stored[0]
-    assert (work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, [])
-    assert (work["total"], work["waiting"], [report["server"] for report in work["server_reports"]]) == (5, 1, ["host-peer"])
-    assert [(row["title"], row["private"], row["title_withheld"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
-        ("Repair the queue", False, False, "in_review", "main", 0),
-        ("Find the slow test", False, False, "working", "host-peer", 1),
-        ("Sort the shelves", False, False, "waiting", None, 2),
-        ("Review of pull request #78", False, False, "working", "host-peer", 1),
-        (None, True, False, "working", "host-peer", 0),
-        (None, False, True, "working", "host-peer", 0),
-    ]
-    assert (work["items"][1]["claude_account"], work["items"][1]["model"]) == ("a", "claude-opus-5-6")
-    assert all("card" not in row for row in work["items"])
-    assert "host-peer" in public_text
-    assert not any(title in public_text for title in ("Repair the queue", "Find the slow test", "Sort the shelves", "running_work"))
-
-
-def test_a_damaged_list_of_another_server_is_told_and_costs_only_its_own_rows(work_store, monkeypatch) -> None:
-    """Defect class: a malformed or partly read list of another server passes for complete, or hides its healthy rows,
-    or puts words of its own where a title belongs."""
-    work_store.add("helper", 2, "Find the slow test")
-    report = _own_report(work_store, monkeypatch)
-    (work_store.tasks / "helper.json").unlink()
-    good = report["items"][0]
-    for change, whole in (
-        ({}, True), ({"complete": False}, False), ({"queue_readable": None}, False),
-        ({"items": [good, {**good, "id": "../helper"}]}, False), ({"items": [good, {**good, "id": "b", "limits": "disk"}]}, False),
-        ({"items": [good, {**good, "id": "b", "title": "Words of a brief"}]}, False),
-        ({"items": [good, None]}, False), ({"items": [{**good, "of_a_newer_release": 1}]}, True),
-    ):
-        _peer_report(work_store, {**report, **change})
-        work = workers_collect.running_work(work_store.ctx)
-        assert (work["complete"], work["queue_readable"], work["total"], work["unseen_servers"]) == (True, True, 1, []), change
-        assert [(entry["server"], entry["complete"]) for entry in work["server_reports"]] == [("host-peer", whole)], change
-    _peer_report(work_store, {**report, "items": "none"})
-    assert workers_collect.running_work(work_store.ctx)["server_reports"][0]["complete"] is False
-    _peer_report(work_store, None)  # an older release, or a store that it could not read
-    assert workers_collect.running_work(work_store.ctx)["unseen_servers"] == ["host-peer"]
-
-
 def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_store, monkeypatch) -> None:
     """Defect class: a cloud agent is called running, or idle although it pushed; the commit that its branch began with
     counts as its work; a merged one whose branch is gone stays on the page as if it had pushed nothing, or an old pull
@@ -1072,11 +991,12 @@ def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(wor
 
 
 def test_running_work_says_what_it_could_not_read(work_store) -> None:
-    """Defect class: a damaged record or ticket, or a server that reports nothing, passes for a complete idle reading."""
+    """Defect class: a damaged record or ticket passes for a complete idle reading."""
     from lu_machinery.dispatcher import queue
 
     first = workers_collect.running_work(work_store.ctx)
-    assert (first["complete"], first["queue_readable"], first["unseen_servers"]) == (True, True, ["host-peer"])
+    assert (first["complete"], first["queue_readable"]) == (True, True)
+    assert "unseen_servers" not in first and "server_reports" not in first
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks) == []
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks / "missing") is None
     for name in ("a", "b"):  # names that dispatch accepts and that differ only behind the width of a row
@@ -1300,3 +1220,393 @@ def test_ended_work_keeps_typed_refusals_stored_as_crashed(work_store) -> None:
     work = workers_collect.ended_work(work_store.ctx)
     assert work["complete"] and work["not_started"] == 1 and work["failed"] == 0
     assert work["items"][0]["code"] == "worker_placement"
+
+
+def _write_bound_prompt(work_store, task_id: str, prompt_text: str) -> None:
+    """Write ``<task_id>.prompt`` and bind its SHA-256 into ``<task_id>.json`` as the dispatcher does."""
+    import hashlib
+
+    raw = prompt_text.encode("utf-8")
+    (work_store.tasks / f"{task_id}.prompt").write_bytes(raw)
+    record_path = work_store.tasks / f"{task_id}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["prompt_sha256"] = hashlib.sha256(raw).hexdigest()
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(work_store) -> None:
+    """Defect class: running/ended rows pick up shared rules, section headings, appended docs, inline HTML comments,
+    body prose, or unsanitized/overlong headings instead of the order's own H1 title (or ticket fallback)."""
+    long_heading = (
+        "# " + "Repair the background worker queue cleanly so every waiting task starts on time "
+        "without dropping a single valid record or re-reading megabytes of old files across rounds "
+        "even when multiple servers report together at the same second"
+    )
+    cases = {
+        "rules-tagged": (
+            '<rules-core seat="worker">\n# Welcome\n## What we protect\n</rules-core>\n\n'
+            "## Dependencies\n- none\n\n# Fix the brief cache\n## Outcome\nWorks.\n",
+            "Ticket fallback",
+            "Fix the brief cache",
+        ),
+        "rules-unwrapped": (
+            "# Rules core — always loaded\n## P0 — Tool-backed claims\n# How you work\n\n"
+            "# Tighten the collector gate\n",
+            "Ticket fallback",
+            "Tighten the collector gate",
+        ),
+        "rules-unclosed": (
+            '<rules-core seat="worker">\n# Welcome\n# Still inside unclosed rules block\n',
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "section-h2-only": (
+            "## Outcome\nDo the work.\n## Acceptance criteria\n- green\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "section-h1-only": (
+            "# Outcome\nDo the work.\n# Cleanup\n- clean\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "appended-docs-only": (
+            "X-Agent: agy/appended-docs-only\n\nFix the thing.\n\n---\n"
+            "## Delivered Onboarding and Runbooks (from `module README`)\n\n"
+            "### Module README: `lu_machinery/storage/windows/README.md`\n\n# Windows Storage README\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "commented-h1": (
+            "# Repair the queue <!-- internal comment --> cleanly\n",
+            "Ticket fallback",
+            "Repair the queue cleanly",
+        ),
+        "fenced-shell-only": (
+            "X-Agent: agy/fenced-shell-only\n\n```bash\n# shell comment not a heading\necho ok\n```\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "fenced-then-heading": (
+            "```bash\n# shell comment inside fence\n```\n\n# Real heading after fence\n",
+            "Ticket fallback",
+            "Real heading after fence",
+        ),
+        "unclosed-fence-only": (
+            "~~~sh\n# unclosed shell comment\necho ok\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "pre-html-only": (
+            "X-Agent: agy/pre-html-only\n\n<pre>\n# shell comment inside pre block\necho ok\n</pre>\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "pre-then-heading": (
+            "<pre>\n# shell comment before heading\n</pre>\n\n# Real heading after pre\n",
+            "Ticket fallback",
+            "Real heading after pre",
+        ),
+        "blockquote-and-setext": (
+            "> # Quoted heading\n\nNot an ATX heading\n===\n\n# Actual ATX heading\n",
+            "Ticket fallback",
+            "Actual ATX heading",
+        ),
+        "no-heading": (
+            "X-Agent: agy/no-heading\n\nPlease fix the queue right away.\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "no-heading-no-ticket": (
+            "X-Agent: agy/no-heading-no-ticket\n\nBody text must never become a title.\n",
+            None,
+            None,
+        ),
+        "long-heading": (long_heading + "\n", "Ticket fallback", None),
+        "odd-heading": (
+            "# \x00\u202eRepair   /home/ops/secret.txt   queue ###\n",
+            "Ticket fallback",
+            "Repair [redacted-path] queue",
+        ),
+        "punct-only": ("# ---\n# ???\n", "Ticket fallback", "Ticket fallback"),
+    }
+    for idx, (task_id, (prompt_text, ticket_title, _expected)) in enumerate(cases.items(), 1):
+        work_store.add(task_id, idx, ticket_title)
+        _write_bound_prompt(work_store, task_id, prompt_text)
+
+    # Unbound prompt (missing prompt_sha256) and mismatched prompt_sha256 (reused task_id) must fall back to ticket (F1).
+    work_store.add("unbound-prompt", 18, "Unbound ticket")
+    (work_store.tasks / "unbound-prompt.prompt").write_text("# Private successor heading\n", encoding="utf-8")
+    work_store.add("reused-id", 19, "Older public ticket", prompt_sha256="a" * 64)
+    (work_store.tasks / "reused-id.prompt").write_text("# Private successor heading\n", encoding="utf-8")
+
+    # Area lead gets its area name from the registry of area owners, not its prompt H1 or ticket.
+    work_store.add("lead-monitor", 20, "Monitor epic ticket", orchestrator={"stream": "epic:7919"})
+    _write_bound_prompt(work_store, "lead-monitor", "# You own the Monitor: its API and pages\n")
+    # Secondary epic in a multi-epic stream maps to the same area name.
+    work_store.add("lead-debt", 21, "Debt epic ticket", orchestrator={"stream": "epic:6943"})
+    _write_bound_prompt(work_store, "lead-debt", "# You keep the house in order\n")
+    # Review keeps its review title even when its prompt has an H1.
+    work_store.add("rev-pr", 22, "Writer ticket", pr=91)
+    _write_bound_prompt(work_store, "rev-pr", "# Independent review of PR 91\n")
+
+    work = workers_collect.running_work(work_store.ctx)
+    by_id = {row["task_id"]: row for row in work["items"]}
+    for task_id, (_prompt_text, _ticket, expected) in cases.items():
+        if task_id == "long-heading":
+            title = by_id[task_id]["title"]
+            assert isinstance(title, str) and len(title) <= 160 and title.endswith("…")
+            assert title.startswith("Repair the background worker queue")
+        else:
+            assert by_id[task_id]["title"] == expected, task_id
+    assert by_id["unbound-prompt"]["title"] == "Unbound ticket"
+    assert by_id["reused-id"]["title"] == "Older public ticket"
+    assert by_id["lead-monitor"]["title"] == "Monitor: API and pages"
+    assert by_id["lead-debt"]["title"] == "Technical debt and hygiene"
+    assert by_id["rev-pr"]["title"] == "Review of pull request #91"
+    assert "\x00" not in (by_id["odd-heading"]["title"] or "") and "\u202e" not in (by_id["odd-heading"]["title"] or "")
+    assert "/home/ops" not in (by_id["odd-heading"]["title"] or "")
+
+
+def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results(work_store, monkeypatch) -> None:
+    """Defect class: any private task (including infra-private) or unconfirmed public repository opens a private
+    prompt file or leaks order headings, progress, or results into the brief or public routes."""
+    from lu_machinery.api import git_hygiene_router
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    repos = load_fleet_repos()
+    public_slug = repos[work_store.public].github
+    unconfirmed_slug = repos[work_store.unconfirmed].github
+    other_private = next(k for k, r in repos.items() if r.authorized_visibility != "public" and k != "infra-private")
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({(work_store.public, public_slug.lower())}))
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_kw: ({
+        "status": "ok",
+        "repositories": [
+            {
+                "key": work_store.public, "repository": public_slug, "status": "ok", "private": False,
+                "pull_requests": [{
+                    "number": 55, "url": f"https://github.com/{public_slug}/pull/55",
+                    "task_reference": "priv-marked", "_head_branch": "agy/priv-marked",
+                    "ci": "success", "review": "success",
+                }],
+            },
+            {
+                "key": work_store.unconfirmed, "repository": unconfirmed_slug, "status": "ok", "private": False,
+                "pull_requests": [{
+                    "number": 66, "url": f"https://github.com/{unconfirmed_slug}/pull/66",
+                    "task_reference": "unconf-task", "_head_branch": "agy/unconf-task",
+                    "ci": "success", "review": "success",
+                }],
+            },
+        ],
+    }, 1.0))
+
+    work_store.add("infra-task", 1, repo="infra-private", worktree_branch="agy/infra-task", page="a1/lesson-01")
+    _write_bound_prompt(work_store, "infra-task", "X-Agent: agy/infra-task\n\n# Rotate infra backups\n")
+    work_store.add("other-priv", 2, repo=other_private, worktree_branch="agy/other-priv", page="a1/lesson-01")
+    _write_bound_prompt(work_store, "other-priv", "# Secret other private heading\n")
+    work_store.add("priv-marked", 3, ticket_source_private=True, worktree_branch="agy/priv-marked", page="a1/lesson-02")
+    _write_bound_prompt(work_store, "priv-marked", "# Private marked heading\n")
+    work_store.add("unconf-task", 4, repo=work_store.unconfirmed, worktree_branch="agy/unconf-task", page="a1/lesson-03")
+    _write_bound_prompt(work_store, "unconf-task", "# Unconfirmed public heading\n")
+
+    opened: list[str] = []
+    real_open = os.open
+
+    def spy_open(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and str(path).endswith(".prompt"):
+            opened.append(Path(path).name)
+        return real_open(path, *args, **kwargs)
+
+    workers_collect.reset_workers_payload_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", spy_open)
+        work = workers_collect.running_work(work_store.ctx)
+    rows = {row["task_id"]: row for row in work["items"]}
+    for priv_prompt in ("infra-task.prompt", "other-priv.prompt", "priv-marked.prompt"):
+        assert priv_prompt not in opened, priv_prompt
+    for priv_id in ("infra-task", "other-priv", "priv-marked"):
+        assert (rows[priv_id]["title"], rows[priv_id]["progress"], rows[priv_id]["results"]) == (None, None, []), priv_id
+    assert (rows["infra-task"]["repository"], rows["other-priv"]["repository"]) == (None, None)
+    assert (rows["unconf-task"]["title"], rows["unconf-task"]["title_withheld"], rows["unconf-task"]["progress"], rows["unconf-task"]["results"]) == (None, True, None, [])
+
+    with _snapshot_client(work_store.ctx) as client:
+        public_text = client.get("/api/fleet/workers/v1").text + client.get("/api/fleet/projects/v1").text
+    for secret in ("Rotate infra backups", "Secret other private heading", "Private marked heading", "Unconfirmed public heading"):
+        assert secret not in public_text
+
+
+def test_progress_and_results_cover_all_states_and_read_prompt_head_once(work_store, monkeypatch) -> None:
+    """Defect class: progress guesses or misclassifies PR/review/merge states (including attributing an earlier branch
+    merge from _pr_indexes to a later task), results omit PR/page links, or a prompt file is re-read on every round."""
+    from lu_machinery.api import git_hygiene_router
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    repos = load_fleet_repos()
+    slug = repos[work_store.public].github
+    now = datetime.now(UTC)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({(work_store.public, slug.lower())}))
+    # Explicit --branch publish_branch whose suffix differs from task_id (no matching task_reference) still matches
+    # via git_hygiene_router._pull_request_row's internal _same_repo_branch, while forks/private/redacted/HTTP strip it (F7).
+    slugs = frozenset({slug.lower()})
+    explicit_node = {
+        "number": 108, "title": "Custom branch PR", "isDraft": False, "createdAt": now.isoformat().replace("+00:00", "Z"),
+        "mergeStateStatus": "UNSTABLE", "headRefName": "claude/custom-explicit-branch", "headRefOid": "c" * 40,
+        "isCrossRepository": False,
+        "headRef": {"target": {"oid": "c" * 40, "statusCheckRollup": {"state": "FAILURE"}, "status": {"context": None}}},
+    }
+    explicit_pr_row = git_hygiene_router._pull_request_row(
+        explicit_node, private=False, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    fork_pr_row = git_hygiene_router._pull_request_row(
+        {**explicit_node, "number": 109, "isCrossRepository": True}, private=False, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    priv_pr_row = git_hygiene_router._pull_request_row(
+        {**explicit_node, "number": 110}, private=True, repository=slug, slugs=slugs, tasks_dir=work_store.tasks,
+    )
+    assert explicit_pr_row["task_reference"] is None and "_head_branch" not in explicit_pr_row
+    assert explicit_pr_row["_same_repo_branch"] == "claude/custom-explicit-branch"
+    assert "_same_repo_branch" not in fork_pr_row and "_same_repo_branch" not in priv_pr_row
+    redacted_payload = git_hygiene_router.redact_unconfirmed(
+        {"repositories": [{"key": work_store.public, "repository": slug, "private": False, "pull_requests": [explicit_pr_row]}]},
+        frozenset(),
+    )
+    assert "_same_repo_branch" not in redacted_payload["repositories"][0]["pull_requests"][0]
+
+    pr_payload = {
+        "status": "ok",
+        "repositories": [{
+            "key": work_store.public, "repository": slug, "status": "ok", "private": False,
+            "pull_requests": [
+                {"number": 101, "url": f"https://github.com/{slug}/pull/101", "task_reference": "pr-open", "_head_branch": "agy/pr-open", "ci": "pending", "review": None},
+                {"number": 102, "url": f"https://github.com/{slug}/pull/102", "task_reference": "pr-red", "_head_branch": "agy/pr-red", "ci": "failure", "review": None},
+                {"number": 103, "url": f"https://github.com/{slug}/pull/103", "task_reference": "pr-rev", "_head_branch": "agy/pr-rev", "ci": "success", "review": "pending"},
+                {"number": 104, "url": f"https://github.com/{slug}/pull/104", "task_reference": "pr-ok", "_head_branch": "agy/pr-ok", "ci": "success", "review": "success"},
+                {"number": 105, "url": f"https://github.com/{slug}/pull/105", "task_reference": "pr-pub-base", "_head_branch": "claude/pr-pub-base", "ci": "success", "review": "success"},
+                explicit_pr_row,
+            ],
+        }],
+    }
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_kw: (pr_payload, 1.0))
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    pr_app = FastAPI()
+    pr_app.state.ctx = work_store.ctx
+    pr_app.include_router(git_hygiene_router.router, prefix="/api/git")
+    monkeypatch.setattr(git_hygiene_router, "cache_get_stored", lambda _k: (pr_payload, 1.0))
+    monkeypatch.setattr(git_hygiene_router, "_live_workers", lambda _ctx: {})
+    pr_http = TestClient(pr_app).get("/api/git/pull-requests")
+    assert pr_http.status_code == 200
+    assert "_same_repo_branch" not in pr_http.text and "custom-explicit-branch" not in pr_http.text
+    # Earlier merged PR on a reused branch updated after a later task started must NOT attribute merged to the later task (F5).
+    monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {
+        slug.lower(): git_hygiene_router._PrIndex(ready=True, complete=True, rows={
+            90: {"number": 90, "state": "merged", "head_ref": "agy/w-plain", "updated_at": now.isoformat().replace("+00:00", "Z")},
+        }),
+    })
+
+    work_store.wait("q-wait", 1, review=False, ticket=work_store.card("Waiting task"))
+    work_store.add("w-plain", 2, worktree_branch="agy/w-plain")
+    _write_bound_prompt(work_store, "w-plain", "# Plain working task\n" + ("x" * (48 * 1024)))
+    work_store.add("w-pr-open", 3, worktree_branch="agy/pr-open", page="a1/lesson-01")
+    work_store.add("w-pr-red", 4, worktree_branch="agy/pr-red")
+    work_store.add("w-pr-rev", 5, worktree_branch="agy/pr-rev")
+    work_store.add("w-pr-ok", 6, worktree_branch="agy/pr-ok")
+    work_store.add("w-pub-cont", 7, worktree_branch="claude/w-pub-cont", publish_branch="claude/pr-pub-base")
+    work_store.add("w-custom-branch", 16, worktree_branch="claude/w-custom-branch", publish_branch="claude/custom-explicit-branch")
+    work_store.add("w-child-rev", 8, worktree_branch="agy/w-child-rev")
+    work_store.add("w-child-reviewer", 9, parent_task_id="w-child-rev", pr=200)
+    work_store.add("w-gone", 10, pid=2**31 - 1)
+    work_store.add("w-merged-run", 11, delivery_pr=f"{slug}#106", delivery_merge_sha="a" * 40)
+
+    # Ended tasks: merged via record, open PR, plain finished without PR (even with an older merged PR on same branch), deferred.
+    work_store.add("e-merged", 12, status="done", finished_at=now.isoformat(),
+                   delivery_pr=f"{slug}#107", delivery_merge_sha="b" * 40, page="bio/monomakh")
+    work_store.add("e-open", 13, status="done", finished_at=now.isoformat(), worktree_branch="agy/pr-ok")
+    work_store.add("e-plain", 14, status="done", finished_at=now.isoformat(), worktree_branch="agy/w-plain")
+    work_store.add("e-deferred", 15, status="failed", pid=None, finished_at=now.isoformat(),
+                   never_started_reason="admission_capacity", admission_class="deferred", refusal_reason="subscription_capacity")
+
+    # Verify each prompt is opened at most once across repeated collector rounds, including >32 KiB prompts.
+    workers_collect.reset_workers_payload_cache()
+    prompt_opens: list[str] = []
+    real_open = os.open
+
+    def spy_open(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and str(path).endswith(".prompt"):
+            prompt_opens.append(Path(path).name)
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", spy_open)
+        running_1 = workers_collect.running_work(work_store.ctx)
+        opens_after_first = len(prompt_opens)
+        running_2 = workers_collect.running_work(work_store.ctx)
+    assert opens_after_first == 1 and len(prompt_opens) == opens_after_first
+    assert running_1["items"] == running_2["items"]
+
+    run_by_id = {row["task_id"]: row for row in running_1["items"]}
+    assert run_by_id["q-wait"]["progress"] == "waiting"
+    assert (run_by_id["w-plain"]["title"], run_by_id["w-plain"]["progress"], run_by_id["w-plain"]["results"]) == ("Plain working task", "working", [])
+    assert run_by_id["w-pr-open"]["progress"] == "pull_request_open"
+    assert run_by_id["w-pr-open"]["results"] == [
+        {"kind": "pull_request", "url": f"https://github.com/{slug}/pull/101", "label": "PR #101"},
+        {"kind": "page", "url": "/pages?page=a1/lesson-01", "label": "a1/lesson-01"},
+    ]
+    assert run_by_id["w-pr-red"]["progress"] == "checks_failed"
+    assert run_by_id["w-pr-rev"]["progress"] == "in_review"
+    assert run_by_id["w-pr-ok"]["progress"] == "approved"
+    assert (run_by_id["w-pub-cont"]["progress"], run_by_id["w-pub-cont"]["results"]) == (
+        "approved", [{"kind": "pull_request", "url": f"https://github.com/{slug}/pull/105", "label": "PR #105"}],
+    )
+    assert (run_by_id["w-custom-branch"]["progress"], run_by_id["w-custom-branch"]["results"]) == (
+        "checks_failed", [{"kind": "pull_request", "url": f"https://github.com/{slug}/pull/108", "label": "PR #108"}],
+    )
+    assert run_by_id["w-child-rev"]["progress"] == "in_review"
+    assert (run_by_id["w-child-reviewer"]["progress"], run_by_id["w-child-reviewer"]["results"]) == ("working", [])
+    assert run_by_id["w-gone"]["progress"] is None
+    assert (run_by_id["w-merged-run"]["progress"], run_by_id["w-merged-run"]["results"]) == (
+        "merged", [{"kind": "pull_request", "url": f"https://github.com/{slug}/pull/106", "label": "PR #106"}],
+    )
+
+    ended = workers_collect.ended_work(work_store.ctx)
+    end_by_id = {row["task_id"]: row for row in ended["items"]}
+    assert (end_by_id["e-merged"]["progress"], end_by_id["e-merged"]["results"]) == (
+        "merged",
+        [
+            {"kind": "pull_request", "url": f"https://github.com/{slug}/pull/107", "label": "PR #107"},
+            {"kind": "page", "url": "/pages?page=bio/monomakh", "label": "bio/monomakh"},
+        ],
+    )
+    assert end_by_id["e-open"]["progress"] == "approved"
+    assert (end_by_id["e-plain"]["progress"], end_by_id["e-plain"]["results"]) == (None, [])
+    assert (end_by_id["e-deferred"]["progress"], end_by_id["e-deferred"]["results"]) == (None, [])
+
+
+def test_running_work_tracks_placed_tasks_across_three_servers_from_main_store(work_store, monkeypatch) -> None:
+    """Defect class: placed work on a second or third server loses its server tag, title or progress after peer
+    running_work reporting is removed."""
+    settings = work_store.tasks.parent / "placement-three.json"
+    _placement_settings(settings, ("host-peer", "host-third"))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+
+    work_store.add("main-pub", 1, "Main ticket", server="main")
+    _write_bound_prompt(work_store, "main-pub", "# Clean the main queue\n")
+    work_store.add("peer-pub", 2, "Peer ticket", server="host-peer")
+    _write_bound_prompt(work_store, "peer-pub", "# Clean the peer cache\n")
+    work_store.add("third-pub", 3, "Third ticket", server="host-third")
+    _write_bound_prompt(work_store, "third-pub", "# Clean the third server cache\n")
+    work_store.add("third-priv", 4, repo=work_store.hidden, server="host-third")
+    _write_bound_prompt(work_store, "third-priv", "# Infra work on third server\n")
+
+    work = workers_collect.running_work(work_store.ctx)
+    assert (work["readable"], work["complete"], work["queue_readable"], work["total"]) == (True, True, True, 4)
+    assert "unseen_servers" not in work and "server_reports" not in work
+    rows = {row["task_id"]: row for row in work["items"]}
+    assert (rows["main-pub"]["title"], rows["main-pub"]["server"], rows["main-pub"]["progress"]) == ("Clean the main queue", "main", "working")
+    assert (rows["peer-pub"]["title"], rows["peer-pub"]["server"], rows["peer-pub"]["progress"]) == ("Clean the peer cache", "host-peer", "working")
+    assert (rows["third-pub"]["title"], rows["third-pub"]["server"], rows["third-pub"]["progress"]) == ("Clean the third server cache", "host-third", "working")
+    assert (rows["third-priv"]["title"], rows["third-priv"]["server"], rows["third-priv"]["progress"], rows["third-priv"]["results"]) == (
+        None, "host-third", None, [],
+    )
