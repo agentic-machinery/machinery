@@ -300,6 +300,16 @@ def test_fleet_versions_follow_interval_setting_distinguish_instances_and_warn_o
     assert any("missing" in err and "server-2" in err for err in res_missing.errors)
     assert res_missing.metadata["clis"]["claude"]["installed_by_server"] == {"server-1": "2.1.358", "server-2": "unknown"}
 
+    # 3b. Missing main server (only job="node_remote" present): peer stays in server-2 and warns missing server-1.
+    samples_peer_only = node_samples(
+        job="node_remote", instance=secret_peer, versions=peer_vers, age_s=15_600, extra={"host": secret_host},
+    )
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples_peer_only, raising=False)
+    res_peer_only = cli_watch.collect_cli_releases(stack_pins_path=pins_path, now=now, fetcher=fake_fetch)
+    assert res_peer_only.status == "degraded"
+    assert "cli_health_missing:server-1" in res_peer_only.errors
+    assert res_peer_only.metadata["clis"]["codex"]["installed_by_server"] == {"server-1": "unknown", "server-2": "0.179.0"}
+
     # 4. Shortened setting in stack_pins.yaml controls freshness with no second number in code.
     pins_path.write_text(
         pins_path.read_text(encoding="utf-8").replace("interval_s: 21600\n  margin_s: 3600", "interval_s: 3600\n  margin_s: 600"),

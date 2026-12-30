@@ -252,10 +252,6 @@ def _parse_cli_health_max_age_s(data: Mapping[str, Any]) -> float | None:
     return float(interval) + float(margin)
 
 
-def _is_loopback_instance(instance: str) -> bool:
-    return instance in {"127.0.0.1", "localhost", "::1"} or instance.startswith(("127.0.0.1:", "localhost:", "[::1]:"))
-
-
 def _fleet_versions(
     now: datetime, *, max_age_s: float,
 ) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, Any]], list[str]]:
@@ -343,9 +339,11 @@ def _fleet_versions(
         else:
             evaluate(server, targets[0])
 
-    unlabelled.sort(key=lambda t: (t[1] != "node", not _is_loopback_instance(t[2]), t[1], t[2]))
+    unlabelled.sort(key=lambda t: (t[1] != "node", t[1], t[2]))
     next_slot = 1
     for target in unlabelled:
+        if target[1] == "node_remote" and next_slot == 1:
+            next_slot = 2
         while f"server-{next_slot}" in used_servers:
             next_slot += 1
         server = f"server-{next_slot}"
