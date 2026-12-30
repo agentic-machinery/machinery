@@ -9,6 +9,34 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.181"></a>
+## [0.1.181] - 2026-12-30
+
+### Added
+
+- Recognize same-folder module READMEs in policy and order delivery ([#4123](https://github.com/agentic-machinery/machinery/pull/4123))
+
+### Changed
+
+- Share waiting leads’ GitHub reads and wake on a worker’s first PR ([#4127](https://github.com/agentic-machinery/machinery/pull/4127))
+- Reuse protected trees across lesson fetches ([#4115](https://github.com/agentic-machinery/machinery/pull/4115))
+
+### Fixed
+
+- Retry retained results after placement upgrades ([#4128](https://github.com/agentic-machinery/machinery/pull/4128))
+- Preview manual branch cleanup and verify protection ([#4134](https://github.com/agentic-machinery/machinery/pull/4134))
+- Verify the checkout without starting another collector ([#4135](https://github.com/agentic-machinery/machinery/pull/4135))
+- Keep damaged records from blocking cleanup and release recovery ([#4129](https://github.com/agentic-machinery/machinery/pull/4129))
+- Retry page messages when task privacy is undecided ([#4126](https://github.com/agentic-machinery/machinery/pull/4126))
+- Check branch protection through REST on both reads ([#4136](https://github.com/agentic-machinery/machinery/pull/4136))
+- Move confirmed tmpfs quarantine to disk and keep restore available ([#4133](https://github.com/agentic-machinery/machinery/pull/4133))
+- Keep statistics refreshing during lesson checkout updates ([#4137](https://github.com/agentic-machinery/machinery/pull/4137))
+- Separate refused starts from failed runs ([#4131](https://github.com/agentic-machinery/machinery/pull/4131))
+
+### Removed
+
+- Remove unused session and tmp-leak cleaners (#3198) ([#4125](https://github.com/agentic-machinery/machinery/pull/4125))
+
 <a id="v0.1.180"></a>
 ## [0.1.180] - 2026-12-30
 
@@ -4527,7 +4555,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.181...HEAD
+[0.1.181]: https://github.com/agentic-machinery/machinery/compare/v0.1.180...v0.1.181
 [0.1.180]: https://github.com/agentic-machinery/machinery/compare/v0.1.179...v0.1.180
 [0.1.179]: https://github.com/agentic-machinery/machinery/compare/v0.1.178...v0.1.179
 [0.1.178]: https://github.com/agentic-machinery/machinery/compare/v0.1.177...v0.1.178
