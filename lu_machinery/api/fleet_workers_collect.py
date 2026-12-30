@@ -20,6 +20,8 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
+from markdown_it import MarkdownIt
+
 from lu_machinery.api import config, delegate_router, git_hygiene_router, opsec_sanitize, panel_values, snapshot_store
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
@@ -71,7 +73,6 @@ from lu_machinery.orchestration.task_record_store import (
     iter_indexed_task_records,
     iter_task_record_stats,
 )
-from lu_machinery.review.verdict_parser import _without_code_fences
 from lu_machinery.secret_redactor import redact_text
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
@@ -878,14 +879,14 @@ def _read_brief_title(path: Path, _stamp: tuple[int, int, int]) -> tuple[str, st
                 digest.update(chunk)
     except OSError:
         return None
-    text = _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").split(_APPENDED_DOCS_MARKER, 1)[0]))
-    try:
-        visible = _without_code_fences(text, keep_unclosed=False)
-    except ValueError:
-        return digest.hexdigest(), None
-    for raw_line in visible.splitlines():
-        if (line := raw_line.strip()).startswith("# "):
-            heading = line[2:].rstrip("# \t").strip()
+    text = _HTML_COMMENT_RE.sub("", _RULES_BLOCK_RE.sub("", head.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", "").split(_APPENDED_DOCS_MARKER, 1)[0]))
+    parser = MarkdownIt("commonmark")
+    tokens, max_nesting = parser.parse(text), parser.options["maxNesting"]
+    for idx, token in enumerate(tokens):
+        if token.type in {"list_item_open", "blockquote_open"} and token.level + 1 >= max_nesting:
+            return digest.hexdigest(), None
+        if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.markup == "#" and idx + 1 < len(tokens) and tokens[idx + 1].type == "inline":
+            heading = tokens[idx + 1].content.strip()
             norm = " ".join(heading.lower().split()).split(" — ", 1)[0].split(" - ", 1)[0].strip(" :;-")
             if norm not in _SKIP_H1 and (cleaned := _clean_brief_title(heading)) is not None:
                 return digest.hexdigest(), cleaned

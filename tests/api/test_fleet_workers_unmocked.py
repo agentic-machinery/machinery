@@ -1297,6 +1297,21 @@ def test_order_title_extraction_skips_shared_rules_sections_and_odd_headings(wor
             "Ticket fallback",
             "Ticket fallback",
         ),
+        "pre-html-only": (
+            "X-Agent: agy/pre-html-only\n\n<pre>\n# shell comment inside pre block\necho ok\n</pre>\n",
+            "Ticket fallback",
+            "Ticket fallback",
+        ),
+        "pre-then-heading": (
+            "<pre>\n# shell comment before heading\n</pre>\n\n# Real heading after pre\n",
+            "Ticket fallback",
+            "Real heading after pre",
+        ),
+        "blockquote-and-setext": (
+            "> # Quoted heading\n\nNot an ATX heading\n===\n\n# Actual ATX heading\n",
+            "Ticket fallback",
+            "Actual ATX heading",
+        ),
         "no-heading": (
             "X-Agent: agy/no-heading\n\nPlease fix the queue right away.\n",
             "Ticket fallback",
@@ -1387,7 +1402,7 @@ def test_private_tasks_and_unconfirmed_repos_withhold_title_progress_and_results
     }, 1.0))
 
     work_store.add("infra-task", 1, repo="infra-private", worktree_branch="agy/infra-task", page="a1/lesson-01")
-    _write_bound_prompt(work_store, "infra-task", "# Rotate infra backups\n")
+    _write_bound_prompt(work_store, "infra-task", "<pre>\n# private shell example must never become title\n</pre>\n\n# Rotate infra backups\n")
     work_store.add("infra-placed", 2, repo="infra-private", server="host-peer")
     _write_bound_prompt(work_store, "infra-placed", "# Placed infra task from main prompt\n")
     work_store.add("infra-placed-noprompt", 3, repo="infra-private", server="host-peer")
