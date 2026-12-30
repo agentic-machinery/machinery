@@ -805,7 +805,7 @@ def _run_checkout(budget: float | None) -> dict[str, Any]:
 
     def git(*args: str) -> str:
         return subprocess.check_output(
-            ["git", "--no-optional-locks", *args], text=True, stderr=subprocess.DEVNULL, timeout=10,
+            ["git", "--no-optional-locks", *args], text=True, stderr=subprocess.DEVNULL, timeout=DEFAULT_API_BUDGET_S,
         ).strip()
 
     try:
@@ -816,7 +816,7 @@ def _run_checkout(budget: float | None) -> dict[str, Any]:
     tempfile.gettempdir()  # Resolve the writable temp root before disabling writes during imports.
     with (
         tempfile.TemporaryDirectory(dir=os.getenv("LU_TASK_SCRATCH")) as directory,
-        socket.create_server(("127.0.0.1", 0)) as sock,
+        socket.create_server((_require_loopback(DEFAULT_MONITOR)[0], 0)) as sock,
     ):
         # A live read also signals demand through the store's .reads FIFO. Copy committed WAL data only.
         copy = Path(directory) / "snapshots.sqlite3"
@@ -865,11 +865,11 @@ def _run_checkout(budget: float | None) -> dict[str, Any]:
             thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
             thread.start()
             try:
-                receipt = run(["api"], base_url=f"http://127.0.0.1:{address[1]}", budget=budget)
+                receipt = run(["api"], base_url=f"http://{address[0]}:{address[1]}", budget=budget)
                 return {**receipt, "checkout": identity}
             finally:
                 server.should_exit = True
-                thread.join(timeout=5)
+                thread.join(timeout=DEFAULT_API_BUDGET_S)
         except ImportError as exc:
             raise VerifyFailure("Checkout verification needs the Monitor API dependencies installed.") from exc
         finally:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import resource
@@ -209,6 +210,21 @@ def test_checkout_catches_broken_route_while_installed_monitor_passes(
     from lu_machinery.api import main, snapshot_store
     from lu_machinery.api.product_contribution import ProductContribution
 
+    # CI runs from the installed wheel with the checkout package removed.
+    # Give the verifier its own checkout and a real, distinct Git identity.
+    root = tmp_path / "branch"
+    module = root / "lu_machinery" / "ops" / "verify_run.py"
+    module.parent.mkdir(parents=True)
+    module.write_bytes(Path(verify_run.__file__).read_bytes())
+    monkeypatch.chdir(root)
+    subprocess.run(["git", "init", "-q"], check=True, timeout=10)
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.org",
+                    "commit", "-q", "--allow-empty", "-m", "fixture"], check=True, timeout=10)
+    spec = importlib.util.spec_from_file_location("checkout_verifier", module)
+    assert spec and spec.loader
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
     db = tmp_path / "live.db"
     monkeypatch.setenv(snapshot_store.SNAPSHOT_DB_ENV, str(db))
     monkeypatch.setenv("LU_TASK_SCRATCH", str(tmp_path))
@@ -226,19 +242,21 @@ def test_checkout_catches_broken_route_while_installed_monitor_passes(
 
     monkeypatch.setattr(main, "load_product", lambda ctx: ProductContribution())
     monkeypatch.setattr(main, "_snapshot_health_summary", broken_health)
-    monkeypatch.setattr(verify_run, "discover_api_paths", lambda base, budget: (["/api/health"], False))
+    monkeypatch.setattr(verifier, "discover_api_paths", lambda base, budget: (["/api/health"], False))
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(verify_run, "DEFAULT_MONITOR", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(verifier, "DEFAULT_MONITOR", f"http://127.0.0.1:{server.server_port}")
     try:
-        assert verify_run.main(["--area", "api"]) == 0
+        assert verifier.main(["--area", "api"]) == 0
         capsys.readouterr()
-        assert verify_run.main(["--area", "api", "--checkout"]) == 1
-        receipt = json.loads(capsys.readouterr().out)
+        assert verifier.main(["--area", "api", "--checkout"]) == 1
+        captured = capsys.readouterr()
+        assert captured.out, captured.err
+        receipt = json.loads(captured.out)
         assert receipt["areas"][0]["checks"][0]["status"] == 500
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
         assert receipt["checkout"]["commit"] == head
-        assert isinstance(receipt["checkout"]["clean"], bool)
+        assert receipt["checkout"]["clean"] is False  # the untracked verifier
         [(path, pid, mode)] = observed
         assert pid == 42 and mode == "external" and path != db and not path.exists()
         port = urlsplit(receipt["areas"][0]["base_url"]).port
