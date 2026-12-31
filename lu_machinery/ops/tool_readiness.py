@@ -15,8 +15,7 @@ Runs are appended to ``batch_state/tool-readiness/runs.jsonl``, the only record 
 no crash can lose one: only a failing cell opens a case, and it stays open across any number of unmeasured runs until
 the tool passes again or leaves the check. An unmeasured cell (``not_run``, including refused or deferred starts) opens
 and closes no case; the owner is told once when a cell outside ``DECLARED_REASONS`` stays unmeasured for more than a
-day. ``notices.jsonl`` beside it names the runs whose changes the owner was told. Case keys and event names are those of
-``docs/research/signal-handling-design-2026-12-20.md``, so the cases can move to its shared ledger.
+day. ``notices.jsonl`` beside it names the runs whose changes the owner was told.
 """
 
 from __future__ import annotations

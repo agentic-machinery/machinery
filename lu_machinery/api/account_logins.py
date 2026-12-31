@@ -657,11 +657,11 @@ def _mail_for_login(server: str, label: str, rows: list[dict[str, Any]], asked_a
     Reserve before SMTP. A crash with an unknown outcome is visible and never replays a possibly accepted message.
     A definite refusal can be retried while the problem is current.
     """
+    from lu_machinery.fleet_comms.notify import StandaloneEmailNotifier  # noqa: PLC0415  # lazy-ok: collector only
     from lu_machinery.orchestration.task_family.storage import (  # noqa: PLC0415  # lazy-ok: collector only
         advisory_lock,
         atomic_write_json,
     )
-    from lu_machinery.signals.notify import StandaloneEmailNotifier  # noqa: PLC0415  # lazy-ok: collector only
 
     path = state_paths.batch_state_path("monitor-snapshots", "sign-in-mail", f"{server}-{label}.json")
     with advisory_lock(path.with_suffix(".lock")):

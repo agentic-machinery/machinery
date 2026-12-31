@@ -122,7 +122,7 @@ and is open; those slices should start after it lands.
 | S06 | `config/model_prices.yaml` (new) | Every active priced model has a price with a date and source; an unknown model gives "unknown", never zero; both old tables are gone | `tests/dispatcher/test_opencode_provider.py tests/api/test_routing_budget_endpoint.py tests/api/test_ai_accounts.py` |
 | S07 | `config/agent_defaults.yaml` | An override that adds an account makes it selectable with no code change; the schema lists no members; no credential enters a configuration file | `tests/dispatcher/test_agy_accounts.py tests/config_layer tests/common/test_user_config.py` |
 | S08 | `config/pool_pace.yaml` | An override that adds a pool shows it in the API and dashboards; pages take pool names from the API | `tests/fleet/test_account_watch.py tests/api/test_pace_endpoint.py tests/api/test_ai_accounts.py` |
-| S09 | `config/fleet_communications.yaml` | Renaming a lane in an override moves its messages; a role with no lane is an error | `tests/fleet_comms/test_seat_wait.py tests/signals tests/lint/test_lint_fleet_roster.py` |
+| S09 | `config/fleet_communications.yaml` | Renaming a lane in an override moves its messages; a role with no lane is an error | `tests/fleet_comms/test_seat_wait.py tests/fleet_comms/test_notify.py tests/lint/test_lint_fleet_roster.py` |
 | S10 | `config/fleet_repos.yaml` | Tracker issue numbers and slugs come from the registry | `tests/test_fleet_repos.py tests/intake` |
 
 ## Places: hosts and paths

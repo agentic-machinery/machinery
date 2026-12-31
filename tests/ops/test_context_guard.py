@@ -3446,7 +3446,7 @@ def _bind_claude_transcript(
 
 def test_unreadable_window_crooked_borders_emails_owner_once_for_idle_cto_after_15_minutes(tmp_path: Path) -> None:
     """Defect class (AC-01): an empty box with crooked borders is misread as a draft, stays silent, or spams owner email."""
-    from lu_machinery.signals.notify import _clean_email
+    from lu_machinery.fleet_comms.notify import _clean_email
 
     crooked_variants = (
         _real_cto_window(top="\u2500" * 199 + " cto \u2500"),  # mismatched top width (205 vs 206)
@@ -3788,7 +3788,7 @@ def test_unreadable_window_alerts_claude_cto_once_for_non_lead_claude_lane(
 
 def test_owner_email_sender_delegates_to_standalone_notifier(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: owner_email_sender fails to use StandaloneEmailNotifier or retries an unconfirmed SMTP send."""
-    from lu_machinery.signals import notify
+    from lu_machinery.fleet_comms import notify
 
     logs: list[str] = []
     sent_alerts: list[notify.RenderedExternalAlert] = []

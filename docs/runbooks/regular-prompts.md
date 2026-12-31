@@ -1,7 +1,7 @@
 # Regular prompts
 
 `batch_state/regular-prompts/calendar.json` says which regular prompt runs when, with which model, and what came of it.
-The coordinator's starter, the alarm and the Monitor read it through `lu_machinery/regular_prompts.py`. It never goes to Git.
+The coordinator's starter and the Monitor read it through `lu_machinery/regular_prompts.py`. It never goes to Git.
 
 ```bash
 .venv/bin/python -I -m lu_machinery.regular_prompts check   # validate the file, name what is late
@@ -26,7 +26,7 @@ file also has the links of the surprises, so it belongs on the owner's private p
 
 ## Late
 
-`regular-prompts-late` opens one case for each prompt, for `claude-cto`, and `regular-prompts-calendar` the last one:
+Run `check` to see which prompts need attention. If the calendar is missing or damaged, restore it from backup.
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
@@ -34,4 +34,3 @@ file also has the links of the surprises, so it belongs on the owner's private p
 | `starter_silent` | Something is due and the starter has not looked for an hour | Start the starter again |
 | `result_missing` | A run ended a day ago and nothing is written about it | Read the report and `set` the result |
 | `history_unreadable` | The runs of a prompt cannot be read, so it does not start | Repair or restore the file |
-| `calendar_unusable` | The calendar is missing or damaged, so nothing starts | `check` names the fault; restore the backup. Open cases stay open |

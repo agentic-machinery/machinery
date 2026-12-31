@@ -1912,7 +1912,7 @@ def test_silent_workers_replay_once_and_count_outcomes(tmp_path, monkeypatch):
 
     from lu_machinery import dispatch_settle as silence
     from lu_machinery.dispatcher import item_owner
-    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+    from lu_machinery.fleet_comms.notify import DeliveryReceipt, FleetCommsNotifier
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     monkeypatch.setattr(item_owner, "_live", lambda name: name == "orderer")
@@ -1996,7 +1996,7 @@ def test_silence_requires_live_observed_output_and_child_free_window(tmp_path, m
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery import dispatch_settle as silence
-    from lu_machinery.signals.notify import FleetCommsNotifier
+    from lu_machinery.fleet_comms.notify import FleetCommsNotifier
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     send = Mock()
@@ -2031,7 +2031,7 @@ def test_waiting_child_blocks_real_silent_provider_notice(tmp_path, monkeypatch,
     from lu_machinery import dispatch_settle as silence
     from lu_machinery.agent_runtime import attempt_forwarder, attempt_proxy
     from lu_machinery.dispatcher.types import Invocation
-    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+    from lu_machinery.fleet_comms.notify import DeliveryReceipt, FleetCommsNotifier
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     send = Mock(return_value=DeliveryReceipt(True, "fleet-comms", "orderer", "sent"))
@@ -2123,8 +2123,8 @@ def test_silent_worker_retries_lost_receipt_without_duplicate_delivery(tmp_path,
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery import dispatch_settle as silence
+    from lu_machinery.fleet_comms import notify
     from lu_machinery.fleet_comms.authority import AuthorityService
-    from lu_machinery.signals import notify
 
     plane = tmp_path / "plane"
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
@@ -2155,7 +2155,7 @@ def test_silent_bound_review_names_its_live_diagnostic_log(tmp_path, monkeypatch
 
     from lu_machinery import dispatch_settle as silence
     from lu_machinery.agent_runtime import runner, watchdog
-    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+    from lu_machinery.fleet_comms.notify import DeliveryReceipt, FleetCommsNotifier
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "bound")
@@ -2189,8 +2189,8 @@ def test_silent_bound_review_names_its_live_diagnostic_log(tmp_path, monkeypatch
     assert store.read("bound")["silence_alert"]["outcome"] == "pending"
 
 
-def test_silence_uses_one_configured_stall_step_and_skips_missing_policy(monkeypatch):
-    """The watchdog and signal ladder must not diverge when the stall interval changes."""
+def test_silence_uses_configured_interval_and_skips_missing_policy(monkeypatch):
+    """The watchdog must follow the configured interval and skip alerts without a policy."""
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery import config_layer, dispatch_settle
@@ -2198,8 +2198,8 @@ def test_silence_uses_one_configured_stall_step_and_skips_missing_policy(monkeyp
     now = datetime.now(UTC)
     at = (now - timedelta(minutes=16)).isoformat()
     monkeypatch.setattr(dispatch_settle, "provider_idle", lambda *_: True)
-    policy = {"stall_ladder": {"step_s": 1200}}
-    monkeypatch.setattr(config_layer, "load_config_data", lambda name: policy)
+    policy = {"worker_silence_s": 1200}
+    monkeypatch.setattr(config_layer, "load_config_data", {"fleet_communications.yaml": policy}.__getitem__)
     watch = dispatch_settle.SilenceWatch("worker", "b" * 32, "codex")
     assert not watch.due(123, at, now)
     assert watch.due(123, at, now + timedelta(minutes=4))

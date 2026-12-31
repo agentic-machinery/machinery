@@ -13,9 +13,6 @@ import pytest
 from lu_machinery import regular_prompts as rp
 from lu_machinery.api import page_history
 from lu_machinery.dispatcher.cli import _dispatch_page
-from lu_machinery.signals.detectors.regular_prompts import detect_regular_prompts
-from lu_machinery.signals.registry import load_registry
-from lu_machinery.signals.types import ReadingStatus
 
 NIGHT = datetime(2026, 12, 27, 0, 30, tzinfo=UTC)
 NEW_YEAR = datetime(2027, 1, 2, 0, 5, tzinfo=UTC)
@@ -186,39 +183,31 @@ def test_a_wrong_or_secret_entry_changes_nothing(root: Path) -> None:
     assert (root / rp.DIR_NAME / "calendar.json").read_bytes() == before
 
 
-def _readings(root: Path, now: datetime) -> dict[str, str]:
-    """What rings, and with a question mark what is unknown; nothing when all is well."""
-    specs = [signal for signal in load_registry().signals if signal.id.startswith("regular-prompts-")]
-    return {one.subject + "?" * (one.status is ReadingStatus.UNKNOWN): one.reason_code
-            for spec in specs for one in detect_regular_prompts(spec, now=now, batch_state=root).readings
-            if one.status is not ReadingStatus.CLEAR}
-
-
-def test_the_alarm_names_what_is_late_and_is_silent_otherwise(root: Path) -> None:
-    """Defect class: a prompt never starts, the starter dies or a result is never written down, and nobody hears it."""
+def test_problems_names_what_is_late_and_is_empty_otherwise(root: Path) -> None:
+    """Defect class: a prompt never starts, the starter dies or a result is never written down, and the calendar check misses it."""
     _save(root, {**rp.read(root), "list": []})
     rp.tick(root, {"prompt-walk-20270102": "meter_unreadable"}, NEW_YEAR)
     assert rp.starter(root)[1]["prompt-walk-20270102"] == "meter_unreadable"
-    assert _readings(root, NIGHT) == _readings(root, NEW_YEAR + timedelta(minutes=50)) == {}
-    assert _readings(root, NEW_YEAR + timedelta(hours=2)) == {"starter": "starter_silent"}
+    assert rp.problems(root, NIGHT) == rp.problems(root, NEW_YEAR + timedelta(minutes=50)) == {}
+    assert rp.problems(root, NEW_YEAR + timedelta(hours=2)) == {"starter": "starter_silent"}
 
     late = NEW_YEAR + timedelta(days=1, hours=2)
     for day in (late, late + timedelta(days=7)):  # still late when the next date has come
-        assert _readings(root, day)["walk"] == _readings(root, day)["silent"] == "prompt_late"
+        assert rp.problems(root, day)["walk"] == rp.problems(root, day)["silent"] == "prompt_late"
     for name in ("walk", "silent"):
         _task(root, f"prompt-{name}-20270102", "done", finished_at=(late - timedelta(days=1, hours=1)).isoformat())
-        assert _readings(root, late)[name] == _readings(root, late + timedelta(days=6))[name] == "result_missing"
+        assert rp.problems(root, late)[name] == rp.problems(root, late + timedelta(days=6))[name] == "result_missing"
     for prompt in ("walk", "silent"):
         rp.change(root, prompt, {"short": "wrong"}, why="mixed up", now=late, run="2027-01-02")
         rp.change(root, prompt, {"short": " ", "models": ["gpt-6.3-astra"]}, why="no words yet", now=late, run="2027-01-02")
-        assert _readings(root, late)[prompt] == "result_missing"
+        assert rp.problems(root, late)[prompt] == "result_missing"
         reported = rp.change(root, prompt, {"short": "3 repairs"}, why="report read", now=late, run="2027-01-02")
         assert [one["runs"][-1]["day"] for one in reported["prompts"] if one["id"] == prompt] == ["2027-01-02"]  # not the day of the report
-    assert _readings(root, late) == {}
+    assert rp.problems(root, late) == {}
     rp.change(root, "walk", {"again": {"run": "2027-01-02", "shift": 2}}, why="one more try", now=late)
     _task(root, "prompt-walk-20270102-s2", "done", finished_at=(late + timedelta(hours=1)).isoformat())
     rp.change(root, "walk", {"worth": "low"}, why="no words about the second try", now=late + timedelta(hours=2), run="2027-01-02")
-    assert _readings(root, late + timedelta(days=2)) == {"walk": "result_missing"}
+    assert rp.problems(root, late + timedelta(days=2)) == {"walk": "result_missing"}
     new = rp.change(root, "walk", {"short": "2 more"}, why="report read", now=late + timedelta(hours=3), run="2027-01-02")
     run = next(one["runs"][-1] for one in new["prompts"] if one["id"] == "walk")
     assert (run["short"], "worth" in run) == ("2 more", False)  # nothing of the first report stands beside the second
@@ -234,27 +223,26 @@ def test_a_run_that_is_still_going_holds_back_the_next_date(root: Path) -> None:
     rp.change(root, "walk", {"next": "2027-01-23", "every": {"days": 1}}, why="another day", now=NEW_YEAR)
     moved = rp.tick(root, {}, NEW_YEAR + timedelta(days=30))
     assert (moved["live"], moved["waiting"]["prompt-walk-20270201"]) == (["prompt-walk-20270102"], "still_running")
-    assert _readings(root, NEW_YEAR + timedelta(days=30))["walk"] == "prompt_late"  # since the 23rd, not since today
+    assert rp.problems(root, NEW_YEAR + timedelta(days=30))["walk"] == "prompt_late"  # since the 23rd, not since today
 
 
-def test_an_open_case_stays_open_while_its_proof_cannot_be_read(root: Path) -> None:
-    """Defect class: a case is closed as repaired because the history or the calendar behind it became unreadable."""
+def test_unreadable_history_is_reported_in_place_of_a_missing_result(root: Path) -> None:
+    """Defect class: a broken history file makes a missing report look resolved."""
     _save(root, {**rp.read(root), "list": []})
     _task(root, "prompt-walk-20270102", "done", finished_at="2027-01-02T01:00:00Z")
     rp.tick(root, {}, NEW_YEAR)
     later = NEW_YEAR + timedelta(days=2)
-    assert _readings(root, later)["walk"] == "result_missing"
+    assert rp.problems(root, later)["walk"] == "result_missing"
     (root / "page-history/prompt/walk.json").write_text("{", encoding="utf-8")
-    assert _readings(root, later)["walk"] == "history_unreadable"
-    (root / rp.DIR_NAME / "calendar.json").write_text("{", encoding="utf-8")
-    assert _readings(root, later) == {"calendar": "calendar_unusable", "calendar?": "calendar_unusable"}  # only unknown: the loop keeps all
+    assert rp.problems(root, later)["walk"] == "history_unreadable"
 
 
 @pytest.mark.parametrize("content", [None, "{", '{"schema_version": "other"}'])
-def test_a_missing_or_damaged_calendar_starts_nothing_and_rings(root: Path, content: str | None) -> None:
+def test_a_missing_or_damaged_calendar_starts_nothing_and_cannot_be_checked(root: Path, content: str | None) -> None:
     """Defect class: without its calendar the machine is quiet and looks as if everything were done."""
     path = root / rp.DIR_NAME / "calendar.json"
     path.unlink() if content is None else path.write_text(content, encoding="utf-8")
     with pytest.raises(rp.CalendarError):
         rp.tick(root, {}, NIGHT)
-    assert _readings(root, NIGHT)["calendar"] == "calendar_unusable"
+    with pytest.raises(rp.CalendarError):
+        rp.problems(root, NIGHT)

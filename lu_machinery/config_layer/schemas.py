@@ -1101,7 +1101,7 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         "",
         required=frozenset({"version", "message_plane", "endpoints"}),
         allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints", "seat_wait",
-                           "t3_worker_feed"}),
+                           "t3_worker_feed", "worker_silence_s"}),
     )
     _require_int(root["version"], file_path, "version", min_val=1)
     plane = _require_dict(root["message_plane"], file_path, "message_plane")
@@ -1117,6 +1117,8 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
         _fail(file_path, "endpoints", str(exc))
     if "seat_wait" in root:
         _validate_seat_wait(root["seat_wait"], file_path)
+    if "worker_silence_s" in root:
+        _require_int(root["worker_silence_s"], file_path, "worker_silence_s", min_val=60, max_val=86400)  # not-a-parameter: validation range
     if "t3_worker_feed" in root:
         feed = _require_dict(root["t3_worker_feed"], file_path, "t3_worker_feed")
         keys = frozenset({"recent_hours", "max_failed", "max_done"})
@@ -1854,32 +1856,6 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     return {model_id: entry for model_id, entry in models.items() if entry.get("lifecycle") == "active"}
 
 
-def _validate_signals(data: Any, file_path: Path) -> None:
-    root = _require_dict(data, file_path, "<root>")
-    if "global_mode" in root:
-        gm = _require_str(root["global_mode"], file_path, "global_mode")
-        if gm not in {"observe", "propose", "act"}:
-            _fail(file_path, "global_mode", f"must be observe, propose, or act; got {gm!r}")
-    from lu_machinery.signals.registry import validate_registry_data
-    from lu_machinery.signals.types import RegistryValidationError
-
-    try:
-        validate_registry_data(
-            root,
-            check_imports=False,
-            check_runbooks=False,
-            allow_thresholds=True,
-        )
-    except RegistryValidationError as exc:
-        msg = str(exc)
-        key_path = "signals.yaml"
-        if ":" in msg:
-            head = msg.split(":", 1)[0].strip()
-            if head and " " not in head:
-                key_path = head
-        _fail(file_path, key_path, msg)
-
-
 def _validate_tool_readiness(data: Any, file_path: Path) -> None:
     from lu_machinery.ops.tool_readiness import ReadinessError, parse_config
 
@@ -2357,7 +2333,6 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "review_size_budget.yaml": _validate_review_size_budget,
     "review_tiers.yaml": _validate_review_tiers,
     "routing_defaults.yaml": _validate_routing_defaults,
-    "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
     "t3_seats.yaml": _validate_t3_seats,
     "task_log_retention.yaml": _validate_task_log_retention,
@@ -2484,25 +2459,3 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
         base_limit = base["task_storage"]["limit_bytes"]
         if merged["task_storage"]["limit_bytes"] > base_limit:
             _fail(path, "task_storage.limit_bytes", f"runtime override cannot raise storage limit above packaged {base_limit}")
-    elif name == "signals.yaml":
-        base_signals = {
-            row["id"]: row
-            for row in base.get("signals", ())
-            if isinstance(row, dict) and isinstance(row.get("id"), str)
-        }
-        merged_signals = {
-            row["id"]: row
-            for row in merged.get("signals", ())
-            if isinstance(row, dict) and isinstance(row.get("id"), str)
-        }
-        for sig_id, orig in base_signals.items():
-            cur = merged_signals.get(sig_id)
-            if cur is None:
-                _fail(path, "signals", f"packaged signal {sig_id!r} cannot be removed by a runtime override")
-            for guard_flag in ("security_sensitive", "learner_visible", "lost_data_risk", "escalate_owner_immediately"):
-                if orig.get(guard_flag) is True and cur.get(guard_flag) is not True:
-                    _fail(
-                        path,
-                        f"signals[{sig_id}].{guard_flag}",
-                        f"runtime override cannot weaken {guard_flag} on packaged signal {sig_id!r}",
-                    )

@@ -818,7 +818,7 @@ lu_machinery/ai_llm/claude_call.py	18	effort	effort	xhigh	value	model_catalog.ya
 lu_machinery/ai_llm/claude_call.py	21	limit	max_retries	3	value		medium:split
 lu_machinery/ai_llm/codex_call.py	24	effort	effort	high	value	agent_defaults.yaml:agents.codex.default_effort; agent_defaults.yaml:agents.claude.default_effort; agent_defaults.yaml:agents.grok.default_effort; +42 more	high:shadow
 lu_machinery/ai_llm/codex_call.py	27	limit	max_retries	3	value		medium:split
-lu_machinery/ai_llm/cooldown.py	42	interval_timeout	DEFAULT_COOLDOWN_S	3600	value	signals.yaml:signals.limits.cooldown_s	medium:shadow
+lu_machinery/ai_llm/cooldown.py	42	interval_timeout	DEFAULT_COOLDOWN_S	3600	value		low:pinned
 lu_machinery/ai_llm/cooldown.py	80	model_id	payload.reason	gemini-api-429	value		low:pinned
 lu_machinery/ai_llm/cooldown.py	128	limit	max_depth	512	value		medium:split
 lu_machinery/ai_llm/fallback.py	13	model_id	AGY_GEMINI_MODEL	gemini-4-hydrogen-medium	value	agent_defaults.yaml:agents.gemini.default_model; agent_defaults.yaml:agents.agy.default_model; agent_defaults.yaml:ai_llm.agy_gemini_model; +2 more	high:shadow
@@ -1296,7 +1296,6 @@ lu_machinery/api/planning.py	42	interval_timeout	METER_STALE_S	1800.0	value		low
 lu_machinery/api/planning.py	43	limit	ISSUE_LIMIT	2000	value		low:pinned
 lu_machinery/api/planning.py	44	interval_timeout	FORGE_TIMEOUT_S	20.0	value		low:pinned
 lu_machinery/api/planning.py	47	interval_timeout	CORE_SENDS_PER_HOUR	480	value		low:pinned
-lu_machinery/api/planning.py	49	limit	MAX_TITLE_SEARCHES_PER_RUN	10	value	signals.yaml:max_actions_per_tick	medium:shadow
 lu_machinery/api/planning.py	50	interval_timeout	SEARCH_SENDS_PER_HOUR	120	value		low:pinned
 lu_machinery/api/planning.py	52	interval_timeout	TITLE_MEMO_S	1800.0	value		low:pinned
 lu_machinery/api/planning.py	53	limit	TITLE_MEMO_MAX	512	value		low:pinned
@@ -2567,7 +2566,7 @@ lu_machinery/dispatcher/cli.py	979	model_id		grok-4.7	text	agent_defaults.yaml:a
 lu_machinery/dispatcher/cli.py	985	model_id	model_id	claude-haiku-5-5	gate	job_routing.yaml:routes.claude-haiku-5-5; job_routing.yaml:jobs.bounded_code.tiers; job_routing.yaml:jobs.fact_gathering.tiers; +5 more	high:gate
 lu_machinery/dispatcher/cli.py	1288	provider_account	agy_account	b	gate	agent_budgets.yaml:codex.accounts.b; agent_defaults.yaml:accounts.claude.subscription_labels; agent_defaults.yaml:accounts.codex.aliases.b; +6 more	high:gate
 lu_machinery/dispatcher/cli.py	1848	limit	max_workers	2	value	admission_limits.json:admission.max_live_write_workers; admission_limits.json:admission.max_live_write_workers_per_meter_unknown	medium:shadow
-lu_machinery/dispatcher/cli.py	2187	interval_timeout	_MAX_RETRY_AFTER_S	86400	value	signals.yaml:signals.escalate_after_s	medium:shadow
+lu_machinery/dispatcher/cli.py	2821	interval_timeout	_MAX_RETRY_AFTER_S	86400	value		medium:split
 lu_machinery/dispatcher/environment.py	36	path	TASK_SCRATCH_BASE	/var/tmp	value		medium:split
 lu_machinery/dispatcher/environment.py	41	limit	TASK_SCRATCH_PATH_MAX	72	value		low:pinned
 lu_machinery/dispatcher/environment.py	199	provider_account	account	a	gate	agent_defaults.yaml:accounts.claude.default; agent_defaults.yaml:accounts.claude.subscription_labels; agent_defaults.yaml:accounts.agy.default; +2 more	high:gate
@@ -3283,8 +3282,8 @@ lu_machinery/fleet_comms/bottleneck_alerts.py	34	recipient_channel	ALERT_CHANNEL
 lu_machinery/fleet_comms/bottleneck_alerts.py	35	recipient_channel	ESCALATION_RECIPIENT	claude-infra	value	agent_defaults.yaml:agents.claude-infra; area_assignments.yaml:assignments.infra.slots; driver_lanes.json:lanes.sender	high:shadow
 lu_machinery/fleet_comms/bottleneck_alerts.py	36	interval_timeout	SCAN_RATE_LIMIT_SECONDS	300	value		low:pinned
 lu_machinery/fleet_comms/bottleneck_alerts.py	37	threshold	REARM_MULTIPLIER	2	value		low:pinned
+lu_machinery/fleet_comms/bottleneck_alerts.py	400	recipient_channel	channel	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/fleet_comms/bottleneck_alerts.py	400	recipient_channel	recipients	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
-lu_machinery/fleet_comms/bottleneck_alerts.py	400	recipient_channel	channel	cto	value	signals.yaml:signals.owner	high:shadow
 lu_machinery/fleet_comms/bottleneck_alerts.py	400	recipient_channel	sender	user	value		low:pinned
 lu_machinery/fleet_comms/bottleneck_alerts.py	538	recipient_channel	sender	user	value		low:pinned
 lu_machinery/fleet_comms/cli.py	188	host_port		127.0.0.1:8765	value		medium:split
@@ -3390,6 +3389,19 @@ lu_machinery/fleet_comms/message_plane.py	309	recipient_channel	sender	message-p
 lu_machinery/fleet_comms/message_plane.py	524	limit	max_depth	512	value		medium:split
 lu_machinery/fleet_comms/message_plane.py	669	interval_timeout	timeout	0.25	value		medium:split
 lu_machinery/fleet_comms/message_plane.py	740	limit	max_depth	512	value		medium:split
+lu_machinery/fleet_comms/notify.py	69	recipient_channel	sender	signal-loop	value		low:pinned
+lu_machinery/fleet_comms/notify.py	150	interval_timeout	timeout_s	10.0	value		medium:split
+lu_machinery/fleet_comms/notify.py	157	host_port	_port	587	value		low:pinned
+lu_machinery/fleet_comms/notify.py	204	recipient_channel	channel	owner-email	value		low:pinned
+lu_machinery/fleet_comms/notify.py	205	recipient_channel	recipient	owner	value	advisory_watch.yaml:owner; code_owners.yaml:areas.owner; coordinator_reporting.yaml:streams.owner; +20 more	high:shadow
+lu_machinery/fleet_comms/notify.py	213	recipient_channel	channel	owner-email	value		low:pinned
+lu_machinery/fleet_comms/notify.py	214	recipient_channel	recipient	owner	value	advisory_watch.yaml:owner; code_owners.yaml:areas.owner; coordinator_reporting.yaml:streams.owner; +20 more	high:shadow
+lu_machinery/fleet_comms/notify.py	246	recipient_channel	channel	owner-email	value		low:pinned
+lu_machinery/fleet_comms/notify.py	247	recipient_channel	recipient	owner	value	advisory_watch.yaml:owner; code_owners.yaml:areas.owner; coordinator_reporting.yaml:streams.owner; +20 more	high:shadow
+lu_machinery/fleet_comms/notify.py	254	recipient_channel	channel	owner-email	value		low:pinned
+lu_machinery/fleet_comms/notify.py	255	recipient_channel	recipient	owner	value	advisory_watch.yaml:owner; code_owners.yaml:areas.owner; coordinator_reporting.yaml:streams.owner; +20 more	high:shadow
+lu_machinery/fleet_comms/notify.py	261	recipient_channel	channel	owner-email	value		low:pinned
+lu_machinery/fleet_comms/notify.py	262	recipient_channel	recipient	owner	value	advisory_watch.yaml:owner; code_owners.yaml:areas.owner; coordinator_reporting.yaml:streams.owner; +20 more	high:shadow
 lu_machinery/fleet_comms/peer_relay.py	66	limit	REQUEST_MAX_BYTES	4096	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	67	limit	BODY_MAX_BYTES	64 << 10	value		low:pinned
 lu_machinery/fleet_comms/peer_relay.py	68	interval_timeout	BODY_READ_TIMEOUT_S	60.0	value		low:pinned
@@ -3408,11 +3420,11 @@ lu_machinery/fleet_comms/peer_relay.py	966	limit	max_depth	8	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	992	limit	max_depth	8	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	1002	limit	max_depth	8	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	1056	limit	max_depth	32	value		medium:split
-lu_machinery/fleet_comms/peer_relay.py	1065	interval_timeout	_MAX_RETRY_AFTER_S	86400	value	signals.yaml:signals.escalate_after_s	medium:shadow
 lu_machinery/fleet_comms/peer_relay.py	1278	provider_account	agy_account	b	gate	agent_budgets.yaml:codex.accounts.b; agent_defaults.yaml:accounts.claude.subscription_labels; agent_defaults.yaml:accounts.codex.aliases.b; +6 more	high:gate
 lu_machinery/fleet_comms/peer_relay.py	1365	interval_timeout	retry_after_s	2	value		low:pinned
 lu_machinery/fleet_comms/peer_relay.py	1426	interval_timeout	poll_interval	0.01	value		low:pinned
 lu_machinery/fleet_comms/peer_relay.py	1426	interval_timeout	timeout	0.01	value		low:pinned
+lu_machinery/fleet_comms/peer_relay.py	1579	interval_timeout	_MAX_RETRY_AFTER_S	86400	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	2063	limit	max_depth	16	value		medium:split
 lu_machinery/fleet_comms/peer_relay.py	2127	interval_timeout	timeout	15	value		medium:split
 lu_machinery/fleet_comms/request_executor.py	156	recipient_channel	sender	request-executor	value		low:pinned
@@ -3730,8 +3742,8 @@ lu_machinery/intake/kubedojo.py	157	limit	max_depth	24	value		medium:split
 lu_machinery/intake/kubedojo.py	333	interval_timeout	lookback_days	30	value		low:pinned
 lu_machinery/intake/kubedojo.py	368	limit	max_depth	24	value		medium:split
 lu_machinery/intake/persist.py	30	recipient_channel	DEFAULT_CTO_RECIPIENT	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
-lu_machinery/intake/persist.py	31	recipient_channel	DEFAULT_ALERT_CHANNEL	cto	value	signals.yaml:signals.owner	high:shadow
 lu_machinery/intake/persist.py	32	recipient_channel	DEFAULT_ALERT_SENDER	daily-intake	value		low:pinned
+lu_machinery/intake/persist.py	33	recipient_channel	DEFAULT_ALERT_CHANNEL	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/intake/persist.py	33	limit	DEFAULT_LOOKUP_PAGE_SIZE	100	value		low:pinned
 lu_machinery/intake/persist.py	34	limit	DEFAULT_MAX_LOOKUP_PAGES	500	value		low:pinned
 lu_machinery/intake/persist.py	35	limit	_POSTGRES_KEY_BATCH_SIZE	500	value		low:pinned
@@ -4031,6 +4043,9 @@ lu_machinery/ops/error_digest.py	968	recipient_channel		claude-cto	value	code_ow
 lu_machinery/ops/error_digest.py	1056	recipient_channel	--sender	devops	value		medium:split
 lu_machinery/ops/error_digest.py	1059	interval_timeout		days=1	value		medium:split
 lu_machinery/ops/error_digest.py	1068	limit	ERROR_DIGEST_MAX_NEW	20	value		low:pinned
+lu_machinery/ops/health_round.py	22	host_port	DEFAULT_MONITOR_BASE_URL	127.0.0.1:8765	value		medium:split
+lu_machinery/ops/health_round.py	23	limit	_MAX_RESPONSE_BYTES	4 * 1024 * 1024	value		medium:split
+lu_machinery/ops/health_round.py	24	limit	_JSON_MAX_DEPTH	64	value	t3_seats.yaml:json_depth	medium:shadow
 lu_machinery/ops/host_stack_drift.py	45	interval_timeout	BUDGET_SECONDS	1.5	value		low:pinned
 lu_machinery/ops/host_stack_drift.py	46	interval_timeout	PROBE_TIMEOUT_SECONDS	0.25	value		low:pinned
 lu_machinery/ops/lane_relaunch.py	47	interval_timeout	DEFAULT_SETTLE_S	20	value		low:pinned
@@ -4128,7 +4143,7 @@ lu_machinery/orchestration/admission_shadow.py	158	interval_timeout		days=1	valu
 lu_machinery/orchestration/admission_shadow.py	194	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/agent_ledger.py	117	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/agent_ledger.py	381	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/backup_failure_alert.py	44	recipient_channel	CHANNEL	cto	value	signals.yaml:signals.owner	high:shadow
+lu_machinery/orchestration/backup_failure_alert.py	44	recipient_channel	CHANNEL	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/orchestration/backup_failure_alert.py	46	recipient_channel	RECIPIENT	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
 lu_machinery/orchestration/backup_failure_alert.py	47	recipient_channel	SENDER	sre-timers	value	fleet_communications.yaml:seat_wait.routine_mail_rules.senders	high:shadow
 lu_machinery/orchestration/backup_failure_alert.py	73	limit	max_depth	512	value		medium:split
@@ -4185,7 +4200,7 @@ lu_machinery/orchestration/dispatch_admission.py	228	interval_timeout	PIDLESS_SP
 lu_machinery/orchestration/dispatch_admission.py	229	interval_timeout	PIDLESS_CLOCK_SKEW_S	30.0	value		low:pinned
 lu_machinery/orchestration/dispatch_admission.py	231	interval_timeout	DEFAULT_LOCK_TIMEOUT_S	60.0	value		low:pinned
 lu_machinery/orchestration/dispatch_admission.py	242	limit	MAX_REVIEW_CHILDREN_PER_TURN_MIN	1	value		low:pinned
-lu_machinery/orchestration/dispatch_admission.py	243	limit	MAX_REVIEW_CHILDREN_PER_TURN_MAX	6	value	signals.yaml:signals.limits.max_actions_per_hour	medium:shadow
+lu_machinery/orchestration/dispatch_admission.py	254	limit	MAX_REVIEW_CHILDREN_PER_TURN_MAX	6	value	path_grants.yaml:max_paths_per_task	medium:shadow
 lu_machinery/orchestration/dispatch_admission.py	273	limit	_WORKER_MEM_CAP_MAX_GIB	1024.0	value		medium:split
 lu_machinery/orchestration/dispatch_admission.py	299	interval_timeout	_MAX_RELEASE_HOLD_S	3600.0	value		low:pinned
 lu_machinery/orchestration/dispatch_admission.py	317	interval_timeout	_CLASS_PEAKS_DAY_S	86400	value		low:pinned
@@ -4232,8 +4247,8 @@ lu_machinery/orchestration/dispatch_isolation.py	90	limit	_GIB	1024 ** 3	value		
 lu_machinery/orchestration/dispatch_isolation.py	93	path	_USER_RUNTIME_ROOT	/run/user	value		medium:split
 lu_machinery/orchestration/dispatch_isolation.py	476	interval_timeout	timeout_s	2.0	value		low:pinned
 lu_machinery/orchestration/dispatch_isolation.py	547	recipient_channel	sender	dispatcher	value		medium:split
-lu_machinery/orchestration/dispatch_isolation.py	549	recipient_channel	channel	cto	value	signals.yaml:signals.owner	high:shadow
 lu_machinery/orchestration/dispatch_isolation.py	550	recipient_channel	recipients	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
+lu_machinery/orchestration/dispatch_isolation.py	574	recipient_channel	channel	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/orchestration/dispatch_settle.py	76	interval_timeout	DEFAULT_COMMAND_TIMEOUT_SECONDS	60.0	value		medium:split
 lu_machinery/orchestration/dispatch_settle.py	113	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/dispatch_settle.py	292	limit	max_depth	512	value		medium:split
@@ -4398,8 +4413,8 @@ lu_machinery/orchestration/pr_ownership.py	79	interval_timeout	REMINDER	minutes=
 lu_machinery/orchestration/pr_ownership.py	80	interval_timeout	TICK_INTERVAL	minutes=5	value		low:pinned
 lu_machinery/orchestration/pr_ownership.py	82	interval_timeout	TICK_FRESH	minutes=20	value		low:pinned
 lu_machinery/orchestration/pr_ownership.py	86	recipient_channel	CTO_INBOX	claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
-lu_machinery/orchestration/pr_ownership.py	87	recipient_channel	CTO_CHANNEL	cto	value	signals.yaml:signals.owner	high:shadow
 lu_machinery/orchestration/pr_ownership.py	88	recipient_channel	SENDER	merge-queue-keeper	value	fleet_communications.yaml:seat_wait.routine_mail_rules.senders	high:shadow
+lu_machinery/orchestration/pr_ownership.py	89	recipient_channel	CTO_CHANNEL	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/orchestration/pr_ownership.py	91	limit	HISTORY_LIMIT	200	value		low:pinned
 lu_machinery/orchestration/pr_ownership.py	258	limit	max_depth	64	value		medium:split
 lu_machinery/orchestration/pr_ownership.py	363	limit	max_depth	512	value		medium:split
@@ -4421,7 +4436,7 @@ lu_machinery/orchestration/prompt_contracts.py	374	limit	max_depth	512	value		me
 lu_machinery/orchestration/reaper_lifecycle.py	24	interval_timeout	DEFAULT_GIT_TIMEOUT_SECONDS	30.0	value		medium:split
 lu_machinery/orchestration/red_ci_known_failures.py	104	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/red_ci_known_failures.py	119	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/release_pause.py	64	recipient_channel	DEFAULT_CHANNEL	cto	value	signals.yaml:signals.owner	high:shadow
+lu_machinery/orchestration/release_pause.py	64	recipient_channel	DEFAULT_CHANNEL	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/orchestration/release_pause.py	68	interval_timeout	DEFAULT_SETTLE_SECONDS	900	value		low:pinned
 lu_machinery/orchestration/release_pause.py	101	limit	_MAX_RECORD_BYTES	2 * 1024 * 1024	value		low:pinned
 lu_machinery/orchestration/release_pause.py	106	limit	_MAX_HANDOFF_BYTES	2 * 1024 * 1024	value		low:pinned
@@ -5407,65 +5422,6 @@ lu_machinery/session_supervisor/remote.py	251	interval_timeout	ttl_seconds	900	v
 lu_machinery/session_supervisor/remote.py	254	limit	digest_limit	20	value		medium:split
 lu_machinery/session_supervisor/remote.py	307	limit	digest_limit	20	value		medium:split
 lu_machinery/session_supervisor/remote.py	326	limit	digest_limit	20	value		medium:split
-lu_machinery/signals/detectors/alerts.py	34	interval_timeout	max_age_s	120	value	signals.yaml:signals.freshness.max_age_s	medium:shadow
-lu_machinery/signals/detectors/alerts.py	48	interval_timeout	age_s	-300.0	gate		medium:split
-lu_machinery/signals/detectors/telemetry.py	31	host_port	DEFAULT_MONITOR_BASE_URL	127.0.0.1:8765	value		medium:split
-lu_machinery/signals/detectors/telemetry.py	32	interval_timeout	DEFAULT_HTTP_TIMEOUT_S	10.0	value		low:pinned
-lu_machinery/signals/detectors/telemetry.py	33	limit	_MAX_RESPONSE_BYTES	4 * 1024 * 1024	value		medium:split
-lu_machinery/signals/detectors/telemetry.py	34	limit	_JSON_MAX_DEPTH	64	value		medium:split
-lu_machinery/signals/detectors/telemetry.py	98	interval_timeout	age_s	-300.0	gate		medium:split
-lu_machinery/signals/detectors/telemetry.py	114	interval_timeout	max_age_s	900	value	credit_lanes.yaml:credit_max_age_s; signals.yaml:signals.freshness.max_age_s	medium:shadow
-lu_machinery/signals/ledger.py	465	interval_timeout		hours=1	value		low:pinned
-lu_machinery/signals/loop.py	83	limit	_JSON_MAX_DEPTH	16	value		medium:split
-lu_machinery/signals/loop.py	296	recipient_channel		claude-cto	value	code_owners.yaml:main_owner; code_owners.yaml:areas.owner; driver_lanes.json:guard_sender; +1 more	high:shadow
-lu_machinery/signals/loop.py	321	recipient_channel	channel	fleet-comms	value		medium:split
-lu_machinery/signals/loop.py	321	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/loop.py	322	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/loop.py	330	recipient_channel	channel	fleet-comms	value		medium:split
-lu_machinery/signals/loop.py	330	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/loop.py	331	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/loop.py	744	threshold	trip_threshold	2	value		low:pinned
-lu_machinery/signals/notify.py	38	interval_timeout	HEARTBEAT_TIMEOUT_S	5.0	value		low:pinned
-lu_machinery/signals/notify.py	49	interval_timeout	_ACT_NOW_CTO_DELAY_S	600.0	value		low:pinned
-lu_machinery/signals/notify.py	50	interval_timeout	_ACT_NOW_OWNER_DELAY_S	1800.0	value		low:pinned
-lu_machinery/signals/notify.py	51	interval_timeout	_ACT_NOW_OWNER_REPEAT_S	2700.0	value		low:pinned
-lu_machinery/signals/notify.py	52	interval_timeout	_ACT_NOW_MISSED_TARGET_S	3600.0	value		low:pinned
-lu_machinery/signals/notify.py	53	interval_timeout	_THIS_WEEK_CTO_DELAY_S	86400.0	value		low:pinned
-lu_machinery/signals/notify.py	54	interval_timeout	_THIS_WEEK_OWNER_DELAY_S	129600.0	value		low:pinned
-lu_machinery/signals/notify.py	55	limit	_MAX_FAILED_ESCALATION_RETRIES	3	value		low:pinned
-lu_machinery/signals/notify.py	200	provider_account	owner_lane	cto	gate	driver_lanes.json:lanes.session; driver_lanes.json:lanes.name	high:gate
-lu_machinery/signals/notify.py	277	interval_timeout	window_s	3600	value	credit_lanes.yaml:rate_limit_window_s	medium:shadow
-lu_machinery/signals/notify.py	277	interval_timeout	window_s	86400	value		low:pinned
-lu_machinery/signals/notify.py	335	recipient_channel	sender	signal-loop	value	signals.yaml:signals.egress_owner	high:shadow
-lu_machinery/signals/notify.py	395	interval_timeout	timeout_s	10.0	value		medium:split
-lu_machinery/signals/notify.py	402	host_port	_port	587	value		low:pinned
-lu_machinery/signals/notify.py	426	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/notify.py	427	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/notify.py	436	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/notify.py	437	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/notify.py	460	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/notify.py	461	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/notify.py	468	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/notify.py	469	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/notify.py	477	recipient_channel	channel	owner-email	value		medium:split
-lu_machinery/signals/notify.py	478	recipient_channel	recipient	owner	value	code_owners.yaml:areas.owner; pool_pace.yaml:pacing.situations.P01.owner; pool_pace.yaml:pacing.situations.P02.owner; +18 more	high:shadow
-lu_machinery/signals/registry.py	393	limit	max_val	100	value		medium:split
-lu_machinery/signals/registry.py	394	limit	min_val	60	value		low:pinned
-lu_machinery/signals/registry.py	394	limit	max_val	86400	value		low:pinned
-lu_machinery/signals/registry.py	395	limit	max_val	10	value		low:pinned
-lu_machinery/signals/registry.py	402	limit	max_val	24	value		low:pinned
-lu_machinery/signals/registry.py	411	limit	max_val	86400	value		low:pinned
-lu_machinery/signals/registry.py	420	limit	min_val	60	value		low:pinned
-lu_machinery/signals/registry.py	420	limit	max_val	604800	value		low:pinned
-lu_machinery/signals/registry.py	424	limit	min_escalate	60	value		low:pinned
-lu_machinery/signals/registry.py	425	limit	max_val	604800	value		low:pinned
-lu_machinery/signals/registry.py	533	limit	max_val	100	value		medium:split
-lu_machinery/signals/registry.py	539	interval_timeout	tick_deadline_s	10	gate		low:pinned
-lu_machinery/signals/registry.py	539	interval_timeout	tick_deadline_s	240	gate		low:pinned
-lu_machinery/signals/registry.py	550	limit	min_val	60	value		low:pinned
-lu_machinery/signals/registry.py	550	limit	max_val	86400	value		low:pinned
-lu_machinery/signals/types.py	91	interval_timeout	MAX_KNOWN_BUG_REVIEW_DAYS	90	value		low:pinned
-lu_machinery/signals/types.py	92	interval_timeout	MAX_MANUAL_REVIEW_DAYS	90	value		low:pinned
 lu_machinery/sql/operation_authority_v1.sql	25	interval_timeout	timeout_seconds	1800	value		low:pinned
 lu_machinery/start-claude-cto.sh	26	effort	effort	high	value	agent_defaults.yaml:agents.codex.default_effort; agent_defaults.yaml:agents.claude.default_effort; agent_defaults.yaml:agents.grok.default_effort; +42 more	high:shadow
 lu_machinery/start-claude-cto.sh	27	model_id		claude-opus-5-5	value	agent_defaults.yaml:agents.claude.default_model; agent_defaults.yaml:agents.claude-desktop.default_model; agent_defaults.yaml:agents.claude-infra.default_model; +31 more	high:shadow

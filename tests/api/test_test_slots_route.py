@@ -795,12 +795,10 @@ def test_alerts_unlisted_private_names_never_appear_anywhere_in_answer(
 
 
 def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Defect class: a packaged systemd unit (including targets) or a unit named in an alert rule escapes
-    ops_router or signals validate --private-rule, or malformed rule entries pass silently."""
+    """Catch missing unit labels and unreadable rule files in the Monitor's alert coverage check."""
     from lu_machinery.api.state_helpers import cache_invalidate
-    from lu_machinery.signals import cli as signals_cli
 
     repo_root = Path(__file__).resolve().parents[2]
 
@@ -819,8 +817,6 @@ def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
     assert resp.status_code == 200
     assert resp.json()["alerts"][0]["subject"] == "learn-ukrainian-loopback.target"
 
-    # Supported production audit entry point (`lu_machinery.signals validate --private-rule`) enforces unit coverage
-    # across packaged systemd directories and private Prometheus alert rule files (F1, F2).
     clean_rules = tmp_path / "clean-rules.yml"
     clean_rules.write_text(
         "groups:\n"
@@ -836,11 +832,8 @@ def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
         '        expr: node_systemd_unit_state{name=~"learn-ukrainian-.*\\\\.service"} == 1\n',
         encoding="utf-8",
     )
-    rc_clean = signals_cli.main(["validate", "--repo-root", str(repo_root), "--private-rule", str(clean_rules), "--json"])
-    clean_payload = json.loads(capsys.readouterr().out)
-    assert rc_clean == 0
-    assert clean_payload["coverage"]["ok"] is True
-    assert clean_payload["coverage"]["errors"] == []
+    units = [repo_root / "packaging/systemd", repo_root / "lu_machinery/packaging/systemd"]
+    assert ops_router.missing_alert_units(rule_files=[clean_rules], systemd_dirs=units) == ([], [])
 
     # Unlisted units (regex alternation, dotted literal label, dotted exact matcher, single-quoted, backtick) fail validate.
     missing_rules = tmp_path / "missing-units.yml"
@@ -862,15 +855,14 @@ def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
         "        expr: lu_cleanup_age{unit=`backtick-job.timer`} > 1\n",
         encoding="utf-8",
     )
-    rc_missing = signals_cli.main(["validate", "--repo-root", str(repo_root), "--private-rule", str(missing_rules), "--json"])
-    missing_payload = json.loads(capsys.readouterr().out)
-    assert rc_missing == 1
-    assert missing_payload["coverage"]["errors"] == [
-        "unlisted_alert_unit:backtick-job",
-        "unlisted_alert_unit:brand-new-missing-unit",
-        "unlisted_alert_unit:exact.dotted",
-        "unlisted_alert_unit:example.agent",
-        "unlisted_alert_unit:single-quoted-job",
+    missing, unreadable = ops_router.missing_alert_units(rule_files=[missing_rules])
+    assert not unreadable
+    assert missing == [
+        "backtick-job",
+        "brand-new-missing-unit",
+        "exact.dotted",
+        "example.agent",
+        "single-quoted-job",
     ]
 
     # Malformed rule entries, invalid UTF-8, and invalid YAML dates fail closed into unreadable_inputs (F3).
@@ -881,14 +873,9 @@ def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
         "groups:\n  - name: g\n    rules:\n      - alert: SystemdUnitFailed\n        expr: up == 0\n        labels:\n          unit: [a, b]\n",
         encoding="utf-8",
     )
-    rc_bad = signals_cli.main([
-        "validate", "--repo-root", str(repo_root),
-        "--private-rule", str(null_rule), "--private-rule", str(list_unit), "--json",
-    ])
-    bad_payload = json.loads(capsys.readouterr().out)
-    assert rc_bad == 1
-    assert any("null-rule.yml: groups[0].rules[0]" in msg for msg in bad_payload["coverage"]["unreadable_inputs"])
-    assert any("list-unit.yml: groups[0].rules[0]: 'labels.unit'" in msg for msg in bad_payload["coverage"]["unreadable_inputs"])
+    _, errors = ops_router.missing_alert_units(rule_files=[null_rule, list_unit])
+    assert any("null-rule.yml: groups[0].rules[0]" in msg for msg in errors)
+    assert any("list-unit.yml: groups[0].rules[0]: 'labels.unit'" in msg for msg in errors)
 
     bad_utf8 = tmp_path / "bad-utf8.yml"
     bad_utf8.write_bytes(b"\xff\xfe\x00")

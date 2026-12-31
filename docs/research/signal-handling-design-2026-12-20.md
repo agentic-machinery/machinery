@@ -1,6 +1,9 @@
 # Signal handling: design for council review, 2026-12-20
 
-**For:** the council (`gpt-6.3-astra`, `gemini-4-neon-high`). **Status:** proposal; nothing here is built or approved.
+**For:** the council (`gpt-6.3-astra`, `gemini-4-neon-high`). **Status:** retired on 30 December 2026.
+The proposed loop never ran in production. Existing alarms and scheduled jobs continue to operate.
+Daily intake checks overdue retro decisions. This document preserves the original design for historical context.
+
 **Input:** the signal inventory of 2026-12-20, [PR #3064](https://github.com/agentic-machinery/machinery/pull/3064) at
 head `13d2b04b32b3`. That PR is open and its last head is unreviewed, so this document re-checked the facts it relies on.
 
@@ -11,7 +14,7 @@ readings of alerts, load or worker placement are left out on purpose; the CTO ho
 
 Build one small control loop with three parts, and route everything through it:
 
-1. **A signal registry** (`lu_machinery/config/signals.yaml`). Each signal has an owner, a handler in code, a runbook, a
+1. **A signal registry**. Each signal has an owner, a handler in code, a runbook, a
    check that proves the repair worked, and an escalation time. CI fails when a signal has no entry.
 2. **A handler loop** (one timer, every five minutes, no model calls). It reads the signals, runs the registered handler
    within fixed limits, checks the result and escalates what it could not fix.
@@ -88,15 +91,15 @@ cooperative model in which deliberate acts are attributed, not blocked.
 
 ## 4. The signal registry
 
-One file, `lu_machinery/config/signals.yaml`, schema `signal-registry.v1`. Example:
+The proposal used a single YAML file. A sample entry follows.
 
 ```yaml
 - id: review-verdict-unrecorded
   source: {kind: ledger, ref: "task store + verdicts posted on the PR"}
-  detector: lu_machinery.signals.detectors.reviews:unrecorded
+  detector: unrecorded_reviews
   level: this-week            # act-now | this-week | record-only
   owner: cto                  # a registered lane
-  handler: lu_machinery.signals.handlers.reviews:record_finished
+  handler: record_finished_reviews
   mode: act                   # observe | propose | act
   limits: {max_actions_per_hour: 10, cooldown_s: 600, attempts: 2}
   verify: {clears_within_s: 600}
@@ -129,7 +132,7 @@ passes.
 
 ## 5. The handler loop
 
-`python -m lu_machinery.signals tick`, started by one timer every five minutes, never two at once.
+One timer would run the loop every five minutes with no overlapping runs.
 
 ```text
 read signals ──> unknown? ──> keep the case open, raise "source unreadable"
@@ -165,7 +168,7 @@ release. CI keeps the list of commands a handler may call, and adding one needs 
 
 ## 6. The action ledger
 
-**Where.** A new table, `driver_state.signal_action`, beside the journal in the same Postgres database and guarded the
+**Where.** A new table beside the journal in the same Postgres database and guarded the
 same way: triggers refuse update, delete and truncate, and the service role may only insert and read. We do not reuse the
 journal itself, because it is a feed for people and machine rows would bury it. We do not reuse telemetry events, because
 they are kept for only 14 days.
@@ -178,7 +181,7 @@ text: reason codes are a fixed set and evidence is a reference.
 **Tamper evidence.** Triggers do not bind the table's owner, because PostgreSQL's
 [privilege model](https://www.postgresql.org/docs/current/ddl-priv.html) lets an owner change or drop its own objects. So
 each row carries the hash of the row before it, and the daily email carries the newest hash and row count. Rewriting
-history would then contradict a copy that the database cannot reach. `signals verify-ledger` recomputes the chain each
+history would then contradict a copy that the database cannot reach. A ledger check recomputes the chain each
 day and raises a signal if it breaks.
 
 **Readers.**
@@ -273,7 +276,7 @@ needs judgment or would widen a task's rights.
 
 ## 9. From an owner-raised problem to a detector
 
-1. The CTO seat opens a case, `signals problem add`, with a neutral one-line summary. The owner's own words are never
+1. The CTO seat opens a case with a neutral one-line summary. The owner's own words are never
    stored, because the repository and its messages are public.
 2. Within a day the case has an owner lane and an answer to one question: which existing signal should have caught this,
    and why did it not? The answer is one of `no signal`, `signal wrong`, `nobody acted` or `not delivered`.

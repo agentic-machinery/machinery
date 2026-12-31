@@ -18,8 +18,8 @@ import pytest
 from lu_machinery.api import account_logins, runtime_router
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import placement
+from lu_machinery.fleet_comms import notify
 from lu_machinery.ops import cto_service
-from lu_machinery.signals import notify
 
 
 def _completed(stdout: bytes = b"", returncode: int = 0) -> tuple[int, bytes]:

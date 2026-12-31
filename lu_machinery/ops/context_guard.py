@@ -3040,14 +3040,14 @@ def owner_email_sender(log: Callable[[str], None]) -> Callable[[str, str, str], 
 
     def send_owner(subject: str, body: str, key: str) -> str:
         try:
-            from lu_machinery.signals.notify import RenderedExternalAlert, StandaloneEmailNotifier
+            from lu_machinery.fleet_comms.notify import RenderedExternalAlert, StandaloneEmailNotifier
 
             notifier = StandaloneEmailNotifier()
             if not notifier.is_configured():
                 log("owner email skipped: owner_email_unconfigured")
                 return "failed"
             receipt = notifier.send(
-                alert=RenderedExternalAlert(subject=subject, body=body, failed_closed=False),
+                alert=RenderedExternalAlert(subject=subject, body=body),
                 case_ref=f"SIG-{secrets.token_hex(6).upper()}",
                 idempotency_key=key,
             )

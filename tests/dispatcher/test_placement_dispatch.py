@@ -5188,7 +5188,7 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     """A placed provider is invisible to the main watchdog until check forwards its own samples."""
     from datetime import UTC, datetime, timedelta
 
-    from lu_machinery.signals.notify import DeliveryReceipt, FleetCommsNotifier
+    from lu_machinery.fleet_comms.notify import DeliveryReceipt, FleetCommsNotifier
 
     world.enable()
     code, output = world.dispatch("--server", PEER)

@@ -1,5 +1,9 @@
 ---
 version: 1
+
+# Alert the ordering seat after this much idle time without worker output.
+worker_silence_s: 900
+
 # Message plane production default (#6159 authority cutover). Env
 # FLEET_COMMS_MESSAGE_PLANE always wins when set. Modes:
 # off | shadow | dual_write | authority.

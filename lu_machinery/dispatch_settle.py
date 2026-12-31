@@ -96,12 +96,12 @@ class SilenceWatch:
         self.latest: str | None = None
         self.window: timedelta | None = None
         try:
-            step = config_layer.load_config_data("signals.yaml")["stall_ladder"]["step_s"]
+            step = config_layer.load_config_data("fleet_communications.yaml")["worker_silence_s"]
             if type(step) is not int or step <= 0:
                 raise ValueError
             self.window = timedelta(seconds=step)
         except (OSError, ValueError, TypeError, LookupError, OverflowError, RuntimeError):
-            _LOG.warning("No silence alert for %s without signals.yaml stall_ladder.step_s", task_id)
+            _LOG.warning("No silence alert for %s without fleet_communications.yaml worker_silence_s", task_id)
 
     def observe(self, at: str) -> None:
         self.latest = at
@@ -128,7 +128,7 @@ class SilenceWatch:
             from lu_machinery.dispatcher.placement_base import run_hash
             from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
             from lu_machinery.fleet_comms.bottleneck_alerts import ALERT_CHANNEL
-            from lu_machinery.signals.notify import FleetCommsNotifier, resolve_lane_recipient
+            from lu_machinery.fleet_comms.notify import FleetCommsNotifier
 
             path = store.record_path(self.task_id)
             with store.task_state_lock(path):
@@ -156,7 +156,7 @@ class SilenceWatch:
                     command = (f"On {record['placement']['server']} from the hands state directory, run\n"
                                f"tail -n 20 -- {shlex.quote(log)}")
                 key = "dispatch-silent-" + run_hash(self.task_id, self.nonce)
-                destination = resolve_lane_recipient("cto")[0] if owner == DURABLE_CTO_RECIPIENT else ALERT_CHANNEL
+                destination = "cto" if owner == DURABLE_CTO_RECIPIENT else ALERT_CHANNEL
                 receipt = FleetCommsNotifier().send(
                     recipient=owner, channel=destination,
                     body=f"Worker {self.task_id} has been silent since {output}.\n{command}",
