@@ -336,8 +336,26 @@ def test_a_turn_whose_record_cannot_be_read_is_not_taken_for_one_without_a_recor
         coordinators._turn_for_lease(ctx, "epic:1", lease)
 
 
+@pytest.mark.parametrize(("text", "visible"), [
+    ("81 %", True), ("Disk 81%, done.", True), ("2 of 3 and/or later", True),
+    ("/home/example", False), ("name@example.org", False), ("%2Fhome%2Fexample", False),
+    ("81%2fhome", False), ("81 %40example", False), ("81 % and/or /private", False),
+    ("brand/or", False), ("and/or/file", False), (r"folder\file", False),
+    ("example.org", False), ("192.0.2.1", False), ("lease-" + "c" * 32, False),
+])
+def test_fixed_report_keeps_prose_and_withholds_only_unsafe_fields(text, visible):
+    """A rejected value must neither leak nor suppress safe sibling fields."""
+    fields = {"landed": "Finished", "moving": text, "stuck": "", "need": "Review"}
+    raw = json.dumps({"schema": "coordinator-report.v1", **fields}).encode()
+    result = coordinators._parse_report_payload(raw)
+    assert result is not None
+    displayed, supplied = result
+    assert supplied == set(fields)  # A withheld field still supersedes an older value.
+    assert displayed == (fields if visible else {"landed": "Finished", "stuck": "", "need": "Review"})
+
+
 def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, tmp_path):
-    """Defect class: a stale, unrelated, malformed or sensitive Fleet message is accepted as a turn report."""
+    """Sensitive status still dates the report without revealing text or reviving older work."""
     ctx = fixture_context(tmp_path)
     plane = tmp_path / "comms"
     monkeypatch.setattr(coordinators, "_plane_root", lambda ctx: plane)
@@ -359,11 +377,14 @@ def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, 
                                     created_at=(now - timedelta(seconds=seconds)).isoformat())
     turn = {"task_id": "turn-fixture", "started_at": (now - timedelta(minutes=1)).isoformat()}
     at, payload = coordinators._last_report(ctx, turn, now)
-    assert at == (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
-    assert payload == {key: value for key, value in report.items() if key != "schema"}
+    assert at == (now - timedelta(seconds=8)).isoformat().replace("+00:00", "Z")
+    assert payload == {"landed": "", "stuck": "", "need": "", "partial_at": at}
     assert coordinators._last_report(
         ctx, {**turn, "started_at": (now - timedelta(seconds=12)).isoformat()}, now,
-    ) == (None, None)
+    ) == (at, payload)
+    assert coordinators._last_report(ctx, turn, now - timedelta(seconds=11))[1] == {
+        key: value for key, value in report.items() if key != "schema"
+    }
     assert coordinators._last_report(ctx, {**turn, "started_at": now.isoformat()}, now) == (None, None)
 
 
@@ -1456,6 +1477,24 @@ def test_owner_message_keeps_contact_without_guessing_and_three_lines_clear_old_
         status = row()
         assert status["next"] == "Review drills" and status["landed"] == "Checked lessons"
         assert not status["need"] and status["blocker"] == "None reported" and not status["waits"]
+
+        service.publish_message(
+            sender="lead", recipients=["claude-cto"], kind="status",
+            body=json.dumps({"schema": "coordinator-report.v1", "landed": "Checked 81 %",
+                             "moving": "2 of 3 and/or later", "stuck": "/private/path", "need": ""}),
+            created_at=(now - timedelta(minutes=5)).isoformat(),
+        )
+        partial = row()
+        assert partial["report_state"] == "reported" and partial["last_report_at"] == "2026-12-27T00:25:00Z"
+        assert partial["landed"] == "Checked 81 %" and partial["task"] == "2 of 3 and/or later"
+        assert partial["blocker"] is None and not partial["waits"] and "/private" not in str(partial)
+        assert partial["report_partial_at"] == partial["last_report_at"]
+        send(4, "Next: Review remaining lessons")
+        later = row()
+        assert later["last_report_at"] == "2026-12-27T00:26:00Z"
+        assert later["report_partial_at"] == partial["last_report_at"] and later["blocker"] is None
+        send(3, "Stuck: None")
+        assert not row().get("report_partial_at")
 
 
 def test_private_external_area_never_in_public_roster_and_cto_only_once(monkeypatch, tmp_path):
