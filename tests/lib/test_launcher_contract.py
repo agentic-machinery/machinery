@@ -1426,6 +1426,36 @@ def test_driver_signal_between_watcher_spawn_and_pid_capture_reaps_children(tmp_
         process.communicate(timeout=_LAUNCHER_READY_TIMEOUT_S)
 
 
+def test_lease_confirmation_queued_after_empty_probe_survives_resume(tmp_path: Path) -> None:
+    """The parent can be suspended between finding an empty pipe and checking expiry."""
+    script = r"""
+set -eu
+source "$1/launcher_core.sh"
+launcher_driver_wait_pipe 213
+LC_DRIVER_RENEW_PID=$$
+SECONDS=1000000000
+LC_DRIVER_DEADLINE=1000000100
+printf '1000000200\n' >&215
+read() {
+  local rc=0
+  builtin read "$@" || rc=$?
+  if (( rc != 0 && SECONDS < 1000000200 )); then
+    # The renewer writes during suspension. Resume past the last deadline read.
+    printf '1000000400\n' >&215
+    SECONDS=1000000300
+  fi
+  return "$rc"
+}
+launcher_driver_lease_slice
+(( SECONDS < LC_DRIVER_DEADLINE ))
+"""
+    result = _run_launcher_process(
+        ["bash", "-c", script, "bash", str(machinery_path("lib"))],
+        cwd=tmp_path, env=launcher_environment(), timeout=6,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_lease_confirmation_survives_a_split_timed_read(tmp_path: Path) -> None:
     """A read timeout between digits must neither change the deadline nor lose the prefix."""
     script = r"""
