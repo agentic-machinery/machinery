@@ -280,10 +280,10 @@ def test_closed_epic_remains_registered_but_is_not_an_audit_root():
     registry = load_registry(path)
     assert "eval-harness" not in registry
     assert "a1-upgrade" not in registry
-    assert registry["open-model-data"] == [6321, 7423]
+    assert registry["open-model-data"] == [6321, 7423, 15272]
 
     audit_registry = load_registry(path, audit_only=True)
-    assert audit_registry["open-model-data"] == [6321]
+    assert audit_registry["open-model-data"] == [6321, 15272]
     assert 7423 not in {n for epics in audit_registry.values() for n in epics}
     report = classify(_issues(*[n for epics in audit_registry.values() for n in epics]), audit_registry, {})
     assert report["closed_or_missing_epics"] == []
