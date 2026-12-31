@@ -692,8 +692,13 @@ class Host:
                 # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
                 # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
                 _git(primary, "worktree", "prune", timeout=timeout)
-                added = _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"],
-                             timeout=timeout)
+                from lu_machinery.dispatcher import shared_checkout
+
+                added = shared_checkout.create_placed_checkout(
+                    primary, checkout, spec["branch"], spec["head"],
+                    seed_root=self.root / "seeds", timeout=timeout, run_git=_git,
+                    fallback_errors=(NoAnswer,),
+                )
                 if added.returncode:
                     raise Refusal("worktree_refused")
             # Git writes the checkout, its registration and its branch without syncing them, also before a crash
