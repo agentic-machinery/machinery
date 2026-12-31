@@ -921,3 +921,29 @@ def test_count_and_page_show_what_the_second_request_adds(tmp_path: Path, capsys
     shown = capsys.readouterr()
     assert "Hello" in shown.err and "noun" not in shown.err
     assert "стан: добре noun" in shown.out
+
+
+@pytest.mark.parametrize("call_ids", [("c1",), ("c1", "c2")])
+def test_interrupted_capture_counts_each_lookup_once_even_with_identical_answers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], call_ids: tuple[str, ...]
+) -> None:
+    """The recorder saved both requests and their events but never wrote the final metadata."""
+    events, second = [], []
+    for cid in call_ids:
+        item = {"type": "dynamicToolCall", "id": cid, "tool": "lookup", "contentItems": [{"type": "inputText", "text": "хата noun"}]}
+        events.append({"method": "item/completed", "params": {"item": item}})
+        second.append({"type": "function_call", "call_id": cid, "name": "lookup", "arguments": "{}"})
+        second.append({"type": "function_call_output", "call_id": cid, "output": "Час: 1\nхата noun"})
+    _write_jsonl(tmp_path / "app_server_events.jsonl", events)
+    (tmp_path / "request_body.json").write_text('{"input": []}', encoding="utf-8")
+    (tmp_path / "request_body_2.json").write_text(json.dumps({"input": second}), encoding="utf-8")
+
+    count = len(call_ids)
+    assert clean_start.main(["count", "--out", str(tmp_path)]) == 0
+    table = capsys.readouterr().out
+    assert f"visible tool words: UK={count} EN={count}" in table
+    assert table.count("Час: 1") == count
+    proof = clean_start.build_session_proof(tmp_path)
+    assert [(entry.name, entry.answer) for entry in proof.lookups] == [("lookup", "хата noun")] * count
+    assert sum(word.count for word in proof.english_words if word.word == "noun") == count
+    assert f"Tool text: {count} UK / {count} EN" in clean_start.render_session_page(tmp_path)

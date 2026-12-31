@@ -403,7 +403,7 @@ def parse_agy_transcript(path: Path) -> CountReport:
 
 
 def _parse_codex_app_server_session(
-    path: Path, *, out_dir: Path | None = None
+    path: Path, *, out_dir: Path | None = None, captured_answers: set[tuple[Path, str, str]] | None = None
 ) -> tuple[CountReport, list[_LookupRecord], list[_ThoughtRecord], list[str], bool]:
     """Parse ``app_server_events.jsonl`` once for both ``count`` and ``page``."""
     rows: list[CountRow] = []
@@ -482,6 +482,8 @@ def _parse_codex_app_server_session(
                     pending_tools.pop(iid, None)
                 tname = str(item.get("tool") or "tool")
                 ans = _extract_dynamic_tool_output(item.get("contentItems"))
+                if captured_answers and (path, iid, ans) in captured_answers:
+                    continue
                 rows.append(_make_row("tool answer", tname, ans, from_tool=True))
                 lookups.append(_LookupRecord("tool call", tname, _format_arguments(item.get("arguments")), ans))
             elif itype == "reasoning":
@@ -743,6 +745,7 @@ def count_session(out_dir: Path) -> CountReport:
 def _read_session(out_dir: Path) -> tuple[CountReport, list[_LookupRecord], list[_ThoughtRecord], list[str], bool]:
     """Read one output folder for both ``count`` and ``page``, with what a captured request #2 adds."""
     request_path = _detect_request_record(out_dir)
+    rows, test_calls, captured_answers = _read_second_request(request_path) if request_path is not None else ([], [], set())
     lookups: list[_LookupRecord] = []
     thoughts: list[_ThoughtRecord] = []
     answers: list[str] = []
@@ -755,12 +758,13 @@ def _read_session(out_dir: Path) -> tuple[CountReport, list[_LookupRecord], list
         report = parse_codex_request(request_path)
     else:
         if cli == "codex":
-            base, lookups, thoughts, answers, has_hidden = _parse_codex_app_server_session(session_path, out_dir=out_dir)
+            base, lookups, thoughts, answers, has_hidden = _parse_codex_app_server_session(
+                session_path, out_dir=out_dir, captured_answers=captured_answers
+            )
         else:
             base, lookups, thoughts, answers, has_hidden = _parse_agy_session(session_path)
         report = _merge_tool_rows(base, out_dir, request_path)
     if request_path is not None:
-        rows, test_calls = _read_second_request(request_path)
         report, lookups = replace(report, rows=(*report.rows, *rows)), [*test_calls, *lookups]
     return report, lookups, thoughts, answers, has_hidden
 
@@ -1716,11 +1720,11 @@ def run_reviewer(
     return meta_path
 
 
-def _read_second_request(request_path: Path) -> tuple[list[CountRow], list[_LookupRecord]]:
+def _read_second_request(request_path: Path) -> tuple[list[CountRow], list[_LookupRecord], set[tuple[Path, str, str]]]:
     """Return what request #2 adds to request #1: new rows, the test call, and Codex's text around its answer as a row of its own."""
     request_2_path = request_path.parent / _REQUEST_BODY_2_FILE
     if not request_2_path.is_file():
-        return [], []
+        return [], [], set()
     # A run folder holds copies of the requests; the events that belong to them stay in its preflight folder.
     preflight = request_path.parent / _PREFLIGHT_DIR
     events_path = (preflight if preflight.is_dir() else request_path.parent) / _APP_SERVER_EVENTS_FILE
@@ -1742,6 +1746,7 @@ def _read_second_request(request_path: Path) -> tuple[list[CountRow], list[_Look
             rows.append(replace(row, origin=f"{row.origin} (request 2)"))
 
     calls: dict[str, _LookupRecord] = {}
+    captured_answers: set[tuple[Path, str, str]] = set()
     raw_input = json_depth.loads(request_2_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH).get("input")
     for item in raw_input if isinstance(raw_input, list) else ():
         if not isinstance(item, Mapping):
@@ -1756,10 +1761,13 @@ def _read_second_request(request_path: Path) -> tuple[list[CountRow], list[_Look
             answer = returned if returned in sent else ""  # without its event, all of the answer counts as wrapper text
             calls[cid] = replace(call, answer=answer or sent)
             if answer:
+                # Without the final metadata the session reader can select this same log again.
+                # A live run has its own log and may repeat the preflight call verbatim.
+                captured_answers.add((events_path, cid, answer))
                 rows.append(_make_row("tool answer", f"{call.name} (request 2)", answer, from_tool=True))
             if (wrapper := sent.replace(answer, "", 1) if answer else sent).strip():
                 rows.append(_make_row("tool answer wrapper (request 2)", cid or itype, wrapper, from_tool=False))
-    return rows, list(calls.values())
+    return rows, list(calls.values()), captured_answers
 
 
 def _check_captured_requests(
