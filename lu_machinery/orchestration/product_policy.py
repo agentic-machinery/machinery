@@ -200,10 +200,27 @@ _V2_EARLIER_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
     transport="native_claude",
     requires_sources=True,
 )
-_V2_REVIEW_SEAT_CEILING = frozenset({
-    ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
-    ReviewSeat(route="codex", family="openai", model=None, transport="native_codex", requires_sources=True),
-})
+
+
+def _v2_anthropic_seat() -> ReviewSeat:
+    from lu_machinery.review.ukrainian_seats import anthropic_ukrainian_model
+
+    return replace(_V2_EARLIER_ANTHROPIC_REVIEW_SEAT, model=anthropic_ukrainian_model())
+
+
+def _v2_review_seat_ceiling(anthropic_seat: ReviewSeat) -> frozenset[ReviewSeat]:
+    return frozenset({
+        ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
+        ReviewSeat(route="codex", family="openai", model=None, transport="native_codex", requires_sources=True),
+        anthropic_seat,
+    })
+
+
+def __getattr__(name: str) -> frozenset[ReviewSeat]:
+    """The product serializes this complete ceiling to construct its v2 policy stub."""
+    if name == "_V2_REVIEW_SEAT_CEILING":
+        return _v2_review_seat_ceiling(_v2_anthropic_seat())
+    raise AttributeError(name)
 
 
 @dataclass(frozen=True)
@@ -560,7 +577,7 @@ def _require_v2_envelope(
         default=default,
     )
     if extra_seats := sorted(
-        review_seats - _V2_REVIEW_SEAT_CEILING - {anthropic_seat},
+        review_seats - _v2_review_seat_ceiling(anthropic_seat),
         key=lambda seat: (seat.route, seat.family, seat.model or "", seat.transport or "", seat.requires_sources),
     ):
         loosened.append(f"ukrainian_review_seats adds {', '.join(_format_v2_seat(seat) for seat in extra_seats)}")
@@ -607,10 +624,8 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
         raise ProductPolicyError("policy_field_invalid", "seats.ukrainian_review_seats must be a non-empty list")
     review_seats: list[ReviewSeat] = []
     if version == SCHEMA_VERSION_V2:
-        from lu_machinery.review.ukrainian_seats import anthropic_ukrainian_model
-
         # Bind the ceiling and migration of a written v2 file (#3160) to the same seat.
-        anthropic_seat = replace(_V2_EARLIER_ANTHROPIC_REVIEW_SEAT, model=anthropic_ukrainian_model())
+        anthropic_seat = _v2_anthropic_seat()
     seat_fields = _REVIEW_SEAT_FIELDS if version == SCHEMA_VERSION else _V2_REVIEW_SEAT_FIELDS
     for index, raw in enumerate(raw_seats):
         where = f"seats.ukrainian_review_seats[{index}]"

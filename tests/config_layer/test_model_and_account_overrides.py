@@ -806,3 +806,18 @@ def test_product_policy_opus_import_tracks_the_admitted_ukrainian_seat(monkeypat
     from lu_machinery.review.ukrainian_seats import OPUS
 
     assert ukrainian_seats.eligible_ukrainian_seat("claude", "anthropic", OPUS)
+
+
+def test_product_stub_ceiling_matches_written_v2_policy() -> None:
+    """The consumer serializes the whole ceiling. Omitting a seat silently denies it only in the stub."""
+    from dataclasses import asdict
+
+    from lu_machinery.orchestration import product_policy
+    from tests.orchestration.test_dispatch_admission import _v2_policy_doc
+
+    seats = [asdict(seat) for seat in product_policy._V2_REVIEW_SEAT_CEILING]
+    stub = product_policy.parse_policy(_v2_policy_doc(seats=seats))
+    assert stub == product_policy.parse_policy(_v2_policy_doc())
+    assert stub.is_ukrainian_review_seat(
+        "claude", "anthropic", model=ukrainian_seats.OPUS, transport="native_claude", sources_available=True,
+    )
