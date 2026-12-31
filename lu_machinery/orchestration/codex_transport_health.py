@@ -33,6 +33,7 @@ from lu_machinery.agent_runtime.errors import (
 from lu_machinery.agent_runtime.result import Result
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, product_root, state_root
+from lu_machinery.review.model_catalog import load_model_catalog
 
 SCHEMA_VERSION = "codex-transport-health.v2"
 HEALTHY = "healthy"
@@ -42,14 +43,24 @@ RESERVED_SCHEMA_FAILURE = "reserved_collaboration_schema"
 EXPECTED_TOOL_NAMESPACE = "agents"
 DEFAULT_TTL_SECONDS = 900
 DEFAULT_TIMEOUT_SECONDS = 120
-DEFAULT_MODEL = "gpt-6.2-sol"
-# The cheapest effort models.gpt-6.2-sol.efforts offers; the launcher refuses low for Sol 6.2.
-DEFAULT_EFFORT = "medium"
 
 # The product's Codex config, relative to the product checkout (C-4746).
 DEFAULT_CONFIG_REL = "agents_extensions/codex/config.toml"
 
 NativeInvoker = Callable[..., Result]
+
+
+def _probe_defaults() -> tuple[str, str]:
+    route = load_model_catalog()["execution_routing"]["codex_transport_health"]
+    return route["model_id"], route["effort"]
+
+
+def __getattr__(name: str) -> str:
+    """Compatibility for callers importing the two old defaults."""
+    if name in {"DEFAULT_MODEL", "DEFAULT_EFFORT"}:
+        model, effort = _probe_defaults()
+        return model if name == "DEFAULT_MODEL" else effort
+    raise AttributeError(name)
 
 
 def _invoke_native(*args: Any, **kwargs: Any) -> Result:
@@ -246,13 +257,17 @@ def probe_codex_transport(
     runtime_repo_root: Path | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-    model: str = DEFAULT_MODEL,
-    effort: str = DEFAULT_EFFORT,
+    model: str | None = None,
+    effort: str | None = None,
     force_fresh: bool = False,
     now: datetime | None = None,
     invoker: NativeInvoker = _invoke_native,
 ) -> dict[str, Any]:
     """Probe one genuinely fresh Codex worker or reuse an unexpired receipt."""
+    if model is None or effort is None:
+        default_model, default_effort = _probe_defaults()
+        model = default_model if model is None else model
+        effort = default_effort if effort is None else effort
     if receipt_path is None:
         receipt_path = state_paths.codex_transport_health_path(state_root())
     checked_now = now or _utc_now()
@@ -385,8 +400,8 @@ def _parser() -> argparse.ArgumentParser:
     probe.add_argument("--config", type=Path, default=None, help="default: the product's Codex config")
     probe.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
     probe.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    probe.add_argument("--model", default=DEFAULT_MODEL)
-    probe.add_argument("--effort", default=DEFAULT_EFFORT)
+    probe.add_argument("--model")
+    probe.add_argument("--effort")
     probe.add_argument("--fresh", action="store_true")
     probe.add_argument("--json", action="store_true")
     return parser

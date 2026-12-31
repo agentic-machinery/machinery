@@ -293,11 +293,11 @@ def _edited(comment: Mapping[str, Any]) -> bool:
 # Catalog ids whose already-recorded ``second_review=carbon`` markers still parse.
 # Not a seat and not a scheduler: nothing is dispatched from this set (C-5345).
 _HISTORICAL_SECOND_REVIEW_MODELS = frozenset({
-    "claude-opus-5-5",
-    "gemini-4-carbon",
-    "gpt-6.1-sol",
-    "grok-4.7",
-    "muse-wonder-full-1.0",
+    "claude-opus-5-5",  # not-a-parameter: historical second-review marker identity
+    "gemini-4-carbon",  # not-a-parameter: historical second-review marker identity
+    "gpt-6.1-sol",  # not-a-parameter: historical second-review marker identity
+    "grok-4.7",  # not-a-parameter: historical second-review marker identity
+    "muse-wonder-full-1.0",  # not-a-parameter: historical second-review marker identity
 })
 
 
@@ -336,7 +336,7 @@ def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
         model_id = resolve_catalog_model_id(model, catalog)
         if model_id is None:
             return False
-        if recorded and model_id == "gemini-3.8-flash-high":
+        if recorded and model_id == "gemini-3.8-flash-high":  # not-a-parameter: pre-migration Flash approvals only
             return True
         review = set(catalog["review_scheduler"]["activity_roles"]["review"]) - {"second_review"}
         spec = catalog["models"][model_id]

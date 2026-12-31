@@ -193,23 +193,34 @@ class ReviewSeat:
 
 # Narrow v2 review-seat ceiling (CLAUDE-UK-REVIEW-1129): v1 seats plus native Claude Opus 5.6
 # with Sources required on every seat; no other new seat, model, or transport is permitted.
-_V2_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
+_V2_EARLIER_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
     route="claude",
     family="anthropic",
-    model="claude-opus-5-6",
+    model="claude-opus-5-5",  # not-a-parameter: a value that written policy files hold
     transport="native_claude",
     requires_sources=True,
 )
-# A v2 file written while the seat ran Opus 5.5 (#3160) stays readable; it names the current seat.
-_V2_EARLIER_ANTHROPIC_REVIEW_SEAT = replace(
-    _V2_ANTHROPIC_REVIEW_SEAT,
-    model="claude-opus-5-5",  # not-a-parameter: a value that written policy files hold
-)
-_V2_REVIEW_SEAT_CEILING = frozenset({
-    ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
-    ReviewSeat(route="codex", family="openai", model=None, transport="native_codex", requires_sources=True),
-    _V2_ANTHROPIC_REVIEW_SEAT,
-})
+
+
+def _v2_anthropic_seat() -> ReviewSeat:
+    from lu_machinery.review.ukrainian_seats import anthropic_ukrainian_model
+
+    return replace(_V2_EARLIER_ANTHROPIC_REVIEW_SEAT, model=anthropic_ukrainian_model())
+
+
+def _v2_review_seat_ceiling(anthropic_seat: ReviewSeat) -> frozenset[ReviewSeat]:
+    return frozenset({
+        ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
+        ReviewSeat(route="codex", family="openai", model=None, transport="native_codex", requires_sources=True),
+        anthropic_seat,
+    })
+
+
+def __getattr__(name: str) -> frozenset[ReviewSeat]:
+    """The product serializes this complete ceiling to construct its v2 policy stub."""
+    if name == "_V2_REVIEW_SEAT_CEILING":
+        return _v2_review_seat_ceiling(_v2_anthropic_seat())
+    raise AttributeError(name)
 
 
 @dataclass(frozen=True)
@@ -553,6 +564,7 @@ def _require_v2_envelope(
     content_agent_types: frozenset[str],
     content_families: frozenset[str],
     review_seats: frozenset[ReviewSeat],
+    anthropic_seat: ReviewSeat,
     by_author: Mapping[str, frozenset[str]],
     default: frozenset[str],
 ) -> None:
@@ -565,7 +577,7 @@ def _require_v2_envelope(
         default=default,
     )
     if extra_seats := sorted(
-        review_seats - _V2_REVIEW_SEAT_CEILING,
+        review_seats - _v2_review_seat_ceiling(anthropic_seat),
         key=lambda seat: (seat.route, seat.family, seat.model or "", seat.transport or "", seat.requires_sources),
     ):
         loosened.append(f"ukrainian_review_seats adds {', '.join(_format_v2_seat(seat) for seat in extra_seats)}")
@@ -611,6 +623,9 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
     if not isinstance(raw_seats, list) or not raw_seats:
         raise ProductPolicyError("policy_field_invalid", "seats.ukrainian_review_seats must be a non-empty list")
     review_seats: list[ReviewSeat] = []
+    if version == SCHEMA_VERSION_V2:
+        # Bind the ceiling and migration of a written v2 file (#3160) to the same seat.
+        anthropic_seat = _v2_anthropic_seat()
     seat_fields = _REVIEW_SEAT_FIELDS if version == SCHEMA_VERSION else _V2_REVIEW_SEAT_FIELDS
     for index, raw in enumerate(raw_seats):
         where = f"seats.ukrainian_review_seats[{index}]"
@@ -633,7 +648,7 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
                 transport=transport,
                 requires_sources=requires_sources,
             )
-            review_seats.append(_V2_ANTHROPIC_REVIEW_SEAT if seat == _V2_EARLIER_ANTHROPIC_REVIEW_SEAT else seat)
+            review_seats.append(anthropic_seat if seat == _V2_EARLIER_ANTHROPIC_REVIEW_SEAT else seat)
     _unique_skeletons([seat.route for seat in review_seats], "seats.ukrainian_review_seats routes")
     _unique_skeletons([seat.family for seat in review_seats], "seats.ukrainian_review_seats families")
     _unique_skeletons(
@@ -684,6 +699,7 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
         )
     else:
         _require_v2_envelope(
+            anthropic_seat=anthropic_seat,
             patterns=frozenset(patterns),
             content_agent_types=content_agent_types,
             content_families=content_families,

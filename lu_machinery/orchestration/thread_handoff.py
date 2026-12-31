@@ -4547,14 +4547,16 @@ def _require_cto_native_identity(harness: str, thread_id: str) -> None:
         if os.environ.get("LEARN_UKRAINIAN_SESSION_ID") != thread_id:
             raise ValueError("CTO_NATIVE_ID_UNVERIFIED")
         return
+    from lu_machinery.review.model_catalog import load_model_catalog
     from lu_machinery.session_supervisor import codex_cto_hook_identity
 
     try:
         codex_cto_hook_identity({
             "session_id": thread_id, "hook_event_name": "PreToolUse",
-            "cwd": os.environ.get("LC_SESSION_ROOT"), "model": "gpt-6.3-astra",
+            "cwd": os.environ.get("LC_SESSION_ROOT"),
+            "model": load_model_catalog()["orchestrator_seats"]["codex"]["cto"]["model_id"],
         }, "PreToolUse")
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
         raise ValueError("CTO_NATIVE_ID_UNVERIFIED") from exc
 
 

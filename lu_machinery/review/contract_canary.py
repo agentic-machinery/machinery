@@ -39,6 +39,7 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_credentials import SELECTOR_ENV, repository_registry
 from lu_machinery.common.repo_root import MACHINERY_ENV_VARS, STATE_ROOT_ENV
 from lu_machinery.config_layer import CONFIG_DIR_ENV, load_config_data, packaged_config_path
+from lu_machinery.config_layer.agent_defaults import LiveMapping
 
 # The machinery package's directory name, which a change lists its files under, from this module's
 # unresolved location: a symlinked package keeps its checkout name, and a short import spelling
@@ -406,11 +407,24 @@ def dispatch_when_admitted(
         delay = min(2 * delay, _ADMISSION_RETRY_MAX_S)
 
 
-_RUN_MODELS = {
-    "codex": "gpt-6.2-sol",
-    "claude": "claude-opus-5-6",
-    "agy": "gemini-4-neon-high",
-}
+# Release preflight reads this literal from the candidate without importing it.
+_RUN_TRANSPORTS = {"codex": "native_codex", "claude": "native_claude", "agy": "agy"}
+
+
+def canary_models(
+    transports: Mapping[str, str] = _RUN_TRANSPORTS, *, base_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Use the formal defaults' wire IDs from one validated catalog snapshot."""
+    from lu_machinery.review.model_catalog import formal_review_wire, load_model_catalog, validate_catalog
+
+    catalog = load_model_catalog() if base_path is None else validate_catalog(
+        load_config_data("model_catalog.yaml", base_path=base_path, env=env)
+    )
+    return {route: formal_review_wire(route, transport, catalog) for route, transport in transports.items()}
+
+
+_RUN_MODELS = LiveMapping(canary_models)
 ACCOUNTS_CONFIG = "contract_canary_accounts.yaml"
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
@@ -698,13 +712,14 @@ def run(args: argparse.Namespace) -> int:
     if args.hard_timeout <= 0:
         raise CanaryError("--hard-timeout must be positive")
     routes = required_routes()
-    if set(routes) != set(_RUN_MODELS):
+    if set(routes) != set(_RUN_TRANSPORTS):
         raise CanaryError("required routes changed; update the supported canary model map before running")
     config_env = {**env, CONFIG_DIR_ENV: inherited[CONFIG_DIR_ENV]} if CONFIG_DIR_ENV in inherited else env
     # Like release preflight, a dry run inspects an explicit base so a retained
     # runtime snapshot cannot hide a malformed account override.
     accounts_path = packaged_config_path(ACCOUNTS_CONFIG) if args.dry_run else None
-    plan = configured_canary_plan(_RUN_MODELS, base_path=accounts_path, env=config_env)
+    models = canary_models(base_path=packaged_config_path("model_catalog.yaml") if args.dry_run else None, env=config_env)
+    plan = configured_canary_plan(models, base_path=accounts_path, env=config_env)
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):
         raise CanaryError(f"{WHEELHOUSE_ENV} must be the absolute path of an existing wheelhouse directory")

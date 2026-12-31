@@ -28,6 +28,7 @@ from lu_machinery import state_paths
 from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.repo_root import MachineryConfigError, primary_root, state_root
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
 from lu_machinery.dispatcher.cli import ALIASES, finite_number
 from lu_machinery.orchestration.execution_safe_git import run_git
 from lu_machinery.orchestration.task_record_store import (
@@ -856,7 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--note", default="")
     dispatch.add_argument("--mode", default="read-only", choices=["read-only", "workspace-write", "danger"])
     dispatch.add_argument("--model", help="Exact model required by dispatch v2; omission is refused by v2.")
-    dispatch.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    dispatch.add_argument("--effort", choices=load_agent_defaults()["efforts"])
     dispatch.add_argument("--cwd")
     dispatch.add_argument("--worktree", nargs="?", const="auto")
     dispatch.add_argument(

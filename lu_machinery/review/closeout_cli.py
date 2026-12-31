@@ -2129,7 +2129,7 @@ Examples:
   .venv/bin/python {_ENTRY} --state-file .agent/review.json \\
     target --mode pr --pr 8946 --repo-root .
   .venv/bin/python {_ENTRY} --state-file .agent/review.json \\
-    resolve-reviewer --author-model codex:gpt-6.2-sol --risk high --domain infra \\
+    resolve-reviewer --author-model codex --risk high --domain infra \\
     --owned-path {_EXAMPLE_OWNED_PATH}
   .venv/bin/python {_ENTRY} --state-file .agent/review.json \\
     resolve-reviewer --author-model claude --subject-seat grok
@@ -2310,7 +2310,7 @@ def _build_parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python {_ENTRY} --state-file .agent/review.json \\\n"
             "    resolve-reviewer --author-model claude --risk high\n"
             f"  .venv/bin/python {_ENTRY} --state-file .agent/review.json \\\n"
-            "    resolve-reviewer --author-model codex:gpt-6.2-sol --domain infra --risk high \\\n"
+            "    resolve-reviewer --author-model codex --domain infra --risk high \\\n"
             f"    --owned-path {_EXAMPLE_OWNED_PATH} --claude-account b\n"
             f"  .venv/bin/python {_ENTRY} --state-file .agent/review.json \\\n"
             "    resolve-reviewer --author-family automation --risk high\n"
@@ -2344,7 +2344,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action=_AuthorModel,
         help=(
             "Supply once. Concrete seat/model id, or '<ambiguous-harness>:<concrete-model>' "
-            "(e.g. 'cursor:claude-opus-5-6') to disambiguate a multi-model harness session. "
+            "to disambiguate a multi-model harness session. "
             "Required unless --author-family automation is supplied."
         ),
     )
@@ -2425,7 +2425,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Seat whose boundary this change governs (repeatable). Default: none. "
             "Matching reviewer candidates are excluded and the trace records why. "
-            "Example: --subject-seat grok. Aliases such as grok-build and grok-4.7 "
+            "Example: --subject-seat grok. Aliases such as grok-build "
             "normalize to the seat. Does not change the quality ladder."
         ),
     )
@@ -2492,7 +2492,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fr = finding_sub.add_parser("raise")
     fr.add_argument("--id", required=True, help="Finding id. Example: F1")
     fr.add_argument("--summary", required=True, help="One-line finding summary. Example: governed seat can self-review")
-    fr.add_argument("--source", required=True, help="Who raised it. Example: reviewer:gpt-6.2-sol")
+    fr.add_argument("--source", required=True, help="Who raised it. Example: reviewer:codex")
     fa = finding_sub.add_parser("adjudicate")
     fa.add_argument("--id", required=True, help="Finding id to adjudicate. Example: F1")
     fa.add_argument(

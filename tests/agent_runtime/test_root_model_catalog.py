@@ -1385,7 +1385,12 @@ def test_sol_defaults_and_escalations_use_high_across_catalog():
             for index, child in enumerate(value):
                 visit(child, f"{path}[{index}]")
 
-    visit(load_model_catalog(), "catalog")
+    catalog = load_model_catalog()
+    # The transport diagnostic is a medium-effort probe, outside the work and escalation lanes.
+    routing = dict(catalog["execution_routing"])
+    probe = routing.pop("codex_transport_health")
+    assert (probe["model_id"], probe["effort"]) == (CURRENT_SOL, "medium")
+    visit({**catalog, "execution_routing": routing}, "catalog")
     # Seven bindings since the Cursor seat (escalation to Sol) retired with Grok (GROK-CANCEL-1110).
     assert len(bindings) == 7
 

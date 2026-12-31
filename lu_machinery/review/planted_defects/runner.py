@@ -50,11 +50,11 @@ PRIORITIES = ("P0", "P1", "P2", "P3")
 BLOCKING_PRIORITIES = frozenset({"P0", "P1", "P2"})
 STREAM_ATTESTED_AGENTS = frozenset({"grok", "agy"})
 REVIEW_ROLES = frozenset({"standard_review", "critical_review", "strong_review"})
-SEAT_ALIASES: dict[str, str] = {
-    "sol": "gpt-6.2-sol",
-    "opus": "claude-opus-5-6",
-    "neon": "gemini-4-neon",
-    "grok": "grok-4.7",
+SEAT_ALIASES = {
+    "sol": "openai_frontier",
+    "opus": "anthropic_authority",
+    "neon": "google_bounded",
+    "grok": "xai_reviewer",
 }
 DEFAULT_JUDGE_ORDER: tuple[str, ...] = ("opus", "sol", "neon", "grok")
 _ROUTE_TO_AGENT: tuple[tuple[str, str], ...] = (
@@ -430,19 +430,22 @@ def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None 
     return cases, digest
 
 
-def resolve_seat(seat: str, *, catalog: Mapping[str, Any] | None = None, effort: str = "high") -> SeatConfig:
+def resolve_seat(seat: str, *, catalog: Mapping[str, Any] | None = None, effort: str | None = None) -> SeatConfig:
     """Resolve a seat alias or catalog model ID from ``model_catalog.yaml``; fail closed on retired/unknown seats."""
     raw = seat.strip()
     if not raw:
         raise PlantedDefectError("seat must be non-empty")
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
+    if effort is None:
+        effort = str(cat["execution_routing"]["planted_defects"]["effort"])
     effort_clean = effort.strip().lower()
     if not VARIANT_SUFFIX.fullmatch(effort_clean):
         raise PlantedDefectError(f"invalid effort {effort!r}")
-    cat = dict(catalog) if catalog is not None else load_model_catalog()
     models = cat.get("models")
     if not isinstance(models, Mapping):
         raise PlantedDefectError("model catalog has no models mapping")
-    lookup = SEAT_ALIASES.get(raw.lower(), raw)
+    alias = SEAT_ALIASES.get(raw.lower())
+    lookup = cat["seats"][alias]["model_id"] if alias else raw
     catalog_id = canonical_model_id(lookup, cat) or lookup
     info = models.get(catalog_id)
     if not isinstance(info, Mapping):
@@ -553,7 +556,7 @@ def resolve_judge_seat(
     """Resolve an active, critical-review-capable judge seat outside ``reviewer_seat.family``."""
     cat = dict(catalog) if catalog is not None else load_model_catalog()
     if judge is not None:
-        selected = resolve_seat(judge, catalog=cat, effort="high")
+        selected = resolve_seat(judge, catalog=cat)
         if selected.family == reviewer_seat.family:
             raise PlantedDefectError(
                 f"judge seat {selected.seat!r} ({selected.catalog_model}) shares family {selected.family!r} "
@@ -563,7 +566,7 @@ def resolve_judge_seat(
         return selected
     for alias in DEFAULT_JUDGE_ORDER:
         try:
-            candidate = resolve_seat(alias, catalog=cat, effort="high")
+            candidate = resolve_seat(alias, catalog=cat)
             if candidate.family == reviewer_seat.family:
                 continue
             validate_seat_for_risk(candidate, "critical", catalog=cat)
@@ -716,7 +719,7 @@ def _validate_adjudication(
     if not isinstance(judge_family, str) or not judge_family.strip():
         return None
     try:
-        judge_seat = resolve_seat(judge_model, catalog=catalog, effort="high")
+        judge_seat = resolve_seat(judge_model, catalog=catalog)
         validate_seat_for_risk(judge_seat, "critical", catalog=catalog)
     except PlantedDefectError:
         return None
@@ -836,7 +839,7 @@ def _row_seat(row: Mapping[str, Any], *, expected_seat: SeatConfig | None, catal
             return None
         return expected_seat
     seat_spec = row.get("catalog_model") or row.get("seat")
-    effort = row.get("effort") or "high"
+    effort = row.get("effort") or catalog["execution_routing"]["planted_defects"]["effort"]
     if not isinstance(seat_spec, str) or not isinstance(effort, str):
         return None
     try:
@@ -1380,8 +1383,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--effort",
-        default="high",
-        help="Reviewer effort passed to lu_machinery.dispatch (default: high).",
+        help="Reviewer effort passed to lu_machinery.dispatch (default: catalog planted_defects effort).",
     )
     parser.add_argument(
         "--task-family",
@@ -1512,7 +1514,7 @@ def main(argv: list[str] | None = None) -> int:
                 if expected_seat is None and isinstance(manifest.get("seat") or manifest.get("catalog_model"), str):
                     expected_seat = resolve_seat(
                         str(manifest.get("seat") or manifest["catalog_model"]),
-                        effort=str(manifest.get("effort") or "high"),
+                        effort=str(manifest["effort"]) if manifest.get("effort") else None,
                     )
             else:
                 cases = (

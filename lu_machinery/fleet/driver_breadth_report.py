@@ -43,10 +43,12 @@ _DEFAULT_AGENT_TIER = {
 # All model-id hints match delimiter-bounded segments (or multi-segment
 # compounds like gpt-5.6-sol / claude-fable). Bare substring matching mis-tiers
 # e.g. gemini-3.6-flash-high (flash) and gemini-* (mini inside gemini).
-_AUTHORITY_TOKEN_RE = re.compile(r"(?:^|[-_.])(?:fable|sol|opus|claude-fable|claude-opus|gpt-5\.6-sol)(?:$|[-_.])")
+_AUTHORITY_TOKEN_RE = re.compile(
+    r"(?:^|[-_.])(?:fable|sol|opus|claude-fable|claude-opus|gpt-5\.6-sol)(?:$|[-_.])",  # not-a-parameter: old task IDs
+)
 _HEAP_TOKEN_RE = re.compile(r"(?:^|[-_.])(?:luna|haiku|flash|mini|laguna|k2\.5)(?:$|[-_.])")
 _PRACTICAL_OVERRIDE_RE = re.compile(
-    r"flash-high|gemini-3\.[0-9]+-flash-high|gpt-5\.6-terra|claude-sonnet",
+    r"flash-high|gemini-3\.[0-9]+-flash-high|gpt-5\.6-terra|claude-sonnet",  # not-a-parameter: old task tier exceptions
 )
 
 

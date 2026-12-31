@@ -298,6 +298,16 @@ execution_routing:
     model_id: {role: designated_authorities, seat: google_bounded, transport: agy, field: wire_id}
   claude_advised:
     model_id: {role: routine_mechanical, transport: native_claude}
+  intake_triage:
+    model_id: {role: mechanical_classification, transport: native_claude}
+  codex_transport_health:
+    model_id: {role: openai_frontier_coder, transport: native_codex}
+    effort: medium
+  # Only when neither the caller nor the predecessor specifies an effort.
+  release_takeover:
+    effort: high
+  planted_defects:
+    effort: high
   lexical_review:
     effort: high
   # The one native Codex model the short-rules trial may run (dispatch --rules short).

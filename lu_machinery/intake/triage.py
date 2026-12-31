@@ -40,9 +40,9 @@ from lu_machinery.intake.models import (
     safe_summary,
     scrub_opsec_text,
 )
+from lu_machinery.review.model_catalog import routing_model
 
 HAIKU_PROVIDER = "claude"
-HAIKU_MODEL = "claude-haiku-5-5"
 PROPOSAL_TAG = "[proposal - awaiting security review]"
 
 _VALID_IMPACTS: frozenset[str] = frozenset({"HIGH", "MEDIUM", "LOW"})
@@ -53,6 +53,13 @@ _HAIKU_ENV_KEYS: tuple[str, ...] = ("PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR")
 _EMPTY_MCP_CONFIG_JSON = '{"mcpServers":{}}\n'
 
 LlmRunner = Callable[[str, str, str, float], str]
+
+
+def __getattr__(name: str) -> str:
+    """Keep the former module constant available to callers without caching a seat."""
+    if name == "HAIKU_MODEL":
+        return routing_model("execution_routing", "intake_triage")
+    raise AttributeError(name)
 
 
 class TriageError(RuntimeError):
@@ -323,12 +330,13 @@ def triage_items(
         if no_llm or item.event_key.startswith("cli-drift:") or (isinstance(item, ReleaseItem) and not item.classify):
             verdicts[item.event_key] = deterministic_triage(item)
             continue
+        model = routing_model("execution_routing", "intake_triage")
         try:
             verdicts[item.event_key] = parse_triage_json(
-                runner(HAIKU_PROVIDER, HAIKU_MODEL, build_triage_prompt(item), timeout),
+                runner(HAIKU_PROVIDER, model, build_triage_prompt(item), timeout),
                 event_key=item.event_key,
                 provider=HAIKU_PROVIDER,
-                model=HAIKU_MODEL,
+                model=model,
                 release=item if isinstance(item, ReleaseItem) else None,
             )
             stats["haiku_ok"] += 1

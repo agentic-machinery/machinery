@@ -763,3 +763,61 @@ def test_grok_review_uses_the_seat_effort_even_after_import(tmp_path: Path, monk
         grok.build(spec, {})
     argv = grok.build(replace(spec, effort="medium"), {}).argv
     assert argv[argv.index("--effort") + 1] == grok.REVIEW_EFFORT == "medium"
+
+
+def test_intake_uses_the_classification_seat_for_call_and_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An imported triage runner can call or record the previous classifier after a seat change."""
+    from lu_machinery.intake import triage
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    catalog = load_model_catalog()
+    previous = catalog["seats"]["mechanical_worker"]["model_id"]
+    model = "example-classifier-88"
+    _write_override(directory, "model_catalog.yaml", json.dumps({
+        "models": {model: {**catalog["models"][previous], "routing_wire_ids": {"native_claude": model}}},
+        "seats": {"mechanical_worker": {"model_id": model}},
+    }))
+    calls = []
+
+    def answer(provider: str, pin: str, prompt: str, timeout: float) -> str:
+        calls.append((provider, pin))
+        return json.dumps(dict(impact="LOW", affects_us="no", one_line_summary="Example.", suggested_action="Read."))
+
+    item = triage.IntakeItem("feed:event", "Example", "", "source", "topic", (), "low", "summary", "collector")
+    verdicts, _ = triage.triage_items([item], llm_runner=answer)
+    assert calls == [("claude", model)]
+    assert verdicts[item.event_key].model == model
+
+
+def test_catalog_requires_transport_probe_effort(tmp_path: Path) -> None:
+    """A missing probe effort must fail by name before a transport call can use an implicit default."""
+    catalog = yaml.safe_load(machinery_path("config/model_catalog.yaml").read_text(encoding="utf-8"))
+    catalog["execution_routing"].setdefault("codex_transport_health", {}).pop("effort", None)
+    path = tmp_path / "model_catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match=r"model_catalog.yaml.*execution_routing.codex_transport_health.effort"):
+        load_config(path.name, base_path=path, override_dir=_make_override_dir(tmp_path))
+
+
+def test_product_policy_opus_import_tracks_the_admitted_ukrainian_seat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed policy consumers still import OPUS and must see the seat used for eligibility."""
+    monkeypatch.setattr(ukrainian_seats, "anthropic_ukrainian_model", lambda: "example-ukrainian-reviewer")
+    from lu_machinery.review.ukrainian_seats import OPUS
+
+    assert ukrainian_seats.eligible_ukrainian_seat("claude", "anthropic", OPUS)
+
+
+def test_product_stub_ceiling_matches_written_v2_policy() -> None:
+    """The consumer serializes the whole ceiling. Omitting a seat silently denies it only in the stub."""
+    from dataclasses import asdict
+
+    from lu_machinery.orchestration import product_policy
+    from tests.orchestration.test_dispatch_admission import _v2_policy_doc
+
+    seats = [asdict(seat) for seat in product_policy._V2_REVIEW_SEAT_CEILING]
+    stub = product_policy.parse_policy(_v2_policy_doc(seats=seats))
+    assert stub == product_policy.parse_policy(_v2_policy_doc())
+    assert stub.is_ukrainian_review_seat(
+        "claude", "anthropic", model=ukrainian_seats.OPUS, transport="native_claude", sources_available=True,
+    )

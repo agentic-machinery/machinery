@@ -41,7 +41,7 @@ TOOLS = (_tool("ci", "component_shadow.py"), _tool("ci", "components.py"), _tool
          _tool("ci", "deploy_paths.py"), POLICY_REL)
 REVIEW_EDGE_CENSUS = {
     "head_sha": "c3695226db3b18ec0e3ab42c9a7a3221e00df69c",
-    "source": "claude-opus-5-5 review of record; measured selection, not the current census",
+    "source": "claude-opus-5-5 review of record; measured selection, not the current census",  # not-a-parameter: census attribution
     "total": 14692,
     "by_kind": {"file_reads": 10379, "subprocess": 2427, "sys_path": 1641,
                 "dynamic_loads": 240, "missing_imports": 5},

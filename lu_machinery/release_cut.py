@@ -48,7 +48,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from lu_machinery import host_context, release_proofs
 from lu_machinery.common import json_depth, task_scratch, test_slots
@@ -69,7 +69,6 @@ _BUMP = re.compile(r"chore\(release\): record \d+\.\d+\.\d+ and start \d+\.\d+\.
 _VERSION = re.compile(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})")
 # Same value grammar as lu_machinery.ci.check_agent_attribution (``X-Agent: <agent>/<task-id>``).
 _X_AGENT = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*/[A-Za-z0-9._-]+")
-_X_AGENT_EXAMPLE = "claude/claude-opus-5-6"
 # The contract canary's outer deadline before its admission wait: route run (1200 s), settlement and cleanup.
 _CANARY_ALLOWANCE_S = 2400
 # The 3.3 GB failed cut on 27 December still had consumer checks to run. Allow
@@ -124,9 +123,7 @@ SCHEDULED_RELEASE_WINDOWS_UTC: tuple[tuple[int, int], ...] = ((4, 0), (17, 0))
 SCHEDULED_WINDOW_GRACE_MINUTES = 30
 # Automated adoption review seat (#3012): route to Neon on AGY account b instead of Sol (codex:b).
 ADOPTION_REVIEW_AGENT = "agy"
-ADOPTION_REVIEW_MODEL = "gemini-4-neon-high"
 ADOPTION_REVIEW_AGY_ACCOUNT = "b"
-ADOPTION_REVIEW_CANDIDATE_NAME = "gemini-4-neon-high-b"
 # Runtime-affecting paths for scheduled release-window gating (#3012).
 _NON_WHEEL_MACHINERY_PATHS = frozenset({
     "lu_machinery/ci/history-tests.txt",
@@ -1185,8 +1182,8 @@ def _render_release_review_brief(
     )
 
 
-def _is_adoption_neon_b(entry: Mapping[str, object]) -> bool:
-    """True when a resolver candidate targets Neon (``gemini-4-neon-high``) on AGY account ``b``."""
+def _is_adoption_neon_b(entry: Mapping[str, object], catalog: dict[str, Any]) -> bool:
+    """Match the AGY review seat's wire ID or its canonical model with the seat effort on account b."""
     from lu_machinery.review.model_catalog import resolve_catalog_model_id
 
     invocation = entry.get("invocation")
@@ -1201,11 +1198,13 @@ def _is_adoption_neon_b(entry: Mapping[str, object]) -> bool:
         return False
     if options.get("--agy-account") != ADOPTION_REVIEW_AGY_ACCOUNT:
         return False
-    expected_canonical = resolve_catalog_model_id(ADOPTION_REVIEW_MODEL)
-    model = resolve_catalog_model_id(options.get("--model", ""))
-    if expected_canonical is None or model != expected_canonical:
+    seat = catalog["seats"]["google_bounded"]
+    model = resolve_catalog_model_id(options.get("--model", ""), catalog)
+    if model is None or model != seat["model_id"]:
         return False
-    return options.get("--effort") == "high" or options.get("--model") == ADOPTION_REVIEW_MODEL
+    wire: str = catalog["models"][model]["routing_wire_ids"]["agy"]
+    effort: str = seat["routes"]["native_b"]["effort"]
+    return options.get("--effort") == effort or options.get("--model") == wire
 
 
 def _select_release_reviewer(
@@ -1221,7 +1220,12 @@ def _select_release_reviewer(
     assert isinstance(selected, Mapping)
     if kind != "adopt":
         return selected, None
-    if _is_adoption_neon_b(selected):
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    catalog = load_model_catalog()
+    seat = catalog["seats"]["google_bounded"]
+    wire = catalog["models"][seat["model_id"]]["routing_wire_ids"]["agy"]
+    if _is_adoption_neon_b(selected, catalog):
         return selected, None
     trace = resolved.get("trace")
     if not isinstance(trace, list):
@@ -1230,10 +1234,10 @@ def _select_release_reviewer(
     eligible_any: Mapping[str, object] | None = None
     ineligible_reason: str | None = None
     for entry in trace:
-        if not isinstance(entry, Mapping) or not _is_adoption_neon_b(entry):
+        if not isinstance(entry, Mapping) or not _is_adoption_neon_b(entry, catalog):
             continue
         if entry.get("status") == "eligible":
-            if entry.get("name") == ADOPTION_REVIEW_CANDIDATE_NAME:
+            if entry.get("name") == seat["routes"]["native_b"]["legacy_name"]:
                 eligible_named = entry
                 break
             if eligible_any is None:
@@ -1244,13 +1248,13 @@ def _select_release_reviewer(
     if preferred is not None:
         return (
             preferred,
-            f"adoption review routed to {ADOPTION_REVIEW_MODEL} "
+            f"adoption review routed to {wire} "
             f"({ADOPTION_REVIEW_AGENT}:{ADOPTION_REVIEW_AGY_ACCOUNT})",
         )
     if ineligible_reason is not None:
         return (
             selected,
-            f"preferred adoption reviewer {ADOPTION_REVIEW_MODEL} "
+            f"preferred adoption reviewer {wire} "
             f"({ADOPTION_REVIEW_AGENT}:{ADOPTION_REVIEW_AGY_ACCOUNT}) ineligible "
             f"({ineligible_reason}); using resolver fallback",
         )
@@ -1522,10 +1526,16 @@ class Decision:
     version: str
 
 
+def _x_agent_example() -> str:
+    from lu_machinery.review.model_catalog import routing_model
+
+    return "claude/" + routing_model("formal_cf_defaults", "claude")
+
+
 def x_agent_value(value: str, *, command: str) -> str:
     """Require an X-Agent trailer the review recorder can attribute on each destination PR."""
     if not _X_AGENT.fullmatch(value):
-        raise argparse.ArgumentTypeError(f"{value!r} must be <agent>/<task-or-seat>, for example {_X_AGENT_EXAMPLE}")
+        raise argparse.ArgumentTypeError(f"{value!r} must be <agent>/<task-or-seat>, for example {_x_agent_example()}")
 
     from lu_machinery.common.repo_root import (
         MachineryConfigError,
@@ -1541,7 +1551,7 @@ def x_agent_value(value: str, *, command: str) -> str:
     from lu_machinery.review.record_cf_verdict import RecordError, _attribute_trailer
     from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES
 
-    error = f"{value!r} must resolve to an author family for review. Use a value such as {_X_AGENT_EXAMPLE}."
+    error = f"{value!r} must resolve to an author family for review. Use a value such as {_x_agent_example()}."
     try:
         try:
             task_root = tasks_dir()
@@ -2402,8 +2412,8 @@ def canary_plan(
 ) -> dict[str, tuple[str, dict[str, str]]] | None:
     """The candidate canary's ``{route: (model, {flag: value})}`` from its ``contract_canary.py`` text, or None.
 
-    Read the candidate's literal ``_RUN_MODELS`` without running candidate code. Current candidates
-    supply accounts separately. Older candidates encode dispatch flags in the literal tuples.
+    Read the transport map and candidate catalog without executing candidate code.
+    Older candidates supply literal model IDs or tuples with embedded account flags.
     """
     import ast
 
@@ -2411,8 +2421,10 @@ def canary_plan(
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return None
-    values = [node.value for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
-              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "_RUN_MODELS"]
+    assignments = [(node.targets[0].id, node.value) for node in tree.body
+                   if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)]
+    transports = [value for key, value in assignments if key == "_RUN_TRANSPORTS"]
+    values = transports or [value for key, value in assignments if key == "_RUN_MODELS"]
     if len(values) != 1:
         return None
     try:
@@ -2423,10 +2435,15 @@ def canary_plan(
         return None
     if all(isinstance(route, str) and isinstance(model, str) for route, model in literal.items()):
         from lu_machinery.config_layer import ConfigLayerError
-        from lu_machinery.review.contract_canary import ACCOUNTS_CONFIG, configured_canary_plan
+        from lu_machinery.review.contract_canary import ACCOUNTS_CONFIG, canary_models, configured_canary_plan
 
         if accounts_path is None:
             raise CutError(f"contract canary candidate is missing config/{ACCOUNTS_CONFIG}")
+        if transports:
+            try:
+                literal = canary_models(literal, base_path=accounts_path.with_name("model_catalog.yaml"), env=env)
+            except (ConfigLayerError, OSError, ValueError, KeyError) as exc:
+                raise CutError(f"contract canary model_catalog.yaml: {exc}") from None
         try:
             return configured_canary_plan(literal, base_path=accounts_path, env=env)
         except ConfigLayerError as exc:
@@ -3049,6 +3066,10 @@ class Cut:
         with tempfile.TemporaryDirectory(dir=self.work) as temporary:
             accounts_path = Path(temporary) / ACCOUNTS_CONFIG
             accounts_path.write_text(self.git(clone, "show", f"{self.head}:{config_path}"), encoding="utf-8")
+            if "_RUN_TRANSPORTS" in source:
+                catalog_path = accounts_path.with_name("model_catalog.yaml")
+                catalog_path.write_text(self.git(clone, "show", f"{self.head}:lu_machinery/config/model_catalog.yaml"),
+                                        encoding="utf-8")
             return canary_plan(source, accounts_path=accounts_path, env=canary_environment(env) or env)
 
     def check_capacity(self, source: Path) -> None:
@@ -6104,10 +6125,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         description=__doc__.splitlines()[0] + "\nRun on the host with gh and push credentials, outside a worker.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        f"  .venv/bin/python -I -m lu_machinery.release_cut cut --x-agent {_X_AGENT_EXAMPLE}\n"
-        f"  .venv/bin/python -I -m lu_machinery.release_cut cut --dry-run --x-agent {_X_AGENT_EXAMPLE}\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut cut --x-agent $X_AGENT\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut cut --dry-run --x-agent $X_AGENT\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut pre-cut --if-runtime-changes\n"
-        f"  .venv/bin/python -I -m lu_machinery.release_cut post-release --x-agent {_X_AGENT_EXAMPLE}\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut post-release --x-agent $X_AGENT\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut advance\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  accept/bin/python -I -m lu_machinery.release_cut consumer-collection --python accept/bin/python \\\n"
@@ -6131,8 +6152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                        ("post-release", "Open the post-release PR for the last tag (record changelog, bump)")):
         command = sub.add_parser(name, help=text, description=text)
         command.add_argument("--x-agent", required=True, type=partial(x_agent_value, command=name),
-                             help=f"Required <agent>/<task-or-seat> trailer. The review recorder must resolve its "
-                                  f"author family. Example: {_X_AGENT_EXAMPLE}")
+                             help="Required <agent>/<task-or-seat> trailer. The review recorder must resolve its "
+                                  "author family.")
         command.add_argument("--work", type=Path,
                              help="Empty caller-managed directory, e.g. ./cut-work (default: managed scratch under the state root)")
         command.add_argument("--machinery-remote", help="Machinery Git remote (default: its GitHub URL)")
@@ -6248,8 +6269,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     review_cmd.add_argument("--kind", choices=RELEASE_PR_KINDS, default=None,
                             help="Release PR kind (default: inferred from fleet repo)")
     review_cmd.add_argument("--x-agent", default=None,
-                            help=f"Optional <agent>/<task-or-seat> author trailer (example: {_X_AGENT_EXAMPLE}); "
-                                 "omitted derives author model from the PR commits")
+                            help="Optional <agent>/<task-or-seat> author trailer. When "
+                                 "omitted, derive the author model from the PR commits")
     review_cmd.add_argument("--decision-owner", default=DEFAULT_REVIEW_DECISION_OWNER,
                             help=f"Coordinator decision owner recorded in pr_ownership (default: {DEFAULT_REVIEW_DECISION_OWNER})")
     review_cmd.add_argument("--reason", default=None, help="Single-line custody reason (default: release-cut <kind> PR awaiting review)")
@@ -6433,7 +6454,7 @@ def _dispatch_review(args: argparse.Namespace) -> int:
     if args.x_agent is not None and not _X_AGENT.fullmatch(args.x_agent):
         print(
             f"dispatch-review failed: --x-agent {args.x_agent!r} must be <agent>/<task-or-seat>, "
-            f"for example {_X_AGENT_EXAMPLE}",
+            f"for example {_x_agent_example()}",
             file=sys.stderr,
         )
         return 2

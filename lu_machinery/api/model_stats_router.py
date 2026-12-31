@@ -2062,9 +2062,11 @@ def _charts(models: list[dict[str, Any]], prs: list[dict[str, Any]], rows: list[
             "low_sample": approval["n"] < LOW_SAMPLE and write_tasks < LOW_SAMPLE,
         }
 
-    neon_arms = [_arm("gemini-4-neon", effort) for effort in ("medium", "high")]
-    neon_unknown = _arm("gemini-4-neon", UNKNOWN_EFFORT)
-    hydrogen = by_name.get("gemini-4-hydrogen")
+    # These API fields compare named historical cohorts, even with no readable catalog.
+    neon = "gemini-4-neon"  # not-a-parameter: the Neon experiment follows recorded identities across seat changes
+    neon_arms = [_arm(neon, effort) for effort in ("medium", "high")]
+    neon_unknown = _arm(neon, UNKNOWN_EFFORT)
+    hydrogen = by_name.get("gemini-4-hydrogen")  # not-a-parameter: the Hydrogen cohort must not move with the driver seat
     ukrainian = []
     for model in (*writes, *reviews):
         for task_class in model.get("by_class", []):
@@ -2091,7 +2093,7 @@ def _charts(models: list[dict[str, Any]], prs: list[dict[str, Any]], rows: list[
         "trends": trends,
         "reviewers": reviewers,
         "durations": durations,
-        "neon": {"model": "gemini-4-neon", "arms": neon_arms,
+        "neon": {"model": neon, "arms": neon_arms,
                  "unknown_effort": neon_unknown if neon_unknown["write_tasks"] or neon_unknown["review_tasks"] else None,
                  "enough": all(arm["review_results"] >= LOW_SAMPLE for arm in neon_arms)
                  or all(arm["write_tasks"] >= LOW_SAMPLE for arm in neon_arms)},
