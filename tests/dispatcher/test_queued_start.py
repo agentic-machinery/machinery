@@ -1680,7 +1680,7 @@ def test_scaled_writer_does_not_keep_a_meter_turn_when_load_also_blocks_it(
 
 # Each case goes through the queue's refusal hook and the detached waiter's normal pause.
 _WAIT = (
-    "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "pressure_unknown",
+    "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "disk_busy", "cpu_busy", "pressure_unknown",
     "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
     "repositories_unreported", "models_unreported", "accounts_unreported", "queue_order",
     "git_timeout", "commit_fetch_failed", "server_closed",
@@ -1829,6 +1829,24 @@ def test_same_peer_refusal_waits_in_place_and_notifies_once_after_an_hour(peer_w
     assert store.list_tasks() == []
     if reason not in {"git_timeout", "commit_fetch_failed"}:
         assert ticket["holds_back"]
+
+
+def test_a_server_that_swings_between_busy_readings_still_warns_after_an_hour(peer_wait):
+    """Each new word for the same full server restarts the hour, so a job can wait for days without a notice."""
+    w = peer_wait
+    assert w.refuse("load_above_aim") == os.EX_TEMPFAIL
+    since = queue.find("pinned")["limits_since"]
+    for word in ("disk_busy", "cpu_busy", "disk_busy"):
+        w.elapsed += 1200
+        assert w.refuse(word) == os.EX_TEMPFAIL
+        shown = queue.find("pinned")
+        assert (shown["limits"], shown["limits_since"]) == ([word], since)
+    w.tick()
+    [message] = w.messages
+    assert "disk_busy" in message["body"]
+    w.elapsed += 60
+    assert w.refuse("does_not_fit") == os.EX_TEMPFAIL
+    assert queue.find("pinned")["limits_since"] > since
 
 
 def test_closure_during_a_cheap_wait_replaces_the_old_warning_and_resets_its_age(peer_wait, monkeypatch):

@@ -4021,6 +4021,8 @@ _TRANSIENT_PEER_CODES = frozenset({
     "below_memory_floor",
     "memory_pressure_high",
     "load_above_aim",
+    "disk_busy",
+    "cpu_busy",
 })
 
 

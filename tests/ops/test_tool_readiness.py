@@ -703,7 +703,7 @@ def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_pat
         assert row["error"]
 
 
-@pytest.mark.parametrize("code", ["does_not_fit", "load_above_aim"])
+@pytest.mark.parametrize("code", ["does_not_fit", "load_above_aim", "disk_busy", "cpu_busy"])
 def test_a_full_peer_is_unchecked_like_a_full_server(tmp_path: Path, code: str) -> None:
     """Defect class: a peer without memory headroom, or above its load aim, is refused with another exit status, so its
     cells read as refused tools."""
