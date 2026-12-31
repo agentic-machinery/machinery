@@ -1,17 +1,18 @@
-"""Export cached aggregate GoatCounter statistics."""
+"""Keep GoatCounter visitor days and export only the cached aggregates."""
 
 from __future__ import annotations
 
 import logging
 import os
 from collections.abc import Iterator
+from datetime import date
+from hashlib import sha256
 from http.client import HTTPException
 from time import monotonic
-from typing import NamedTuple, cast
+from typing import NamedTuple, TypeGuard, cast
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from uuid import uuid4
 
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 
@@ -34,12 +35,48 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _count(value: object) -> TypeGuard[int]:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+type _Daily = tuple[tuple[str, int], ...]
+
+
+def _visitor_days(stats: object) -> _Daily | None:
+    """Keep only an unambiguous series, with the source's dates and gaps."""
+    if not isinstance(stats, list) or not stats:
+        return None
+    days: dict[str, int] = {}
+    for row in stats:
+        if not isinstance(row, dict):
+            return None
+        day, daily = row.get("day"), row.get("daily")
+        if not isinstance(day, str) or day in days or not _count(daily):
+            return None
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                return None
+        except ValueError:
+            return None
+        days[day] = daily
+    return tuple(days.items())
+
+
+class _Counts(NamedTuple):
+    total: int
+    total_events: int
+    daily: _Daily | None
+
+
 class _Observation(NamedTuple):
-    counts: tuple[int, int] | None
+    counts: _Counts | None
     next_fetch: float
     errors: dict[str, int]
     last_success_at: float | None = None
     last_error: str | None = None
+
+    def current_counts(self, now: float) -> _Counts | None:
+        return self.counts if now < self.next_fetch else None
 
     def failed(self, reason: str, next_fetch: float) -> _Observation:
         errors = self.errors.copy()
@@ -56,7 +93,9 @@ class GoatCounterCollector:
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         )
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
-        self._key = f"goatcounter:{uuid4()}"
+        # Snapshot collection constructs a new collector every tick. Share its
+        # in-flight request and result only for the same site and credentials.
+        self._key = "goatcounter:" + sha256((site + "\0" + token).encode()).hexdigest()
 
     @classmethod
     def from_env(cls) -> GoatCounterCollector | None:
@@ -118,18 +157,16 @@ class GoatCounterCollector:
             payload = json_depth.loads(body, max_depth=_MAX_JSON_DEPTH) if len(body) <= _MAX_RESPONSE_BYTES else None
         except ValueError, RecursionError:
             payload = None
-        if isinstance(payload, dict) and all(
-            type(payload.get(key)) is int and 0 <= payload[key] <= 2**63 - 1 for key in ("total", "total_events")
-        ):
-            return _Observation((payload["total"], payload["total_events"]), next_fetch, previous.errors, started)
+        if isinstance(payload, dict) and _count(payload.get("total")) and _count(payload.get("total_events")):
+            counts = _Counts(payload["total"], payload["total_events"], _visitor_days(payload.get("stats")))
+            return _Observation(counts, next_fetch, previous.errors, started)
         return previous.failed("missing_data", next_fetch)
 
     def collect(self) -> Iterator[Metric]:
         observation = self._observation()
-        counts = observation.counts
         now = monotonic()
+        counts = observation.current_counts(now)
         if now >= observation.next_fetch:
-            counts = None
             schedule_cache_refresh(
                 self._key,
                 _REFRESH_SECONDS,
@@ -165,14 +202,13 @@ class GoatCounterCollector:
             errors.add_metric([reason], count)
         yield errors
         if counts is not None:
-            total, events = counts
             yield GaugeMetricFamily(
                 "lu_goatcounter_visitors",
                 "Aggregate GoatCounter visitors including events over the default window.",
-                value=total,
+                value=counts.total,
             )
             yield GaugeMetricFamily(
                 "lu_goatcounter_event_visitors",
                 "Aggregate GoatCounter event visitors over the default window.",
-                value=events,
+                value=counts.total_events,
             )
