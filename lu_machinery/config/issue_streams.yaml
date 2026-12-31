@@ -32,7 +32,8 @@ repos:
 streams:
   epics:
     title: "Epic coordination"
-    epics: [10453, 12239, 12504, 13276, 13452, 13588, 13668, 13882]  # The first seven roots reached GitHub's 100 native sub-issue limit; #13882 is the overflow root.
+    # #13882 and all earlier roots reached GitHub's 100 sub-issue limit. New issues use #15274.
+    epics: [10453, 12239, 12504, 13276, 13452, 13588, 13668, 13882, 15274]
   atlas-practice:
     title: "Word Atlas + Practice Hub product"
     epics: [4387, 12166]  # umbrella (closed #4700 UX-quality + intake #4220/#4378/#5224 folded into #4387; closed #5331 removed); #12166 overflow epic for the existing stream (#4387 is at GitHub's 100 native sub-issue limit)
@@ -62,7 +63,8 @@ streams:
     closed_epics: [7919]
   open-model-data:
     title: "Ukrainian open-model data infrastructure"
-    epics: [6321, 7423]  # #6321 program epic + #7423 Cyrillic-Slavic dataset-delivery epic; completed Foundry epics #6164 and #6056 are historical
+    # #6321 reached GitHub's 100 sub-issue limit. New issues use #15272.
+    epics: [6321, 7423, 15272]  # #6321 program epic + #7423 Cyrillic-Slavic dataset-delivery epic; completed Foundry epics #6164 and #6056 are historical
     closed_epics: [7423]
   core-quality:
     title: "Core-track deterministic quality"
