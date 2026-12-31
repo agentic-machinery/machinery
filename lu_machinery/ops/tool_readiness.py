@@ -359,6 +359,74 @@ def _sources_failure(call: Call) -> str:
     return f"state={state} category={category} output={output}"
 
 
+# opsec.git_push.scan_push prints this before any findings. Only a complete summary can name the
+# total (the number of hits is unrelated). Both counts are nonnegative machine-sized integers.
+_SCAN_SUMMARY = re.compile(
+    r"OPSEC: push scan: (0|[1-9][0-9]{0,18}) commit\(s\) scanned; public default-branch head "
+    r"(present|absent here|unverified here|unavailable) \((?:0|[1-9][0-9]{0,18}) public repository call\(s\)\)\."
+)
+
+
+def _push_failure(calls: Sequence[Call]) -> str:
+    """Keep the scanner's public facts, never commit labels or refusal text."""
+    category = state = count = "unknown"
+    if len(calls) == 1:
+        output = calls[0].output
+        if re.search(r"^OPSEC blocked:", output, re.M):
+            category = "opsec_blocked"
+        elif re.search(r"^(?:remote: )?Permission (?:denied\b|to use Bash .* has been denied\.)", output, re.I | re.M):
+            category = "permission_denied"
+        # Chained hooks can print the same summary twice.
+        summaries = {line.rstrip("\r") for line in output.split("\n") if line.startswith("OPSEC: push scan:")}
+        if len(summaries) == 1 and (summary := _SCAN_SUMMARY.fullmatch(summaries.pop())):
+            count, state = summary.groups()
+    return f"category={category} public_head={state.replace(' ', '_')} scanned={count}"
+
+
+_GITHUB_ERRORS = frozenset({
+    "github_rate_limited", "github_http_error", "github_graphql_error", "github_pr_not_found",
+    "github_transport_unavailable", "github_invalid_command", "github_unsupported_command", "github_read_failed",
+})
+
+
+def _github_category(line: str) -> str:
+    """Recognize the shared client's typed result or a native gh diagnostic."""
+    if line.startswith("{"):
+        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("ambiguous GitHub result")
+            return obj
+
+        # github_client._result_process writes the same JSON to both streams without a newline.
+        try:
+            result, end = json_depth.raw_decode(line, max_depth=_JSON_MAX_DEPTH,
+                                                decoder=json.JSONDecoder(object_pairs_hook=unique))
+        except (ValueError, RecursionError):
+            return "unknown"
+        code = result.get("error")
+        if line[end:].strip() in ("", line[:end]) and isinstance(code, str) and code in _GITHUB_ERRORS:
+            return code
+    elif line.startswith(("GraphQL: API rate limit ", "gh: API rate limit ", "HTTP 429:")):
+        return "github_rate_limited"
+    elif line.startswith("GraphQL: Could not resolve to a PullRequest"):
+        return "github_pr_not_found"
+    elif line.startswith("GraphQL: "):
+        return "github_graphql_error"
+    elif re.match(r"(?:gh: )?HTTP [45][0-9]{2}\b", line):
+        return "github_http_error"
+    elif line.startswith("error connecting to "):
+        return "github_transport_unavailable"
+    return "unknown"
+
+
+def _github_failure(calls: Sequence[Call], nonce: str) -> str:
+    marker = re.compile(rf"TR:{re.escape(nonce)}:github:[0-9]+$")
+    lines = (line.strip() for call in calls for line in call.output.split("\n"))
+    categories = {_github_category(marker.sub("", line)) for line in lines if line and not _FRAME.match(line)}
+    return "category=" + (categories.pop() if len(categories) == 1 else "unknown")
+
+
 def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: str) -> dict[str, dict[str, Any]]:
     """Each needed tool's result from the recorded calls. A finished task that never called a tool fails it."""
     results = {}
@@ -375,7 +443,14 @@ def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: 
         if good:
             results[tool] = _cell(PASS)
         elif found:
-            error = _sources_failure(found[-1]) if tool == SOURCES else found[-1].output
+            if tool == SOURCES:
+                error = _sources_failure(found[-1])
+            elif tool == "push":
+                error = _push_failure(found)
+            elif tool == "github":
+                error = _github_failure(found, nonce)
+            else:
+                error = found[-1].output
             results[tool] = _cell(FAIL, "tool_failed", error)
         elif task_status in _FINISHED:
             results[tool] = _cell(FAIL, "tool_never_called")
