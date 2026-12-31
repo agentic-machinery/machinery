@@ -2547,3 +2547,66 @@ def test_trial_excludes_dry_runs_and_observes_locked_capacity_without_private_de
     rows = [json.loads(line) for line in data.splitlines()]
     assert [row["phase"] for row in rows] == ["precheck", "evaluate", "locked"]
     assert all(row["current"] is None and "trial" in row and "reading" in row for row in rows)
+
+
+def test_local_memory_observations_join_queue_refusal_and_locked_hold(write_scaler, monkeypatch):
+    """The queued writer's locked refusal and successful hold lose their shared run identity."""
+    from io import BytesIO
+
+    from lu_machinery.dispatcher import host_admission, placement, queue
+
+    submission = queue.Submission([])
+    submission.pending_nonce = "ab" * 16
+    monkeypatch.setattr(queue, "_spawn", lambda _: SimpleNamespace(pid=os.getpid(), stdin=BytesIO()))
+    monkeypatch.setattr(queue, "_save", lambda _: None)
+    ticket = dict(task_id="private-job", file="job.json", mode="workspace-write", agent="codex", model=None,
+                  write=True, server=placement.MAIN, holds_back=True, waits_for=["write_workers"])
+    pool = write_scaler.inputs.pool
+    _fake_pool(pool / "lu-dispatch.slice", current=70, file_cache=0, high="max")
+    write_scaler.occupy(1)
+    with pytest.raises(host_admission.Refused) as refused:
+        host_admission.check(ticket["mode"], dry_run=False, disk_guard=True,
+                             run_hash=placement.run_hash(ticket["task_id"], submission.pending_nonce))
+    assert refused.value.admission_record["limits_hit"] == ["write_workers"]
+    ticket = submission._enqueue(ticket)
+    assert ticket["run_nonce"] == submission.pending_nonce
+    assert queue._main_full(ticket)
+    write_scaler.occupy(0)
+    assert not queue._main_full(ticket)
+    initial = host_admission.evaluate(ticket["mode"], sweep=False, record_shadow=False)
+    with host_admission.reserve(ticket["task_id"], ticket["mode"], initial, run_nonce=ticket["run_nonce"],
+                                agent="codex", disk_guard=lambda: True) as hold:
+        assert hold["run_nonce"] == ticket["run_nonce"]
+        assert "memory_admission" not in hold["admission"]["psi_shadow"]
+    path, = write_scaler.journal.glob("*.jsonl")
+    raw = path.read_text()
+    assert all(secret not in raw for secret in [ticket["task_id"], ticket["run_nonce"], str(pool)])
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [r["current_admission_decision"] for r in rows] == ["refuse", "refuse", "admit", "admit"]
+    assert [r["memory_admission"] for r in rows] == [
+        dict(stage=stage, rule_version="pool-headroom.v1", run_hash=placement.run_hash(hold["task_id"], hold["run_nonce"]),
+             pool_high=21 * 1024**3, pool_max=23 * 1024**3, dispatch_high="max", dispatch_max=23 * 1024**3)
+        for stage in ["evaluate", "queue", "queue", "locked"]
+    ]
+
+
+def test_precheck_and_meter_retry_without_run_stay_unattributed(write_scaler, monkeypatch):
+    """An early refusal or retry cannot be linked by guessing a run from a nearby check."""
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    write_scaler.inputs.load = 10
+    assert adm.precheck("workspace-write").admitted is False
+    write_scaler.inputs.load = 0.25
+    checks = iter([adm.MeterCheck("private-account", 1, 1, 0, adm.MeterDefer.CAP), None])
+    monkeypatch.setattr(adm, "_worker_meter_check", lambda *a, **kw: next(checks))
+    assert write_scaler.at(0)["admitted"]
+    path, = write_scaler.journal.glob("*.jsonl")
+    raw = path.read_text()
+    assert "private-account" not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [r["current_admission_decision"] for r in rows] == ["refuse", "refuse", "admit"]
+    early, first, retry = [r["memory_admission"] for r in rows]
+    assert early == dict(stage="precheck", rule_version="pool-headroom.v1", run_hash=None,
+                         pool_high=None, pool_max=None, dispatch_high=None, dispatch_max=None)
+    assert first["run_hash"] is None and first["stage"] == "evaluate"
+    assert retry == {**first, "stage": "retry"}

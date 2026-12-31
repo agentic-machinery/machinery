@@ -4936,11 +4936,47 @@ def _journal_refusal_reason(decision: AdmissionDecision | None) -> str | None:
     return "refused"
 
 
+def _sampled_limits(sample: pool_headroom.SliceMemory | None) -> tuple[int | str | None, int | str | None]:
+    """Raw memory.high and memory.max in bytes. Only a successful sample can mean literal 'max'."""
+    if sample is None:
+        return None, None
+    return ("max" if sample.high is None else sample.high, "max" if sample.max is None else sample.max)
+
+
+def _test_without_journal() -> bool:
+    return "PYTEST_CURRENT_TEST" in os.environ and admission_shadow.DIRECTORY_ENV not in os.environ
+
+
+def _record_pressure(
+    pressure: dict[str, Any], context: dict[str, Any], pool: pool_headroom.PoolCheck | None,
+    stage: str, run_hash: str | None,
+) -> dict[str, Any]:
+    from lu_machinery import state_paths
+    from lu_machinery.common.repo_root import state_root
+
+    directory = os.environ.get(admission_shadow.DIRECTORY_ENV)
+    root = Path(directory) if directory else state_paths.admission_shadow_dir(state_root())
+    if context["placed"]:
+        return admission_shadow.observe(root, pressure, context)
+    pool_high, pool_max = _sampled_limits(pool.memory if pool else None)
+    dispatch_high, dispatch_max = _sampled_limits(pool.dispatch if pool else None)
+    return admission_shadow.observe(root, pressure, context, memory_admission={
+        "stage": stage if stage in server_full._PHASES else None,
+        # #4149: both slices must fit, falling back to memory.max only on a literal max.
+        "rule_version": "pool-headroom.v1",
+        "run_hash": run_hash if isinstance(run_hash, str) and re.fullmatch(r"[a-f0-9]{24}", run_hash) else None,
+        "pool_high": pool_high, "pool_max": pool_max,
+        "dispatch_high": dispatch_high, "dispatch_max": dispatch_max,
+    })
+
+
 def observe_pressure(
     probe: HostProbe | None,
     limits: Thresholds,
     *,
     phase: str,
+    stage: str | None = None,
+    run_hash: str | None = None,
     decision: AdmissionDecision | None = None,
     record: bool = True,
     pressure: dict[str, Any] | None = None,
@@ -5005,11 +5041,10 @@ def observe_pressure(
             context["write_scaler"] = decision.write_scaler
         if pressure is None:
             pressure = _pressure_with_memory_sample(mem_sample)
-        directory = os.environ.get(admission_shadow.DIRECTORY_ENV)
         # Match the existing host-probe seam: tests opt into a private store.
         persistence = (
             "unknown: test journal not configured"
-            if "PYTEST_CURRENT_TEST" in os.environ and directory is None
+            if _test_without_journal()
             else "unknown: report-only evaluation" if not record else None
         )
         if persistence is not None:
@@ -5020,11 +5055,7 @@ def observe_pressure(
                 "psi": admission_shadow.transition(pressure, {}, time.time()),
                 "persistence": persistence,
             }
-        from lu_machinery import state_paths
-        from lu_machinery.common.repo_root import state_root
-
-        root = Path(directory) if directory else state_paths.admission_shadow_dir(state_root())
-        return admission_shadow.observe(root, pressure, context)
+        return _record_pressure(pressure, context, pool, stage or phase, run_hash)
     except Exception as exc:  # optional diagnostics must never abort admission
         return {
             "phase": phase,
@@ -5074,20 +5105,33 @@ def server_check(
 
 def _observe_local(
     decision: AdmissionDecision, limits: Thresholds, started: float, *, record: bool, orchestrator: bool,
-    trial_phase: str | None, pressure: dict[str, Any] | None = None,
+    trial_phase: str | None, run_hash: str | None, pressure: dict[str, Any] | None = None,
 ) -> AdmissionDecision:
     shadow = observe_pressure(
-        decision.probe, limits, phase="evaluate", decision=decision, record=record,
+        decision.probe, limits, phase="evaluate", stage=trial_phase, run_hash=run_hash, decision=decision, record=record,
         pressure=pressure, mode=decision.mode, orchestrator=orchestrator, memory_psi=decision.memory_psi,
     )
-    return server_check(
+    checked = server_check(
         replace(decision, psi_shadow=shadow), limits, shadow.get("pressure", {}), started,
         phase=trial_phase or "evaluate", record=record or trial_phase is not None, orchestrator=orchestrator,
     )
+    # Live probes skip peak/scaler writes. Append only after the age-sensitive gate, leaving
+    # their report-only receipt intact. Dry runs, settlement and capacity hints have no trial phase.
+    if not record and trial_phase in {"placement", "retry", "queue"} and not _test_without_journal():
+        try:
+            context = {key: shadow[key] for key in (
+                "phase", "mode", "placed", "refusal_reason", "memory_psi_total", "current_admission_decision",
+                "override_outcome", "load_per_cpu", "load_limit", "load_decision",
+            )}
+            context["attribution"] = {k: v for k, v in shadow["attribution"].items() if k.endswith("_bytes")}
+            _record_pressure(shadow["pressure"], context, decision.pool, trial_phase, run_hash)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError) as exc:
+            _logger.debug("Could not record local pressure observation (%s)", type(exc).__name__)
+    return checked
 
 
 def precheck(mode: str, *, thresholds: Thresholds | None = None, record_trial: bool = True,
-             orchestrator: bool = False) -> AdmissionDecision | None:
+             orchestrator: bool = False, run_hash: str | None = None) -> AdmissionDecision | None:
     """A refusal when this host's memory or load already fails, else ``None`` (#10799).
 
     Refusal-only: it reads the thresholds, ``/proc`` and the disk usage,
@@ -5119,7 +5163,7 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None, record_trial: b
     decision = AdmissionDecision(
         mode=mode, admitted=not failures, thresholds=limits, probe=probe, failures=tuple(failures)
     )
-    shadow = observe_pressure(probe, limits, phase="precheck",
+    shadow = observe_pressure(probe, limits, phase="precheck", run_hash=run_hash,
                               decision=decision if failures and not disk_stop else None, mode=mode)
     checked = server_check(decision, limits, shadow.get("pressure", {}), started, phase="precheck",
                            record=record_trial, orchestrator=orchestrator)
@@ -5522,6 +5566,7 @@ def evaluate(
     keeps_line: bool = False,
     update_write_limit: bool = False,
     trial_phase: str | None = None,
+    run_hash: str | None = None,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
 
@@ -5529,8 +5574,9 @@ def evaluate(
     dispatcher is provably gone (the caller marks it ``crashed``) and returns
     ``True`` only when it wrote the record; ``swept_task_ids`` and the receipt's
     ``swept_crashed`` list only those. Without it the records are only reported. The disk is only measured; only the
-    refuse watermark refuses. Report-only callers pass ``record_shadow=False`` to keep PSI diagnostics
-    without reading or writing journal state or changing the admission decision.
+    refuse watermark refuses. Report-only callers pass ``record_shadow=False`` without a trial phase
+    to keep PSI diagnostics without reading or writing journal state. Live trial phases also journal
+    the existing sample when peak and scaler updates are disabled.
     ``disk_guard=False``
     (a dispatch that reuses an existing worktree) skips the disk check and
     the alert. Invalid threshold environment variables raise
@@ -5698,7 +5744,7 @@ def evaluate(
             **_pool_fields(outcome, pool_limits, reserve_basis),
         )
         return _observe_local(ro_decision, limits, started, record=record_shadow, orchestrator=orchestrator,
-                              trial_phase=trial_phase)
+                              trial_phase=trial_phase, run_hash=run_hash)
     sampling_started = time.monotonic()
     sample_clock = now or datetime.now(UTC)
     probe = probe_host()
@@ -5799,7 +5845,7 @@ def evaluate(
         )
         decision = replace(decision, admitted=False, failures=tuple(failures))
     return _observe_local(decision, limits, sampling_started, record=record_shadow, orchestrator=orchestrator,
-                          trial_phase=trial_phase, pressure=pressure)
+                          trial_phase=trial_phase, run_hash=run_hash, pressure=pressure)
 
 
 def _meter_line(meter: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
