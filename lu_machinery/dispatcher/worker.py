@@ -415,6 +415,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 ).total_seconds()
                 if not _peer_only_reader(current):
                     current.update(git.snapshot_delivery(_spec(current, {}), current))
+                    if "placement_open_stack" in current and current["status"] == "done":
+                        _enforce_delivery(current)
                 change_audit.settle(current, _spec(current, {}).worktree, placed=bool(_placed_server(current)))
                 if current.get("worktree_disposition_reason") != "task_record_damaged":
                     current["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
@@ -1687,6 +1689,14 @@ def _enforce_delivery(record: dict) -> None:
                 _, start_sha = ownership.task_base_and_start(record)
                 with git.ownership_git(record) as run:
                     upstream_sha = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
+                    if "placement_open_stack" in record:
+                        # The snapshot rechecked the PRs and refs. Walk the same range as landing,
+                        # from the original start, with objects fetched independently of the bundle.
+                        stack = record["placement_open_stack"]
+                        if (stack["tip"] != record["head_sha"] or stack["ref"] != record["remote_ref"]
+                                or run("merge-base", "--all", stack["tip"], upstream_sha) != start_sha):
+                            raise ValueError("stack snapshot changed")
+                        git.verify_stack_history(record, run, stack)
                     paths = ownership.delivered_paths(run, record["head_sha"], upstream_sha, start_sha,
                                                       commits_expected=True,
                                                       record=record)
@@ -4369,8 +4379,8 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
         try:
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside, allow_push=allow_push)
-            if record.get("placement_followup"):
-                # Recovery must be able to name the branch even if we die as the sidecar commits.
+            if record.get("placement_followup") or record.get("placement_open_stack"):
+                # Recovery needs the branch or stack proof even if we die as the sidecar commits.
                 store.replace(record, require_existing=True)
         except git.PlacedLandingRefused as exc:
             if exc.code in (
