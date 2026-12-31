@@ -149,7 +149,7 @@ def sandbox_main(args: list[str]) -> int:
         # Existing runtime and workspace submounts retain their own permissions.
         extra += ["--remount-ro", "/"]
         argv[-len(cmd):-len(cmd)] = extra
-        env = build_probe_env(provider="muse", overrides={"MUSE_NO_AUTO_UPDATE": "1"})
+        env = build_probe_env(provider="muse", overrides={"MUSE_NO_AUTO_UPDATE": "1"})  # not-a-parameter: provider environment policy
         env.update(auth_env, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), TMPDIR=str(temporary))
         env.pop("MUSE_AUTH_PATH", None)
         os.set_inheritable(auth_fd, bool(os.fstat(auth_fd).st_size))
@@ -390,7 +390,7 @@ class MuseAdapter:
         binary = str(Path(binary).resolve(strict=True))
         version = subprocess.run(
             [binary, "--version"],
-            env=build_probe_env(provider="muse", overrides={"MUSE_NO_AUTO_UPDATE": "1"}),
+            env=build_probe_env(provider="muse", overrides={"MUSE_NO_AUTO_UPDATE": "1"}),  # not-a-parameter: provider environment policy
             cwd=workspace if not preview else scratch,
             capture_output=True,
             text=True,

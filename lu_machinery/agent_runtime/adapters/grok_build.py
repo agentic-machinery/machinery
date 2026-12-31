@@ -780,9 +780,9 @@ class GrokBuildAdapter:
         from lu_machinery.review.model_catalog import runtime_model_matches_requested
 
         attribution = {
-            "requested_provider": "grok",
+            "requested_provider": "grok",  # not-a-parameter: provider identity in launch receipt
             "requested_model": requested_model,
-            "actual_provider": "grok",
+            "actual_provider": "grok",  # not-a-parameter: provider identity in launch receipt
             "actual_model": runtime_model,
             "actual_model_known": runtime_model is not None,
             "substituted": bool(runtime_model and not runtime_model_matches_requested(requested_model, runtime_model)),

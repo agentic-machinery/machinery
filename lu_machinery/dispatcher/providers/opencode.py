@@ -61,7 +61,7 @@ _CONFIG_TIMEOUT_S = 60.0
 # variants are low, medium and high (the SDK has no xhigh). A write run is author work only; a read-only run may
 # read or advise, and its key stays with the host relay (``gemini_api_relay``). No review of record.
 GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
-_GEMINI_PROVIDER = "google"
+_GEMINI_PROVIDER = "google"  # not-a-parameter: OpenCode wire protocol
 _GEMINI_AGENT = "build"
 # The private binding names each account's key file and credit facts; never the key itself.
 GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
@@ -80,7 +80,7 @@ _GOOGLE_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_A
 # Not a review-of-record, advisory or driving seat until a measured canary (separate decision).
 OPENAI_ENDPOINTS = {"openai-a": "a", "openai-b": "b"}
 OPENAI_CREDIT_POOLS = {"openai-a": "codex:a:api_credit", "openai-b": "codex:b:api_credit"}
-_OPENAI_PROVIDER = "openai"
+_OPENAI_PROVIDER = "openai"  # not-a-parameter: OpenCode wire protocol
 _OPENAI_ACCOUNTS_FILE_ENV = "LU_OPENAI_API_ACCOUNTS_FILE"
 _OPENAI_ACCOUNTS_FILE = "openai_api_accounts.json"
 _OPENAI_KEY_MAX_BYTES = 4096
@@ -492,10 +492,10 @@ def _openrouter_config_dict() -> dict[str, Any]:
         },
     }
     return {
-        "enabled_providers": ["openrouter"],
+        "enabled_providers": ["openrouter"],  # not-a-parameter: OpenCode wire protocol
         "small_model": or_model,
         "agent": {name: {"model": or_model} for name in _PINNED_AGENTS},
-        "provider": {"openrouter": or_provider},
+        "provider": {"openrouter": or_provider},  # not-a-parameter: OpenCode wire protocol
     }
 
 

@@ -148,7 +148,7 @@ class DeepSeekAdapter:
         if is_deepseek_first_party_forbidden_in_ci("deepseek", invocation_model):
             raise ValueError(
                 deepseek_first_party_error(
-                    provider="deepseek",
+                    provider="deepseek",  # not-a-parameter: CI refusal identifies the blocked provider
                     model=invocation_model,
                     source="opencode deepseek adapter",
                 )

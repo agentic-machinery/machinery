@@ -26,7 +26,9 @@ from lu_machinery import host_context
 from lu_machinery.common import test_slots
 from lu_machinery.dispatcher import agy_canary, write_boundary
 from lu_machinery.ops import page_browser
+from tests.dispatcher.test_agy_accounts import account_b as account_b
 from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
+from tests.dispatcher.test_review_attempt import codex_accounts_ab as codex_accounts_ab
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import host_layout as host_layout
 from tests.ops.test_page_browser import calling
@@ -3538,3 +3540,77 @@ def test_peer_seal_discards_placed_boundary_scratch_after_unit_exit(tmp_path, mo
     assert (launch / "seal").is_file()
     assert not placed_dir.exists()
     assert (foreign_local / "tmp" / "live.txt").read_text() == "keep"
+
+
+def test_configured_agy_launch_and_review_use_only_the_bound_login(account_b, tmp_path, monkeypatch):
+    from lu_machinery.agent_runtime import agy_accounts, attempt_boundary
+    from lu_machinery.dispatcher import agy_sandbox
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "agent_defaults.yaml").write_text(
+        "accounts:\n  agy:\n    bound_accounts: [b, extra]\n    aliases: {other: extra}\n")
+    args = SimpleNamespace(worktree=tmp_path, scratch=tmp_path, mode="read-only", credential=[], sources_mcp=None)
+    boundary = write_boundary._Boundary(args, {})
+    boundary.repository = tmp_path
+    record = {"agy_account": "extra", "options": {}}
+    target = tmp_path / "isolated"
+    with pytest.raises(ReviewIsolationError, match="attempt_agy_account_unbound"):
+        attempt_boundary._agy_attempt_login("other")
+    with pytest.raises(agy_sandbox.Refused, match="placement_agy_login_unavailable"):
+        boundary._placed_agy(record, target, [])
+
+    home = account_b.parent / "extra"
+    home.mkdir(mode=0o700)
+    login = home.joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True)
+    login.write_bytes(b"fixture-extra")
+    login.chmod(0o600)
+    binding = Path(os.environ[agy_accounts.ACCOUNTS_FILE_ENV])
+    data = json.loads(binding.read_text())
+    data["accounts"]["extra"] = {"agy_home": str(home)}
+    binding.write_text(json.dumps(data))
+    boundary._placed_agy(record, target, [])
+    assert target.joinpath(*agy_accounts.LOGIN_PARTS).read_bytes() == b"fixture-extra"
+    assert attempt_boundary._agy_attempt_login("other") == b"fixture-extra"
+    assert attempt_boundary._agy_attempt_login("b") == b"fixture-login-b"
+
+    def check_read(parsed, *_):
+        assert agy_accounts.read_agy_account_login(parsed.agy_account) == b"fixture-extra"
+        return 0
+
+    monkeypatch.setattr(agy_sandbox, "_run", check_read)
+    assert agy_sandbox.main(["--task-id", "fixture", "--worktree", ".", "--scratch", ".", "--receipt", "unused",
+                             "--agy-account", "extra", "--", "agy"]) == 0
+
+
+def test_codex_route_removed_from_subscriptions_loses_monitor_reads(monkeypatch, tmp_path):
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "agent_defaults.yaml").write_text("accounts:\n  codex:\n    subscription_accounts: [sub]\n")
+    for label in ("b-sub", "b"):
+        assert not write_boundary.monitor_reads_eligible(SimpleNamespace(agent="codex", codex_account=label))
+    assert write_boundary.monitor_reads_eligible(SimpleNamespace(agent="codex", codex_account="a-sub"))
+
+
+def test_removed_subscription_cannot_claim_or_stage_a_still_bound_codex_login(codex_accounts_ab, tmp_path, monkeypatch):
+    from lu_machinery.agent_runtime.attempt_boundary import stage_codex_account_auth
+    from lu_machinery.dispatcher import review_attempt
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    _, second = codex_accounts_ab
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    config = tmp_path / "agent_defaults.yaml"
+    args = SimpleNamespace(agent="codex", codex_account="b-sub", review_access=None, output_schema=None, prompt_file=None)
+    config.write_text("accounts:\n  codex:\n    subscription_accounts: [sub]\n")
+    with pytest.raises(ValueError, match="review_attempt_account_unsupported"):
+        review_attempt.admit(args, b"", {}, tmp_path, "a" * 40)
+    with pytest.raises(ValueError, match="review_attempt_account_unsupported"):
+        review_attempt._bind_codex_account(args)
+    staged = tmp_path / "staged"
+    with pytest.raises(ReviewIsolationError, match="attempt_codex_account_unsupported"):
+        stage_codex_account_auth("b", staged)
+    assert not staged.exists()
+    config.unlink()
+    review_attempt._bind_codex_account(args)
+    stage_codex_account_auth("b", staged)
+    assert (staged / ".codex" / "auth.json").read_bytes() == (second / "auth.json").read_bytes()

@@ -3147,8 +3147,8 @@ def _build_grok_agent_command(abs_grok: str, profile_path: str) -> str:
 
 
 _PROVIDER_VERSION_PATTERNS = {
-    "agy": re.compile(r"^\s*(\d+\.\d+\.\d+)\s*$", re.MULTILINE),
-    "opencode": re.compile(r"^\s*(\d+\.\d+\.\d+)\s*$", re.MULTILINE),
+    "agy": re.compile(r"^\s*(\d+\.\d+\.\d+)\s*$", re.MULTILINE),  # not-a-parameter: CLI version parser
+    "opencode": re.compile(r"^\s*(\d+\.\d+\.\d+)\s*$", re.MULTILINE),  # not-a-parameter: CLI version parser
 }
 
 
@@ -3226,10 +3226,10 @@ _MISSING_BINARY_REMEDIATION: dict[str, str] = {
 # DeepSeek rides the same native ``opencode acp --pure`` transport as GLM and
 # Gemma.
 _PARTICIPANT_PROVIDER_BINARIES: dict[str, str] = {
-    "agy": "agy",
-    "glm": "opencode",
-    "gemma": "opencode",
-    "deepseek": "opencode",
+    "agy": "agy",  # not-a-parameter: participant to executable
+    "glm": "opencode",  # not-a-parameter: participant to executable
+    "gemma": "opencode",  # not-a-parameter: participant to executable
+    "deepseek": "opencode",  # not-a-parameter: participant to executable
 }
 
 
@@ -4268,12 +4268,12 @@ class AcpxAgyShadowAdapter(_AcpxDiscussionAdapter):
             raise AcpxShadowRefusalError(f"{type(self).__name__}: agy_account_projected_state")
         command, _binary, version = _build_text_agent_command(
             adapter_label=type(self).__name__,
-            provider="agy",
+            provider="agy",  # not-a-parameter: adapter identity
             model=self.fixed_model,
             executable="agy",
         )
         return command, {
-            "provider_cli": "agy",
+            "provider_cli": "agy",  # not-a-parameter: CLI in compatibility receipt
             "provider_cli_version": version,
             "provider_cli_compatibility": AGY_CLI_COMPATIBILITY_CONTRACT,
             "text_only_adapter": True,
@@ -4299,7 +4299,7 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
             adapter_label=type(self).__name__,
         )
         return shlex.join([binary, "acp", "--pure"]), {
-            "provider_cli": "opencode",
+            "provider_cli": "opencode",  # not-a-parameter: CLI in compatibility receipt
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
             "provider_route": self.acpx_model,
@@ -4347,7 +4347,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
             adapter_label=type(self).__name__,
         )
         return shlex.join([binary, "acp", "--pure"]), {
-            "provider_cli": "opencode",
+            "provider_cli": "opencode",  # not-a-parameter: CLI in compatibility receipt
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
             "provider_route": self.fixed_model,
@@ -4392,7 +4392,7 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
         if is_deepseek_first_party_forbidden_in_ci("deepseek", self.acpx_model):
             raise AcpxShadowRefusalError(
                 deepseek_first_party_error(
-                    provider="deepseek",
+                    provider="deepseek",  # not-a-parameter: CI refusal identifies the blocked provider
                     model=self.acpx_model,
                     source=type(self).__name__,
                 )
@@ -4402,7 +4402,7 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
             adapter_label=type(self).__name__,
         )
         return shlex.join([binary, "acp", "--pure"]), {
-            "provider_cli": "opencode",
+            "provider_cli": "opencode",  # not-a-parameter: CLI in compatibility receipt
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
             "provider_route": self.acpx_model,

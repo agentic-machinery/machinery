@@ -4277,13 +4277,6 @@
     },
     {
       "path": "lu_machinery/dispatcher/write_boundary.py",
-      "code": "LU001",
-      "scope": "_Boundary._placed_agy",
-      "line_fingerprint": "9bf3f1130ab90fa664b4f69347f4221c5a009f5772547c32b5e86bcfe6605346",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/dispatcher/write_boundary.py",
       "code": "S101",
       "scope": "_Boundary._draft",
       "line_fingerprint": "c4266671e1c47dd3e10e23c9254c1ae0735835777bb7f1866d65c1b270560c49",

@@ -196,16 +196,17 @@ _SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode")
 def monitor_reads_eligible(spec) -> bool:
     """Whether ``spec``'s route reads the Monitor: a Claude or Codex subscription login (an unknown label: no)."""
     from lu_machinery.agent_runtime.attempt_boundary import (
-        CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+        claude_subscription_labels,
+        codex_review_subscriptions,
         resolve_claude_account_label,
     )
-    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+    from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
 
     try:  # each resolver refuses an unknown label with a ValueError (ClaudeAccountRefused, CodexAccountRefused)
         if spec.agent == "claude":
-            return resolve_claude_account_label(spec.claude_account) in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+            return resolve_claude_account_label(spec.claude_account) in claude_subscription_labels()
         if spec.agent == "codex":
-            return resolve_codex_account_label(spec.codex_account) in CODEX_SUBSCRIPTION_ACCOUNTS
+            return resolve_codex_account_label(spec.codex_account) in codex_review_subscriptions()
     except ValueError:
         return False
     return False
@@ -2907,7 +2908,11 @@ class _Boundary:
         from lu_machinery.agent_runtime.review_mcp import _real_agy_token
 
         account = record.get("agy_account")
-        if account not in agy_accounts.AGY_ACCOUNT_LABELS or self.args.credential:
+        try:
+            canonical = agy_accounts.resolve_agy_account_label(account)
+        except ValueError:
+            raise Refused("placement_agy_account_invalid") from None
+        if account != canonical or self.args.credential:
             raise Refused("placement_agy_account_invalid")
         try:
             token = (_real_agy_token().read_bytes() if account == agy_accounts.DEFAULT_AGY_ACCOUNT
@@ -3084,7 +3089,7 @@ class _Boundary:
             return None
         config = cursor_sources_mcp_config().encode()
         _write_private(boundary / _SOURCES_MCP, config, 0o600)
-        self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}
+        self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}  # not-a-parameter: MCP receipt format
         return home / _CURSOR_MCP_HOME
 
     def _cursor_build(self, executable: str) -> str:
