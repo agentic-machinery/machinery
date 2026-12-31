@@ -89,8 +89,7 @@ CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
 the seat's own ``LU_DRIVER_MIN_WORKERS``. These need about 15 minutes of idle
 time and must wait on two consecutive ticks, because a healthy ``seat-wait``
 wakes the seat for fresh work itself. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
-stops them all. ``lu-cto-idle-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
-and ``cto_service`` starts that timer on every seat start.
+stops them all. The shared ``lu-cto-watch.timer`` runs ``tick --lane cto`` every 5 minutes.
 
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
 of the guard's own prompt. ``ctx_pct`` is logged on every tick in both phases.

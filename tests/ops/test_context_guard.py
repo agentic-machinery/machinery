@@ -565,7 +565,11 @@ def test_handoff_done_in_watch_phase_starts_the_exit_without_waiting_for_the_thr
     assert h.fake.typed("cto") == ["/exit"]  # no HANDOFF NOW: the lane had already handed off
 
 
-def test_handoff_done_posted_to_fleet_in_watch_phase_is_honoured(tmp_path: Path) -> None:
+def test_handoff_done_posted_to_fleet_in_watch_phase_is_honoured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(handoff_select.DRIVER_STATE_CLI_ENV, "")
+    monkeypatch.setattr(handoff_select, "load_stream_entries", lambda *_args, **_kwargs: [])
     h = Harness(tmp_path, **{"harness": codex_pane(40)})
     h.guard.tmux.proc_root = tmp_path / "unavailable-proc"
     h.tick("harness")

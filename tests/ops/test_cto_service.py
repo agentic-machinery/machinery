@@ -78,7 +78,7 @@ def configure_launcher(seat, monkeypatch, tmp_path, provider, body):
 
 
 @pytest.mark.parametrize("provider", svc.PROVIDERS)
-def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tmp_path, provider):
+def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tmp_path, provider, capsys):
     """The detached server survives service stop. A stale packet, process or server env cannot veto the launch."""
     cfg = configure_launcher(seat, monkeypatch, tmp_path, provider, '''
 [[ -z "${SESSION_STREAM_ID:-}" && "$PWD" = "$LC_WORKSPACE_ROOT" ]]
@@ -88,7 +88,7 @@ printf '%s\\n' "$@" > "$CFG/args"
 printf '%s' "${CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION:-unset}" > "$CFG/suggestion"
 exit 7
 ''')
-    calls, armed = [], []
+    calls = []
 
     def manager(*args):
         calls.append(args[0])
@@ -96,8 +96,7 @@ exit 7
             assert args[1] == "list-panes"
             return subprocess.CompletedProcess(args, 1, "", "no server running")
         if args[0] == "systemctl":
-            armed.append(args)
-            return subprocess.CompletedProcess(args, 5, "", "Unit lu-cto-idle-wake.timer not found.")
+            return subprocess.CompletedProcess(args, 5, "", "Unit not found.")
         assert args[:3] == ("systemd-run", "--user", "--scope")
         assert args[args.index("--") + 1:][:2] == ("tmux", "new-session")
         pane = subprocess.run(args[args.index("env"):args.index(";")], capture_output=True, timeout=10)
@@ -108,8 +107,8 @@ exit 7
     assert svc.main(["clear"]) == 0
     assert svc.main(["run"]) == 3
     assert calls[-2:] == ["systemd-run", "tmux"]
-    # Every start arms the wake; a host without the timer still gets its seat (#3179).
-    assert armed == [("systemctl", "--user", "start", "lu-cto-idle-wake.timer")]
+    assert "CTO_WAKE_TIMER_UNAVAILABLE" not in capsys.readouterr().err
+    assert "systemctl" not in calls
     # A suggested prompt would read as a human draft and block every wake.
     assert (cfg / "suggestion").read_text() == ("false" if provider == "claude" else "unset")
     # A model rendered into the host start script overrides the configured seat model (#3160).
@@ -270,8 +269,6 @@ def test_pause_waits_without_starting_or_restarting_then_missing_account_refuses
 
 
 def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, monkeypatch):
-    armed = []
-    monkeypatch.setattr(svc, "_call", lambda *args: armed.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "_scopes", lambda: [])
     live = (True, svc._Pane("@0", "%1", 1, True, None))
@@ -289,7 +286,6 @@ def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, mo
     assert svc.main(["clear"]) == 0
     assert svc.main(["run"]) == 3
     assert observed == [("starting", 1), ("starting", svc.PROBE_SECONDS), ("back", svc.PROBE_SECONDS)]
-    assert armed == [("systemctl", "--user", "start", svc.WAKE_TIMER)] * 2  # the first start and the restart
     assert svc._status(seat)["reason"] == "CTO_TERMINAL_EXITED"
 
 
