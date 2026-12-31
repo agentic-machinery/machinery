@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Check protection and report eligible branches without deleting them
+        description: Kept for compatibility. All runs are preview only, even when unchecked.
         type: boolean
         default: true
 
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,11 +43,10 @@ jobs:
         with:
           uv-version: '0.13.9'
           uv-sha256: 'a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5'
-      - name: Check eligible remote branches and apply unless previewing
+      - name: Report eligible remote branches without deleting them
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          DRY_RUN: ${{ inputs.dry_run }}
           # Git reads credentials through gh only for this step; nothing is persisted.
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: credential.https://github.com.helper
@@ -59,8 +58,5 @@ jobs:
           set -euo pipefail
           git remote set-url origin "https://github.com/$REPO.git"
           git remote set-url --push origin "https://github.com/$REPO.git"
-          args=(--repo "$REPO" --require-closed-pr)
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${DRY_RUN:-}" != false ]]; then
-            args+=(--dry-run)
-          fi
-          python -m lu_machinery.hygiene.remote_branch_cleanup "${args[@]}"
+          # Keep every trigger read-only until deletion meets the recovery safeguards in rules/core.md P4.
+          python -m lu_machinery.hygiene.remote_branch_cleanup --repo "$REPO" --require-closed-pr --dry-run

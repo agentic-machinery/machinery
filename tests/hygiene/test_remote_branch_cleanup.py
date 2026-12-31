@@ -573,16 +573,19 @@ def test_machinery_workflow_and_keep_file_contract() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/stale-branch-cleanup.yml").read_text(encoding="utf-8"))
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"schedule", "workflow_dispatch"}
+    dry_run = triggers["workflow_dispatch"]["inputs"]["dry_run"]
+    assert dry_run["default"] is True and dry_run["type"] == "boolean"
     assert workflow["permissions"] == {}
     assert workflow["concurrency"]["cancel-in-progress"] is False
+    assert set(workflow["jobs"]) == {"cleanup"}
     job = workflow["jobs"]["cleanup"]
     assert job["if"] == "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
-    assert job["permissions"] == {"contents": "write", "pull-requests": "read"}
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     checkout = job["steps"][0]
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] is False
     run_step = job["steps"][-1]
-    assert "--require-closed-pr" in run_step["run"]
+    assert run_step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert "LU_GITHUB_CACHE_DIR" in run_step["env"]
 
     keep_lines = [
@@ -1002,20 +1005,17 @@ def test_non_utc_clock_fails_closed_when_all_branches_excluded(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("event", "input_value", "preview"),
+    ("event", "input_value"),
     [
-        ("schedule", "", False),
-        ("workflow_dispatch", "false", False),
-        ("workflow_dispatch", "true", True),
-        ("workflow_dispatch", "", True),
+        ("schedule", ""),
+        ("workflow_dispatch", "false"),
+        ("workflow_dispatch", "true"),
+        ("workflow_dispatch", ""),
     ],
 )
-def test_normalized_workflow_reaches_cleanup_and_only_live_mode_deletes(
-    tmp_path, monkeypatch, capsys, event, input_value, preview
-):
-    """Both events must reach final verification, but a manual preview must never call delete."""
+def test_workflow_only_previews_even_when_deletion_requested(tmp_path, monkeypatch, capsys, event, input_value):
+    """Scheduled and manual runs must report eligible heads without ever calling delete."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/stale-branch-cleanup.yml").read_text())
-    triggers = workflow.get("on", workflow.get(True))
     step = workflow["jobs"]["cleanup"]["steps"][-1]
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
@@ -1028,30 +1028,25 @@ def test_normalized_workflow_reaches_cleanup_and_only_live_mode_deletes(
     monkeypatch.setenv("REPO", REPO)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     monkeypatch.setenv("DRY_RUN", input_value)
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     # Execute the workflow setup and capture the exact argv without starting a network client.
     script = 'python() { printf "%s\\n" "$@"; }\n' + step["run"]
     argv = subprocess.check_output(["bash", "-ec", script], text=True, timeout=30).splitlines()
     assert argv[:2] == ["-m", "lu_machinery.hygiene.remote_branch_cleanup"]
+    assert "--require-closed-pr" in argv
     monkeypatch.setattr(m, "git", lambda *args: HEAD if args[0] == "rev-parse" else real_git(*args))
     api = StubAPI()
     api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
     monkeypatch.setattr(m, "GitHub", lambda *args: api)
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("workflow attempted deletion"))
     assert m.main(argv[2:]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["source_sha"] == HEAD
-    receipt = [{"name": "stale", "sha": OLD}]
-    if preview:
-        assert deleted == [] and report["deleted"] == []
-        assert report["would_delete"] == receipt
-        assert report["default_protection"] == {"name": "main", "rest": True}
-        dry_run = triggers["workflow_dispatch"]["inputs"]["dry_run"]
-        assert dry_run["default"] is True and dry_run["type"] == "boolean"
-        assert step["env"]["DRY_RUN"] == "${{ inputs.dry_run }}"
-    else:
-        assert [candidate.name for candidate in deleted] == ["stale"]
-        assert report["deleted"] == receipt and "would_delete" not in report
+    assert report["deleted"] == []
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
+    assert report["default_protection"] == {"name": "main", "rest": True}
+    assert json.loads(summary.read_text().split("\n\n", 1)[1]) == report
 
 
 def test_preview_counts_protection_reads_and_defers_before_exceeding_budget(monkeypatch):
