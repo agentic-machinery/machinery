@@ -45,8 +45,8 @@ _COMPACT_KEYS = ("at", "run_id", "original_path", "kind", "owner_uid", "task", "
 _OUTCOME_KEYS = ("found", "error", "verification", "verified")
 DEFAULT_DIGEST_LIMIT = 64 * 1024 * 1024
 DEFAULT_QUARANTINE_S = 7 * 86400
-# Event -> state. "reconciled" takes its state from the record's outcome, and
-# "restore_failed" returns the entry to the state it had before the restore.
+# Event -> state. Reconciliation, failed restores and pre-deletion vetoes
+# depend on the outcome or prior state and are folded separately.
 EVENT_STATES = {
     "quarantine": "pending",
     "quarantined": "quarantined",
@@ -641,10 +641,12 @@ class Ledger:
                 damaged.add(lineno)
                 tainted.add(ledger_id)
                 continue
+            previous = entry.records[-1]
             entry.records.append(record)
             line_ids[lineno], counts[ledger_id], sizes[ledger_id] = ledger_id, counts[ledger_id] + 1, sizes[ledger_id] + raw_len
-            if event == "restore":
+            if event in {"restore", "purge"}:
                 entry.prior_state = entry.state
+            if event == "restore":
                 entry.transfer = record if "stage" in record else None
             if event in {"copy", "copied", "restore_ready"}:
                 entry.transfer = record
@@ -662,6 +664,17 @@ class Ledger:
                 entry.state = record["outcome"]
             elif event == "restore_failed":
                 entry.state = entry.prior_state or "quarantined"
+            elif (
+                event == "purge_vetoed"
+                and previous["event"] == "purge"
+                and isinstance(run_id := record.get("run_id"), str)
+                and run_id
+                and run_id == previous.get("run_id")
+            ):
+                # Cancel only this intent for a known borrower. An incomplete
+                # scan or an earlier interrupted purge still needs full proof.
+                if record.get("reason") == "purge_borrowed_git_objects" and entry.prior_state == "quarantined":
+                    entry.state = "quarantined"
             elif event in EVENT_STATES:
                 entry.state = EVENT_STATES[event]
             else:

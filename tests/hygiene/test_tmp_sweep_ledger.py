@@ -371,6 +371,118 @@ def test_purge_removes_an_entry_the_system_cleaner_already_thinned_out(box):
     assert not held.location.exists()
 
 
+def test_thinned_quarantine_retries_after_late_borrower_leaves(box, monkeypatch):
+    """A borrower appearing after durable purge intent must not strand the cleaner's survivors."""
+    box.tree()
+    box.run(apply=True)
+    _confirm_now(box)
+    held = only(box.entries())
+    _age_out(held.location / "deep" / "payload")
+    before = snapshot(held.location)
+    alt = box.root / "borrower" / "objects" / "info" / "alternates"
+    alt.parent.mkdir(parents=True)
+    alt.write_text("")
+    box.at(8)
+    append = ledger_mod.Ledger.append
+    reap = sweep.reap_attributed_temp
+    calls = []
+
+    def borrow_after_intent(self, record):
+        result = append(self, record)
+        if record["event"] == "purge":
+            assert only(box.entries()).state == "purging"
+            alt.write_text(f"{held.location}\n")
+        return result
+
+    def track_reap(path, **kwargs):
+        calls.append(path)
+        return reap(path, **kwargs)
+
+    monkeypatch.setattr(sweep, "reap_attributed_temp", track_reap)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_mod.Ledger, "append", borrow_after_intent)
+        veto = box.run(apply=True, scratch=None)
+    row = next(r for r in veto["rows"] if r.get("ledger_id") == held.ledger_id)
+    assert (row["decision"], row["reason"]) == ("preserve", "purge_borrowed_git_objects")
+    assert veto["purged_entries"] == veto["errors"] == 0
+    assert not calls and snapshot(held.location) == before
+
+    ledger = box.state / ledger_mod.LEDGER_NAME
+    journal = ledger.read_bytes()
+    with_borrower = box.run(scratch=None)
+    assert with_borrower["purgeable_entries"] == 0
+    assert any(r["reason"] == "purge_borrowed_git_objects" for r in with_borrower["rows"])
+    alt.unlink()
+    preview = box.run(scratch=None)
+    assert (preview["purgeable_entries"], preview["errors"]) == (1, 0)
+    assert ledger.read_bytes() == journal and snapshot(held.location) == before and not calls
+    reopened = only(box.entries())
+    assert reopened.state == "quarantined" and reopened.confirmed_at == held.confirmed_at
+    assert [r["event"] for r in reopened.records] == ["quarantine", "quarantined", "purge", "purge_vetoed"]
+
+    applied = box.run(apply=True, scratch=None)
+    assert (applied["purged_entries"], applied["errors"]) == (1, 0)
+    assert box.run(apply=True, scratch=None)["purged_entries"] == 0
+    assert calls == [held.location] and not held.location.exists()
+    assert [r["event"] for r in box.records()[len(reopened.records) :]] == ["purge", "purged"]
+
+
+@pytest.mark.parametrize("history", ["interrupted", "legacy", "unknown", "wrong_run", "retry", "ambiguous"])
+def test_veto_cannot_relax_an_unproven_purge(box, history):
+    box.tree()
+    box.run(apply=True)
+    held = only(box.entries())
+    _age_out(held.location / "deep" / "payload")
+    box.at(8)
+    ledger = ledger_mod.Ledger(box.state)
+    reason = "purge_borrowed_git_objects"
+
+    def append(event, run="first", **fields):
+        ledger.append(sweep._event(held.ledger_id, run, event, **fields))
+
+    append("purge")
+    if history == "legacy":
+        append("purge_failed", error=reason)
+    elif history == "unknown":
+        append("purge_vetoed", reason="purge_borrowed_objects_unknown")
+    elif history == "wrong_run":
+        append("purge_vetoed", "second", reason=reason)
+    elif history == "retry":
+        append("purge_failed", error="EIO")
+        append("purge", "second")
+        append("purge_vetoed", "second", reason=reason)
+    elif history == "ambiguous":
+        append("purge_kept_ambiguous")
+        append("purge_vetoed", reason=reason)
+
+    assert only(box.entries()).state == ("purge_kept_ambiguous" if history == "ambiguous" else "purging")
+    journal = ledger.path.read_bytes()
+    before = snapshot(held.location)
+    preview = box.run()
+    assert (preview["purgeable_entries"], preview["errors"]) == (0, 1)
+    assert ledger.path.read_bytes() == journal
+    applied = box.run(apply=True)
+    assert (applied["purged_entries"], applied["quarantine_kept_ambiguous_entries"]) == (0, 1)
+    assert snapshot(held.location) == before
+
+
+def test_purge_veto_does_not_authorize_an_identical_replacement(box):
+    box.tree()
+    box.run(apply=True)
+    held = only(box.entries())
+    box.at(8)
+    ledger = ledger_mod.Ledger(box.state)
+    ledger.append(sweep._event(held.ledger_id, "first", "purge"))
+    ledger.append(sweep._event(held.ledger_id, "first", "purge_vetoed", reason="purge_borrowed_git_objects"))
+    original = held.location.rename(box.tmp / "original")
+    shutil.copytree(original, held.location, symlinks=True)
+    replacement = held.location.stat()
+    assert box.run(scratch=None)["purgeable_entries"] == 0
+    assert box.run(scratch=None, apply=True)["purged_entries"] == 0
+    assert held.original.stat().st_ino == replacement.st_ino
+    assert snapshot(held.original) == snapshot(original)
+
+
 @pytest.mark.parametrize("change", ["added", "rewritten", "chmod", "touched-directory", "xattr"])
 def test_purge_keeps_a_thinned_entry_that_was_also_written(box, change):
     """Defect class (#3080): excusing the cleaner's deletions must not excuse someone's write beside them."""
