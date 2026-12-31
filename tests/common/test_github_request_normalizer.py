@@ -11,7 +11,6 @@ binary through a local recording proxy when it is present.
 
 from __future__ import annotations
 
-import contextlib
 import email.utils
 import hashlib
 import http.server
@@ -1946,26 +1945,19 @@ def test_graphql_envelope_accepts_valid_envelopes_and_preserves_rate_limits_and_
         ):
             fb_client = gh.GitHubClient(
                 cache_dir=context.tmp / f"f1-fb-{fallback_name}-{sample_name}",
-                transport=lambda *a, b=sample_body: gh.Response(403, {}, b),
                 clock=lambda: context.now,
                 env={"GH_TOKEN": TOKEN},
             )
-            real_db = fb_client._db
-            db_calls = [0]
 
-            def failing_db(_real=real_db, _exc=db_exc, _calls=db_calls, **options):
-                _calls[0] += 1
-                if _calls[0] == 1:
-                    return _real(**options)
+            def send_403(*args, client=fb_client, body=sample_body, error=db_exc):
+                # Fail persistence after admission and slot reservation have succeeded.
+                def failing_db(**options):
+                    raise error
 
-                @contextlib.contextmanager
-                def _boom():
-                    raise _exc
-                    yield  # pragma: no cover
+                client._db = failing_db
+                return gh.Response(403, {}, body)
 
-                return _boom()
-
-            fb_client._db = failing_db
+            fb_client.transport = send_403
             fb_res = fb_client.request("POST", "graphql", payload={"query": R})
             assert (fb_res.status, fb_res.error, fb_res.reason) == (403, "github_graphql_error", sample_reason)
 
