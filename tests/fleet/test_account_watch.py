@@ -688,7 +688,7 @@ def test_pool_pace_schema_validates_new_keys_and_refuses_unknown_keys(tmp_path: 
 
     # Valid document exercising all four new keys passes both validate_config and parse_pace_config.
     valid = copy.deepcopy(base)
-    valid["account_watch"] = {"enabled": False}
+    valid["account_watch"] = {"enabled": False, "verdict_hold_seconds": 1800}
     valid["unspent_headroom"].update(final_day_hours=24, final_day_leftover_pct=2)
     valid["subscription_pools"]["agy:gemini:b"]["owner_reserve_pct"] = 5.0
     valid["credit_pools"]["claude:a:api_credit"]["credit_auto_drain"] = {
@@ -696,14 +696,17 @@ def test_pool_pace_schema_validates_new_keys_and_refuses_unknown_keys(tmp_path: 
     }
     validate_config("pool_pace.yaml", valid, path)
     parsed = subscriptions.parse_pace_config(valid)
-    assert parsed["account_watch"] == {"enabled": False}
+    assert parsed["account_watch"] == {"enabled": False, "verdict_hold_seconds": 1800.0}
     assert parsed["subscription_pools"]["agy:gemini:b"]["owner_reserve_pct"] == 5.0
     assert parsed["credit_pools"]["claude:a:api_credit"]["credit_auto_drain"]["enabled"] is True
 
-    # Unknown keys in each section must still be refused.
+    # Unknown keys or invalid verdict_hold_seconds must be refused.
     mutations = [
         ("root", lambda d: d.__setitem__("unknown_top_key", True)),
         ("account_watch", lambda d: d["account_watch"].__setitem__("unknown_watch_key", 1)),
+        ("verdict_hold_zero", lambda d: d["account_watch"].__setitem__("verdict_hold_seconds", 0)),
+        ("verdict_hold_bool", lambda d: d["account_watch"].__setitem__("verdict_hold_seconds", True)),
+        ("verdict_hold_str", lambda d: d["account_watch"].__setitem__("verdict_hold_seconds", "3600")),
         ("unspent_headroom", lambda d: d["unspent_headroom"].__setitem__("unknown_headroom_key", 1)),
         ("subscription_pools", lambda d: d["subscription_pools"]["agy:gemini:b"].__setitem__("unknown_sub_key", 1)),
         ("credit_pools", lambda d: d["credit_pools"]["claude:a:api_credit"].__setitem__("unknown_cred_key", 1)),
@@ -1657,73 +1660,286 @@ def test_timeout_stdout_keeps_nonce_but_never_copies_stderr(tmp_path, monkeypatc
     assert "private-error" not in json.dumps([result, state])
 
 
-def test_verdict_change_sends_one_message_per_transition(tmp_path):
-    """Defect class (#3584): a verdict change to too_slow, too_fast, or unknown fails to notify the seat once,
-    or spams repeated notices while the verdict stays unchanged."""
-    now = dt.datetime(2026, 12, 25, 17, 39, tzinfo=dt.UTC)
+def test_verdict_change_sends_one_message_per_transition(tmp_path: Path) -> None:
+    """AC-01/AC-02 defect class: a transient verdict change notifies before holding a full hour,
+    a look in between fails to restart the hour, or returning to the last told verdict still alerts."""
+    t0 = dt.datetime(2026, 12, 25, 17, 0, tzinfo=dt.UTC)
     sent: list[tuple[str, str, str]] = []
 
     def capture(recipient: str, body: str, key: str) -> bool:
         sent.append((recipient, body, key))
         return True
 
-    def run(row: dict[str, Any]) -> dict[str, Any]:
+    def row_at(at: dt.datetime, *, burn: float, **extra: Any) -> dict[str, Any]:
+        return {**_pool_row(at, hours_left=76.35, used_pct=18.0, burn=burn), **extra}
+
+    def run(at: dt.datetime, row: dict[str, Any], *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return aw.tick(
-            budget={"generated_at": now.isoformat().replace("+00:00", "Z"), "pools": {"claude:b": row}},
-            config=subscriptions.read_pace_config(),
+            budget=_budget(at, {"claude:b": row}),
+            config=cfg or subscriptions.read_pace_config(),
             history_path=tmp_path / "absent.jsonl",
             state_dir=tmp_path / "state",
-            now=now,
+            now=at,
             dispatch_fn=pytest.fail,
             notify_fn=capture,
             coordinators=["claude-cto"],
         )
 
-    base = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=1.05)  # ok (~2% left)
-    run(base)
-    assert not [n for n in sent if "verdict changed" in n[1]]
+    def verdict_msgs() -> list[tuple[str, str, str]]:
+        return [n for n in sent if "verdict changed" in n[1]]
 
-    # Transition ok -> too_slow (31% would expire): sends exactly one message.
-    slow = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=0.67)
-    r1 = run(slow)
-    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
-    assert len(verdict_msgs) == 1
-    assert "claude:b verdict changed to too slow (31% would expire" in verdict_msgs[0][1]
-    assert any(n["kind"] == "waste" for n in r1["notices_sent"])
+    # First look seeds last_verdicts=ok without notifying.
+    run(t0, row_at(t0, burn=1.05))
+    assert not verdict_msgs()
 
-    # Unchanged too_slow on next tick: sends no duplicate message.
-    r2 = run(slow)
-    assert len([n for n in sent if "verdict changed" in n[1]]) == 1
-    assert not any(n["kind"] == "waste" for n in r2["notices_sent"])
+    # AC-01: ok -> too_slow stays quiet for 50m, then notifies once at the full hour (60m).
+    for step in range(1, 7):
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=0.67))
+        assert len(verdict_msgs()) == 0, step
+    at_hour = t0 + dt.timedelta(minutes=70)
+    r_confirm = run(at_hour, row_at(at_hour, burn=0.67))
+    assert len(verdict_msgs()) == 1
+    assert "claude:b verdict changed to too slow (31% would expire" in verdict_msgs()[0][1]
+    assert any(n["kind"] == "waste" for n in r_confirm["notices_sent"])
 
-    # F1 regression: hitting 5-hour session cap sets routing status=near_cap and burn_pct_per_hour=None
-    # while burn_3h_pct_per_hour stays 0.67 — verdict stays too_slow with zero false unknown transitions.
-    session_limited = {
-        **slow,
-        "status": "near_cap",
-        "pace_reason": "session_used_up",
-        "burn_pct_per_hour": None,
-        "burn_3h_pct_per_hour": 0.67,
-    }
-    run(session_limited)
-    run(slow)
-    assert len([n for n in sent if "verdict changed" in n[1]]) == 1
+    # Unchanged too_slow on next tick sends no duplicate.
+    at_next = t0 + dt.timedelta(minutes=80)
+    r_dup = run(at_next, row_at(at_next, burn=0.67))
+    assert len(verdict_msgs()) == 1
+    assert not any(n["kind"] == "waste" for n in r_dup["notices_sent"])
 
-    # Transition too_slow -> too_fast: sends one new message.
-    fast = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=4.0)
-    run(fast)
-    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
-    assert len(verdict_msgs) == 2
-    assert "claude:b verdict changed to too fast" in verdict_msgs[1][1]
+    # F1 regression: hitting 5-hour session cap keeps verdict too_slow with zero false transitions.
+    at_cap = t0 + dt.timedelta(minutes=90)
+    run(at_cap, row_at(at_cap, burn=0.67, status="near_cap", pace_reason="session_used_up",
+                       burn_pct_per_hour=None, burn_3h_pct_per_hour=0.67))
+    assert len(verdict_msgs()) == 1
 
-    # Transition too_fast -> ok -> unknown: ok sends nothing, unknown sends one message.
-    run(base)
-    assert len([n for n in sent if "verdict changed" in n[1]]) == 2
-    unknown_row = {**base, "stale": True, "status": "unknown"}
-    run(unknown_row)
-    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
-    assert len(verdict_msgs) == 3
-    assert "claude:b verdict changed to unknown" in verdict_msgs[2][1]
+    # AC-02: brief return to ok (<1h) then back to last told too_slow sends nothing, even an hour later.
+    for step in range(10, 15):  # 40m of ok
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=1.05))
+    for step in range(15, 23):  # 70m back at too_slow
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=0.67))
+    assert len(verdict_msgs()) == 1
+
+    # AC-01: a look in between with another verdict (or the old one) restarts the hour anew.
+    for step in range(23, 28):  # 40m of too_fast
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=4.0))
+    at_break = t0 + dt.timedelta(minutes=280)
+    run(at_break, row_at(at_break, burn=1.05))  # intervening ok resets too_fast timer
+    for step in range(29, 35):  # 50m of too_fast from step 29 -> still under 1h
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=4.0))
+        assert len(verdict_msgs()) == 1, step
+    at_fast = t0 + dt.timedelta(minutes=350)  # 60m uninterrupted too_fast
+    run(at_fast, row_at(at_fast, burn=4.0))
+    assert len(verdict_msgs()) == 2
+    assert "claude:b verdict changed to too fast" in verdict_msgs()[1][1]
+
+    # Setting override: pool_pace account_watch.verdict_hold_seconds controls the hold duration.
+    short_cfg = copy.deepcopy(subscriptions.read_pace_config())
+    short_cfg["account_watch"]["verdict_hold_seconds"] = 1200  # 20m
+    for step in (36, 37):
+        at = t0 + dt.timedelta(minutes=10 * step)
+        run(at, row_at(at, burn=0.67), cfg=short_cfg)
+        assert len(verdict_msgs()) == 2
+    at_short = t0 + dt.timedelta(minutes=380)  # 20m elapsed
+    run(at_short, row_at(at_short, burn=0.67), cfg=short_cfg)
+    assert len(verdict_msgs()) == 3
+
+
+def test_verdict_unknown_and_stale_readings_follow_gap_rule_without_sending_unknown(tmp_path: Path) -> None:
+    """AC-03/AC-06 defect class: missing/stale/unknown readings confirm or reset a pending verdict,
+    ignore a >30m gap, or send a separate verdict-changed-to-unknown letter."""
+    t0 = dt.datetime(2026, 12, 26, 10, 0, tzinfo=dt.UTC)
+    cfg = subscriptions.read_pace_config()
+
+    def run_case(name: str, steps: list[tuple[int, str]]) -> tuple[list[tuple[str, str, str]], list[dict[str, Any]]]:
+        sent: list[tuple[str, str, str]] = []
+        reports: list[dict[str, Any]] = []
+        state_dir = tmp_path / name
+        for mins, kind in steps:
+            at = t0 + dt.timedelta(minutes=mins)
+            if kind == "snap_stale":
+                budget = _budget(at, {"claude:b": _pool_row(at, hours_left=76.35, used_pct=18.0, burn=0.67)}, stale=True)
+            elif kind == "missing_pool":
+                budget = _budget(at, {})
+            elif kind == "unknown":
+                budget = _budget(at, {"claude:b": {**_pool_row(at, hours_left=76.35, used_pct=18.0, burn=1.05),
+                                                   "stale": True, "status": "unknown"}})
+            else:
+                burn = 1.05 if kind == "ok" else 0.67
+                budget = _budget(at, {"claude:b": _pool_row(at, hours_left=76.35, used_pct=18.0, burn=burn)})
+            reports.append(aw.tick(
+                budget=budget, config=cfg, history_path=tmp_path / "absent.jsonl", state_dir=state_dir,
+                now=at, dispatch_fn=pytest.fail, notify_fn=_capture_notice(sent, with_key=True),
+                coordinators=["claude-cto"],
+            ))
+        return sent, reports
+
+    # Gap of exactly 30m (unknown at +20, snap_stale at +30, good at +40): hour continues and sends at +60.
+    sent_30, _ = run_case("gap30", [
+        (-10, "ok"), (0, "slow"), (10, "slow"), (20, "unknown"), (30, "snap_stale"),
+        (40, "slow"), (50, "slow"), (60, "slow"),
+    ])
+    assert len([n for n in sent_30 if "verdict changed to too slow" in n[1]]) == 1
+
+    # Stale reading right at the 60m mark neither confirms nor resets; next good reading at +70 confirms.
+    sent_at_60, _ = run_case("stale-at-60", [
+        (-10, "ok"), (0, "slow"), (10, "slow"), (20, "slow"), (30, "slow"), (40, "slow"), (50, "slow"),
+        (60, "unknown"),
+    ])
+    assert not [n for n in sent_at_60 if "verdict changed" in n[1]]
+    sent_after_60, _ = run_case("stale-at-60", [(70, "slow")])
+    assert len([n for n in sent_after_60 if "verdict changed to too slow" in n[1]]) == 1
+
+    # Gap of 40m (>30m) starts the hour anew at +50: silent through +100, sends at +110.
+    sent_40, _ = run_case("gap40", [
+        (-10, "ok"), (0, "slow"), (10, "slow"), (20, "unknown"), (30, "missing_pool"), (40, "unknown"),
+        (50, "slow"), (60, "slow"), (70, "slow"), (80, "slow"), (90, "slow"), (100, "slow"),
+    ])
+    assert not [n for n in sent_40 if "verdict changed" in n[1]]
+    sent_40_done, _ = run_case("gap40", [(110, "slow")])
+    assert len([n for n in sent_40_done if "verdict changed to too slow" in n[1]]) == 1
+
+    # Sustained unknown for 90m never sends a verdict-changed letter; existing stale_reading letter is unchanged (AC-06).
+    sent_unk, _ = run_case("sustained-unknown", [(-10, "ok"), *((10 * i, "unknown") for i in range(10))])
+    assert not [n for n in sent_unk if "verdict changed" in n[1]]
+    assert len([n for n in sent_unk if "reading is stale or unknown" in n[1]]) == 1
+
+
+def test_verdict_gap_is_measured_between_watch_looks_not_reading_timestamps(tmp_path: Path) -> None:
+    """AC-03 defect class: measuring the 30m gap from meter_read_at instead of watch look times
+    resets a slowly refreshed account that never missed >30m of watch looks, or fails to reset
+    when the watch itself skipped >30m of looks."""
+    t0 = dt.datetime(2026, 12, 27, 10, 0, tzinfo=dt.UTC)
+    cfg = subscriptions.read_pace_config()
+
+    def run_looks(name: str, looks: list[tuple[int, int, float]]) -> list[tuple[str, str, str]]:
+        """Each tuple is (look_minute, meter_read_minute, burn)."""
+        sent: list[tuple[str, str, str]] = []
+        state_dir = tmp_path / name
+        for look_m, read_m, burn in looks:
+            at = t0 + dt.timedelta(minutes=look_m)
+            row = {
+                **_pool_row(at, hours_left=76.35, used_pct=18.0, burn=burn),
+                "meter_read_at": aw._utc(t0 + dt.timedelta(minutes=read_m)),
+            }
+            aw.tick(
+                budget=_budget(at, {"claude:b": row}), config=cfg, history_path=tmp_path / "absent.jsonl",
+                state_dir=state_dir, now=at, dispatch_fn=pytest.fail,
+                notify_fn=_capture_notice(sent, with_key=True), coordinators=["claude-cto"],
+            )
+        return [n for n in sent if "verdict changed to too slow" in n[1]]
+
+    # Look gap is 25m (<=30m) from +10 to +35 even though meter_read_at jumps 35m (0 -> +35):
+    # hold continues from 0 and confirms at +60.
+    assert len(run_looks("slow-reading-refresh", [
+        (-10, -10, 1.05),
+        (0, 0, 0.67),
+        (10, 0, 0.67),    # same reading, 10m old (<15m stale bound)
+        (35, 35, 0.67),   # reading jumped 35m (>30m), but watch look gap is 25m (<=30m)
+        (45, 35, 0.67),
+        (60, 50, 0.67),
+    ])) == 1
+
+    # Opposite: watch look gap is 40m (>30m) from +10 to +50 even though meter_read_at only moved 30m (+10 -> +40):
+    # hold restarts at +50, so +60..+100 stay silent and +110 confirms.
+    assert run_looks("watch-look-gap", [
+        (-10, -10, 1.05),
+        (0, 0, 0.67),
+        (10, 10, 0.67),
+        (50, 40, 0.67),   # look gap 40m (>30m) restarts hold despite 30m reading delta
+        (60, 50, 0.67),
+        (80, 70, 0.67),
+        (100, 90, 0.67),
+    ]) == []
+    assert len(run_looks("watch-look-gap", [(110, 100, 0.67)])) == 1
+
+
+def test_verdict_delivery_retry_preserves_key_and_pre_change_state_is_silent(tmp_path: Path) -> None:
+    """AC-04/AC-05 defect class: pre-change state alerts on the first look, failed delivery changes
+    key or loses a recipient on retry, midnight crossing breaks elapsed time, or corrupt state/config fails open."""
+    state_dir = tmp_path / "state"
+    cfg = subscriptions.read_pace_config()
+    # AC-05: pre-change state file (no verdict_pending, including a legacy "unknown" last_verdict).
+    aw._write_json(state_dir, "account_watch_state.json", {
+        "schema_version": aw.STATE_SCHEMA,
+        "notices": {},
+        "last_verdicts": {"claude:b": "ok", "codex:b": "unknown"},
+        "verdict_seq": {"claude:b": 2},
+    })
+    start = dt.datetime(2026, 12, 30, 23, 20, tzinfo=dt.UTC)
+
+    def tick_at(at: dt.datetime, notify: aw.NotifyFn, *, config: Any = cfg, pools: dict[str, Any] | None = None) -> dict[str, Any]:
+        rows = pools if pools is not None else {
+            "claude:b": _pool_row(at, hours_left=76.35, used_pct=18.0, burn=0.67),
+            "codex:b": _pool_row(at, hours_left=76.35, used_pct=18.0, burn=0.67),
+        }
+        return aw.tick(
+            budget=_budget(at, rows), config=config, history_path=tmp_path / "absent.jsonl",
+            state_dir=state_dir, now=at, dispatch_fn=pytest.fail, notify_fn=notify,
+            coordinators=["claude-cto", "claude-infra"],
+        )
+
+    # First look after loading pre-change state sends nothing, and ticks cross UTC midnight cleanly.
+    attempts: list[tuple[str, str, str]] = []
+    for step in range(6):  # 23:20..00:10Z (0..50m)
+        tick_at(start + dt.timedelta(minutes=10 * step), _capture_notice(attempts, with_key=True))
+    assert not [a for a in attempts if "verdict changed" in a[1]]
+
+    # AC-04 at 00:20Z (60m past midnight): both recipients fail -> retried at 00:30Z with exact same keys;
+    # partial delivery (cto succeeds, infra fails) -> 00:40Z retries only infra with the same key.
+    verdict_calls: list[tuple[str, str]] = []
+
+    def fail_all(recipient: str, body: str, key: str) -> bool:
+        if "verdict changed" in body and "claude:b" in body:
+            verdict_calls.append((recipient, key))
+            return False
+        return True
+
+    def cto_only(recipient: str, body: str, key: str) -> bool:
+        if "verdict changed" in body and "claude:b" in body:
+            verdict_calls.append((recipient, key))
+            return recipient == "claude-cto"
+        return True
+
+    def succeed_all(recipient: str, body: str, key: str) -> bool:
+        if "verdict changed" in body and "claude:b" in body:
+            verdict_calls.append((recipient, key))
+        return True
+
+    tick_at(start + dt.timedelta(minutes=60), fail_all)
+    tick_at(start + dt.timedelta(minutes=70), cto_only)
+    tick_at(start + dt.timedelta(minutes=80), succeed_all)
+    tick_at(start + dt.timedelta(minutes=90), succeed_all)
+
+    cto_keys = [k for r, k in verdict_calls if r == "claude-cto"]
+    infra_keys = [k for r, k in verdict_calls if r == "claude-infra"]
+    assert len(cto_keys) == 2 and cto_keys[0] == cto_keys[1]
+    assert len(infra_keys) == 3 and len(set(infra_keys)) == 1
+    assert _state(tmp_path)["verdict_seq"]["claude:b"] == 3
+    assert _state(tmp_path)["last_verdicts"]["claude:b"] == "too_slow"
+    assert "claude:b" not in _state(tmp_path).get("verdict_pending", {})
+
+    # Corrupt pending entry (future seen_at / bad shape) and refused/invalid config fail safe (no false alert).
+    bad_dir = tmp_path / "bad-state"
+    aw._write_json(bad_dir, "account_watch_state.json", {
+        "schema_version": aw.STATE_SCHEMA,
+        "last_verdicts": {"claude:b": "ok"},
+        "verdict_pending": {"claude:b": {"verdict": "too_slow", "since": "2026-12-30T20:00:00Z", "seen_at": "2026-12-31T05:00:00Z"}},
+    })
+    bad_sent: list[tuple[str, str]] = []
+    for bad_cfg in (None, {**cfg, "account_watch": {"enabled": True, "verdict_hold_seconds": 0}}, cfg):
+        aw.tick(
+            budget=_budget(start, {"claude:b": _pool_row(start, hours_left=76.35, used_pct=18.0, burn=0.67)}),
+            config=bad_cfg, history_path=tmp_path / "absent.jsonl", state_dir=bad_dir,
+            now=start, dispatch_fn=pytest.fail, notify_fn=_capture_notice(bad_sent), coordinators=["claude-cto"],
+        )
+    assert not [m for m in bad_sent if "verdict changed" in m[1]]
 
 
 
