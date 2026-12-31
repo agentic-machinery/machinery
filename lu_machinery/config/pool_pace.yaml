@@ -27,8 +27,10 @@ unspent_headroom:
 
 # Automatic watch for expiring subscription allowance (lu_machinery/fleet/account_watch.py).
 # Set enabled: false to stop all automatic starts at the next timer run.
+# verdict_hold_seconds: how long a new pace verdict must hold before notifying seats.
 account_watch:
   enabled: true
+  verdict_hold_seconds: 3600
 
 # Accounts whose plan has ended. No page, limits list or pace view shows them. Their pool row stays in the
 # routing budget.

@@ -265,9 +265,11 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
     if "account_watch" in root:
         prefix = "account_watch"
         watch = _require_dict(root[prefix], file_path, prefix)
-        watch_keys = frozenset({"enabled"})
-        _check_keys(watch, file_path, prefix, required=watch_keys, allowed=watch_keys)
+        _check_keys(watch, file_path, prefix, required=frozenset({"enabled"}),
+                    allowed=frozenset({"enabled", "verdict_hold_seconds"}))
         _require_bool(watch["enabled"], file_path, f"{prefix}.enabled")
+        if "verdict_hold_seconds" in watch:
+            _require_number(watch["verdict_hold_seconds"], file_path, f"{prefix}.verdict_hold_seconds", exclusive_min=0)
     sub_pools = _require_dict(root["subscription_pools"], file_path, "subscription_pools")
     for pool_id, entry in sub_pools.items():
         prefix = f"subscription_pools.{pool_id}"

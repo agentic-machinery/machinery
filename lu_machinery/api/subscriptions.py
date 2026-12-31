@@ -1329,12 +1329,19 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     return parse_pace_config(data)
 
 
-def _account_watch_config(raw: Any) -> dict[str, bool]:
+def _account_watch_config(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"enabled": True}
-    if not isinstance(raw, dict) or raw.keys() != {"enabled"} or type(raw["enabled"]) is not bool:
+    if (not isinstance(raw, dict) or "enabled" not in raw or raw.keys() - {"enabled", "verdict_hold_seconds"}
+            or type(raw["enabled"]) is not bool):
         raise PaceConfigError("pace_config_invalid", field="account_watch")
-    return {"enabled": raw["enabled"]}
+    out: dict[str, Any] = {"enabled": raw["enabled"]}
+    if "verdict_hold_seconds" in raw:
+        hold = _number(raw["verdict_hold_seconds"])
+        if hold is None or hold <= 0:
+            raise PaceConfigError("pace_config_invalid", field="account_watch")
+        out["verdict_hold_seconds"] = hold
+    return out
 
 
 def _pacing_config(raw: Any, credits: Mapping[str, Any]) -> dict[str, Any]:

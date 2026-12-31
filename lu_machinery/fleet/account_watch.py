@@ -573,8 +573,72 @@ def _prior_start_may_run(prior: dict, now: dt.datetime) -> bool:
 _ALERT_VERDICTS: dict[str, str] = {
     "too_fast": "overspend",
     "too_slow": "waste",
-    "unknown": "stale_reading",
 }
+
+
+def _verdict_hold_seconds(config: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(config, Mapping):
+        return None
+    watch = config.get("account_watch")
+    if watch is not None and not isinstance(watch, Mapping):
+        return None
+    raw = (watch["verdict_hold_seconds"] if isinstance(watch, Mapping) and "verdict_hold_seconds" in watch
+           else ((subscriptions.pace_config_or_none() or {}).get("account_watch") or {}).get("verdict_hold_seconds"))
+    hold = _number(raw)
+    return hold if hold is not None and hold > 0 else None
+
+
+def _observe_verdict(
+    state: dict[str, Any], pool: str, verdict: Mapping[str, Any], now: dt.datetime, hold_s: float,
+    recipients: list[str], note: Callable[..., None], *, dry_run: bool,
+) -> None:
+    curr_v = str(verdict["verdict"])
+    if curr_v == "unknown":
+        return
+    raw_last, raw_pending = state.get("last_verdicts"), state.get("verdict_pending")
+    last: dict[str, Any] = raw_last if isinstance(raw_last, dict) else {}
+    pending: dict[str, Any] = raw_pending if isinstance(raw_pending, dict) else {}
+    if not dry_run:
+        state["last_verdicts"], state["verdict_pending"] = last, pending
+    prev_v = last.get(pool)
+    if not isinstance(prev_v, str) or curr_v == prev_v:
+        if not dry_run:
+            last[pool] = curr_v
+            pending.pop(pool, None)
+        return
+    now_s, gap_s = now.replace(microsecond=0), min(hold_s / 2, 2 * quota_history.ROUTING_BUDGET_MAX_AGE_S)
+    raw_entry = pending.get(pool)
+    entry = raw_entry if isinstance(raw_entry, Mapping) and raw_entry.get("verdict") == curr_v else None
+    since, seen = (_moment(entry.get("since")), _moment(entry.get("seen_at"))) if entry is not None else (None, None)
+    raw_pseq = entry.get("seq") if entry is not None else None
+    pseq = raw_pseq if type(raw_pseq) is int and raw_pseq > 0 else None
+    if since is None or seen is None or seen < since or now_s < seen or (now_s - seen).total_seconds() > gap_s:
+        since, pseq = now_s, None
+    if not dry_run:
+        pending[pool] = {"verdict": curr_v, "since": _utc(since), "seen_at": _utc(now_s),
+                         **({"seq": pseq} if pseq is not None else {})}
+    if (now_s - since).total_seconds() < hold_s:
+        return
+    if (notice_kind := _ALERT_VERDICTS.get(curr_v)) is not None:
+        raw_seq_map = state.get("verdict_seq")
+        seq_map: dict[str, Any] = raw_seq_map if isinstance(raw_seq_map, dict) else {}
+        raw_seq = seq_map.get(pool)
+        base_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else 0
+        seq, rcpts = (pseq or base_seq + 1), list(dict.fromkeys(recipients))
+        key = f"verdict:{pool}:{seq}:{curr_v}"
+        note(state, key, notice_kind, pool, rcpts, _verdict_transition_message(pool, verdict), retry_unsent=True)
+        if not dry_run:
+            raw_notices = state.get("notices")
+            notices: Mapping[str, Any] = raw_notices if isinstance(raw_notices, Mapping) else {}
+            if any(f"{key}:{r}" in notices for r in rcpts):
+                state["verdict_seq"] = seq_map
+                seq_map[pool], pending[pool]["seq"] = max(base_seq, seq), seq
+            if rcpts and all(f"{key}:{r}" in notices for r in rcpts):
+                last[pool] = curr_v
+                pending.pop(pool, None)
+    elif not dry_run:
+        last[pool] = curr_v
+        pending.pop(pool, None)
 
 
 def _verdict_transition_message(pool: str, verdict: Mapping[str, Any]) -> str:
@@ -932,7 +996,7 @@ def tick(
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
-        last_verdicts = state.setdefault("last_verdicts", {})
+        hold_s = _verdict_hold_seconds(config)
         verdicts = pool_pace.pool_verdicts(pools_map, now)
         eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
@@ -960,24 +1024,8 @@ def tick(
                          f"Account watch: {name}: {ends}. The reset is at {key}.")
                 report["pools"][pool] = {**fc, "action": "watch_only", "reason": "no_work_runs_here"}
                 continue
-            if v is not None:
-                curr_v = str(v["verdict"])
-                prev_v = last_verdicts.get(pool)
-                if prev_v is None:
-                    if not dry_run:
-                        last_verdicts[pool] = curr_v
-                elif prev_v != curr_v:
-                    if (notice_kind := _ALERT_VERDICTS.get(curr_v)) is not None:
-                        seq = int(state.setdefault("verdict_seq", {}).get(pool, 0)) + 1
-                        body = _verdict_transition_message(pool, v)
-                        key = f"verdict:{pool}:{seq}:{curr_v}"
-                        before = len(report["notices_sent"])
-                        note(state, key, notice_kind, pool, coord_recipients, body, retry_unsent=True)
-                        if not dry_run and len(report["notices_sent"]) > before:
-                            state["verdict_seq"][pool] = seq
-                            last_verdicts[pool] = curr_v
-                    elif not dry_run:
-                        last_verdicts[pool] = curr_v
+            if v is not None and hold_s is not None and fc["guard_reason"] != "stale_or_unknown":
+                _observe_verdict(state, pool, v, now, hold_s, coord_recipients, note, dry_run=dry_run)
             if fc["guard_reason"] == "stale_or_unknown":
                 note(state, f"stale:{pool}:{now:%Y-%m-%d}", "stale_reading", pool, ["claude-cto"],
                      f"Account watch: {pool} reading is stale or unknown; automatic starts paused for this pool.")
