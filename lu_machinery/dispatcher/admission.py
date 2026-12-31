@@ -300,7 +300,6 @@ def claude_launch(spec, invocation, *, writer: bool = False):
     """Serialize a labelled status check with renewal. Never weaken the guard to accept token changes."""
     from lu_machinery.agent_runtime.attempt_boundary import (
         DEFAULT_CLAUDE_ACCOUNT,
-        SECOND_CLAUDE_ACCOUNT,
         ClaudeAccountRefused,
         load_claude_account_binding,
     )
@@ -308,8 +307,10 @@ def claude_launch(spec, invocation, *, writer: bool = False):
     from lu_machinery.dispatcher.write_boundary import BROKER_ENV
 
     try:
-        if spec.agent == "claude" and spec.claude_account == SECOND_CLAUDE_ACCOUNT:
-            binding = load_claude_account_binding(SECOND_CLAUDE_ACCOUNT)
+        if spec.agent == "claude" and spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
+            binding = load_claude_account_binding(spec.claude_account)
+            if binding.api_key:
+                return _claude_launch(spec, invocation, writer=False)
             login = binding.config_dir
         elif (spec.agent == "claude" and spec.claude_account in (None, DEFAULT_CLAUDE_ACCOUNT)
               and (writer or invocation.env.get(BROKER_ENV))):

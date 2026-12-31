@@ -120,8 +120,7 @@
   "lu_machinery/agent_runtime/adapters/claude.py": {
    "host_port": 1,
    "interval_timeout": 3,
-   "limit": 1,
-   "provider_account": 1
+   "limit": 1
   },
   "lu_machinery/agent_runtime/adapters/codex.py": {
    "interval_timeout": 1,
@@ -169,7 +168,6 @@
    "interval_timeout": 8,
    "limit": 9,
    "path": 2,
-   "provider_account": 4,
    "threshold": 1
   },
   "lu_machinery/agent_runtime/attempt_forwarder.py": {
@@ -983,7 +981,7 @@
   "lu_machinery/dispatcher/environment.py": {
    "limit": 1,
    "path": 1,
-   "provider_account": 3
+   "provider_account": 2
   },
   "lu_machinery/dispatcher/git.py": {
    "interval_timeout": 18,
@@ -1038,8 +1036,7 @@
   },
   "lu_machinery/dispatcher/providers/claude.py": {
    "interval_timeout": 2,
-   "limit": 1,
-   "provider_account": 1
+   "limit": 1
   },
   "lu_machinery/dispatcher/providers/codex.py": {
    "limit": 2
@@ -1096,7 +1093,7 @@
   "lu_machinery/dispatcher/worker.py": {
    "interval_timeout": 12,
    "limit": 8,
-   "provider_account": 7
+   "provider_account": 5
   },
   "lu_machinery/dispatcher/write_boundary.py": {
    "host_port": 4,

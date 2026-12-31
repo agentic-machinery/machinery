@@ -29,6 +29,11 @@ import psutil
 
 from lu_machinery import dispatch_settle, host_context
 from lu_machinery.agent_runtime import bounded_advisory, model_pause
+from lu_machinery.agent_runtime.attempt_boundary import (
+    CLAUDE_API_KEY_ACCOUNT_LABELS,
+    DEFAULT_CLAUDE_ACCOUNT,
+    claude_subscription_labels,
+)
 from lu_machinery.agent_runtime.codex_accounts import (
     CodexAccountRefused,
     default_codex_home,
@@ -3781,14 +3786,12 @@ def _prepare_native_session(spec: TaskSpec) -> None:
 
 
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
-    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
-
     admitted: Invocation
-    if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
+    if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account not in CLAUDE_API_KEY_ACCOUNT_LABELS:
         admitted = admission.claude_launch(spec, invocation, writer=True)
     else:
         admitted = admission.claude_launch(spec, invocation)
-    if spec.agent == "claude" and spec.claude_account not in (None, "a"):
+    if spec.agent == "claude" and spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
         from lu_machinery.agent_runtime.attempt_boundary import claude_account_auth_receipt
 
         record["claude_account_auth"] = claude_account_auth_receipt(
@@ -4865,12 +4868,10 @@ def _apply_placed_worktree_disposition(record: dict) -> None:
 
 def _claude_retry(spec: TaskSpec, parsed: ParsedResult, code: int, stdout: str, stderr: str) -> bool:
     """Only before the first work, on the same subscription. A guard refusal never ran Claude."""
-    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, SECOND_CLAUDE_ACCOUNT
-
-    if spec.agent != "claude" or spec.claude_account not in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
+    if spec.agent != "claude" or spec.claude_account not in (None, *claude_subscription_labels()):
         return False
     return (getattr(parsed, "retry_login", False) is True or (
-        code == CLAUDE_LAUNCH_GUARD_EXIT and not stdout and spec.claude_account == SECOND_CLAUDE_ACCOUNT
+        code == CLAUDE_LAUNCH_GUARD_EXIT and not stdout and spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT)
         and stderr.splitlines()[-1:] == ["CLAUDE_ACCOUNT_REFUSED: claude_account_settings_changed"]
     ))
 
@@ -5605,7 +5606,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         locked = None
         continuations = 0
         parsed = None
-        if spec.agent == "claude" and spec.mode == "read-only" and spec.claude_account not in (None, "a"):
+        if spec.agent == "claude" and spec.mode == "read-only" and spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
             # Overlap ``claude auth status`` and ``claude doctor`` while preserving exact refusal precedence.
             pre_env = dict(invocation.env)
             with ThreadPoolExecutor(max_workers=1) as check_pool:

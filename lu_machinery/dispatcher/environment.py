@@ -218,22 +218,25 @@ def npm_shim_dir() -> Path | None:
 def claude_config_dir(account: str, home: str | None = None) -> str | None:
     """The login directory a Claude account runs in until ``admission.claude_launch`` binds the verified one.
 
-    An API-key label's directory exists only in its private binding (C-2643), so the read-only policy
-    check before launch examines that directory; an unbound one is ``None``, and admission refuses it.
+    Probe a private binding at its actual location. Retain the historical second directory
+    for preflight without a binding. Admission still requires a verified binding to launch.
     """
     from lu_machinery.agent_runtime.attempt_boundary import (
-        CLAUDE_API_KEY_ACCOUNT_LABELS,
+        DEFAULT_CLAUDE_ACCOUNT,
+        SECOND_CLAUDE_ACCOUNT,
         ClaudeAccountRefused,
         load_claude_account_binding,
     )
 
-    if account in CLAUDE_API_KEY_ACCOUNT_LABELS:
-        try:
-            return str(load_claude_account_binding(account).config_dir)
-        except ClaudeAccountRefused:
-            return None
-    suffix = "" if account == "a" else "-b"
-    return str(Path(home or os.environ.get("HOME") or str(Path.home())) / f".claude{suffix}")
+    root = Path(home or os.environ.get("HOME") or str(Path.home()))
+    if account == DEFAULT_CLAUDE_ACCOUNT:
+        return str(root / ".claude")
+    try:
+        return str(load_claude_account_binding(account).config_dir)
+    except ClaudeAccountRefused as exc:
+        if account == SECOND_CLAUDE_ACCOUNT and exc.code == "claude_account_binding_missing":
+            return str(root / ".claude-b")
+        return None
 
 
 def probe_env(spec: TaskSpec) -> dict[str, str]:

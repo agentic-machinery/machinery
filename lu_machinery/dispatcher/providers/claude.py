@@ -283,7 +283,7 @@ def schema_argument(options: dict) -> str | None:
 
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
-    from lu_machinery.agent_runtime.attempt_boundary import resolve_claude_budget_usd
+    from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT, resolve_claude_budget_usd
 
     argv = ["claude", "-p", "--model", spec.model]
     if spec.effort is not None:
@@ -348,7 +348,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             argv += ["--add-dir", str(artifacts)]
     else:
         argv += ["--add-dir", str(artifacts)]
-    if spec.claude_account not in (None, "a"):
+    if spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     elif slim_start:
         argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
