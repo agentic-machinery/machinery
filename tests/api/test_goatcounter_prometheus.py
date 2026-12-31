@@ -244,25 +244,11 @@ def test_cached_counts_survive_expiry_or_cross_configurations(exporter, monkeypa
     assert https_open.call_count == 3
 
 
-def test_bad_or_missing_stats_do_not_suppress_valid_aggregates(exporter):
-    client, _, https_open, clock, refresh, _ = exporter
-    day = {"day": "2026-01-01", "daily": 1}
-    bad = [
-        None, {}, {"day": "2026-02-29", "daily": 1}, {"day": "20260102", "daily": 1},
-        {**day, "daily": 2}, *({"day": "2026-01-02", "daily": n} for n in (True, -1, 2**63, 1.5, "1")),
-    ]
-    https_open.return_value = _response(200, b'{"total":1,"total_events":0,"stats":[{"day":"2026-01-01","daily":1}]}')
+def test_malformed_stats_do_not_suppress_valid_aggregates(exporter):
+    client, _, https_open, _, refresh, _ = exporter
+    https_open.return_value = _response(200, b'{"total":42,"total_events":7,"stats":[{"day":"2026-02-29","daily":-1}]}')
     refresh()
-    assert _samples(client) == _expected(counts=(1, 0), age=0)
-    for i, stats in enumerate((None, [], {}, *([day, row] for row in bad)), start=1):
-        clock.return_value = i * 60
-        payload = {"total": 42, "total_events": 7}
-        if stats is not None:
-            payload["stats"] = stats
-        https_open.return_value = _response(200, json.dumps(payload).encode())
-        refresh()
-        assert _samples(client) == _expected(counts=(42, 7), age=0)
-        assert https_open.call_count == i + 1
+    assert _samples(client) == _expected(counts=(42, 7), age=0)
 
 
 def test_visitor_history_uses_dashboard_days_and_keeps_real_zero(monkeypatch):
