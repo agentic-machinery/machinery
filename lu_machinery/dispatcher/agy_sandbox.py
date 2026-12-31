@@ -20,7 +20,8 @@ launches AGY directly. ``providers/agy.py`` returns this module's launcher, whic
   The worker gets only the publish verb and no access to the Fleet store;
 * runs AGY under bubblewrap (``review.isolation``). The root is empty except for read-only binds of
   the system runtime, the AGY binary, the task worktree, its Git metadata, the project virtual environment
-  (exposed as the worktree's untracked ``.venv`` link so reviews can run the interpreter and tests) and the selected primary databases and their existing sidecars. PID, IPC, UTS and network namespaces and procfs are private, every capability is
+  (exposed as the worktree's untracked ``.venv`` link so reviews can run the interpreter and tests), the pinned
+  worker Python that plain ``python`` starts, the links of ``/etc/alternatives`` and the selected primary databases and their existing sidecars. PID, IPC, UTS and network namespaces and procfs are private, every capability is
   dropped and the root is remounted read-only, so the runtime (which holds TMPDIR) and, with
   ``--task-artifacts``, the task's own ``<task-id>.artifacts`` directory (the grant
   ``write_boundary.grant_task_artifacts`` gives read-only Claude and Codex runs) are the only
@@ -55,6 +56,7 @@ import os
 import platform
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import socket
@@ -2604,6 +2606,33 @@ def _node_toolchain_reads(bin_dir: Path, *, home: Path, reject_root: Path, workt
     return reads
 
 
+def _worker_python(home: Path) -> tuple[Path | None, list[Path], str]:
+    """The pinned worker Python behind ``~/.local/bin/python``: its folder, its read-only mounts and what the receipt says.
+
+    The mounts are that one folder and ``bin`` and ``lib`` of the base interpreter its ``pyvenv.cfg`` names. Any other
+    layout mounts nothing: a link or a ``home`` line that leads elsewhere never opens another host directory.
+    """
+    link, store = home / ".local/bin/python", home.resolve() / ".local/lib"
+    if not os.path.lexists(link):
+        return None, [], "not installed: ~/.local/bin/python is absent"
+    try:
+        root = link.resolve(strict=True).parents[1]
+        if root.parent != store or not root.name.startswith("lu-worker-python-"):
+            return None, [], "not installed: ~/.local/bin/python is not the worker Python"
+        config = dict(re.findall(r"(?m)^(\w+) *= *(.+?) *$", (root / "pyvenv.cfg").read_text(encoding="utf-8")))
+        base = Path(config["home"]).parent
+        # The mounts keep no directory links, so both the config and bin/python must name the real folder.
+        usable = (base.resolve(strict=True) == base and base not in _FORBIDDEN_TOOLCHAIN_ROOTS - {Path("/usr")}
+                  and (not base.is_relative_to(home.resolve()) or base.parent == home.resolve() / ".local/share/uv/python")
+                  and Path(os.readlink(root / "bin/python")).parent == base / "bin" and (root / "bin/python").is_file()
+                  and any(base.glob("lib/python3.*/os.py")))
+    except (OSError, RuntimeError, KeyError, IndexError, ValueError) as exc:
+        return None, [], f"unusable: {type(exc).__name__}"
+    if not usable:
+        return None, [], "unusable: its base interpreter is not a trusted Python installation"
+    return root, [root, base / "bin", base / "lib"], root.name
+
+
 def _link_interpreter(worktree: Path, target: Path | None = None) -> bool:
     """Expose the project venv as the worktree's ``.venv``; return whether this call created the link.
 
@@ -3306,6 +3335,13 @@ class _Boundary:
         interpreter = Path(sys.executable).resolve(strict=True)
         projected = {name: source.read_bytes() for name, source in _PROJECTED.items()}
         projected["bin/gh"] = _GH_SHIM.format(interpreter=interpreter).encode()
+        worker_python, tool_reads, self.receipt["worker_python"] = _worker_python(Path.home())
+        if worker_python is not None:
+            # Not a link: Python looks for pyvenv.cfg beside the path it was started by.
+            projected["bin/python"] = f'#!/bin/sh\nexec {shlex.quote(str(worker_python / "bin/python"))} "$@"\n'.encode()
+        # Debian's /usr/bin/identify and others lead through this root-owned directory of links. A link shows nothing
+        # that is not mounted itself.
+        tool_reads.append(Path("/etc/alternatives"))
         projected["json_depth.py"] = machinery_path("common/json_depth.py").read_bytes()
         # The canary imports these trusted contracts, never branch-controlled code.
         # They keep their package-relative places under the machinery package's own name.
@@ -3435,7 +3471,7 @@ class _Boundary:
         sandbox = prepare_host_sandbox(
             engine="agy", snapshot_root=self.worktree, write_root=runtime, reject_root=repository,
             runtime_reads=[*runtime_files(agy), *_review_reads(review_venv, aliases=interpreter_aliases),
-                           *hook_reads, *node_reads, *reads,
+                           *hook_reads, *node_reads, *tool_reads, *reads,
                            *(target for _, target in databases), *sidecars, shared, boundary],
             network_allowed=False,
         )
@@ -3506,13 +3542,14 @@ class _Boundary:
             for item in self.confirmed_inputs:
                 input_mounts += ["--ro-bind", item["copy"], item["mount"]]
         cwd = self.worktree
-        argv = wrap_argv_with_sandbox(inner, sandbox, bwrap_mounts=[
+        mounted = [
             *hook_runtime_links, *masks, *input_mounts, "--ro-bind", str(boundary / "passwd"), "/etc/passwd",
             "--ro-bind", str(boundary / "group"),
             "/etc/group", "--cap-drop", "ALL", "--proc", "/proc", "--chdir", str(cwd),
             # Last: the empty root becomes read-only, leaving the runtime bind as the only writable path.
             "--remount-ro", "/",
-        ])
+        ]
+        argv = wrap_argv_with_sandbox(inner, sandbox, bwrap_mounts=mounted)
         self.receipt["argv_sha256"] = hashlib.sha256(json.dumps(argv).encode()).hexdigest()
         sandbox_path = [str(boundary / "bin")]
         if node_bin is not None:
@@ -3533,6 +3570,14 @@ class _Boundary:
         if account is not None and any(os.environ.get(name) for name in _AGY_AUTH):
             # An ambient AGY credential would run this account's work on another login.
             raise Refused(f"agy_account_ambient_conflict: account {account}")
+        if worker_python is not None:
+            # The canary runs no programs, so the same mounts and PATH start `python` once before AGY does.
+            probe = ["/bin/sh", "-c", "exec python -I -c 'import sys; print(sys.prefix)'"]
+            started = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                wrap_argv_with_sandbox(probe, sandbox, bwrap_mounts=mounted), env=env, cwd=cwd,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_CANARY_TIMEOUT, check=False)
+            if started.returncode != 0 or started.stdout.strip() != str(worker_python):
+                raise Refused(f"worker_python_does_not_start: exit {started.returncode}: {started.stderr.strip()[-200:]}")
         env.update(AGY_APP_DATA_DIR=str(app), **{name: os.environ[name] for name in _AGY_AUTH if name in os.environ})
         try:
             # argv comes from wrap_argv_with_sandbox and env["PATH"]'s node_bin is a canonical,
