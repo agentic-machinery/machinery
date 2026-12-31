@@ -1032,11 +1032,25 @@ def test_fleet_repo_for_checkout_allows_mount_above_and_refuses_mount_at_or_insi
 
     # 3. Mount above (simulated /home on XFS over / on ext4) succeeds when no repo encloses it,
     #    while a mount-stop naming a non-mount ancestor is refused.
+    from lu_machinery.common import task_scratch
+
     home_mount = tmp_path / "fake-home"
     clone = _init_checkout(home_mount / "ops" / "machinery", "https://github.com/agentic-machinery/machinery.git")
     resolved_home = home_mount.resolve()
     resolved_home_parent = resolved_home.parent
     resolved_clone_parent = clone.resolve().parent
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    tmp_fd = os.open(tmp_path.resolve(), flags)
+    try:
+        tmp_mid = fleet_repos._read_fd_mount_id(tmp_fd)
+    finally:
+        os.close(tmp_fd)
+    assert tmp_mid is not None
+    fake_home_mi = tmp_path / "mountinfo-home"
+    fake_home_mi.write_bytes(
+        task_scratch._MOUNTINFO_PATH.read_bytes()
+        + f"999996 {tmp_mid} 259:1 / {resolved_home} rw - xfs /dev/nvme1n1 rw\n".encode()
+    )
 
     def stop_at(target: Path):
         def _runner(args: list[str], *, cwd: Path, **kwargs: object):
@@ -1051,9 +1065,17 @@ def test_fleet_repo_for_checkout_allows_mount_above_and_refuses_mount_at_or_insi
             return real_run_git(args, cwd=cwd, **kwargs)
         return _runner
 
+    real_fd_mount_id_home = fleet_repos._read_fd_mount_id
+
+    def fake_home_mount_id(fd: int) -> int | None:
+        target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if target == resolved_home or target.is_relative_to(resolved_home):
+            return 999996
+        return real_fd_mount_id_home(fd)
+
     with monkeypatch.context() as mp:
-        mp.setattr(fleet_repos, "_read_mount_table", lambda: {**real_table, 999996: str(resolved_home)})
-        mp.setattr(fleet_repos, "_read_fd_mount_id", lambda _fd: 999996)
+        mp.setattr(task_scratch, "_MOUNTINFO_PATH", fake_home_mi)
+        mp.setattr(fleet_repos, "_read_fd_mount_id", fake_home_mount_id)
         mp.setattr(execution_safe_git, "run_git", stop_at(resolved_home_parent))
         found_home = fleet_repos.fleet_repo_for_checkout(clone)
         assert found_home is not None and found_home.key == "machinery"
@@ -1061,3 +1083,133 @@ def test_fleet_repo_for_checkout_allows_mount_above_and_refuses_mount_at_or_insi
         # Stop naming an ancestor whose child is NOT in the mount table must fail closed.
         mp.setattr(execution_safe_git, "run_git", stop_at(resolved_home))
         assert fleet_repos.fleet_repo_for_checkout(clone) is None
+
+
+def test_fleet_repo_for_checkout_verifies_bind_mount_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Defect class: a bind-mounted folder from inside a Learn Ukrainian checkout hides its enclosing
+    repository from visible-path discovery, or checking mountinfo ``root`` rejects plain bind mounts
+    from an XFS ``/home`` partition."""
+    from lu_machinery.common import task_scratch
+    from lu_machinery.orchestration import execution_safe_git
+
+    real_mi = task_scratch._MOUNTINFO_PATH.read_bytes()
+    real_fd_mount_id = fleet_repos._read_fd_mount_id
+    real_lstat = os.lstat
+    real_run_git = execution_safe_git.run_git
+
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    tmp_fd = os.open(tmp_path.resolve(), flags)
+    try:
+        base_mid = real_fd_mount_id(tmp_fd)
+    finally:
+        os.close(tmp_fd)
+    assert base_mid is not None
+
+    # Layout: xfs_home is the root (root=/) of an XFS partition (259:1); plain folders inside it
+    # are bind-mounted at var_tmp and runs_mp, while a folder inside learn-ukrainian is bind-mounted
+    # at escaped_mp (outside any visible enclosing Git repo).
+    xfs_home = (tmp_path / "home").resolve()
+    plain_runs_src = xfs_home / "hands-runs"
+    plain_tmp_src = xfs_home / "var-tmp"
+    plain_runs_src.mkdir(parents=True)
+    plain_tmp_src.mkdir(parents=True)
+    lu_repo = _init_checkout(
+        xfs_home / "ops" / "learn-ukrainian", "https://github.com/learn-ukrainian/learn-ukrainian.github.io.git"
+    )
+    lu_sub_src = lu_repo / "sub"
+    lu_sub_src.mkdir()
+
+    runs_mp = (tmp_path / "var" / "lib" / "machinery" / "hands" / "runs").resolve()
+    var_tmp_mp = (tmp_path / "var" / "tmp").resolve()
+    escaped_mp = (tmp_path / "mnt" / "escaped").resolve()
+    orphan_mp = (tmp_path / "mnt" / "orphan").resolve()
+
+    runs_clone = _init_checkout(runs_mp / "run1" / "machinery", "https://github.com/agentic-machinery/machinery.git")
+    tmp_clone = _init_checkout(var_tmp_mp / "work" / "machinery", "https://github.com/agentic-machinery/machinery.git")
+    escaped_clone = _init_checkout(escaped_mp / "machinery", "https://github.com/agentic-machinery/machinery.git")
+    orphan_clone = _init_checkout(orphan_mp / "machinery", "https://github.com/agentic-machinery/machinery.git")
+
+    home_mid, runs_mid, tmp_mid, escaped_mid, orphan_mid = 999100, 999101, 999102, 999103, 999104
+    fake_mi = tmp_path / "mountinfo-bind"
+    fake_mi.write_bytes(
+        real_mi
+        + f"{home_mid} {base_mid} 259:1 / {xfs_home} rw - xfs /dev/nvme1n1 rw\n".encode()
+        + f"{runs_mid} {base_mid} 259:1 /hands-runs {runs_mp} rw - xfs /dev/nvme1n1 rw\n".encode()
+        + f"{tmp_mid} {base_mid} 259:1 /var-tmp {var_tmp_mp} rw - xfs /dev/nvme1n1 rw\n".encode()
+        + f"{escaped_mid} {base_mid} 259:1 /ops/learn-ukrainian/sub {escaped_mp} rw - xfs /dev/nvme1n1 rw\n".encode()
+        + f"{orphan_mid} {base_mid} 259:9 /ops/learn-ukrainian/sub {orphan_mp} rw - xfs /dev/nvme2n1 rw\n".encode()
+    )
+
+    mount_map = (
+        (runs_mp, runs_mid),
+        (var_tmp_mp, tmp_mid),
+        (escaped_mp, escaped_mid),
+        (orphan_mp, orphan_mid),
+        (xfs_home, home_mid),
+    )
+    bind_aliases = {
+        runs_mp: plain_runs_src,
+        var_tmp_mp: plain_tmp_src,
+        escaped_mp: lu_sub_src,
+    }
+
+    def fake_fd_mount_id(fd: int) -> int | None:
+        target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        for mp, mid in mount_map:
+            if target == mp or target.is_relative_to(mp):
+                return mid
+        return real_fd_mount_id(fd)
+
+    def fake_lstat(path, *args, **kwargs):
+        resolved_p = Path(path)
+        if resolved_p in bind_aliases:
+            return real_lstat(bind_aliases[resolved_p], *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
+
+    stop_targets = {
+        runs_mp: runs_mp.parent,
+        var_tmp_mp: var_tmp_mp.parent,
+        escaped_mp: escaped_mp.parent,
+        orphan_mp: orphan_mp.parent,
+        xfs_home: xfs_home.parent,
+    }
+
+    def fake_run_git(args: list[str], *, cwd: Path, **kwargs: object):
+        if "--show-toplevel" in args:
+            resolved_cwd = Path(cwd).resolve()
+            # Only simulate XFS->ext4 boundary stops when cwd has no enclosing repo inside that mount.
+            for mp, parent in stop_targets.items():
+                if resolved_cwd == mp or resolved_cwd.is_relative_to(mp):
+                    result = real_run_git(args, cwd=cwd, **kwargs)
+                    if result.returncode == 0:
+                        return result
+                    return subprocess.CompletedProcess(
+                        args,
+                        128,
+                        b"",
+                        f"fatal: not a git repository (or any parent up to mount point {parent})\n"
+                        "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n".encode(),
+                    )
+        return real_run_git(args, cwd=cwd, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(task_scratch, "_MOUNTINFO_PATH", fake_mi)
+        mp.setattr(fleet_repos, "_read_fd_mount_id", fake_fd_mount_id)
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(execution_safe_git, "run_git", fake_run_git)
+
+        # Our own two-disk layout: bind mounts of plain folders inside /home succeed.
+        found_runs = fleet_repos.fleet_repo_for_checkout(runs_clone)
+        assert found_runs is not None and found_runs.key == "machinery"
+        found_tmp = fleet_repos.fleet_repo_for_checkout(tmp_clone)
+        assert found_tmp is not None and found_tmp.key == "machinery"
+
+        # Bind mount of a folder inside Learn Ukrainian is refused even though the visible path has no repo.
+        assert fleet_repos.fleet_repo_for_checkout(escaped_clone) is None
+
+        # Bind mount whose filesystem root (/) is not mounted anywhere fails closed.
+        assert fleet_repos.fleet_repo_for_checkout(orphan_clone) is None
+
+        # Bind source that no longer matches the mount point's inode (e.g. overmounted/replaced) fails closed.
+        mp.setattr(os, "lstat", real_lstat)
+        assert fleet_repos.fleet_repo_for_checkout(runs_clone) is None

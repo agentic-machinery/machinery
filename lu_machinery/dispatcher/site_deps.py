@@ -1094,6 +1094,7 @@ def _altered(store: Path, manifest: Path, *, manifest_data: dict | None = None) 
 _FICLONE = 0x40049409  # Linux <linux/fs.h>: _IOW(0x94, 9, int)
 _FICLONE_UNSUPPORTED = frozenset({
     errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.EXDEV, errno.ENOSYS,
+    errno.EPERM, errno.EACCES, errno.ETXTBSY,
 })
 
 

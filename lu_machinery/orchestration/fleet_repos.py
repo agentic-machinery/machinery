@@ -940,8 +940,8 @@ def _canonical_mount_point(text: str | None) -> str | None:
     return text
 
 
-def _read_mount_table() -> dict[int, str] | None:
-    """Strictly parse ``/proc/self/mountinfo`` into ``{mount_id: mount_point}``, or ``None`` on any error.
+def _read_mount_entries() -> dict[int, tuple[int, str, str, str]] | None:
+    """Strictly parse ``/proc/self/mountinfo`` into ``{mount_id: (parent_id, dev, root, mount_point)}``.
 
     Fail closed by class: one malformed, non-canonical or non-printable field in any line, a
     duplicate mount ID, an empty line or a missing final newline refuses the whole table.
@@ -954,7 +954,7 @@ def _read_mount_table() -> dict[int, str] | None:
         return None
     if not raw or not raw.endswith(b"\n"):
         return None
-    table: dict[int, str] = {}
+    table: dict[int, tuple[int, str, str, str]] = {}
     for line in raw[:-1].split(b"\n"):
         fields = line.split(b" ")
         try:
@@ -965,27 +965,38 @@ def _read_mount_table() -> dict[int, str] | None:
             return None
         mount_id_b, parent_id_b, dev_b, root_b, mount_point_b = fields[:5]
         mount_id = _parse_kernel_int(mount_id_b, max_value=_KERNEL_INT32_MAX)
+        parent_id = _parse_kernel_int(parent_id_b, max_value=_KERNEL_INT32_MAX)
         major_b, colon, minor_b = dev_b.partition(b":")
+        root = _decode_mountinfo_field(root_b, escaped=_MOUNTINFO_PATH_ESCAPED)
         mount_point = _canonical_mount_point(_decode_mountinfo_field(mount_point_b, escaped=_MOUNTINFO_PATH_ESCAPED))
         fstype_b, source_b, super_opts_b = fields[sep + 1 :]
         if (
             mount_id is None
             or mount_id in table
+            or parent_id is None
+            or root is None
             or mount_point is None
-            or _parse_kernel_int(parent_id_b, max_value=_KERNEL_INT32_MAX) is None
             or not colon
             or _parse_kernel_int(major_b, max_value=_KERNEL_UINT32_MAX) is None
             or _parse_kernel_int(minor_b, max_value=_KERNEL_UINT32_MAX) is None
             # Mount options and optional fields are fixed kernel tokens: never escaped.
             or any(_decode_mountinfo_field(opt) is None for opt in fields[5:sep])
-            or _decode_mountinfo_field(root_b, escaped=_MOUNTINFO_PATH_ESCAPED) is None
             or _decode_mountinfo_field(fstype_b, escaped=_MOUNTINFO_MANGLE_ESCAPED) is None
             or _decode_mountinfo_field(source_b, escaped=_MOUNTINFO_MANGLE_ESCAPED) is None
             or _decode_mountinfo_field(super_opts_b, escaped=_MOUNTINFO_SUPER_OPTS_ESCAPED) is None
         ):
             return None
-        table[mount_id] = mount_point
-    return table if "/" in table.values() else None
+        table[mount_id] = (parent_id, dev_b.decode("ascii"), root, mount_point)
+    return table if any(mp == "/" for _, _, _, mp in table.values()) else None
+
+
+def _read_mount_table() -> dict[int, str] | None:
+    """Strictly parse ``/proc/self/mountinfo`` into ``{mount_id: mount_point}``, or ``None`` on any error."""
+    entries = _read_mount_entries()
+    return None if entries is None else {mid: mp for mid, (_, _, _, mp) in entries.items()}
+
+
+_READ_MOUNT_TABLE = _read_mount_table
 
 
 def _read_fd_mount_id(fd: int) -> int | None:
@@ -1017,9 +1028,48 @@ _GIT_MOUNT_STOP_PREFIX = b"fatal: not a git repository (or any parent up to moun
 _GIT_MOUNT_STOP_SUFFIX = b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
 
 
-def _checkout_mount_table(resolved: Path) -> frozenset[str] | None:
-    """Verified mount points when no mount lies at or inside *resolved*, else ``None``."""
-    table = _read_mount_table()
+def _bind_source_path(
+    entries: Mapping[int, tuple[int, str, str, str]], dev: str, root: str, mount_point: str, flags: int
+) -> tuple[Path, int] | None:
+    """Map a bind mount's ``root`` back to its visible directory on a ``root == '/'`` mount of *dev*."""
+    canon_root = _canonical_mount_point(root)
+    if canon_root is None:
+        return None
+    try:
+        mp_st = os.lstat(mount_point)
+    except (OSError, ValueError):
+        return None
+    for b_mid, (_, b_dev, b_root, b_mp) in entries.items():
+        if b_dev != dev or b_root != "/":
+            continue
+        candidate = Path(b_mp) / canon_root.lstrip("/")
+        try:
+            if candidate.resolve(strict=True) != candidate:
+                continue
+            src_fd = os.open(candidate, flags)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        try:
+            src_st = os.fstat(src_fd)
+            if _read_fd_mount_id(src_fd) == b_mid and (src_st.st_dev, src_st.st_ino) == (mp_st.st_dev, mp_st.st_ino):
+                return candidate, b_mid
+        except (OSError, ValueError):
+            pass
+        finally:
+            os.close(src_fd)
+    return None
+
+
+def _checkout_mount_table(resolved: Path) -> tuple[frozenset[str], tuple[Path, ...]] | None:
+    """Verified mount points and bind-mount sources when no mount lies at or inside *resolved*, else ``None``."""
+    entries = _read_mount_entries()
+    if entries is None:
+        return None
+    table = (
+        {mid: mp for mid, (_, _, _, mp) in entries.items()}
+        if _read_mount_table is _READ_MOUNT_TABLE
+        else _read_mount_table()
+    )
     if table is None:
         return None
     mounts = frozenset(table.values())
@@ -1060,7 +1110,25 @@ def _checkout_mount_table(resolved: Path) -> frozenset[str] | None:
     finally:
         os.close(checkout_fd)
         os.close(parent_fd)
-    return mounts
+    bind_sources: list[Path] = []
+    pending, seen = [checkout_mount_id], set()
+    while pending:
+        mid = pending.pop()
+        if mid in seen:
+            continue
+        if mid not in entries:
+            return None
+        seen.add(mid)
+        parent_mid, dev, root, mp = entries[mid]
+        if mp != "/":
+            pending.append(parent_mid)
+        if root != "/":
+            source = _bind_source_path(entries, dev, root, mp, flags)
+            if source is None:
+                return None
+            bind_sources.append(source[0])
+            pending.append(source[1])
+    return mounts, tuple(bind_sources)
 
 
 def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None = None) -> FleetRepo | None:
@@ -1076,9 +1144,11 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
     may lie at or inside ``root`` (strictly verified against ``/proc/self/mountinfo`` and
     ``/proc/self/fdinfo/<fd>``, failing closed on unreadable or malformed mount data; a mount
     strictly above ``root`` is allowed), and execution-safe ``rev-parse --show-toplevel``
-    starting at ``root``'s parent must traverse every ancestor up to ``/`` (continuing above any
-    verified mount point above ``root``) without finding an enclosing Git repository (reading no
-    parent index or tree). A linked worktree, a
+    starting at ``root``'s parent—and at the verified bind source of any ``root != "/"`` mount
+    above ``root`` on a ``root == "/"`` mount of the same device (failing closed when no such
+    root mount is visible)—must traverse every ancestor up to ``/`` (continuing above any
+    verified mount point) without finding an enclosing Git repository (reading no parent index
+    or tree). A linked worktree, a
     separate Git directory, a bare repository's worktree, or any checkout nested inside another
     Git repository (including an embedded-Git submodule) is never identified, because Git cannot
     name the checkout whose curriculum marker would decide it. ``None`` is also returned when Git
@@ -1087,8 +1157,9 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
     rewrite; ``origin`` has no URL or several; the URL names Learn Ukrainian; or the URL is not
     exactly the HTTPS or SSH form of one registered slug (ASCII, case-insensitive, optional
     ``.git``). Trust boundary: Learn Ukrainian stays strict when either ``PRODUCT_MARKER`` or a
-    Learn Ukrainian ``origin`` is present; simultaneous marker removal and ``origin`` rewriting
-    is out of scope for checkout-local identification.
+    Learn Ukrainian ``origin`` is present; host mount privileges (such as overmounting an
+    enclosing repository's ``.git``) and simultaneous marker removal with ``origin`` rewriting
+    are out of scope for checkout-local identification.
     """
     # Lazy: execution_safe_git imports PyYAML, and this module is reached from dependency-free hooks.
     from lu_machinery.orchestration.execution_safe_git import run_git
@@ -1141,33 +1212,35 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
     lines = [] if layout is None or layout.returncode != 0 else layout.stdout.split(b"\n")
     if len(lines) != 3 or lines[2] or [Path(os.fsdecode(line)) for line in lines[:2]] != [resolved, resolved / ".git"]:
         return None
-    mounts = _checkout_mount_table(resolved)
-    if mounts is None:
+    mount_info = _checkout_mount_table(resolved)
+    if mount_info is None:
         return None
-    probe = resolved.parent
-    while True:
-        parent_top = git("rev-parse", "--path-format=absolute", "--show-toplevel", cwd=probe)
-        if parent_top is None or parent_top.returncode != 128 or parent_top.stdout:
-            return None
-        if parent_top.stderr == _GIT_NO_REPO_STDERR:
-            break
-        if not (
-            parent_top.stderr.startswith(_GIT_MOUNT_STOP_PREFIX)
-            and parent_top.stderr.endswith(_GIT_MOUNT_STOP_SUFFIX)
-        ):
-            return None
-        stop_raw = parent_top.stderr[len(_GIT_MOUNT_STOP_PREFIX) : -len(_GIT_MOUNT_STOP_SUFFIX)]
-        stop_text = _canonical_mount_point(os.fsdecode(stop_raw))
-        if stop_text is None:
-            return None
-        chain = (probe, *probe.parents)
-        try:
-            idx = chain.index(Path(stop_text))
-        except ValueError:
-            return None
-        if idx == 0 or str(chain[idx - 1]) not in mounts:
-            return None
-        probe = chain[idx]
+    mounts, bind_sources = mount_info
+    for start in (resolved.parent, *bind_sources):
+        probe = start
+        while True:
+            parent_top = git("rev-parse", "--path-format=absolute", "--show-toplevel", cwd=probe)
+            if parent_top is None or parent_top.returncode != 128 or parent_top.stdout:
+                return None
+            if parent_top.stderr == _GIT_NO_REPO_STDERR:
+                break
+            if not (
+                parent_top.stderr.startswith(_GIT_MOUNT_STOP_PREFIX)
+                and parent_top.stderr.endswith(_GIT_MOUNT_STOP_SUFFIX)
+            ):
+                return None
+            stop_raw = parent_top.stderr[len(_GIT_MOUNT_STOP_PREFIX) : -len(_GIT_MOUNT_STOP_SUFFIX)]
+            stop_text = _canonical_mount_point(os.fsdecode(stop_raw))
+            if stop_text is None:
+                return None
+            chain = (probe, *probe.parents)
+            try:
+                idx = chain.index(Path(stop_text))
+            except ValueError:
+                return None
+            if idx == 0 or str(chain[idx - 1]) not in mounts:
+                return None
+            probe = chain[idx]
     config = git("config", "--no-includes", "--null", "--get-regexp", _CHECKOUT_IDENTITY_KEYS)
     entries = [] if config is None or config.returncode != 0 else config.stdout.split(b"\0")[:-1]
     key = b"remote.origin.url\n"

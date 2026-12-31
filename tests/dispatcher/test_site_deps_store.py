@@ -360,3 +360,85 @@ def test_killed_cross_mount_materialization_leaves_checkout_clean(tmp_path, afte
             assert not (site / "node_modules").exists()
             assert list(site.iterdir()) == []
         assert not list((repo / ".git").rglob("materialize-*"))
+
+
+def test_materialize_ficlone_fallback_and_fatal_errors(tmp_path, monkeypatch):
+    """Defect class: EPERM/EACCES/ETXTBSY from FICLONE aborts materialize instead of falling back to copy,
+    or ENOSPC/EDQUOT/read errors are swallowed instead of failing."""
+    monkeypatch.delenv(site_deps.STORE_ENV, raising=False)
+    repo = tmp_path / "home" / "repo"
+    (repo / ".git").mkdir(parents=True)
+    store, key = _seed_store_tree(repo)
+    home_anchor = (tmp_path / "home").resolve()
+
+    def split_mount_id(fd: int) -> int | None:
+        return 101 if Path(os.readlink(f"/proc/self/fd/{fd}")).is_relative_to(home_anchor) else 202
+
+    monkeypatch.setattr(site_deps, "_fd_mount_id", split_mount_id)
+
+    for fallback_errno in (errno.EPERM, errno.EACCES, errno.ETXTBSY):
+        run_dir = tmp_path / "runs" / f"fallback-{fallback_errno}"
+        wt = run_dir / "checkout"
+        (wt / ".git").mkdir(parents=True)
+        site = wt / "site"
+        site.mkdir()
+        calls = 0
+
+        def deny_ficlone(_dst_fd: int, request: int, _src_fd: int = 0, _err: int = fallback_errno):
+            nonlocal calls
+            assert request == 0x40049409
+            calls += 1
+            raise OSError(_err, os.strerror(_err))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fcntl, "ioctl", deny_ficlone)
+            result = site_deps.materialize(repo, site, key)
+        assert result == {"state": "installed", "linked": 0, "copied": 3}
+        assert calls == 1  # probed once, then disabled for remaining files
+        assert (site / "node_modules/pkg/index.js").read_text() == "module.exports = 'one'\n"
+        assert stat.S_IMODE((site / "node_modules/pkg/bin/run.sh").stat().st_mode) == 0o700
+        assert list(run_dir.iterdir()) == [wt]
+        assert set(site.iterdir()) == {site / "node_modules"}
+
+    for fatal_errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO):
+        run_dir = tmp_path / "runs" / f"fatal-{fatal_errno}"
+        wt = run_dir / "checkout"
+        (wt / ".git").mkdir(parents=True)
+        site = wt / "site"
+        site.mkdir()
+
+        def fail_ficlone(_dst_fd: int, request: int, _src_fd: int = 0, _err: int = fatal_errno):
+            assert request == 0x40049409
+            raise OSError(_err, os.strerror(_err))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fcntl, "ioctl", fail_ficlone)
+            with pytest.raises(OSError, match=os.strerror(fatal_errno)) as exc:
+                site_deps.materialize(repo, site, key)
+        assert exc.value.errno == fatal_errno
+        assert not (site / "node_modules").exists()
+        assert list(site.iterdir()) == []
+        assert list(run_dir.iterdir()) == [wt]
+
+    # A read error opening the store blob must stop immediately rather than falling back.
+    read_run = tmp_path / "runs" / "fatal-read"
+    read_wt = read_run / "checkout"
+    (read_wt / ".git").mkdir(parents=True)
+    read_site = read_wt / "site"
+    read_site.mkdir()
+    real_open = os.open
+    blocked_blob = str(store / "blobs" / "aa" / ("a" * 64))
+
+    def fail_blob_open(path, flags, *args, **kwargs):
+        if str(path) == blocked_blob:
+            raise PermissionError(errno.EACCES, "cannot read blob", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", fail_blob_open)
+        with pytest.raises(PermissionError) as exc:
+            site_deps.materialize(repo, read_site, key)
+    assert exc.value.errno == errno.EACCES
+    assert not (read_site / "node_modules").exists()
+    assert list(read_site.iterdir()) == []
+    assert list(read_run.iterdir()) == [read_wt]
