@@ -21,7 +21,7 @@ from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
 from lu_machinery.dispatcher.types import TaskSpec
 
-PROVIDERS = ("codex", "claude", "cursor", "grok", "agy", "muse", "opencode")
+PROVIDERS = ("codex", "claude", "cursor", "grok", "agy", "muse", "opencode")  # not-a-parameter: installed dispatcher modules
 _SOURCES_JSON_MAX_DEPTH = 512
 _SOURCES_CONFIG_MAX_BYTES = 1024 * 1024
 

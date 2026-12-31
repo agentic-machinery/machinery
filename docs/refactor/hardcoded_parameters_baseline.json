@@ -108,8 +108,7 @@
    "host_port": 1,
    "interval_timeout": 11,
    "limit": 16,
-   "path": 4,
-   "provider_account": 15
+   "path": 4
   },
   "lu_machinery/agent_runtime/adapters/agy.py": {
    "host_port": 1,
@@ -209,8 +208,7 @@
   "lu_machinery/agent_runtime/env_sanitize.py": {
    "interval_timeout": 1,
    "limit": 4,
-   "path": 1,
-   "provider_account": 23
+   "path": 1
   },
   "lu_machinery/agent_runtime/failover.py": {
    "interval_timeout": 2
@@ -1032,8 +1030,7 @@
   },
   "lu_machinery/dispatcher/providers/__init__.py": {
    "limit": 2,
-   "path": 1,
-   "provider_account": 7
+   "path": 1
   },
   "lu_machinery/dispatcher/providers/agy.py": {
    "interval_timeout": 1,

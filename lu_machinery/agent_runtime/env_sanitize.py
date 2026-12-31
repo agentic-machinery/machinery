@@ -148,13 +148,13 @@ _DISPATCHER_SAFE_VALUE_NAMES = frozenset({
 # Provider auth and login variables authorized for each minimal-dispatcher agent.
 # Kept distinct from ``_PROVIDER_SECRET_ALLOWLIST`` (legacy runner matrix).
 DISPATCHER_PROVIDER_AUTH: dict[str, frozenset[str]] = {
-    "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}),
-    "claude": frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR"}),
-    "cursor": frozenset({"CURSOR_API_KEY"}),
-    "grok": frozenset(),  # the native CLI's own ~/.grok OAuth login; no key reaches it (#2133)
-    "agy": frozenset({"AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}),
-    "muse": frozenset({"MUSE_API_KEY", "MUSE_TOKEN"}),
-    "opencode": frozenset({"DEEPSEEK_API_KEY"}),
+    "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}),  # not-a-parameter: dispatcher auth allowlist
+    "claude": frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR"}),  # not-a-parameter: dispatcher auth allowlist
+    "cursor": frozenset({"CURSOR_API_KEY"}),  # not-a-parameter: dispatcher auth allowlist
+    "grok": frozenset(),  # not-a-parameter: native OAuth only, no keys (#2133)
+    "agy": frozenset({"AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}),  # not-a-parameter: dispatcher auth allowlist
+    "muse": frozenset({"MUSE_API_KEY", "MUSE_TOKEN"}),  # not-a-parameter: dispatcher auth allowlist
+    "opencode": frozenset({"DEEPSEEK_API_KEY"}),  # not-a-parameter: dispatcher auth allowlist
 }
 
 # Launcher metadata whose names resemble credentials. Session fencing and
@@ -217,20 +217,20 @@ CLAUDE_PROFILE_STORE_ENTRIES = ("active_config", "configs")
 CLAUDE_LAUNCH_GUARD_EXIT = 78
 
 _PROVIDER_SECRET_ALLOWLIST = {
-    "gemini": {
+    "gemini": {  # not-a-parameter: provider key allowlist
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_GENERATIVE_AI_API_KEY",
     },
-    "claude": {
+    "claude": {  # not-a-parameter: provider key allowlist
         "ANTHROPIC_API_KEY",
         "CLAUDE_API_KEY",
     },
-    "codex": {
+    "codex": {  # not-a-parameter: provider key allowlist
         "CODEX_API_KEY",
         "OPENAI_API_KEY",
     },
-    "cursor": {
+    "cursor": {  # not-a-parameter: provider key allowlist
         "CURSOR_API_KEY",
     },
     "acpx-cursor-shadow": {
@@ -254,7 +254,7 @@ GITHUB_TOKEN_SEATS = {
 
 _PROVIDER_SAFE_NAME_ALLOWLIST = {
     # Native Muse worker plans disable updates before invoking the pinned CLI.
-    "muse": {"MUSE_NO_AUTO_UPDATE"},
+    "muse": {"MUSE_NO_AUTO_UPDATE"},  # not-a-parameter: provider option allowlist
     "acpx-codex-shadow": {
         # Non-secret acpx@0.13.0 auth-method selector. The literal value "1"
         # chooses the existing Codex ChatGPT login; no credential is carried
@@ -308,13 +308,13 @@ _PROVIDER_SAFE_NAME_ALLOWLIST = {
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_DISABLE_PROJECT_CONFIG",
     },
-    "gemini": {
+    "gemini": {  # not-a-parameter: provider option allowlist
         "GEMINI_AUTH_MODE",
     },
     # The Claude adapter disables background work (#9690) and the interactive
     # advisor (#10083) on every headless run. These are feature switches,
     # never credentials.
-    "claude": {
+    "claude": {  # not-a-parameter: provider option allowlist
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
         "CLAUDE_CODE_DISABLE_ADVISOR_TOOL",
     },
@@ -328,14 +328,14 @@ _PROVIDER_SAFE_NAME_ALLOWLIST = {
     # `mcp__node_repl__js`) — see writer-isolation #2228 / #2230 +
     # the 2026-05-22 ab ask-codex `codex-node-repl-leak-2026-05-22`
     # diagnosis.
-    "codex": {
+    "codex": {  # not-a-parameter: provider option allowlist
         "CODEX_HOME",
     },
     # AGY_APP_DATA_DIR must reach the agy subprocess so a receipt-recording
     # review attempt (#8617) keeps its app data (OAuth token link, transcripts)
     # in the per-attempt scoped home. It is a directory path, never a
     # credential; `HOME` already passes the global safe-name allowlist.
-    "agy": {
+    "agy": {  # not-a-parameter: provider option allowlist
         "AGY_APP_DATA_DIR",
     },
 }
@@ -356,7 +356,7 @@ def unneeded_env_var_names(env: Mapping[str, str], provider: str, *, harness: st
         ):
             drop.append(var_name)
             continue
-        if upper == "ANTHROPIC_AUTH_TOKEN" and _normalized_provider(provider) == "codex":
+        if upper == "ANTHROPIC_AUTH_TOKEN" and _normalized_provider(provider) == "codex":  # not-a-parameter: harness token policy
             if harness != "claude-code":
                 drop.append(var_name)
             continue
@@ -372,7 +372,7 @@ def dispatcher_provider_auth(agent: str, *, provider: str | None = None) -> froz
     """Authorized auth/login env var names for one minimal-dispatcher child start."""
     if agent not in DISPATCHER_PROVIDER_AUTH:
         raise ValueError(f"unsupported_dispatcher_agent: {agent!r}")
-    if agent == "opencode" and provider == "openrouter":
+    if agent == "opencode" and provider == "openrouter":  # not-a-parameter: OpenRouter key policy
         return frozenset({"OPENROUTER_API_KEY"})
     return DISPATCHER_PROVIDER_AUTH[agent]
 
@@ -742,7 +742,7 @@ def build_agent_env(
     is returned.
     """
     raw = dict(os.environ)
-    if _normalized_provider(provider) == "agy":
+    if _normalized_provider(provider) == "agy":  # not-a-parameter: strip ambient AGY state
         # Only a receipt-recording review attempt's adapter override may carry
         # AGY_APP_DATA_DIR (#8617); an ambient export must not leak into an
         # ordinary dispatch.
@@ -767,7 +767,7 @@ def build_agent_env(
             continue
         if _is_provider_safe_name(name, provider) or (
             name == "ANTHROPIC_BASE_URL"
-            and _normalized_provider(provider) == "glm"
+            and _normalized_provider(provider) == "glm"  # not-a-parameter: GLM endpoint policy
             and harness == "claude-code"
         ):
             if name.upper().startswith("ACPX_AUTH_") and value != "1":
@@ -792,7 +792,7 @@ def build_agent_env(
         env["PYTHONPATH"] = pytest_pythonpath
 
     login_dir = (overrides or {}).get(CLAUDE_CONFIG_DIR_ENV)
-    if login_dir and _normalized_provider(provider) == "claude":
+    if login_dir and _normalized_provider(provider) == "claude":  # not-a-parameter: isolate bound Claude login
         # A labelled Claude account (#10619): the adapter's verified login
         # directory is the run's only credential source. The loop above never
         # admits a config directory, ambient or not, nor any Claude token
@@ -849,7 +849,7 @@ def build_agent_env(
     # its git config to push, or call GitHub APIs directly. The deny list,
     # publish hook, and rewrite stop ordinary command forms only.
     if (
-        _normalized_provider(provider) in {"claude", "grok"}
+        _normalized_provider(provider) in {"claude", "grok"}  # not-a-parameter: read-only push protection
         and overrides
         and overrides.get("LU_CLAUDE_READ_ONLY_GIT_PUSH_BLOCK") == "1"
     ):
