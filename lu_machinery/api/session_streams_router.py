@@ -68,6 +68,7 @@ _FREE_TEXT_LABELS = (
 _AREA_SLUG_RE, _AREA_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$"), re.compile(r"^area:[a-z0-9][a-z0-9-]{0,63}$")
 _CONFIGURED_OWNERS, _DEFAULT_SILENCE_MINUTES, _LEDGER_MAX_ENTRIES = frozenset({"cto", "none"}), 60, 20
 _TEXT_LINK_OR_PATH = re.compile(r"[/\\%@]|\b[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}\b")
+_REPORT_PROSE = re.compile(r"(?<=[0-9]) *%(?=$|[ .,;:!?)])|(?<!\S)and/or(?!\S)")
 _CONTROL_ID = re.compile(r"\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b", re.IGNORECASE)
 _ACTIVE_STATES = {"spawning", "running"}
 _COORDINATOR_STALE_AFTER_S = 60.0
@@ -78,11 +79,14 @@ _FAILED_JOB_STATUSES = RELEASED_TASK_STATUSES - {"done", "dry_run"}
 _WORKER_ROLES = frozenset({"implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon"})
 
 
-def _report_text(value: object) -> str | None:
+def _report_text(value: object, *, fixed_form: bool = False) -> str | None:
     # Report authors supply display copy, never links, host details or private references.
     if not isinstance(value, str) or len(value) > 320 or (value and not value.isprintable()):
         return None
-    if _TEXT_LINK_OR_PATH.search(value) or _CONTROL_ID.search(value) or scan_text(value) or redact_text(value) != value:
+    # Exempt numeric percentages and standalone “and/or” only from the punctuation
+    # check. Percent escapes never match, and all other checks see the original.
+    checked = _REPORT_PROSE.sub(" ", value) if fixed_form else value
+    if _TEXT_LINK_OR_PATH.search(checked) or _CONTROL_ID.search(value) or scan_text(value) or redact_text(value) != value:
         return None
     return value.strip()
 
@@ -154,8 +158,9 @@ def _parse_report_payload(raw: bytes) -> tuple[dict[str, str], set[str]] | None:
             return None
         if not isinstance(report, dict) or set(report) != _REPORT_FIELDS | {"schema"} or report["schema"] != "coordinator-report.v1":
             return None
-        fields = {key: _report_text(report[key]) for key in _REPORT_FIELDS}
-        return ({k: v for k, v in fields.items() if v is not None}, set(_REPORT_FIELDS)) if all(v is not None for v in fields.values()) else None
+        # A withheld field still supersedes its previous value, just like an explicit clear.
+        fields = {key: text for key in _REPORT_FIELDS if (text := _report_text(report[key], fixed_form=True)) is not None}
+        return fields, set(_REPORT_FIELDS)
     try:
         body = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -232,7 +237,8 @@ def _last_report(
             ).fetchall()
         if not candidates:
             return None, None
-        latest_at, merged, supplied = None, None, set()
+        latest_at, merged = None, None
+        supplied: set[str] = set()
         with ArtifactStore.open_readonly(_plane_root(ctx)) as artifacts:
             for candidate in candidates:
                 at = panel_values.parse_iso_datetime(candidate["created_at"])
@@ -244,19 +250,19 @@ def _last_report(
                 if (res := _parse_report_payload(raw)) is None:
                     continue
                 parsed, present = res
+                stamp = panel_values.isoformat_z(at)
                 if merged is None:
-                    latest_at = panel_values.isoformat_z(at)
-                    merged = {k: parsed.get(k, "") for k in _REPORT_FIELDS}
-                    if "next" in parsed:
-                        merged["next"] = parsed["next"]
-                    supplied = set(present)
-                else:
-                    for key in present:
-                        if key not in supplied:
-                            merged[key] = parsed[key]
-                            if key == "landed":
-                                merged["landed_at"] = panel_values.isoformat_z(at)
-                            supplied.add(key)
+                    latest_at = stamp
+                    merged = dict.fromkeys(_REPORT_FIELDS, "")
+                for key in present - supplied:
+                    if key not in parsed:
+                        merged.pop(key)
+                        merged["partial_at"] = stamp
+                    else:
+                        merged[key] = parsed[key]
+                        if key == "landed" and supplied:
+                            merged["landed_at"] = stamp
+                supplied.update(present)
                 if _REPORT_FIELDS.issubset(supplied):
                     break
         return latest_at, merged
@@ -865,7 +871,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[
             age_anchor = contact
         overdue = bool(expected and not is_resting_cfg and state == "running" and age_anchor
                        and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", _DEFAULT_SILENCE_MINUTES)))
-        if state == "running" and report and re.match(r"^waiting\b", report["moving"], re.IGNORECASE):
+        if state == "running" and report and re.match(r"^waiting\b", report.get("moving", ""), re.IGNORECASE):
             state = "waiting"
         # A seat that ended or rests is over, not missing. Missing is the CTO, who always runs, and a turn whose record
         # still says that it runs while its lease is gone.
@@ -936,13 +942,14 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[
             "answers_for": spec.get("answers_for") or spec.get("milestone") or spec["name"], "owner_label": "CTO" if cto else (coord_agent if state in {"running", "waiting"} or turn else None), "owner_kind": "cto" if cto else ("turn" if turn else "driver" if live else "none"),
             "owner_state": owner_state, "resting": owner_state in {"resting", "planned"}, "since_at": since_at, "until_at": until_at, "ended_at": ended_at, "next": next_text, "next_start": planned_out,
             "milestone": {"name": spec["milestone"], "url": f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None} if "milestone" in spec else None,
-            "task": report["moving"] if report and owner_view else None,
-            "blocker": (report["stuck"] or "None reported") if report and owner_view else None,
+            "task": report.get("moving") if report and owner_view else None,
+            "blocker": (report["stuck"] or "None reported") if report and "stuck" in report and owner_view else None,
             "landed": report.get("landed") if report and landed_at and landed_at.startswith(now.date().isoformat()) else None,
             "need": report.get("need") if report and owner_view else None,
             "workers": worker_rows if w_vis else None,
             "report_state": "not_applicable" if cto else "overdue" if overdue else "unknown" if at == "unknown" else "none" if at is None else "reported",
             "last_report_at": at if at != "unknown" else None,
+            "report_partial_at": report.get("partial_at") if report else None,
             "context_percent": context_percent,
             "pull_requests": pr_links if pr_links or pr_complete else None,
             "pull_requests_complete": pr_complete,

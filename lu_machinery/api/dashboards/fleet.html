@@ -767,8 +767,9 @@ function ownerRowCells(row, now = Date.now()) {
   const model = row.model ? `<div class="muted owner-sub">${escapeHtml(row.model)}</div>` : "";
   const times = [row.since_at ? `Since ${utc(row.since_at)}` : null, row.until_at ? `Until ${utc(row.until_at)}` : row.ended_at ? `Ended ${utc(row.ended_at)}` : null].filter(Boolean);
   const live = ["running", "waiting"].includes(row.state) && row.report_state !== "not_applicable";
+  const partial = row.report_partial_at ? ` · one part of the report could not be shown since ${utc(row.report_partial_at)}` : "";
   const reportNote = !live ? "" : row.report_state === "unknown" ? "Report source unavailable"
-    : row.last_report_at ? `Reported ${relative(row.last_report_at)}`
+    : row.last_report_at ? `Reported ${relative(row.last_report_at)}${partial}`
     : row.since_at ? `No report since ${utc(row.since_at)}` : "No report";
   const contact = row.last_contact_at && (!row.last_report_at || Date.parse(row.last_contact_at) > Date.parse(row.last_report_at))
     ? ` · Message ${relative(row.last_contact_at)}` : "";

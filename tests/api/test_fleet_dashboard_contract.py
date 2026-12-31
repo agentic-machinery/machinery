@@ -732,6 +732,10 @@ const payload = {
   ],
 };
 const ownersHtml = api.renderOwners(payload);
+const partialHtml = api.renderOwners({...payload, coordinators: [{
+  ...payload.coordinators[0], report_state: "reported",
+  last_report_at: "2026-12-27T10:20:00Z", report_partial_at: "2026-12-27T10:15:00Z",
+}]});
 const unavailHtml = api.renderOwners({registry_available: false, coordinators: []});
 const chipsHtml = api.renderChips({owners: payload});
 const ledgerHtml = api.renderOwnerLedger({
@@ -748,7 +752,7 @@ const ledgerHtml = api.renderOwnerLedger({
     sources: {sessions: "ok", tasks: "ok", reports: "ok", waits: "ok"},
   },
 });
-process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerHtml}));
+process.stdout.write(JSON.stringify({ownersHtml, partialHtml, unavailHtml, chipsHtml, ledgerHtml}));
 """],
         cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
     ).stdout
@@ -756,6 +760,11 @@ process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerH
     visible, _, resting = data["ownersHtml"].partition("</table>")
     assert "Yesterday" not in visible and "History unavailable" in visible
     assert "11:33" in visible and "No report" in visible
+    # A withheld field must not make a reporting lead look silent or re-date the warning.
+    warning = "one part of the report could not be shown"
+    assert warning in data["partialHtml"] and "since 2026-12-27 10:15Z" in data["partialHtml"]
+    assert "Reported " in data["partialHtml"] and "No report" not in data["partialHtml"]
+    assert "3 today" in data["partialHtml"] and warning not in visible
     worker_detail = visible.split("Review drills")[0].rsplit("<details", 1)
     assert len(worker_detail) == 2 and "<summary" in worker_detail[1] and ">1</summary>" in worker_detail[1]
     assert "</details>" not in worker_detail[1]
