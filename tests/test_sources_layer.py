@@ -672,7 +672,15 @@ def test_typed_error_with_a_false_wire_flag_is_an_error_for_both_clients(only_to
     failed = {"status": "error", "error_code": "source_unavailable", "summary_prose": "UNAVAILABLE"}
     ambiguous = {"status": "error", "disposition": "ambiguous"}
     invalid = {"status": "error", "error_code": "invalid_input", "error": "invalid_input: word is required."}
-    for payload, is_error in ((failed, True), (invalid, True), (ambiguous, False), ({"status": "ok"}, False)):
+    for payload, is_error in (
+        (failed, True),
+        (invalid, True),
+        ({"error_code": "invalid_input"}, True),
+        ({"status": "invalid_input"}, True),
+        (ambiguous, False),
+        ({"status": "not_found", "hits": []}, False),
+        ({"status": "ok"}, False),
+    ):
         result: dict[str, Any] = {"content": [{"type": "text", "text": "UNAVAILABLE"}], "structuredContent": payload, "isError": False}
         if text_only:
             result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
