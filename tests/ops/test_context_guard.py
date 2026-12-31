@@ -1582,6 +1582,7 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
     expected = [] if scenario == "next-tick" else ["/exit"]
     for session in sessions:
         assert h.fake.typed(session)[1:] == [*expected, *(["1"] if answered else [])]
+        assert len(h.fake.delivered_enters(session)) == 1 + len(expected) + int(answered)
     if answered:
         assert h.logs[-1] == "cto handoff ctx_pct=71: exit dialog -> chose Exit and stop tasks"
     if scenario != "next-tick":
@@ -3120,6 +3121,121 @@ def test_an_exit_dialog_closed_since_the_capture_gets_no_answer(tmp_path: Path) 
     before_call(h.guard.tmux, "capture-pane", lambda: setattr(pane, "text", claude_text(75)), nth=2)
     h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        EXIT_SCREEN.replace("3. Stay", "1. Exit and stop tasks too"),
+        EXIT_SCREEN.replace("❯ 1.", "1.").replace("2. Move", "❯ 2. Move"),
+        "1. Exit and stop tasks\nesc to cancel",
+    ],
+    ids=["ambiguous", "other-selection", "fragment"],
+)
+def test_an_uncertain_exit_choice_gets_no_key(tmp_path: Path, screen: str) -> None:
+    h = Harness(tmp_path, cto=claude_pane(75))
+    h.tick("cto")
+    h.pane("cto").text = screen
+    h.tick("cto")
+    assert h.fake.typed("cto")[1:] == []
+    assert len(h.fake.delivered_enters("cto")) == 1
+
+
+@pytest.mark.parametrize("when", ["before-write", "before-enter"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "dismissed", "question", "different-dialog", "ambiguous", "human", "agent", "pane",
+        "list-clients", "ps", "capture-pane", "synchronized", "in_mode", "input_off",
+    ],
+)
+def test_exit_answer_stops_at_the_first_interruption(tmp_path: Path, when: str, change: str) -> None:
+    """A dismissed or unverified dialog must never lend its Enter to another prompt."""
+    pane = claude_pane(75)
+    h = Harness(tmp_path, cto=pane)
+    h.tick("cto")
+    pane.text = EXIT_SCREEN
+
+    def interrupt() -> None:
+        if change == "dismissed":
+            pane.text = claude_text(75, EXIT_SCREEN)
+        elif change == "question":
+            pane.text = "\n".join([EXIT_SCREEN, *BLOCKED_QUESTION])
+        elif change == "different-dialog":
+            pane.text = EXIT_SCREEN.replace("Sleep 90 seconds", "Another task")
+        elif change == "ambiguous":
+            pane.text = EXIT_SCREEN.replace("3. Stay", "1. Exit and stop tasks too")
+        elif change == "human":
+            h.fake.clients = [("cto", int(h.moment.timestamp()))]
+        elif change == "agent":
+            pane.agent_start = REPLACED
+        elif change == "pane":
+            replace_pane(pane, launcher=True)()
+        elif change in {"list-clients", "ps", "capture-pane"}:
+            h.fake.override[change] = subprocess.CompletedProcess([], 1, "", "unavailable")
+        else:
+            setattr(pane, change, True)
+
+    if when == "before-write":
+        before_call(h.guard.tmux, "list-clients", interrupt)
+    else:
+        h.guard.tmux.sleep = lambda _seconds: interrupt()
+    h.tick("cto")
+    assert h.fake.typed("cto")[1:] == (["1"] if when == "before-enter" else [])
+    assert h.fake.delivered_enters("cto") == ["=cto:"]  # only HANDOFF NOW
+    assert not h.fake.stopped_at and not respawns(h)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_interrupted_exit_poll_leaves_the_draft_alone_until_cleared(tmp_path: Path, restart: bool) -> None:
+    """A retry of /exit must not submit a partial answer left in the next prompt."""
+    pane = claude_pane(75)
+    h = Harness(tmp_path, cto=pane)
+    h.guard.checkpoint = lambda st: cg.save_state(tmp_path / "state.json", st)
+    h.tick("cto")
+    pane.text = claude_text(75, "HANDOFF-DONE cto")
+    before_call(h.guard.tmux, "capture-pane", lambda: setattr(pane, "text", EXIT_SCREEN), nth=4)
+    draft = claude_text(75).replace(">", "> 1")
+
+    def dismiss_after_digit(seconds: float) -> None:
+        h.fake.sleep(seconds)
+        if h.fake.typed("cto")[-1] == "1":
+            pane.text = draft
+
+    h.guard.tmux.sleep = dismiss_after_digit
+    h.tick("cto")
+    h.guard.tmux.sleep = h.fake.sleep
+    if restart:  # no end-of-tick save while the answer was in flight
+        h.state = cg.load_state(tmp_path / "state.json")
+    h.tick("cto")
+    assert pane.text == draft
+    assert h.fake.typed("cto")[1:] == ["/exit", "1"]
+    assert len(h.fake.delivered_enters("cto")) == 2  # HANDOFF NOW and /exit
+    assert not h.fake.stopped_at and not respawns(h)
+    pane.text = claude_text(75)
+    h.tick("cto")
+    assert h.fake.typed("cto").count("/exit") == 2
+    assert len(h.fake.delivered_enters("cto")) == 3
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_question_replacing_an_exit_dialog_keeps_the_no_key_relaunch(tmp_path: Path, posted: bool) -> None:
+    """A partial answer cannot strand a posted handoff or authorize a relaunch on its own."""
+    pane = claude_pane(75)
+    h = Harness(tmp_path, cto=pane)
+    h.tick("cto")
+    pane.text = "HANDOFF-DONE cto\n" + EXIT_SCREEN
+    if posted:
+        h.posted["claude-epics"] = cg.iso(h.moment)
+    h.guard.tmux.sleep = lambda _seconds: setattr(pane, "text", "\n".join(BLOCKED_QUESTION))
+    h.tick("cto")
+    h.guard.tmux.sleep = h.fake.sleep
+    for _ in range(4):
+        h.advance(5)
+        h.tick("cto")
+    assert h.fake.typed("cto")[1:] == ["1"]
+    assert len(h.fake.delivered_enters("cto")) == 1
+    assert len(respawns(h)) == int(posted)
 
 
 @pytest.mark.parametrize("posted", [True, False])

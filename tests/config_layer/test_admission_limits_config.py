@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -319,6 +321,42 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
     assert alert(start + 250.0, fail=True).startswith("epics alert failed: boom")
     assert "retry after 0.5 min" in alert(start + 279.0)
     assert alert(start + 281.0) == "epics alert posted"
+
+
+def test_disk_alert_retry_with_a_duplicate_state_descriptor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reference to a completed admission's open file must not look like an active publisher."""
+    limits = adm.Thresholds(
+        max_live_write_workers=2, min_mem_available_gib=4, max_load_per_cpu=1, disk_alert_retry_s=30
+    )
+    check = adm.DiskCheck(probe=adm.DiskProbe(used_bytes=80, free_bytes=20))
+    attempts: list[str] = []
+    during_publish: list[str] = []
+
+    def publish(_body: str, key: str) -> None:
+        attempts.append(key)
+        if len(attempts) == 1:
+            during_publish.append(alert(1))
+            raise RuntimeError("boom")
+
+    def alert(now: float) -> str:
+        return adm.maybe_alert_disk(tmp_path, check, limits, refused=False, now=now, publish=publish)
+
+    read_state = adm._read_alert_state
+
+    def retain_descriptor(descriptor: int) -> dict:
+        # Like a fork, dup keeps the open file description alive after close().
+        held.callback(os.close, os.dup(descriptor))
+        return read_state(descriptor)
+
+    with ExitStack() as held:
+        monkeypatch.setattr(adm, "_read_alert_state", retain_descriptor)
+        assert alert(0) == "epics alert failed: boom"
+        assert during_publish == ["epics alert in progress in another admission"]
+        assert "retry after 0.5 min" in alert(29)
+        assert len(attempts) == 1
+        assert alert(30) == "epics alert posted"
+        assert alert(31).startswith("epics alert already posted")
+        assert len(attempts) == 2
 
 
 @pytest.mark.parametrize(

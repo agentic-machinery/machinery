@@ -88,6 +88,50 @@ def test_a_tool_the_finished_task_never_called_fails() -> None:
     assert (cut_short["status"], cut_short["reason"]) == (tr.NOT_RUN, "task_timeout")
 
 
+def _agy_sources(state: str, *, step_error: object = None, **info: object) -> list[str]:
+    return [json.dumps({"event": "step_update", "step_update": {
+        "step_type": "tool", "state": state, "tool_name": "call_mcp_tool", "error": step_error,
+        "tool_info": {"parameters": {"ServerName": "sources", "ToolName": "translate_en_uk"}, **info}}})]
+
+
+@pytest.mark.parametrize(("log", "diagnostic"), [
+    (_agy_sources("DONE"), "state=DONE category=missing_output output=missing"),
+    (_agy_sources("ERROR", error={"type": "private-kind", "message": "private-name /private/path"}),
+     "state=ERROR category=tool_error output=missing"),
+    (_agy_sources("ERROR", step_error={"message": "MCP error -32000: Connection closed by private-name"}),
+     "state=ERROR category=connection_closed output=missing"),
+    (_agy_sources("DONE", output="private answer from private-name key=private-value"),
+     "state=DONE category=unexpected_answer output=present"),
+    (_agy_sources("DONE", output="книга", error={"message": "private detail"}),
+     "state=DONE category=tool_error output=present"),
+    ([json.dumps({"type": "item.completed", "item": {
+        "type": "mcp_tool_call", "server": "sources", "tool": "translate_en_uk",
+        "error": {"message": "Connection closed by private-name"}}})],
+     "state=ERROR category=connection_closed output=missing"),
+], ids=["empty", "error", "closed", "wrong-answer", "error-with-translation", "codex-closed"])
+def test_failed_sources_calls_report_only_safe_evidence(log: list[str], diagnostic: str) -> None:
+    """A missing result leaves a blank failure, or a failed call publishes private response text."""
+    assert _judge(log, "sources")["sources"] == {"status": tr.FAIL, "reason": "tool_failed", "error": diagnostic}
+
+
+def test_a_failed_sources_case_only_clears_on_the_translation(tmp_path: Path) -> None:
+    """A blank legacy failure and a newly diagnosed failure must share one open case until recovery."""
+    legacy = _run(1, sources=tr.FAIL)
+    legacy["cells"][0]["tools"]["sources"]["reason"] = "tool_failed"
+    failed, recovered = _run(2), _run(3)
+    failed["cells"][0]["tools"] = _judge(_agy_sources("ERROR", output="Connection closed by private-name"), "sources")
+    recovered["cells"][0]["tools"] = _judge(_agy_sources("DONE", output="книга"), "sources")
+    for run in (legacy, failed):
+        tr.record_run(tmp_path, run, notify=lambda *_: True)
+    runs = tr.read_runs(tmp_path).runs
+    cases, _ = tr.replay(runs)
+    (row,) = tr.panel_rows(runs, cases)
+    assert row["case_open_since"] == legacy["finished_at"]
+    assert row["error"] == "state=ERROR category=connection_closed output=present"
+    assert recovered["cells"][0]["tools"]["sources"] == {"status": tr.PASS, "reason": None, "error": None}
+    assert tr.record_run(tmp_path, recovered, notify=lambda *_: True)["resolved"] == list(cases)
+
+
 def test_an_agents_claim_is_not_evidence() -> None:
     """Defect class: the result is inferred from what the agent reports instead of from tool output."""
     claim = f"All good: 3 passed\nTR:{NONCE}:tests:0"

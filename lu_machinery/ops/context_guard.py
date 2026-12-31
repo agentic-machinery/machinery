@@ -22,8 +22,9 @@ handoff
     tick; Codex retries every ``quit_retry_seconds``. After Claude's ``/exit``, it
     re-captures the pane for
     up to 10 seconds in the same tick and answers an exit dialog with
-    "Exit and stop tasks", with the same human and snapshot guards; the next
-    tick's dialog check remains the fallback. A failing anchor check sends the
+    "Exit and stop tasks". Both the digit and Enter require the same dialog,
+    human and snapshot checks. After an interrupted answer, a new command
+    waits for an empty prompt. A failing anchor check sends the
     lane back with the shortfall and repair instructions instead of exiting; the check
     is bounded and alerts ``claude-cto`` once per distinct failure. A check error or a missing handoff fails
     open, with one alert, so the anchor check can never wedge a lane. Once
@@ -205,7 +206,6 @@ ANCHOR_SENDBACK_PREFIX = "ANCHOR CHECK"
 RELAUNCH_SETTLE_SECONDS = 900
 # The last lines of an open Claude question; the exit dialog is answered on its own path.
 CLAUDE_QUESTION_RE = re.compile(r"\besc to cancel\s*$", re.IGNORECASE)
-EXIT_CHOICE_RE = re.compile(r"^\W*1\.\s+(.*)$")
 QUESTION_ALERT_LINES = 16  # not-a-parameter: the height of its permission prompt
 # A forced relaunch waits this long for the predecessor's scope and agent to exit before it respawns.
 PREDECESSOR_EXIT_SECONDS = 60
@@ -322,12 +322,13 @@ def _dialog_lines(text: str) -> list[str]:
 
 
 def exit_dialog_open(text: str) -> bool:
-    """True when the open dialog's choice 1 is "Exit and stop tasks".
-
-    A permission prompt shows the command above its choices, so its last choice 1 is "Yes" whatever the command says.
-    """
-    choices = [match[1] for line in _dialog_lines(text) if (match := EXIT_CHOICE_RE.match(line))]
-    return bool(choices) and choices[-1].startswith(EXIT_DIALOG[1])
+    """Require the selected exit choice and its complete menu at the foot of the pane."""
+    return [line.strip() for line in _dialog_lines(text)[-4:]] == [
+        f"❯ 1. {EXIT_DIALOG[1]}",
+        f"2. {EXIT_DIALOG[0]}",
+        "3. Stay",
+        "enter to confirm · esc to cancel",
+    ]
 
 
 def question_open(text: str) -> bool:
@@ -834,9 +835,6 @@ class Tmux:
                 return f"input {int(now - int(activity))}s ago"
         return None
 
-    def type_into(self, target: str, text: str) -> bool:
-        return self.type_line(target, text) == "sent"
-
     @staticmethod
     def _tmux_quote(arg: str) -> str:
         """Quote one single-line argument for tmux's internal command parser (e.g. inside if-shell)."""
@@ -1182,8 +1180,8 @@ class Guard:
         """Re-read pane and process table right before ``action``; True only if they still match ``snap``.
 
         An unreadable re-check raises ``TelemetryUnavailable``, so nothing is done.
-        tmux has no compare-and-swap, so a change after this read and before the
-        tmux call itself (about one second while text is typed) stays possible.
+        tmux has no compare-and-swap, so a change between the read and the
+        tmux call itself stays possible. Recheck after any typing delay.
         """
         now = self.tmux.snapshot(target or lane.target, AGENT_COMMANDS[lane.kind])
         if now == snap:
@@ -2484,7 +2482,7 @@ class Guard:
         return "Ready" in tail and "Working" not in tail
 
     def _answer_exit_dialog(
-        self, lane: Lane, s: dict[str, Any], text: str, pct: int | None, snap: PaneSnapshot, *, recorded: bool = True
+        self, lane: Lane, st: dict[str, Any], text: str, pct: int | None, snap: PaneSnapshot, *, recorded: bool
     ) -> bool:
         """Handle a visible Claude exit dialog, deferring if either guard refuses.
 
@@ -2492,18 +2490,37 @@ class Guard:
         """
         if lane.kind != "claude" or not exit_dialog_open(text):
             return False
+        s = st[lane.session]
         if not recorded:
             self._hold_unknown(lane, s, "the agent's scope could not be recorded, so the exit dialog was not answered")
             return True
-        # "Move to background" keeps a lease-holding fork alive; always "Exit and stop tasks".
-        # Delegate workers are separate tasks and keep running.
-        if (
-            not self._human(lane)
-            and self._unchanged(lane, snap, "the exit-dialog answer", pct)
-            and exit_dialog_open(self.tmux.capture(lane.target))  # a person may have closed it since ``text``
-        ):
-            self.tmux.type_into(lane.target, "1")
+        dialog = _dialog_lines(text)
+
+        def recheck() -> str | None:
+            if self._human(lane) or not self._unchanged(lane, snap, "the exit-dialog answer", pct):
+                return "human or changed pane"
+            if _dialog_lines(self.tmux.capture(lane.target)) != dialog:
+                return "dialog changed"
+            return None
+
+        # A guard restart during the pause must not append /exit to a stray digit.
+        # Never try to erase it: the prompt may now contain a person's input.
+        pending = s.get("exit_answer_pending")
+        s["exit_answer_pending"] = True
+        self.checkpoint(st)
+        try:
+            if recheck() is not None:
+                outcome = "write_withheld"
+            else:
+                outcome = self.tmux.type_line(lane.target, "1", before_enter=recheck, guard_pane_flags=True)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            outcome = f"unavailable ({type(exc).__name__})"
+        if outcome == "sent" or (outcome == "write_withheld" and not pending):
+            s.pop("exit_answer_pending", None)
+        if outcome == "sent":
             self.log(f"{lane.name} handoff ctx_pct={pct}: exit dialog -> chose Exit and stop tasks")
+        elif outcome != "write_withheld":
+            self.log(f"{lane.name} handoff ctx_pct={pct}: exit answer {outcome}, possible partial input left alone")
         return True
 
     def _handoff(
@@ -2563,8 +2580,15 @@ class Guard:
         force_exit = lane.kind == "claude" and done and idle and int(s.get("quit_attempts", 0)) >= 2
         if force_exit and question_open(text):
             force_exit = self._posted(lane, s, floor)
-        if not force_exit and self._answer_exit_dialog(lane, s, text, pct, snap, recorded=recorded):
+        if not force_exit and self._answer_exit_dialog(lane, st, text, pct, snap, recorded=recorded):
             return
+        if s.get("exit_answer_pending"):
+            if self._claude_wake_idle(text):
+                s.pop("exit_answer_pending")
+            elif not (done and _dialog_lines(text)):
+                # Only a completed handoff behind a dialog can still progress without keys.
+                self._stall_alert(lane, s, waited)
+                return
         quit_due = (
             lane.kind == "claude"
             or not s.get("quit_sent")
@@ -2595,7 +2619,9 @@ class Guard:
                 return
             if not self._unchanged(lane, snap, command, pct):
                 return
-            if not self._type_message(lane, command, command):
+            # A question replacing the dialog still counts as a withheld exit. Never
+            # submit the partial answer, even if the question closes during this tick.
+            if s.get("exit_answer_pending") or not self._type_message(lane, command, command):
                 # Counts as a swallowed exit, so the second one leads to the forced relaunch, which types nothing.
                 s["quit_attempts"] = int(s.get("quit_attempts", 0)) + 1
                 return
@@ -2622,7 +2648,7 @@ class Guard:
                         dialog = self.tmux.capture(lane.target)
                         if self.tmux.monotonic() - started >= self._exit_poll_remaining:
                             break
-                        if self._answer_exit_dialog(lane, s, dialog, pct, snap):
+                        if self._answer_exit_dialog(lane, st, dialog, pct, snap, recorded=recorded):
                             break
                     finally:
                         # One run shares this budget, including time spent reading telemetry.
