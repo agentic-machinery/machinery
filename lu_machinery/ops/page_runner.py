@@ -212,8 +212,10 @@ def estimate(steps: Sequence[str], runs: Sequence[Row]) -> Row:
     """
     last: dict[str, list[list[Row]]] = {}
     for run in runs:
-        if "pr" in run and "ready" not in run:
-            continue  # Nobody has checked these answers yet.
+        if "pr" in run:
+            head = run.get("head")
+            if not isinstance(head, str) or not _COMMIT.fullmatch(head) or run.get("ready") != head:
+                continue  # A repair can leave the previous head's approval in place.
         begun: dict[str, dict[str | None, list[Row]]] = {}
         for attempt in run["attempts"]:
             done = begun.setdefault(attempt["step"], {}).setdefault(attempt.get("part"), [])

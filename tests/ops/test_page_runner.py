@@ -241,11 +241,25 @@ def test_steps_that_ran_at_the_same_time_share_their_meter():
     assert runner.estimate(["teacher_read", "source_check"], [run]) == {"seconds": 1200, "weekly_points": {"example": 3}}
 
 
-def test_answers_of_a_pull_request_count_only_when_all_its_steps_were_proven():
-    """Defect class: the price of a reading in a wrong form, which had to be paid again, shown as the usual one."""
-    run = {"pr": 7, "attempts": [part("1", 600, meter(50, 47))]}
-    assert runner.estimate(["teacher_read"], [run])["seconds"] is None
-    assert runner.estimate(["teacher_read"], [{**run, "ready": "a" * 40}])["seconds"] == 600
+def test_a_repaired_pull_request_counts_only_after_its_new_head_is_proven():
+    """Defect class: approval of an older head lets an unchecked reading replace the last proven estimate."""
+    earlier = {"attempts": [part("1", 600, meter(50, 47))]}
+    run = {"pr": 7, "head": "a" * 40, "attempts": [part("1", 120, meter(40, 39))]}
+    unknown = {"seconds": None, "weekly_points": None}
+    assert runner.estimate(["teacher_read"], [run]) == unknown
+    run["ready"] = run["head"]
+    run["head"] = "b" * 40
+    assert runner.estimate(["teacher_read"], [run]) == unknown
+    assert runner.estimate(["teacher_read"], [earlier, run]) == {"seconds": 600, "weekly_points": {"example": 3}}
+    run["ready"] = run["head"]
+    assert runner.estimate(["teacher_read"], [earlier, run]) == {"seconds": 120, "weekly_points": {"example": 1}}
+
+
+@pytest.mark.parametrize("proof", [{"ready": "a" * 40}, {"head": None, "ready": None}, {"head": "bad", "ready": "bad"}])
+def test_a_pull_request_without_a_valid_head_has_no_estimate(proof):
+    """Defect class: missing or damaged commit fields pass as a completed reading."""
+    run = {"pr": 7, **proof, "attempts": [part("1", 600, meter(50, 47))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": None, "weekly_points": None}
 
 
 @pytest.mark.parametrize("broken, reason", [({"prompt": None}, "The planned prompt is unavailable"),
