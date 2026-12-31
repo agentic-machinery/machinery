@@ -2,7 +2,7 @@
 """Advisory task-quality checker for GitHub issue / brief bodies (#7854).
 
 Fail-open by default: prints PASS or WARN and exits 0. Use --strict to exit 1
-on WARN. Does not invent a control plane; nests under docs/best-practices/task-quality.md.
+on WARN. The separate --foreign-owner lookup always fails closed.
 """
 
 from __future__ import annotations
@@ -290,6 +290,33 @@ def read_parent(repository: str, number: int) -> dict | None:
     ):
         raise ValueError("parent identity malformed")
     return {"number": parent["number"], "repository": slug}
+
+
+def foreign_owner(repository: str, number: int) -> dict:
+    """Prove a single direct foreign owner without card exemptions or audit I/O."""
+    active = _resolve_active_repository(repository)
+    if active is None or number < 1:
+        return membership_error("membership_invalid_target")
+    repository = active.active_github
+    epic_repository = lifecycle.stream_registry_repository(repository, require_active_slug=True)
+    if lifecycle._repository_key(repository) == lifecycle._repository_key(epic_repository):
+        return membership_error("membership_local_registry")
+    registry = registry_for(epic_repository)
+    if not registry:
+        return membership_error("membership_registry_absent")
+    parent = read_parent(repository, number)
+    if parent is None:
+        return membership_error("membership_missing_parent")
+    proof = evaluate_membership({}, repository, number, registry, {number: parent}, epic_repository=epic_repository)
+    if proof["status"] != "PASS":
+        return proof
+    streams = [stream for stream, roots in registry.items() if parent["number"] in roots]
+    if len(streams) != 1:
+        return membership_error("membership_conflicting_ancestry")
+    return section(
+        "PASS", repository=repository, issue=number, stream=streams[0],
+        epic=parent["number"], epic_repository=epic_repository,
+    )
 
 
 def _claim(issue: dict, repository: str, roots: list[int], index: dict, parents: dict) -> int | None:
@@ -813,9 +840,10 @@ def main(argv: list[str] | None = None) -> int:
             f"  .venv/bin/python -m {module_name(__spec__, __file__)} --body-file card.md\n"
             "Outputs: stdout; successful complete live membership audits atomically refresh batch_state/issue_stream_audit.json.\n"
         "Issue fetch and membership each have a 60-second budget.\n"
-        "Parentless targets try a validated audit cache (maximum age 3600s) before a live audit.\n"
+        "Parentless card checks try a validated audit cache (maximum age 3600s) before a live audit.\n"
+        "--foreign-owner reads only the registry and live native parent and never uses an audit cache.\n"
         "Timeout codes identify the target fetch, cache validation, or live audit root and issue.\n"
-        "Exit codes: 0 = advisory or PASS; 1 = strict WARN; 2 = invalid arguments.\n"
+        "Exit codes: 0 = advisory or PASS; 1 = strict WARN or foreign owner unproven; 2 = invalid arguments.\n"
             "Related: docs/best-practices/task-quality.md, issue #10565."
         ),
     )
@@ -825,8 +853,12 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--body", type=str, help="Inline markdown body")
     parser.add_argument(
         "--repo",
-        default=fleet_repos.registered_repo().github,
-        help="owner/repo for --issue (default: %(default)s); other pinned checkouts may use this CLI",
+        help="owner/repo for --issue (default: configured repository); required for --foreign-owner",
+    )
+    parser.add_argument(
+        "--foreign-owner",
+        action="store_true",
+        help="Read-only JSON lookup for --repo OWNER/NAME --issue N. Exit 1 unless one direct foreign owner is proven.",
     )
     parser.add_argument(
         "--trivial",
@@ -841,8 +873,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Machine-readable result")
     args = parser.parse_args(argv)
 
+    if args.foreign_owner:
+        if args.issue is None or args.trivial:
+            parser.error("--foreign-owner requires --issue and cannot use --trivial")
+        try:
+            with time_budget():
+                owner = foreign_owner(args.repo, args.issue)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            owner = membership_error("membership_timeout")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            owner = membership_error("membership_unknown")
+        print(json.dumps(owner, sort_keys=True))
+        return 0 if owner["status"] == "PASS" else 1
+
     try:
         if args.issue is not None:
+            if args.repo is None:
+                args.repo = fleet_repos.registered_repo().github
             if not isinstance(args.repo, str) or not args.repo.isascii():
                 raise ValueError("repository must be non-empty ASCII")
             raw_repo = args.repo.strip()

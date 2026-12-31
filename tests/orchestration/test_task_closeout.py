@@ -1799,6 +1799,53 @@ def test_cmd_init_accepts_native_membership_without_a_live_audit(
     }
 
 
+@pytest.mark.parametrize("case", [
+    "direct", "unrelated", "absent", "indirect", "unregistered", "duplicate", "unread",
+    "wrong-child", "missing-registry", "local", "no-repo",
+])
+def test_foreign_owner_requires_one_qualified_direct_parent(case, tmp_path, monkeypatch, capsys):
+    child, owner = "org/child", "org/product"
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda path=None: {
+        "public": fleet_repos.FleetRepo("public", owner, "product", "public-monorepo", True),
+        "child": fleet_repos.FleetRepo("child", child, "child", "public-content"),
+    })
+    path = tmp_path / "issue_streams.yaml"
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", path)
+    if case != "missing-registry":
+        # The child's own number is also a root in the other repository.
+        other = 10 if case == "duplicate" else 42
+        path.write_text(f"streams:\n  other: {{epics: [{other}]}}\n  lessons: {{epics: [10]}}\n")
+
+    def read(operation, *, repo, number, **kwargs):
+        assert (operation, repo, number) == ("issue-parent", child, 42)
+        if case == "unread":
+            raise subprocess.TimeoutExpired("parent", 30)
+        parent_repo = {"unrelated": "outside/repo", "indirect": child}.get(case, owner)
+        parent = {"number": 20 if case == "unregistered" else 10, "repository": {"nameWithOwner": parent_repo}}
+        issue = {"number": 42, "parent": None if case == "absent" else parent}
+        repository = {"nameWithOwner": owner if case == "wrong-child" else child, "issue": issue}
+        return subprocess.CompletedProcess([], 0, json.dumps({"data": {"repository": repository}}))
+
+    monkeypatch.setattr(check_issue_task_quality, "read", read)
+    for name in ("live_audit", "cached_membership", "write_membership_cache"):
+        monkeypatch.setattr(check_issue_task_quality, name, lambda *a, **kw: pytest.fail("unexpected audit access"))
+    args = ["--foreign-owner", "--issue", "42"]
+    if case != "no-repo":
+        args.extend(["--repo", owner if case == "local" else child])
+    code = check_issue_task_quality.main(args)
+    result = json.loads(capsys.readouterr().out)
+    if case == "direct":
+        assert code == 0
+        assert result == {
+            "status": "PASS", "errors": [], "repository": child, "issue": 42,
+            "stream": "lessons", "epic": 10, "epic_repository": owner,
+        }
+    else:
+        assert code == 1
+        assert result["status"] == "WARN" and result["errors"]
+        assert not {"stream", "epic", "epic_repository"}.intersection(result)
+
+
 def test_cmd_init_rejects_wrong_native_parent_without_a_live_audit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
