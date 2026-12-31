@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
 from lu_machinery.agent_runtime.env_sanitize import sanitize_dispatcher_env
 from lu_machinery.agent_runtime.read_only_tmp import dispatch_lease
 from lu_machinery.common.git_credentials import SELECTOR_ENV
@@ -314,7 +315,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     if spec.provider == "openrouter" and spec.agent == "opencode":
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
     env = {name: source[name] for name in names if name in source}
-    if spec.agent == "agy" and spec.agy_account not in (None, "a"):
+    if spec.agent == "agy" and spec.agy_account not in (None, DEFAULT_AGY_ACCOUNT):
         # The read-only sandbox and the write projection read the same binding file admission checked
         # (agy_accounts.py); the write projection drops it from AGY's own environment.
         from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV

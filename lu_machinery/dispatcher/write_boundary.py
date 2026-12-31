@@ -2907,7 +2907,11 @@ class _Boundary:
         from lu_machinery.agent_runtime.review_mcp import _real_agy_token
 
         account = record.get("agy_account")
-        if account not in agy_accounts.AGY_ACCOUNT_LABELS or self.args.credential:
+        try:
+            canonical = agy_accounts.resolve_agy_account_label(account)
+        except ValueError:
+            raise Refused("placement_agy_account_invalid") from None
+        if account != canonical or self.args.credential:
             raise Refused("placement_agy_account_invalid")
         try:
             token = (_real_agy_token().read_bytes() if account == agy_accounts.DEFAULT_AGY_ACCOUNT

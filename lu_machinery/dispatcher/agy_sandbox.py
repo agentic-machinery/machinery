@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, resolve_agy_account_label
 from lu_machinery.agent_runtime.attempt_network import AttemptEgress
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
@@ -265,7 +266,7 @@ def launcher(spec, agy_argv: list[str]) -> list[str]:
         "--task-id", spec.task_id, "--worktree", str(spec.worktree), "--scratch", str(scratch(spec.task_id)),
         "--receipt", str(receipt_file(spec.final_file)), "--task-artifacts",
     ]
-    if getattr(spec, "agy_account", None) not in (None, "a"):
+    if getattr(spec, "agy_account", None) not in (None, DEFAULT_AGY_ACCOUNT):
         # Account a keeps today's argv; another account's login is copied into the private home instead.
         argv += ["--agy-account", spec.agy_account]
     for item in _inputs_from_spec(spec):
@@ -1078,6 +1079,16 @@ def _account_argv(
     return argv, descriptors
 
 
+def _bound_account(raw: str) -> str:
+    try:
+        label = resolve_agy_account_label(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("unknown AGY account") from None
+    if label == DEFAULT_AGY_ACCOUNT:
+        raise argparse.ArgumentTypeError("expected a bound AGY account")
+    return label
+
+
 def account_main(argv: list[str]) -> int:
     """Run AGY on a bound account inside its state projection (:data:`_ACCOUNT_CANARY`); refuse with 125 otherwise."""
     parser = argparse.ArgumentParser(
@@ -1087,7 +1098,7 @@ def account_main(argv: list[str]) -> int:
         epilog=f"Outputs: AGY's stdout and stderr. Exit codes: AGY's status, or {REFUSED} when the projection refuses.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--agy-account", required=True, choices=("b",),
+    parser.add_argument("--agy-account", required=True, type=_bound_account,
                         help="The bound AGY account (agy_accounts.json) whose state AGY runs on")
     parser.add_argument("--worktree", default=None,
                         help="The dispatched worktree path that host projections must never shadow")
@@ -3714,7 +3725,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--receipt", required=True)
     parser.add_argument("--input", action="append", help="Host path of one recorded input")
     parser.add_argument("--input-sha256", action="append", help="SHA-256 recorded for the matching --input")
-    parser.add_argument("--agy-account", choices=("b",),
+    parser.add_argument("--agy-account", type=_bound_account,
                         help="Copy this bound AGY account's login (agy_accounts.json) instead of the user's own")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Make this task's own <task-id>.artifacts directory writable (created if absent)")

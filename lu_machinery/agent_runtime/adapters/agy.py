@@ -1224,9 +1224,9 @@ class AgyAdapter:
         killed, _excused = _model_killed_tasks(bound.events) if bound is not None else ([], set())
         # Identity evidence comes only from the provider's init event.
         model_identity: dict[str, Any] = {
-            "requested_provider": "agy",
+            "requested_provider": "agy",  # not-a-parameter: provider identity in launch receipt
             "requested_model": (plan.metadata.get("entire_fleet") or {}).get("requested_model") if plan else None,
-            "actual_provider": "agy",
+            "actual_provider": "agy",  # not-a-parameter: provider identity in launch receipt
             "actual_model": None,
             "actual_model_known": False,
             "substituted": False,
