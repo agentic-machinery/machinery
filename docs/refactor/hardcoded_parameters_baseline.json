@@ -132,7 +132,6 @@
    "host_port": 4,
    "interval_timeout": 5,
    "limit": 6,
-   "provider_account": 3,
    "threshold": 3
   },
   "lu_machinery/agent_runtime/adapters/deepseek.py": {
@@ -1096,8 +1095,7 @@
    "host_port": 4,
    "interval_timeout": 13,
    "limit": 30,
-   "path": 18,
-   "provider_account": 1
+   "path": 18
   },
   "lu_machinery/docs/catalogue.py": {
    "interval_timeout": 2,
