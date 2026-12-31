@@ -31,6 +31,13 @@ def anthropic_ukrainian_model() -> str:
     return ukrainian_anthropic_model()
 
 
+def __getattr__(name: str) -> str:
+    """Keep the product's OPUS import bound to the configured Ukrainian seat."""
+    if name == "OPUS":
+        return anthropic_ukrainian_model()
+    raise AttributeError(name)
+
+
 def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
     """Check the dispatch route and canonical model for a Ukrainian seat."""
     return (route, family) in UKRAINIAN_SEAT_ROUTES and (

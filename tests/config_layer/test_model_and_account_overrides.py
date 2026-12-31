@@ -798,3 +798,11 @@ def test_catalog_requires_transport_probe_effort(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
     with pytest.raises(ConfigOverrideError, match=r"model_catalog.yaml.*execution_routing.codex_transport_health.effort"):
         load_config(path.name, base_path=path, override_dir=_make_override_dir(tmp_path))
+
+
+def test_product_policy_opus_import_tracks_the_admitted_ukrainian_seat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed policy consumers still import OPUS and must see the seat used for eligibility."""
+    monkeypatch.setattr(ukrainian_seats, "anthropic_ukrainian_model", lambda: "example-ukrainian-reviewer")
+    from lu_machinery.review.ukrainian_seats import OPUS
+
+    assert ukrainian_seats.eligible_ukrainian_seat("claude", "anthropic", OPUS)
