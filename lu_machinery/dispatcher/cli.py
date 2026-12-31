@@ -355,7 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Queue priority above reviews for an order of the owner; requires --priority-reason, only the CTO seat "
              "may give it, at most 4 non-orchestrator orders live or holding a place at once (additional orders wait "
              "in the queue; coordinator turns do not count), passes the even-line pace hold (hard limits stay), "
-             "and is inherited by children it dispatches (default: ordinary, or review for a read-only review)",
+             "and passes to the order's helpers and reviews. A coordinator turn keeps its priority to itself "
+             "(default: ordinary, or review for a read-only review)",
     )
     dispatch.add_argument(
         "--priority-reason", metavar="REASON", default=argparse.SUPPRESS,
@@ -857,27 +858,29 @@ def _dispatched_here(task_id: str, nonce: str | None, parent: str) -> bool:
 
 def _inherited_owner_priority(
     task_id: str,
-    queued_by: str | None = None,
     ticket: dict | None = None,
 ) -> tuple[str | None, str | None]:
-    """Inherit ``owner`` priority from a live owner-priority parent (or a queued child ticket)."""
+    """A retry keeps its queue classification even after the ordering run ends."""
     from lu_machinery.dispatcher import ownership, queue, store
+    from lu_machinery.fleet_comms import peer_relay
 
-    if ticket is not None and ticket.get("priority") == queue.OWNER_PRIORITY and ticket.get("priority_inherited"):
-        return queue.OWNER_PRIORITY, ticket.get("priority_reason")
+    if ticket is not None:
+        if ticket.get("priority") == queue.OWNER_PRIORITY and ticket.get("priority_inherited"):
+            return queue.OWNER_PRIORITY, ticket.get("priority_reason")
+        return None, None
     parent = os.environ.get(ownership.TASK_ID_ENV)
-    if not parent or parent == task_id:
+    if not parent or parent == task_id or peer_relay.placed_coordinator():
         return None, None
     try:
         store.record_path(parent)
         record = ownership.placed_parent(parent) or store.read(parent, missing_ok=True)
     except (OSError, ValueError, RecursionError):
         return None, None
-    if not isinstance(record, dict) or record.get("priority") != queue.OWNER_PRIORITY:
+    if not isinstance(record, dict) or not queue.passes_owner_priority(record):
         return None, None
     status = record.get("status")
     running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
-    if not running and (queued_by is None or queued_by != record.get("run_nonce")):
+    if not running:
         return None, None
     return queue.OWNER_PRIORITY, record.get("priority_reason")
 
@@ -900,11 +903,7 @@ def _resolve_priority(
         if not queue.owner_priority_allowed(os.environ, args.initiator):
             raise ValueError("priority_refused: only the CTO seat may set --priority owner")
         return queue.OWNER_PRIORITY, raw_reason.strip(), False
-    inherited, reason = _inherited_owner_priority(
-        task_id,
-        submission.turn if submission is not None else None,
-        submission.ticket if submission is not None else None,
-    )
+    inherited, reason = _inherited_owner_priority(task_id, submission.ticket if submission is not None else None)
     if inherited == queue.OWNER_PRIORITY:
         return queue.OWNER_PRIORITY, reason, True
     return None, None, False
