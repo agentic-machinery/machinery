@@ -162,6 +162,8 @@ def box(host):
     host.tasks.mkdir(exist_ok=True)
     host.streams = Streams(host.repo / db.DEFAULT_RELATIVE_DATABASE)
     host.plain = {key: value for key, value in host.env.items() if key not in CALLER}
+    # Earlier tests in this pytest worker can leave unrelated notices in the session mailbox.
+    host.plain["FLEET_COMMS_ROOT"] = str(host.repo.parent / "comms")
 
     def enter(env: dict[str, str]) -> None:
         host.env.clear()
