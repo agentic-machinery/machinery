@@ -43,6 +43,10 @@ from lu_machinery.common import git_credentials
 from lu_machinery.dispatcher import agy_sandbox, placement
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.review.isolation import _resolve_fixed_system_executable
+from tests.dispatcher.test_providers_b import _bind_agy_test_host
+from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.host_context.conftest import build_host_layout
+from tests.storage_callers.test_agy_store_layout import _launch, _linked_worktree
 
 
 @pytest.mark.parametrize(("server", "owned_paths"), [
@@ -2573,3 +2577,234 @@ def test_bound_account_preserves_host_pool_limits_without_changing_default_accou
                 agy_sandbox._account_slot_args(invocation.env, ())
             with pytest.raises(agy_sandbox.Refused, match="test_slots_pool_overlap"):
                 agy_sandbox._account_slot_args(invocation.env, (tmp_path,))
+
+
+_UV_PYTHON = ".local/share/uv/python"
+
+
+def _base_python(base: Path) -> Path:
+    """A Python installation with folders of its own that runs the interpreter of these tests."""
+    real = Path(sys.executable).resolve()
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    (base / "bin").mkdir(parents=True)
+    (base / "bin" / real.name).symlink_to(real)
+    (base / "lib").mkdir()
+    (base / "lib" / version).symlink_to(real.parents[1] / "lib" / version)
+    return base
+
+
+def _install_worker_python(home: Path, base: Path) -> Path:
+    """The layout both servers have: ``~/.local/bin/python`` leads to a starter script inside the pinned folder."""
+    root = home / ".local/lib/lu-worker-python-fixture"
+    site = root / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    site.mkdir(parents=True)
+    (site / "worker_only_package.py").write_text("ANSWER = 'worker package'\n")
+    (root / "bin").mkdir()
+    (root / "pyvenv.cfg").write_text(f"home = {base / 'bin'}\ninclude-system-site-packages = false\n")
+    (root / "bin/python").symlink_to(base / "bin" / Path(sys.executable).resolve().name)
+    starter = root / "bin/worker-python"
+    starter.write_text(f'#!/bin/sh\nexec {root}/bin/python "$@"\n')
+    starter.chmod(0o700)
+    (home / ".local/bin").mkdir()
+    (home / ".local/bin/python").symlink_to(starter)
+    return root
+
+
+@pytest.fixture
+def run_reader(tmp_path, monkeypatch, configured_roots):  # noqa: F811
+    """Run one shell script in the real sandbox with a fixture home folder; return the process and its receipt."""
+    if not _bwrap_usable():
+        pytest.skip("needs a usable unprivileged bubblewrap")
+    _bind_agy_test_host(monkeypatch, build_host_layout(tmp_path / "host"), configured_roots.product)
+    worktree, _head = _linked_worktree(tmp_path)
+    home = tmp_path / "reader-home"
+    home.mkdir()
+
+    def run(script: str) -> tuple[subprocess.CompletedProcess[str], dict]:
+        argv, env = _launch(tmp_path, worktree, "reader-tools", ["/bin/sh", "-c", script])
+        ran = subprocess.run(argv, env={**env, "HOME": str(home)}, cwd=worktree, capture_output=True, text=True,
+                             timeout=120, check=False)
+        return ran, json.loads((tmp_path / "reader-tools.sandbox.json").read_text())
+
+    run.worktree = worktree
+    return home, run
+
+
+def test_reader_starts_the_worker_python_and_sees_nothing_else_of_the_home_folder(run_reader):
+    """Defect classes: ``python`` is missing or lacks its packages; its mount shows the reader more of the home folder."""
+    home, run = run_reader
+    root = _install_worker_python(home, _base_python(home / _UV_PYTHON / "cpython-fixture"))
+    for other in ("private.txt", ".ssh/key", ".local/bin/tool", ".local/lib/other/file", ".local/share/state"):
+        (home / other).parent.mkdir(parents=True, exist_ok=True)
+        (home / other).write_text("private")
+    ran, receipt = run(
+        'python -c "import worker_only_package as w; print(w.ANSWER)" && '
+        f"if touch {root}/written 2>/dev/null; then exit 3; fi; find {home} -mindepth 1 -maxdepth 3"
+    )
+    assert (ran.returncode, receipt["status"]) == (0, "ran"), (receipt.get("reason"), ran.stderr)
+    first, *visible = ran.stdout.splitlines()
+    assert first == "worker package"
+    assert sorted(visible) == [str(home / path) for path in (
+        ".local", ".local/lib", root.relative_to(home), ".local/share", ".local/share/uv")]
+    assert receipt["canary"]["passed"] is True and receipt["worker_python"] == root.name
+
+
+@pytest.mark.skipif(os.path.realpath("/usr/bin/awk") == "/usr/bin/awk" or not Path("/etc/alternatives/awk").is_symlink(),
+                    reason="needs a system command that leads through /etc/alternatives")
+def test_reader_without_a_worker_python_starts_and_runs_commands_behind_alternatives(run_reader):
+    """Defect classes: a missing worker Python stops the reader or goes unnamed; linked commands are not found."""
+    home, run = run_reader
+    (home / "private.txt").write_text("private")
+    ran, receipt = run(f"awk 'BEGIN {{ print \"linked command\" }}'; "
+                       f"test ! -e \"${{PATH%%:*}}/python\" && test ! -e {home} && echo hidden")
+    assert (ran.returncode, receipt["status"]) == (0, "ran"), (receipt.get("reason"), ran.stderr)
+    assert ran.stdout.splitlines() == ["linked command", "hidden"]
+    assert receipt["canary"]["passed"] is True and receipt["worker_python"].startswith("not installed")
+
+
+def test_reader_is_refused_when_the_mounted_worker_python_does_not_start(run_reader):
+    """Defect class: the probe passes a Python that is mounted but cannot run."""
+    home, run = run_reader
+    base = _base_python(home / _UV_PYTHON / "cpython-broken")
+    broken = base / "bin" / Path(sys.executable).resolve().name
+    broken.unlink()
+    broken.write_text("#!/bin/sh\nexit 7\n")
+    broken.chmod(0o700)
+    _install_worker_python(home, base)
+    ran, receipt = run("echo reader started")
+    assert (ran.returncode, ran.stdout, receipt["status"]) == (agy_sandbox.REFUSED, "", "refused")
+    assert receipt["reason"].startswith("worker_python_does_not_start: exit 7")
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (lambda argv: subprocess.TimeoutExpired(argv, 60), "no answer in 60 seconds"),
+    (lambda argv: OSError(errno.EACCES, os.strerror(errno.EACCES), argv[0]), os.strerror(errno.EACCES)),
+], ids=["timeout", "os_error"])
+def test_start_probe_that_cannot_finish_refuses_briefly_and_leaves_no_pipe_open(
+    tmp_path, monkeypatch, run_reader, failure, reason,
+):
+    """Defect classes: the refusal loses its name or carries the command line; the canary's pipes stay open."""
+    home, start = run_reader
+    _install_worker_python(home, _base_python(home / _UV_PYTHON / "cpython-fixture"))
+    argv, env = _launch(tmp_path, start.worktree, "reader-tools", ["/bin/true"])
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("AGY_APP_DATA_DIR", "PATH"):
+        monkeypatch.setenv(name, env[name])
+    real_run, real_pipe, pipes, probed = subprocess.run, os.pipe, [], []
+
+    def run(command, *args, **kwargs):
+        if any("exec python" in str(part) for part in command):
+            probed.append(command)
+            raise failure(command)
+        return real_run(command, *args, **kwargs)
+
+    def pipe():
+        pair = real_pipe()
+        pipes.extend((fd, os.fstat(fd).st_ino) for fd in pair)
+        return pair
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "pipe", pipe)
+    assert agy_sandbox.main(argv[argv.index("--task-id"):]) == agy_sandbox.REFUSED
+    receipt = json.loads((tmp_path / "reader-tools.sandbox.json").read_text())
+    assert probed and receipt["reason"] == f"worker_python_does_not_start: {reason}"
+
+    def still_open(fd: int, inode: int) -> bool:
+        try:
+            return os.fstat(fd).st_ino == inode
+        except OSError:
+            return False
+
+    assert [fd for fd, inode in pipes if still_open(fd, inode)] == []
+
+
+@pytest.mark.parametrize("layout", [
+    "other_program", "other_folder", "no_config", "linked_worker_bin", "linked_bin", "linked_lib", "aliased_base",
+    "base_elsewhere_in_home", "base_in_another_home", "base_above_home",
+])
+def test_worker_python_of_another_layout_mounts_nothing(tmp_path, layout):
+    """Defect class: a changed link or ``pyvenv.cfg`` opens another host directory to the reader."""
+    home = tmp_path / "home"
+    home.mkdir()
+    base = _base_python({
+        "base_elsewhere_in_home": home / "projects",
+        "base_in_another_home": tmp_path / "other-home" / _UV_PYTHON / "cpython-fixture",
+        "base_above_home": tmp_path,
+    }.get(layout, home / _UV_PYTHON / "cpython-fixture"))
+    if layout == "aliased_base":  # uv keeps such links beside its installations
+        base = base.with_name("cpython-alias")
+        base.symlink_to("cpython-fixture")
+    root = _install_worker_python(home, base)
+    link = home / ".local/bin/python"
+
+    def move_behind_a_link(folder: Path) -> None:
+        moved = folder.rename(tmp_path / f"moved-{folder.name}")
+        folder.symlink_to(moved)
+
+    if layout == "other_program":
+        link.unlink()
+        link.symlink_to(sys.executable)
+    elif layout == "other_folder":
+        root.rename(root.with_name("other"))
+        link.unlink()
+        link.symlink_to(root.with_name("other") / "bin/worker-python")
+    elif layout == "no_config":
+        (root / "pyvenv.cfg").unlink()
+    elif layout == "linked_worker_bin":
+        (root / "start").mkdir()
+        (root / "bin/worker-python").rename(root / "start/worker-python")
+        link.unlink()
+        link.symlink_to(root / "start/worker-python")
+        move_behind_a_link(root / "bin")
+    elif layout in ("linked_bin", "linked_lib"):
+        move_behind_a_link(base / layout.removeprefix("linked_"))
+    python, reads, note = agy_sandbox._worker_python(home)
+    assert (python, reads) == (None, []) and note
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_worker_python_mounts_its_folder_and_the_two_of_its_base(tmp_path, system):
+    """Defect class: the check of the folders refuses uv's or the system's own Python."""
+    home = tmp_path / "home"
+    home.mkdir()
+    program = Path(os.path.realpath("/usr/bin/python3"))
+    if system and (program.parent != Path("/usr/bin") or not any(Path("/usr/lib").glob("python3.*/os.py"))):
+        pytest.skip("needs a system Python")
+    base = Path("/usr") if system else _base_python(home / _UV_PYTHON / "cpython-fixture")
+    root = _install_worker_python(home, base)
+    if system:
+        (root / "bin/python").unlink()
+        (root / "bin/python").symlink_to(program)
+    assert agy_sandbox._worker_python(home) == (root, [root, base / "bin", base / "lib"], root.name)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "parent_writable_for_others", "parent_writable_for_group", "parent_of_a_user", "lib_of_a_user", "linked_lib",
+])
+def test_worker_python_takes_a_system_base_only_when_root_alone_can_change_it(tmp_path, monkeypatch, fault):
+    """Defect class: a base in the system folder is trusted although another user can replace it or a folder above it."""
+    home, system = tmp_path / "home", tmp_path / "system"
+    home.mkdir()
+    base = _base_python(system / "release/python")
+    root = _install_worker_python(home, base)
+    if fault == "linked_lib":
+        (base / "lib").rename(base / "other")
+        (base / "lib").symlink_to("other")
+    real_lstat = os.lstat
+
+    def lstat(path, **kwargs):
+        """These tests do not run as root, so every folder but the faulty one is reported as root's."""
+        found = real_lstat(path, **kwargs)
+        owner, mode = 0, found.st_mode & ~0o022
+        if Path(path) == base.parent:
+            owner = 1000 if fault == "parent_of_a_user" else 0
+            mode |= {"parent_writable_for_others": 0o002, "parent_writable_for_group": 0o020}.get(fault, 0)
+        elif Path(path) == base / "lib" and fault == "lib_of_a_user":
+            owner = 1000
+        return os.stat_result((mode, *found[1:4], owner, *found[5:]))
+
+    monkeypatch.setattr(agy_sandbox, "_SYSTEM_PYTHONS", system)
+    monkeypatch.setattr(os, "lstat", lstat)
+    python, reads, _note = agy_sandbox._worker_python(home)
+    expected = (root, [root, base / "bin", base / "lib"]) if fault is None else (None, [])
+    assert (python, reads) == expected
