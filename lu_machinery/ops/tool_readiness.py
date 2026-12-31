@@ -245,6 +245,20 @@ class Call:
     command: str
     output: str
     error: bool
+    # AGY can report a separate tool error even when the terminal state is DONE.
+    reported_error: str = ""
+
+
+def _reported_error(*errors: object) -> str:
+    """Keep only a public category. An error message is never translation evidence."""
+    category = ""
+    for error in errors:
+        if error is not None:
+            category = "tool_error"
+            message = error.get("message") if isinstance(error, Mapping) else error
+            if isinstance(message, str) and "connection closed" in message.lower():
+                return "connection_closed"
+    return category
 
 
 def _command(arguments: object) -> str:
@@ -281,7 +295,7 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
                 yield Call("shell", _text(item.get("command")), _text(item.get("aggregated_output")), False)
             elif item.get("type") == "mcp_tool_call":
                 yield Call(f"mcp__{item.get('server')}__{item.get('tool')}", "",
-                           _text(item.get("result")) or _text(item.get("error")), bool(item.get("error")))
+                           _text(item.get("result")), bool(item.get("error")), _reported_error(item.get("error")))
         elif isinstance(step, dict) and step.get("step_type") == "tool" and step.get("state") in {"DONE", "ERROR"}:
             raw_info = step.get("tool_info")
             info: Mapping[str, Any] = raw_info if isinstance(raw_info, dict) else {}
@@ -290,7 +304,8 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
             name = str(step.get("tool_name"))
             if name == "call_mcp_tool":
                 name = f"mcp__{parameters.get('ServerName')}__{parameters.get('ToolName')}"
-            yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR")
+            yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR",
+                       _reported_error(info.get("error"), step.get("error")))
 
 
 def public_error(text: str, *, peer: str = "") -> str:
@@ -331,13 +346,26 @@ def _cell(status: str, reason: str | None = None, error: str = "", *, peer: str 
     return {"status": status, "reason": reason, "error": public_error(error, peer=peer) or None}
 
 
+def _sources_failure(call: Call) -> str:
+    """Describe the last failed call without publishing any part of the tool response."""
+    state = "ERROR" if call.error else "DONE"
+    output = "present" if call.output.strip() else "missing"
+    if call.reported_error == "connection_closed" or "connection closed" in call.output.lower():
+        category = "connection_closed"
+    elif call.reported_error or call.error:
+        category = "tool_error"
+    else:
+        category = "unexpected_answer" if output == "present" else "missing_output"
+    return f"state={state} category={category} output={output}"
+
+
 def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: str) -> dict[str, dict[str, Any]]:
     """Each needed tool's result from the recorded calls. A finished task that never called a tool fails it."""
     results = {}
     for tool in tools:
         if tool == SOURCES:
             found = [call for call in calls if call.name == f"mcp__sources__{SOURCES_TOOL}"]
-            good = any(not call.error and SOURCES_WORD in call.output for call in found)
+            good = any(not call.error and not call.reported_error and SOURCES_WORD in call.output for call in found)
         else:
             check, marker = CHECKS[tool], re.compile(rf"^TR:{re.escape(nonce)}:{tool}:(\d+)\s*$", re.M)
             found = [call for call in calls if check.command_has in call.command and marker.search(call.output)]
@@ -347,7 +375,8 @@ def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: 
         if good:
             results[tool] = _cell(PASS)
         elif found:
-            results[tool] = _cell(FAIL, "tool_failed", found[-1].output)
+            error = _sources_failure(found[-1]) if tool == SOURCES else found[-1].output
+            results[tool] = _cell(FAIL, "tool_failed", error)
         elif task_status in _FINISHED:
             results[tool] = _cell(FAIL, "tool_never_called")
         elif task_status == "rate_limited":
