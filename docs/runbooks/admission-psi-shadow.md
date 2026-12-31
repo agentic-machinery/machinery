@@ -50,6 +50,72 @@ and age of the oldest reading in seconds. Use `None` for unknown. Only a `None` 
 The sole switch is `admission.server_full.enforce` in `admission_limits.json`. Leave it false pending
 a separate decision. It does not change the write scaler, account policy or subscription checks.
 
+## Worker starts at the soft limit (#2960)
+
+A new local worker waits at **70% or more** of `lu-dispatch.slice`'s
+`memory.high`. Use the same sample as the reservation check. Subtract
+`active_file` and `inactive_file` from `memory.current`, flooring at zero.
+Compare the bytes before rounding. Pending reservations and the incoming
+worker are excluded from this percentage. Both groups must still pass the
+existing reservation check. A missing idle group or no positive finite
+`memory.high` gives no ratio. Never substitute the outer pool or `memory.max`.
+Unreadable counters retain the existing [pool behavior](driver-memory-scope.md).
+
+Set `DISPATCH_WORKER_START_PERCENT` in `dispatch-admission.env` to a whole
+percentage from 1 to 100, or `off` to disable this check. A process setting
+takes precedence. Each new attempt reloads the setting. Invalid values
+warn and use 70. No release or service restart is needed.
+
+The queue reports `worker_memory_pool`, the group, observed percentage
+and threshold. Retries resample and check again under the admission lock.
+Only explicit owner priority validated by dispatch exempts a direct order.
+Inherited priority and `--force-admission` give no exemption. Commands that
+cannot queue receive the refusal immediately. Peer selection, test slots
+and the kernel PSI gate are independent.
+
+### Seven days of waits
+
+Use an authorized snapshot of the task directory including its archive.
+Set `TASK_SNAPSHOT` to that directory. This read-only command counts starts
+admitted in the last seven days with recorded pressure waits. It excludes
+cancellations, pending requests and older records without the field.
+`duration_s` sums intervals from a pressure refusal until the next decision
+that drops that reason or admits the worker. Other limits may overlap.
+`peak_pct` is the largest share sampled on those refusals.
+
+```bash
+"$LU_PYTHON" -I -B - "$TASK_SNAPSHOT" <<'PY'
+import json, statistics, sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from lu_machinery.orchestration.task_record_store import iter_task_records, parse_utc_timestamp, read_regular_bytes
+
+def unreadable(*args):
+    raise SystemExit("Incomplete snapshot")
+
+end = datetime.now(UTC)
+waits = {}
+for path in iter_task_records(Path(sys.argv[1]), include_archive=True, on_error=unreadable):
+    try:
+        row = json.loads(read_regular_bytes(path))
+    except (OSError, ValueError):
+        unreadable()
+    if not isinstance(row, dict) or not row.get("pid"):
+        continue
+    admitted = parse_utc_timestamp(row.get("admitted_at") or row.get("started_at"))
+    wait = (row.get("admission") or {}).get("start_pressure_wait")
+    if wait and admitted and end - timedelta(days=7) <= admitted <= end:
+        waits[row["run_nonce"]] = wait["duration_s"]
+seconds = list(waits.values())
+print(dict(count=len(seconds), median_s=statistics.median(seconds) if seconds else None,
+           longest_s=max(seconds, default=None)))
+PY
+```
+
+These counts describe observed waits. Replaying a different threshold
+requires complete start and retry samples, including starts that did not
+wait. A peak observed in a replay cannot establish that a kill was prevented.
+
 ## Active memory PSI gate (#2960)
 
 - **Main host (`dispatch_admission.py`):** Every local `evaluate()` reads `/proc/pressure/memory` once under the admission lock at decision time with no latch and no journal continuity. The legacy CPU-based `admission_shadow.transition()` never authorizes or refuses memory PSI.

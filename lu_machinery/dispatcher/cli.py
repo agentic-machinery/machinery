@@ -1500,8 +1500,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             args, agent, info["key"], task_id, brief.encode(), pin,
             priority=priority, priority_reason=priority_reason, priority_inherited=priority_inherited,
         )
-    if (priority == queue.OWNER_PRIORITY and not priority_inherited
-            and orchestrator is None and not args.print_advisory_binding):
+    direct_owner = priority == queue.OWNER_PRIORITY and not priority_inherited and orchestrator is None
+    if direct_owner and not args.print_advisory_binding:
         with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
             queue.check_owner_cap(
                 exclude_task_id=task_id,
@@ -2184,6 +2184,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 force_reason=force_reason,
                 spec=spec, orchestrator=orchestrator, **keeps_line,
                 **({"intake": True} if intake else {}),
+                **({"direct_owner": True} if direct_owner else {}),
                 **({"placed": True} if placed else {}),
             )
 
@@ -2359,7 +2360,6 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     with contextlib.ExitStack() as stack:
         review_facts = lock_start(stack)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        owner_cap = priority == queue.OWNER_PRIORITY and not priority_inherited and orchestrator is None
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
             # Read before anything is reserved: malformed limits then end this try, and after it they end the start.
@@ -2369,7 +2369,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
 
         def reserve():
-            gate = (queue.unclaimed(task_id, owner_cap=owner_cap) if submission is None or submission.request is None
+            gate = (queue.unclaimed(task_id, owner_cap=direct_owner) if submission is None or submission.request is None
                     else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
                                                None if decision is None or decision.meter is None
                                                or (args.mode == "read-only" and not placed) else decision.meter.meter,
@@ -2378,6 +2378,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             queued: dict[str, object] = {} if gate is None else {"gate": gate}
             if submission is not None and submission.run_nonce is not None:
                 queued["run_nonce"] = submission.run_nonce
+                if submission.ticket and (wait := submission.ticket.get("start_pressure_wait")):
+                    queued["pressure_wait"] = wait
             return stack.enter_context(host_admission.reserve(
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,

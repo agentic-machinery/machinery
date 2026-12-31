@@ -2245,7 +2245,7 @@ def test_start_waits_for_room_in_the_workers_own_slice_while_the_pool_has_plenty
     pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=2 * _GIB, high=40 * _GIB)
     inner = pool / "lu-dispatch.slice"
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
-    limits = _slice_limits()
+    limits = replace(_slice_limits(), worker_start_percent=None)  # Isolate the original reservation boundary.
 
     def start(noncache: float) -> adm.AdmissionDecision:
         _fake_pool(inner, current=math.floor(noncache * _GIB) + 2 * _GIB, file_cache=2 * _GIB, high=10 * _GIB)
@@ -6369,3 +6369,89 @@ def test_is_transient_admission_deferral_separates_deferrals_from_hard_refusals(
     assert adm.is_admission_deferred(deferred_rec) is True
     assert adm.is_admission_deferred({**deferred_rec, "pid": 999}) is False
     assert adm.is_admission_deferred({**deferred_rec, "status": "deferred"}) is False
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write", "danger"])
+def test_start_pressure_uses_exact_worker_share_even_when_outer_pool_binds(tmp_path, probe, monkeypatch, mode):
+    """The reservation fits, but net worker use already reaches the start threshold."""
+    pool = _fake_pool(tmp_path / "lu.slice", current=75 * _GIB, file_cache=0, high=95 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    inner = pool / "lu-dispatch.slice"
+
+    def start(delta=0, **kwargs):
+        _fake_pool(inner, current=74 * _GIB + delta, file_cache=4 * _GIB, high=100 * _GIB)
+        return adm.evaluate(mode, tmp_path / "tasks", thresholds=_LIMITS, **kwargs)
+
+    assert start(-1).admitted
+    assert start(placed=True).admitted
+    decision = start()
+    assert not decision.admitted
+    assert decision.limits_hit == ("worker_memory_pool",)
+    assert decision.psi_shadow["refusal_reason"] == "worker_start_pressure"
+    assert not host_admission.allows(decision, "manual retry")
+    assert not decision.to_record(force_reason="manual retry")["forced"]
+    assert queue._can_wait(host_admission.Refused(decision.refusal_line(), 3, admission_record=decision.to_record()))
+    assert not start(1).admitted
+
+
+def test_start_pressure_reloads_setting_warns_and_preserves_existing_gates(tmp_path, probe, monkeypatch, caplog):
+    """Invalid or disabled pressure must neither silently open admission nor discard the older pool refusal."""
+    pool = _fake_pool(tmp_path / "lu.slice", current=80 * _GIB, file_cache=0, high=130 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    inner = _fake_pool(pool / "lu-dispatch.slice", current=71 * _GIB, file_cache=0, high=100 * _GIB)
+    settings = tmp_path / "dispatch-admission.env"
+    env = {"DISPATCH_ADMISSION_ENV_FILE": str(settings)}
+
+    def start(raw):
+        settings.write_text(f"DISPATCH_WORKER_START_PERCENT={raw}\n")
+        return adm.evaluate("read-only", tmp_path / "tasks", thresholds=adm.load_thresholds(env, include_env_file=True))
+
+    assert start("72").admitted
+    assert not start("71").admitted
+    for bad in ("", "0", "-1", "101", "NaN", "broken"):
+        caplog.clear()
+        assert not start(bad).admitted
+        assert "DISPATCH_WORKER_START_PERCENT" in caplog.text and "70" in caplog.text
+    assert start("off").admitted
+    (inner / "memory.current").write_text(str(100 * _GIB))
+    assert start("off").limits_hit == ("worker_memory_pool",)
+    (inner / "memory.high").write_text("max")
+    (inner / "memory.max").write_text(str(120 * _GIB))
+    assert start("70").admitted  # No soft limit. Never substitute MemoryMax or the outer group's high.
+    (inner / "memory.stat").unlink()
+    assert start("70").limits_hit == ("host_reading",)
+    (inner / "memory.current").unlink()
+    assert start("70").admitted  # Idle worker slice.
+
+
+def test_concurrent_retries_recheck_start_pressure_under_lock(tmp_path, probe, monkeypatch):
+    """Two pending starts must both see a rise after their first check and can retry once the group recovers."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission.store, "tasks_dir", lambda: tasks)
+    pool = _fake_pool(tmp_path / "lu.slice", current=80 * _GIB, file_cache=0, high=130 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    inner = _fake_pool(pool / "lu-dispatch.slice", current=69 * _GIB, file_cache=0, high=100 * _GIB)
+    initial = host_admission.evaluate("workspace-write", sweep=False, thresholds=_LIMITS, disk_guard=False)
+    assert initial.admitted
+    barrier = threading.Barrier(2, timeout=10)
+
+    def retry(task_id):
+        barrier.wait()
+        try:
+            with host_admission.reserve(task_id, "workspace-write", initial, agent="codex", disk_guard=lambda: False):
+                return "admitted"
+        except host_admission.Refused as exc:
+            return exc
+
+    with ThreadPoolExecutor(2) as workers:
+        (inner / "memory.current").write_text(str(70 * _GIB))
+        for refusal in workers.map(retry, ("one", "two")):
+            assert isinstance(refusal, host_admission.Refused) and queue._can_wait(refusal)
+            assert refusal.admission_record["limits_hit"] == ["worker_memory_pool"]
+        assert not list(tasks.glob("*.json"))
+        (inner / "memory.current").write_text(str(69 * _GIB))
+        assert list(workers.map(retry, ("one", "two"))) == ["admitted"] * 2

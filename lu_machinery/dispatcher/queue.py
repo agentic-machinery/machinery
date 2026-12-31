@@ -158,6 +158,8 @@ class Queued(Exception):
         shown = view(self.ticket)
         until = f" until {shown['closed_until']}" if "closed_until" in shown else ""
         limit = ", ".join(shown["limits"]) or "rechecking"
+        if "start_pressure_wait" in shown:
+            limit += f" ({shown['start_pressure_wait']['reason']})"
         since = f" since {shown['limits_since']}" if "limits_since" in shown else ""
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {shown['position']} "
               f"(limit hit: {limit}{until}{priority_note}){since}{_line_text(self.ticket)}; {task_id} starts by itself when "
@@ -165,6 +167,20 @@ class Queued(Exception):
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
         return 0
+
+
+def pressure_fields(previous: dict | None, sample: dict | None, when: str) -> dict:
+    """Accumulate only intervals waiting for worker pressure. A retry can switch to another limit."""
+    if not previous and not sample:
+        return {}
+    wait = dict(previous or {})
+    since = store.parse_utc_timestamp(wait.pop("since", None))
+    now = store.parse_utc_timestamp(when)
+    elapsed = max(0.0, (now - since).total_seconds()) if since and now else 0.0
+    wait["duration_s"] = wait.get("duration_s", 0.0) + elapsed
+    if sample:
+        wait.update(sample, since=when, peak_pct=max(wait.get("peak_pct", 0), sample["share_pct"]))
+    return {"start_pressure_wait": wait}
 
 
 def _held_by_line(ticket: Ticket) -> bool:
@@ -491,6 +507,8 @@ def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str])
         shown["limits"] = []
     if shown["limits"] == ticket["limits"] and _PEER_WAIT.intersection(shown["limits"]):
         shown["limits_since"] = ticket.get("limits_since", ticket["queued_at"])
+    if "worker_memory_pool" in shown["limits"] and (ticket.get("start_pressure_wait") or {}).get("since"):
+        shown.update(pressure_fields(ticket["start_pressure_wait"], None, store.now()))
     if priority == OWNER_PRIORITY:
         shown["priority_reason"] = ticket.get("priority_reason")
         if ticket.get("priority_inherited"):
@@ -626,6 +644,7 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         "provider_pgid": None, "usage": None, "error": error,
         "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run", "turn")},
     }
+    record["admission_queue"].update(pressure_fields(ticket.get("start_pressure_wait"), None, when))
     if (ticket.get("writer_run") or ticket.get("turn")) and ticket.get("submitter") is not None:
         record["admission_queue"]["submitter"] = ticket["submitter"]
     if _priority(ticket) == OWNER_PRIORITY:
@@ -860,6 +879,7 @@ class Submission:
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
         self.passes_line = False  # forced, or the queue is off
+        self.direct_owner = False
         self.overrides_pace = False
         self.account_pinned = False
         self.asked = placement.MAIN  # the server the first placement of this try chose
@@ -910,6 +930,8 @@ class Submission:
         from lu_machinery.dispatcher.ownership import TASK_ID_ENV
         from lu_machinery.orchestration import dispatch_admission
 
+        # Only the current dispatch has validated priority. Prepared and older tickets can omit it.
+        self.direct_owner = priority == OWNER_PRIORITY and not priority_inherited
         self.brief = brief
         self.account_pinned = account is not None
         # ``no_queue`` is absent unless given.
@@ -1008,8 +1030,10 @@ class Submission:
         self._in_order(target)
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
         if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
-            now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
-                                          record_shadow=False, trial_phase="queue")
+            now = host_admission.evaluate(
+                args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
+                check_start_pressure=not self.direct_owner, record_shadow=False, trial_phase="queue",
+            )
             if not now.admitted:
                 host_admission.report(now)
 
@@ -1180,7 +1204,8 @@ class Submission:
                                              "never_started_reason": str(bucket)} if unreachable else {}),
                                          "holds_back": holds_back, "holds_turn": holds_turn,
                                          "waiting_owner_cap": waiting_owner_cap, "meter": meter,
-                                         "for_turn": limits == [_PACE], "line": line})
+                                         "for_turn": limits == [_PACE], "line": line,
+                                         **pressure_fields(None, record.get("start_pressure"), store.now())})
             except Conflict:
                 raise
             except (OSError, RuntimeError, ValueError) as failure:
@@ -1194,6 +1219,9 @@ class Submission:
                 if limits != held["limits"] or waiting_owner_cap != bool(held.get("waiting_owner_cap")):
                     held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
+                       **({} if learned_nothing else pressure_fields(
+                           held.get("start_pressure_wait"), record.get("start_pressure"), store.now(),
+                       )),
                        "peer_retry_until": deadline, "github_reset_at": reset_at,
                        "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "waiting_owner_cap": waiting_owner_cap,
@@ -1503,7 +1531,7 @@ def _main_full(ticket: Ticket) -> bool:
             return False  # the first refusal must establish which readers can pass
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
-            update_write_limit=True, trial_phase="queue",
+            check_start_pressure=False, update_write_limit=True, trial_phase="queue",
         )
         return _known_host(decision, write=True) and set(decision.limits_hit) == set(ticket["waits_for"])
     started = time.monotonic()
@@ -1575,7 +1603,7 @@ def _waiting_for_turn(ticket: Ticket, meter: str, ordered: list[Ticket] | None =
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
             meter=meter, budget=budget, keeps_line=keeps_line, record_shadow=scaled, update_write_limit=scaled,
-            trial_phase="queue",
+            check_start_pressure=False, trial_phase="queue",
         )
         # Dispatch must release or reclaim a turn whenever a second limit appears or clears.
         if (not _known_host(decision, write=ticket["write"])
