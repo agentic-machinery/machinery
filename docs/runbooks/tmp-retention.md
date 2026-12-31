@@ -701,7 +701,7 @@ before the rename. It holds:
 Every later step appends a short record with the same `ledger_id`:
 `quarantined` (re-verified after the rename, retained), `returned` (the
 re-check found something; renamed back), `return_blocked`,
-`quarantine_failed`, `purge` then `purged` (or `purge_failed`),
+`quarantine_failed`, `purge` then `purged`, `purge_vetoed` or `purge_failed`,
 `purge_kept_ambiguous`, `restore` then `restored` (or `restore_failed`), and
 `reconciled` with an `outcome`.
 
@@ -770,6 +770,15 @@ record follows. Anything else keeps it with a typed reason
 run reports what would go as `would_purge`. Files above the digest limit
 pass the manifest check on size and mtime; together with the change-time
 check that is the purge's evidence for them.
+
+If the final Git borrower check stops a purge before deletion starts, the
+sweep records `purge_vetoed`. A confirmed borrower (`purge_borrowed_git_objects`)
+returns the entry to `quarantined` only when it was in that state before
+the immediately preceding `purge` for this entry and both records have the
+same nonempty run ID. Once the borrower leaves, the next sweep repeats
+the normal checks, even if the system cleaner has removed some files.
+An incomplete borrower scan, a previously interrupted purge or an older
+`purge_failed` record still requires the full proof below.
 
 A purge that stopped part-way (`purge_failed`, or a crash after the `purge`
 record) is retried under the same holder and task checks, and only if its

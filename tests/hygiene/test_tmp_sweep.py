@@ -2454,10 +2454,10 @@ def test_borrower_recheck_runs_at_apply_purge_and_offload_removal_boundaries(inv
         report = inventory.run(apply=True)
     assert report["purged_entries"] == 0
     assert report["rows"][0]["reason"] == "purge_borrowed_git_objects"
-    assert held.is_dir() and "purge_failed" in events
+    assert held.is_dir() and events[-2:] == ["purge", "purge_vetoed"]
 
     # 3. Offload boundary (fresh entry): borrower appears during final _copy_digest(target) AFTER Ledger.append("copied").
-    alt.write_text("")
+    # Keep c1 borrowed so the offload pass cannot move that hold as well.
     c2 = inventory.make(name="impl-f2-offload")
     (inventory.tasks / "impl-f2-offload.json").write_text(
         json.dumps({"task_id": "impl-f2-offload", "status": "done", "finished_at": "2020-01-01T00:00:00Z"})

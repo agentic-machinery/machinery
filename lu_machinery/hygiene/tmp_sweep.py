@@ -3310,7 +3310,9 @@ def purge_quarantine(
 
     Each deletion is bracketed by a ``purge`` record before it and a
     ``purged`` record after it, written once the quarantine directory is
-    synced. An interrupted purge whose tree cannot be proven untouched gets
+    synced. A final borrower veto records ``purge_vetoed`` before the reaper
+    starts so a confirmed borrower can leave without stranding a thinned tree.
+    An interrupted purge whose tree cannot be proven untouched gets
     a ``purge_kept_ambiguous`` record and is never purged automatically; it
     stays in quarantine and counts as an error every run until a person
     restores or removes it. Entries inside the window get no row; an entry
@@ -3358,7 +3360,8 @@ def purge_quarantine(
             continue
         ledger.append(_event(entry.ledger_id, run_id, "purge"))
         if veto := batch.recheck_borrower(entry):
-            ledger.append(_event(entry.ledger_id, run_id, "purge_failed", error=veto))
+            # Only this boundary can attest that the reaper never started.
+            ledger.append(_event(entry.ledger_id, run_id, "purge_vetoed", reason=veto))
             rows.append(_entry_row(entry, "preserve", veto))
             continue
         try:
