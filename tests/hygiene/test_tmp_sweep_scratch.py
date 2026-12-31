@@ -823,6 +823,156 @@ def _mkrepo(path, fname, text, commit=True):
 def _age(*roots):
     for node in (n for r in roots for n in [*sorted(r.rglob("*"), reverse=True), r]):
         os.utime(node, (OLD, OLD), follow_symlinks=False)
+
+
+@pytest.fixture
+def bare_partial(scratch, tmp_path, monkeypatch):
+    source, witness = tmp_path / "source", tmp_path / "witness"
+    _mkrepo(source, "base", "published\n")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    _git(tmp_path, "clone", source.as_uri(), str(witness))
+    folder = scratch.root / "ended-worker"
+    repo = folder / "partial.git"
+    _git(tmp_path, "clone", "--bare", "--filter=blob:none", source.as_uri(), str(repo))
+    assert not _git(repo, "for-each-ref", "refs/remotes")
+    assert "?" + _git(source, "rev-parse", "HEAD:base") in _git(repo, "rev-list", "--objects", "--missing=print", "--all")
+    source.rename(tmp_path / "offline")
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [witness])
+    return SimpleNamespace(repo=repo, folder=folder, witness=witness, recovery=tmp_path / "saved")
+
+
+def _local_tip(repo):
+    work = repo.parent / "payload"
+    work.write_text("private work")
+    blob = _git(repo, "hash-object", "-w", str(work))
+    _git(repo, "read-tree", "HEAD")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},local")
+    tree = _git(repo, "write-tree", "--missing-ok")
+    tip = _git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "unpublished")
+    _git(repo, "update-ref", "refs/heads/topic", tip)
+    return tip, blob
+
+
+def test_bare_partial_published_history_never_attempts_a_missing_blob_bundle(scratch, bare_partial, monkeypatch):
+    f = bare_partial
+    attempts = []
+    run = sweep._git_run
+
+    def observe(repo, *args, **kwargs):
+        if args[:2] == ("bundle", "create"):
+            attempts.append(repo)
+        return run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git_run", observe)
+    _age(f.folder)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    assert (report["errors"], report["quarantined_entries"], len(attempts)) == (0, 1, 0)
+    assert not list(f.recovery.rglob("manifest.json"))
+
+
+def test_bare_partial_local_branch_and_stash_recover_before_quarantine(scratch, bare_partial, monkeypatch):
+    f = bare_partial
+    tip, _ = _local_tip(f.repo)
+    earlier = _git(f.repo, "commit-tree", "topic^{tree}", "-p", "HEAD", "-m", "earlier")
+    _git(f.repo, "update-ref", "--create-reflog", "refs/stash", earlier)
+    _git(f.repo, "update-ref", "refs/stash", tip)
+    ordinary = f.folder / "full.git"
+    _git(f.folder, "clone", "--bare", f.witness.as_uri(), str(ordinary))
+    base = _git(ordinary, "rev-parse", "HEAD")
+    _age(f.folder)
+    rename = sweep.rename_noreplace
+
+    def restore_first(src_fd, name, dst_fd, dst):
+        if name == f.folder.name:
+            (manifest,) = f.recovery.rglob("manifest.json")
+            (bundle,) = manifest.parent.glob("*-partial.git.bundle")
+            (stashes,) = manifest.parent.glob("*.stashes.bundle")
+            (full,) = manifest.parent.glob("*-full.git.bundle")
+            assert _git(f.witness, "bundle", "list-heads", str(full), "HEAD") == f"{base} HEAD"
+            _git(f.witness, "bundle", "verify", str(bundle))
+            _git(f.witness, "fetch", str(bundle), "refs/heads/topic:refs/heads/saved", "refs/stash:refs/stash")
+            _git(f.witness, "fetch", str(stashes), "refs/stashes/*:refs/stashes/*")
+            assert _git(f.witness, "rev-parse", "refs/stashes/0") == earlier
+            for ref in ("saved", "refs/stash", "refs/stashes/1"):
+                assert _git(f.witness, "rev-parse", ref) == tip
+                assert _git(f.witness, "show", f"{ref}:local") == "private work"
+        return rename(src_fd, name, dst_fd, dst)
+
+    monkeypatch.setattr(sweep, "rename_noreplace", restore_first)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    assert (report["errors"], report["quarantined_entries"]) == (0, 1)
+    assert _git(f.witness, "rev-parse", "saved") == tip
+
+
+@pytest.mark.parametrize(("fault", "stage"), [
+    ("unproven", "publication"), ("missing", "objects"), ("broken", "refs"),
+    ("truncated", "bundle_verify"), ("reflog", "uncovered_history"), ("dangling", "uncovered_history"),
+    ("create", "bundle_create"), ("verify", "bundle_verify"), ("moved", "refs_changed"),
+])
+def test_bare_partial_failed_proof_holds_whole_folder_and_reports_only_its_identity(
+    scratch, bare_partial, monkeypatch, fault, stage,
+):
+    f = bare_partial
+    other = scratch.tree("eligible-peer")
+    sibling = f.folder / "keep"
+    sibling.write_text("untouched")
+    tip, blob = _local_tip(f.repo)
+    if fault == "unproven":
+        _git(f.repo, "update-ref", "refs/remotes/origin/topic", tip)
+        monkeypatch.setattr(sweep, "local_git_clones", lambda: [f.repo])
+    elif fault in ("reflog", "dangling"):
+        earlier = _git(f.repo, "commit-tree", "topic^{tree}", "-p", "HEAD", "-m", "earlier")
+        if fault == "reflog":
+            _git(f.repo, "update-ref", "--create-reflog", "refs/heads/side", earlier)
+            _git(f.repo, "update-ref", "refs/heads/side", tip)
+    elif fault == "missing":
+        (f.repo / "objects" / blob[:2] / blob[2:]).unlink()
+    elif fault == "broken":
+        (f.repo / "refs/heads/broken").write_text("invalid\n")
+    _age(f.folder, other)
+    run = sweep._git_run
+
+    def inject(repo, *args, **kwargs):
+        if args[:2] == ("bundle", fault):
+            return subprocess.CompletedProcess(args, 1, "", "private Git diagnostic")
+        result = run(repo, *args, **kwargs)
+        if fault == "truncated" and args[:2] == ("bundle", "create") and not result.returncode:
+            bundle = Path(args[2])
+            bundle.write_bytes(bundle.read_bytes()[:-1])
+        if fault == "moved" and args[:2] == ("bundle", "verify"):
+            _git(f.repo, "update-ref", "refs/heads/late", tip)
+        return result
+
+    monkeypatch.setattr(sweep, "_git_run", inject)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    summary = sweep.summarize(report)
+    assert (report["errors"], report["quarantined_entries"], other.exists()) == (1, 1, False)
+    assert sibling.read_text() == "untouched" and _git(f.repo, "rev-parse", "topic") == tip
+    assert summary["by_reason"]["git_save_failed"] == 1
+    assert not any(word in json.dumps(summary) for word in (f.folder.name, "partial.git", "private Git diagnostic", tip))
+    info = f.folder.stat()
+    assert summary["git_save_failures"] == [{"device": info.st_dev, "inode": info.st_ino, "stage": stage}]
+    if fault in ("reflog", "dangling"):
+        assert _git(f.repo, "cat-file", "-t", earlier) == "commit"
+    if fault == "moved":
+        assert _git(f.repo, "rev-parse", "late") == tip
+
+
+@pytest.mark.parametrize("damage", ["config", "HEAD", "objects", "refs"])
+def test_damaged_bare_metadata_cannot_hide_local_work_from_discovery(scratch, bare_partial, damage):
+    f = bare_partial
+    _local_tip(f.repo)
+    if damage == "config":
+        (f.repo / "config").write_text("[corrupt\n")
+    else:
+        (f.repo / damage).rename(f.repo / "displaced")
+    _age(f.folder)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    assert scratch.row(report, f.folder.name)["decision"] == "preserve"
+    refs = "displaced" if damage == "refs" else "refs"
+    assert (f.repo / refs / "heads/topic").is_file()
+
+
 def test_unpublished_git_work_saved_recovered_and_purged_within_24h(scratch, tmp_path, monkeypatch):
     """Defect class (#3198): legacy/peer worker scratch with Git repos, stashes, filters, nested clones or hardlinks stayed forever or lost work."""
     root, recovery, origin, clock = Path(tempfile.mkdtemp(prefix="heldout-3198-", dir="/var/tmp")), tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "origin.git", SimpleNamespace(now=time.time() + 3 * DAY)
