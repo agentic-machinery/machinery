@@ -6271,13 +6271,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/ops/context_guard.py",
-      "code": "S608",
-      "scope": "comms_reader.handoff_posted",
-      "line_fingerprint": "bd27effc7e432001402b447523959f1ae6eaafaad095014555c9264647793471",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/ops/error_digest.py",
       "code": "PLW2901",
       "scope": "_collect_for_publish",

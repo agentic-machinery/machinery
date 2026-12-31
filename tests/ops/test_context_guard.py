@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
@@ -365,7 +366,7 @@ class Harness:
             ),
             log=self.logs.append,
             send=self.send,
-            handoff_posted=lambda sender, since: sender in self.posted and self.posted[sender] >= since,
+            handoff_posts=lambda sender, since: {stamp} if (stamp := self.posted.get(sender, "")) >= since else set(),
             unread_count=lambda _recipient: self.unread,
             now=lambda: self.moment,
         )
@@ -1356,31 +1357,30 @@ def test_tick_main_writes_state_and_log(tmp_path: Path, monkeypatch: pytest.Monk
 
 # ---- Fleet Comms adapters ----------------------------------------------------------
 def test_comms_reader_counts_only_standalone_posts_from_the_lane(tmp_path: Path) -> None:
-    import sqlite3
-
     db = tmp_path / "comms.sqlite3"
     with sqlite3.connect(db) as con:
-        con.execute("create table comms_messages (sender text, created_at text, body_inline text)")
+        con.execute("create table comms_messages (sender text, created_at text, body_inline text, message_id text)")
         con.executemany(
-            "insert into comms_messages values (?, ?, ?)",
+            "insert into comms_messages values (?, ?, ?, ?)",
             [
-                ("codex-devops", "2026-10-16T12:05:00Z", "will post HANDOFF-DONE soon"),
-                ("claude-infra", "2026-10-16T11:00:00Z", "HANDOFF-DONE infra .claude/infra-epic/DRIVER-STATE.md"),
+                ("codex-devops", "2026-10-16T12:05:00Z", "will post HANDOFF-DONE soon", "echo"),
+                ("claude-infra", "2026-10-16T11:00:00Z", "HANDOFF-DONE infra .claude/infra-epic/DRIVER-STATE.md", "old"),
                 (
                     "claude-devops",
                     "2026-10-16T12:06:00Z",
                     "status\nHANDOFF-DONE devops .claude/devops-epic/DRIVER-STATE.md",
+                    "done",
                 ),
             ],
         )
     logs: list[str] = []
     posted = cg.comms_reader(db, logs.append)
-    assert posted("codex-devops", "2026-10-16T12:00:00Z") is True  # claude-devops alias, standalone line
-    assert posted("codex-devops", "2026-10-16T12:07:00Z") is False
-    assert posted("claude-infra", "2026-10-16T12:00:00Z") is False  # before the window
-    assert cg.comms_reader(tmp_path / "absent.sqlite3", logs.append)("x", "y") is False
+    assert posted("codex-devops", "2026-10-16T12:00:00Z") == {"done"}  # claude-devops alias, standalone line
+    assert posted("codex-devops", "2026-10-16T12:07:00Z") == set()
+    assert posted("claude-infra", "2026-10-16T12:00:00Z") == set()  # before the window
+    assert cg.comms_reader(tmp_path / "absent.sqlite3", logs.append)("x", "y") is None
     assert logs and logs[-1].startswith("comms read error")
-    assert cg.comms_reader(None, logs.append)("x", "y") is False
+    assert cg.comms_reader(None, logs.append)("x", "y") is None
 
 
 def test_fleet_sender_uses_the_data_file_identity_and_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3139,20 +3139,78 @@ def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, p
     assert any("respawn-pane" in call for call in h.fake.calls) is posted
 
 
-@pytest.mark.parametrize(("minutes", "relaunched"), [(1, True), (0, False)], ids=["own-post", "predecessor-post"])
-def test_an_early_handoff_behind_a_question_is_relaunched(tmp_path: Path, minutes: int, relaunched: bool) -> None:
+@pytest.mark.parametrize("minutes", [1, 0, None], ids=["later", "same-second", "predecessor"])
+def test_an_early_handoff_behind_a_question_is_relaunched(tmp_path: Path, minutes: int | None) -> None:
     """An early handoff would stand behind the question for good, or an old post would end a fresh agent."""
     h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
-    h.tick("infra-muse")
-    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
-    h.advance(minutes)
-    h.posted[lane.sender] = cg.iso(h.moment)  # with 0 minutes: the second in which the watch first saw this agent
+    if minutes is not None:
+        h.tick("infra-muse")
+        h.advance(minutes)
+    h.posted["claude-infra"] = cg.iso(h.moment)
     h.pane("infra-muse").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
     for _ in range(4):
+        h.tick("infra-muse")
+        h.advance(5)
+    assert h.fake.typed("infra-muse") == []
+    assert len(respawns(h)) == (0 if minutes is None else 1)
+    assert h.state["infra-muse"]["phase"] == "watch"
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["empty", "predecessor"])
+def test_first_second_handoff_behind_a_question_relaunches_once(tmp_path: Path, existing: bool) -> None:
+    """An earlier post may share the second, but only a new message can authorize the no-key relaunch."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    db = tmp_path / "comms.sqlite3"
+    h.guard.handoff_posts = cg.comms_reader(db, h.logs.append)
+    stamp = cg.iso(h.moment)
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "create table comms_messages (message_id text primary key, sender text, created_at text, body_inline text)"
+        )
+        if existing:
+            con.execute("insert into comms_messages values ('old', 'codex-infra', ?, 'HANDOFF-DONE infra')", (stamp,))
+    h.tick("infra-muse")
+    assert h.state["infra-muse"]["phase"] == "watch"
+    cg.save_state(tmp_path / "state.json", h.state)
+    h.state = cg.load_state(tmp_path / "state.json")
+    h.moment += dt.timedelta(milliseconds=500)
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "insert into comms_messages values ('new', 'claude-infra', ?, 'HANDOFF-DONE infra')", (cg.iso(h.moment),)
+        )
+    h.pane("infra-muse").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    for _ in range(5):
         h.advance(5)
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == []
-    assert any("respawn-pane" in call for call in h.fake.calls) is relaunched
+    assert len(respawns(h)) == 1
+    assert h.fake.respawned_over_live_agent == [False]
+
+
+@pytest.mark.parametrize("case", ["predecessor", "replacement", "unreadable", "legacy"])
+def test_ambiguous_first_second_post_never_ends_the_agent(tmp_path: Path, case: str) -> None:
+    """Neither an existing post nor a post without a reliable first lookup may trigger even an ordinary exit."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    if case == "replacement":
+        h.tick("infra-muse")
+        h.pane("infra-muse").agent_start = REPLACED
+    elif case == "legacy":
+        h.tick("infra-muse")
+        state = h.state["infra-muse"]
+        old_keys = ("phase", "watch_since", "agent_id", "pane_id", "done_marks")
+        h.state["infra-muse"] = {key: state[key] for key in old_keys}
+    elif case == "unreadable":
+        reader = h.guard.handoff_posts
+        h.guard.handoff_posts = cg.comms_reader(tmp_path / "missing.sqlite3", h.logs.append)
+        h.tick("infra-muse")
+        h.guard.handoff_posts = reader
+    h.posted["claude-infra"] = cg.iso(h.moment)
+    for _ in range(4):
+        h.tick("infra-muse")
+        h.advance(5)
+    assert h.fake.typed("infra-muse") == []
+    assert h.state["infra-muse"]["phase"] == "watch"
+    assert not respawns(h)
 
 
 # The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
