@@ -1560,6 +1560,7 @@ def _panel_task(
     raw: object,
     catalog: Callable[[], dict[str, FleetRepo]],
     projects: config.MonitorProjects | None = None,
+    model: Callable[[object], str | None] = panel_values.model,
 ) -> dict[str, Any]:
     """Task accounting with dispatcher-valid identifiers; no diagnostic prose."""
     row = panel_values.mapping(raw)
@@ -1588,8 +1589,8 @@ def _panel_task(
         "owner": panel_values.task_reference(row.get("owner")),
         "deputy": panel_values.task_reference(row.get("deputy")),
         "agent": panel_values.choice(row.get("agent"), panel_values.AGENTS, "unknown"),
-        "model": panel_values.model(row.get("model")),
-        "observed_model": panel_values.model(row.get("observed_model")),
+        "model": model(row.get("model")),
+        "observed_model": model(row.get("observed_model")),
         "status": panel_values.choice(row.get("status"), TASK_STATUSES, "unknown"),
         "push_state": panel_values.choice(row.get("push_state"), {"pushed", "unpushed", "unknown"}, "unknown"),
         "claude_account": panel_values.choice(row.get("claude_account"), {"a", "b"}),
@@ -1613,16 +1614,16 @@ def _panel_task(
 
 def _panel_tasks(raw: object) -> dict[str, Any]:
     payload = panel_values.mapping(raw)
-    # Resolve the current registry once for each response that names a repo.
+    # Resolve the current registry once for each response that names a repo, and the model catalog likewise.
     catalog = cache(_fleet_catalog)
-    projects = config.monitor_projects()
+    projects, model = config.monitor_projects(), panel_values.model_reader()
     result: dict[str, Any] = {"total": panel_values.number(payload.get("total")),
-              "tasks": [_panel_task(row, catalog, projects) for row in panel_values.rows(payload.get("tasks"), 500)]}
+              "tasks": [_panel_task(row, catalog, projects, model) for row in panel_values.rows(payload.get("tasks"), 500)]}
     if "needs_attention" in payload:
         attention = panel_values.mapping(payload["needs_attention"])
         result["needs_attention"] = {
             "total": panel_values.number(attention.get("total")),
-            "tasks": [_panel_task(row, catalog, projects) for row in panel_values.rows(attention.get("tasks"), 500)],
+            "tasks": [_panel_task(row, catalog, projects, model) for row in panel_values.rows(attention.get("tasks"), 500)],
         }
     return result
 

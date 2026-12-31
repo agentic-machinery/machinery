@@ -5552,3 +5552,50 @@ def test_deployed_edition_waiting_for_deploy_reads_deployed_prompt_language_and_
     assert snap_bad["pages"]["bio/story"]["prompt_language"] == "unreadable"
     assert snap_bad["pages"]["bio/story"]["editions"]["selected"]["prompt_language"] == "unreadable"
 
+
+
+def test_an_unchanged_page_file_is_compared_with_its_commit_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): each round compares the same words again, or keeps the answer after the page changed."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path,
+                              check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+
+    story = tmp_path / "story.json"
+    story.write_text('{"text": "Перший рядок", "date": "1"}', encoding="utf-8")
+    git("init", "-q")
+    git("add", "story.json")
+    git("commit", "-qm", "story")
+    commit = git("rev-parse", "HEAD")
+    story.write_text('{"text": "Перший рядок", "note": "2"}', encoding="utf-8")
+    compared = []
+    same = page_life.page_state.same_words
+    monkeypatch.setattr(page_life.page_state, "same_words", lambda *a, **k: compared.append(a) or same(*a, **k))
+    assert [page_life._unchanged_words(tmp_path, "story.json", commit) for _ in range(2)] == [True, True]
+    assert len(compared) == 1
+    story.write_text('{"text": "Другий рядок", "note": "2"}', encoding="utf-8")
+    assert [page_life._unchanged_words(tmp_path, "story.json", commit) for _ in range(2)] == [False, False]
+    assert len(compared) == 2
+    assert page_life._unchanged_words(tmp_path, "story.json", "0" * 40) is False
+
+
+def test_a_lab_record_is_judged_once_for_each_seed_and_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): each round decodes megabytes of unchanged seeds, or an old pass covers a new proof."""
+    judged = []
+
+    def judge(seed: object, **claim: object) -> bool:
+        judged.append(seed)
+        return claim["proof_bytes"] == b"proof"
+
+    monkeypatch.setattr(page_life, "_kube_seed_lab_passed", judge)
+    monkeypatch.setattr(page_life, "_LAB_PASSED", {})
+
+    def ask(content: bytes = b'{"lab_runs": {}}', **changed: Any) -> bool:
+        return page_life._kube_seed_proves_lab(content, **{
+            "repo_slug": "own/name", "page_path": "p.md", "page_sha": "1", "proof_rel": "r.json",
+            "proof_bytes": b"proof", "required_blocks": {"1"}, **changed})
+
+    assert ask() and ask()
+    assert len(judged) == 1
+    assert not ask(proof_bytes=b"other")
+    assert ask(b'{"lab_runs": {"1": {}}}') and ask(page_sha="2") and ask(required_blocks={"1", "2"})
+    assert len(judged) == 5

@@ -38,7 +38,7 @@ import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
 from datetime import UTC
@@ -765,8 +765,60 @@ def _serve_batches(output: Connection) -> None:
                 return  # it died without a word: the closed pipe tells the collector
 
 
+@dataclass(frozen=True)
+class _StoredPages:
+    """What the store holds now, for the process that has no store: the source of its page list."""
+
+    source: bytes | None
+
+    def unchanged_pages(self, source: bytes) -> bytes | None:
+        return b"" if source == self.source else None  # the collector has the index itself
+
+
+_ROUND_FAULTS = (ArithmeticError, AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError,
+                 sqlite3.Error, subprocess.SubprocessError)
+
+
+def _serve_pages(output: Connection) -> None:
+    """Collect the page list whenever the collector asks, and keep everything that did not change since the last time.
+
+    A round is several seconds of pure Python. In the collector it shares one interpreter with every other job, so
+    each of them takes twice as long.
+    """
+    os.setpgid(0, 0)  # the collector stops a hung git command together with this process
+    collector = multiprocessing.parent_process()
+    _end_with_parent(collector.pid if collector else None)
+    with output, suppress(EOFError):
+        roots, fixture_root = output.recv()
+        ctx = MonitorContext(MonitorRoots(**roots), MonitorStores(), root=fixture_root).with_roots()
+        index = _SnapshotTaskIndex(ctx.roots.batch_state_dir / "tasks")
+        with suppress(Exception):  # the round reads the same files and reports what is wrong
+            index.refresh()
+        output.send("ready")
+        while True:
+            stored: bytes | None = output.recv()
+            answer: PageBatch | str
+            try:
+                with CollectorTaskBatch(index).use():
+                    answer = collect_page_batch(ctx, _StoredPages(stored))
+            except _ROUND_FAULTS as exc:  # any other error ends this process, and the next round starts another
+                answer = f"{type(exc).__name__} in {traceback.extract_tb(exc.__traceback__)[-1].name}"
+            output.send(answer)
+            del answer
+            # What a round leaves is what the next one uses again. The garbage collector need not walk it each time.
+            gc.unfreeze()
+            gc.collect()
+            gc.freeze()
+            _trim_heap()
+
+
 _EVENT_BATCH_SECONDS = float(_COLLECTOR["event_batch_timeout_s"])
 _MODEL_BATCH_SECONDS = float(_COLLECTOR["model_batch_timeout_s"])
+_PAGE_START = "prep:state:pages"
+# The jobs whose finished answer is stored even after their limit: thrown away, a job that is always a little late
+# would never refresh its page.
+_KEPT_WHEN_LATE = ("state:pages:v1", "delegate:active", "fleet:workers", "coordinators:")
+_PAGE_ANSWER_SECONDS = 10 * SNAPSHOT_SPECS_BY_KEY["state:pages:v1"].timeout_s  # not-a-parameter: ends only a hung process
 
 
 @dataclass(frozen=True)
@@ -775,11 +827,11 @@ class _AnalyticsHolder:
     pipe: Connection
 
     @classmethod
-    def start(cls) -> _AnalyticsHolder:
+    def start(cls, serve: Callable[[Connection], None] | None = None, name: str = "monitor-analytics") -> _AnalyticsHolder:
         spawn = multiprocessing.get_context("spawn")
         pipe, far = spawn.Pipe()
         with far:
-            child = spawn.Process(target=_serve_batches, args=(far,), name="monitor-analytics", daemon=True)
+            child = spawn.Process(target=serve or _serve_batches, args=(far,), name=name, daemon=True)
             child.start()
         return cls(child, pipe)
 
@@ -843,6 +895,7 @@ class SnapshotCollector:
         core_budget_per_hour: int | None = None,
         core_headroom_floor: int | None = None,
         github_client_factory: Callable[[], github_client.GitHubClient] | None = None,
+        page_process: bool = False,
     ) -> None:
         self.ctx = ctx
         self.db_path = db_path if db_path is not None else snapshot_db_path(ctx)
@@ -882,6 +935,7 @@ class SnapshotCollector:
         self._next_host_load_due: float = 0.0
         self._next_repo_leftovers_due: float = 0.0
         self._in_flight: set[str] = set()
+        self._stopping = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._project_reads: tuple[asyncio.Task[Any], ...] = ()
         self._started_at = time.time()
@@ -893,6 +947,8 @@ class SnapshotCollector:
         self._row_indexes = {public: model_stats_rows.CollectorRowIndex() for public in (True, False)}
         self._task_index = _SnapshotTaskIndex(ctx.roots.batch_state_dir / "tasks")
         self._holders: dict[bool, _AnalyticsHolder] = {}  # by public scope, never mixed
+        self._page_process = page_process
+        self._page_holder: _AnalyticsHolder | None = None
 
     def _ensure_app(self) -> ASGIApp:
         if self._app is None:
@@ -1381,10 +1437,13 @@ class SnapshotCollector:
         """A manually requested heavy job gets the same isolation as a scheduled wave."""
         if self._job_runner is None and (_model_window(spec.key) or spec.key.startswith("telemetry:process-report:")):
             return (await self._collect_analytics([spec]))[spec.key]
+        if (spec.key == "state:pages:v1" and self._page_process and spec.key not in self._in_flight
+                and not await self._ready_page_process()):
+            return False
         return await self._collect_response(spec)
 
     async def _collect_response(
-        self, spec: SnapshotSpec, *, rendered: tuple[int, dict[str, str], bytes] | None = None,
+        self, spec: SnapshotSpec, *, rendered: tuple[int, dict[str, str], bytes] | PageBatch | None = None,
         rendered_proof: VisibilityProof | None = None, loaded_at: float | None = None,
     ) -> bool:
         """Collect and persist a single ``SnapshotSpec``. Returns True on a good write."""
@@ -1422,28 +1481,30 @@ class SnapshotCollector:
             page_batch = None
             seat_ended: list[dict[str, Any]] | None = [] if spec.key == "monitor:brief:v1" else None
             if rendered is not None:
-                status_code, headers, body = rendered
+                result = rendered
             else:
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                     if spec.key == "state:pages:v1" and self._job_runner is None:
-                        task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx, self.writer))
+                        task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(self._collect_pages))
                     elif seat_ended is not None:
                         task = asyncio.create_task(self._execute_spec(spec, seat_ended))
                     else:
                         task = asyncio.create_task(self._execute_spec(spec))
                 try:
                     result = await asyncio.wait_for(asyncio.shield(task), timeout=spec.timeout_s)
-                    if isinstance(result, PageBatch):
-                        page_batch = result
-                        status_code, headers, body = 200, {"content-type": "application/json", "cache-control": "no-store"}, result.index
-                    else:
-                        status_code, headers, body = result
                 except TimeoutError:
                     duration_ms = (time.perf_counter() - started_mono) * 1000.0
                     logger.warning("snapshot collector job timed out: key=%s timeout_s=%.1f", spec.key, spec.timeout_s)
                     # Keep the key marked in-flight until the detached task settles so we never pile up duplicates.
-                    def _on_detached_done(done: asyncio.Task[Any], _key: str = spec.key) -> None:
-                        self._finish_detached(_key, done)
+                    began = started_epoch if loaded_at is None else min(started_epoch, loaded_at)
+
+                    def _on_detached_done(done: asyncio.Task[Any]) -> None:
+                        if (self._stopping or done.cancelled() or done.exception() is not None
+                                or not spec.key.startswith(_KEPT_WHEN_LATE)):
+                            self._finish_detached(spec.key, done)
+                        else:
+                            self._spawn_bg(self._store_late(
+                                spec, rendered=done.result(), rendered_proof=proof, loaded_at=began))
 
                     task.add_done_callback(_on_detached_done)
                     self._record_status_safe(
@@ -1451,6 +1512,11 @@ class SnapshotCollector:
                         duration_ms=duration_ms, error=f"timeout_after_{spec.timeout_s:.1f}s", succeeded=False,
                     )
                     return False
+            if isinstance(result, PageBatch):
+                page_batch = result
+                status_code, headers, body = 200, {"content-type": "application/json", "cache-control": "no-store"}, result.index
+            else:
+                status_code, headers, body = result
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
             if proof is not None and (not visibility_epoch_is_current(proof.observed_at, time.time())
                                       or not proof.matches(self._visibility())):
@@ -1549,6 +1615,12 @@ class SnapshotCollector:
             )
             self._in_flight.discard(spec.key)
             return False
+
+    async def _store_late(self, spec: SnapshotSpec, **late: Any) -> None:
+        if self._stopping:  # closed since the answer came: a write would open the store again
+            self._in_flight.discard(spec.key)
+        else:
+            await self._collect_response(spec, **late)
 
     def _finish_detached(self, key: str, done_task: asyncio.Task[Any]) -> None:
         self._in_flight.discard(key)
@@ -1682,6 +1754,57 @@ class SnapshotCollector:
             self._in_flight.difference_update(keys)
             _trim_heap()
 
+    def _sendable_roots(self) -> dict[str, Any]:
+        roots = {f.name: getattr(self.ctx.roots, f.name) for f in dataclass_fields(MonitorRoots) if f.init}
+        roots["effective_roots"] = dict(self.ctx.roots.effective_roots)
+        return roots
+
+    def _ask_page_process(self, request: Any) -> Any:
+        """One answer of the page process. It ends when it does not answer, and the next round starts another."""
+        holder = self._page_holder
+        if holder is None:
+            raise EOFError("no page process")
+        try:
+            holder.pipe.send(request)
+            if not holder.pipe.poll(_PAGE_ANSWER_SECONDS):
+                raise TimeoutError("page process")
+            return holder.pipe.recv()
+        except BaseException:
+            self._stop_page_process()
+            raise
+
+    def _stop_page_process(self) -> None:
+        holder, self._page_holder = self._page_holder, None
+        if holder is not None:
+            holder.stop()
+
+    async def _ready_page_process(self) -> bool:
+        """Start the page process when there is none. The start has its own status row: it reads the whole task store."""
+        if _PAGE_START in self._in_flight:
+            return False  # an earlier start is past its limit and still reads
+        if self._page_holder is not None and not self._page_holder.child.is_alive():
+            self._stop_page_process()
+        if self._page_holder is not None or self._stopping:
+            return not self._stopping
+        # On this thread: Linux ends the process together with the thread that started it.
+        self._page_holder = _AnalyticsHolder.start(_serve_pages, "monitor-pages")
+        greeting = (self._sendable_roots(), self.ctx.root)
+        return await self._run_bounded_sync_job(_PAGE_START, partial(self._ask_page_process, greeting), 45.0)
+
+    def _collect_pages(self) -> PageBatch:
+        if not self._page_process:
+            return collect_page_batch(self.ctx, self.writer)
+        for stored in (self.writer.page_source(), None):
+            answer = self._ask_page_process(stored)
+            if not isinstance(answer, PageBatch):
+                logger.warning("snapshot collector page process failed: error=%s", answer)
+                raise RuntimeError("page process")
+            if answer.rechecked_at is None or answer.source is None:
+                return answer
+            if (index := self.writer.unchanged_pages(answer.source)) is not None:
+                return replace(answer, index=index)
+        raise RuntimeError("page process")  # it never reuses a list that it was not told about
+
     async def _run_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         started = time.time()
         pending = {spec.key: spec for spec in specs}
@@ -1692,8 +1815,7 @@ class SnapshotCollector:
             proof = self._visibility() if public else None
             if public and proof is None:
                 raise VisibilityUnconfirmed
-            roots = {f.name: getattr(self.ctx.roots, f.name) for f in dataclass_fields(MonitorRoots) if f.init}
-            roots["effective_roots"] = dict(self.ctx.roots.effective_roots)
+            roots = self._sendable_roots()
             readings = None
             if any(":monitor:" in key for key in pending):
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
@@ -2117,6 +2239,7 @@ class SnapshotCollector:
                 else:
                     await asyncio.sleep(wait_s)
         finally:
+            self._stopping = True
             if reads is not None:
                 os.close(reads)
             hb_task.cancel()
@@ -2132,8 +2255,10 @@ class SnapshotCollector:
                     codexbar_usage.stop_periodic_refresh()
 
     def close(self) -> None:
+        self._stopping = True
         while self._holders:
             self._holders.popitem()[1].stop()
+        self._stop_page_process()
         self.writer.close()
 
 
@@ -2300,7 +2425,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
 
 async def _collect(args: argparse.Namespace, ctx: MonitorContext, db_path: Path) -> int:
-    collector = SnapshotCollector(ctx, db_path=db_path, concurrency=args.concurrency)
+    collector = SnapshotCollector(ctx, db_path=db_path, concurrency=args.concurrency, page_process=True)
     stop_event = asyncio.Event()
 
     loop = asyncio.get_running_loop()

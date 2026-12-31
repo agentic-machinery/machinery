@@ -571,3 +571,102 @@ def test_snapshot_upgrade_rejects_historical_v2_public_coordinators_and_recovers
         assert fresh_trusted.status_code == 200 and fresh_trusted.headers.get("X-Snapshot-Source") == "store"
         assert fresh_trusted.json()["coordinator"]["roster_state"] == "resting"
     state_helpers.cache_invalidate()
+
+
+def test_reader_rounds_open_only_new_records_while_an_owner_order_waits(tmp_path, monkeypatch, public_registry) -> None:
+    """Defect class (#4249): a round of the Monitor reader opens the whole task store again for a few new records."""
+    import asyncio
+    import sys
+    from dataclasses import replace
+
+    from lu_machinery.api import fleet_workers_router, page_life, snapshot_collector
+    from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY
+    from lu_machinery.dispatcher import queue
+
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    (tasks / queue.DIRECTORY).mkdir(parents=True)
+    settled = task_record_store._TASK_INDEX_MIN_FILES * 2
+    earlier = time.time() - 3600
+
+    def record(name: str, **fields: Any) -> None:
+        path = tasks / f"{name}.json"
+        path.write_text(json.dumps({
+            "task_id": name, "schema_version": 2, "run_nonce": name, "agent": "claude", "model": "claude-opus-5-6",
+            "status": "done", "started_at": "2026-12-25T00:00:00+00:00", "finished_at": "2026-12-25T00:01:00+00:00",
+            **fields,
+        }), encoding="utf-8")
+        os.utime(path, (earlier, earlier))
+
+    for number in range(settled):
+        record(f"old-{number}")
+    record("holder", status="running", pid=os.getpid(), priority="owner", mode="workspace-write")
+    (tasks / queue.DIRECTORY / "waiter.json").write_text(json.dumps({
+        "file": "waiter.json", "task_id": "waiter", "run_nonce": "waiter", "agent": "codex", "model": "gpt-6.2-sol",
+        "mode": "workspace-write", "repo": "public", "server": None, "submitter": None, "brief_sha256": "0",
+        "queued_at": "2026-12-25T00:02:00+00:00", "limits": ["queue_order"], "waits_for": [], "tries": 1,
+        "cancelling": False, "review": False, "write": True, "servers": ["main"], "holds_back": True,
+        "priority": "owner", "waiting_owner_cap": True, "pid": os.getpid(), "process_start": "1",
+    }), encoding="utf-8")
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+
+    opened: list[str] | None = None
+
+    def watch(event: str, args: tuple[Any, ...]) -> None:
+        if event == "open" and opened is not None and isinstance(args[0], (str, os.PathLike)):
+            name = os.path.basename(os.fspath(args[0]))
+            if name.startswith(("old-", "new-", "holder")) and name.endswith(".json"):
+                opened.append(name)
+
+    sys.addaudithook(watch)  # it stays for the process, and is idle once ``opened`` is None again
+    specs = [replace(SNAPSHOT_SPECS_BY_KEY[key], timeout_s=60.0)
+             for key in ("delegate:active", "fleet:workers", "coordinators:details:trusted")]
+    collector = snapshot_collector.SnapshotCollector(ctx, specs=specs, include_metrics=False)
+
+    async def read_all() -> list[bool]:
+        with task_store_paths.CollectorTaskBatch(collector._task_index).use():
+            await asyncio.to_thread(fleet_workers_router.workers_snapshot(ctx).refresh)
+            await asyncio.to_thread(page_life.collect_task_index, ctx, tmp_path, datetime.now(UTC), None)
+            return [await collector.collect_one(spec) for spec in specs]
+
+    def round_() -> list[str]:
+        nonlocal opened
+        opened = []
+        try:
+            asyncio.run(read_all())
+            return opened
+        finally:
+            opened = None
+
+    try:
+        assert len(set(round_())) == settled + 1  # a cold start has to read them all
+        for number in range(3):
+            record(f"new-{number}")
+        again = round_()
+        shown = fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK)
+    finally:
+        collector.close()
+    assert {name for name in again if name.startswith("new-")} == {"new-0.json", "new-1.json", "new-2.json"}
+    assert not [name for name in again if name.startswith("old-")]
+    assert shown is not None
+    waiter = next(item for item in shown[0]["items"] if item["task_id"] == "waiter")
+    assert waiter["owner_place"]["holders"] == ["holder"]
+
+
+def test_a_listing_checks_the_model_catalog_once(monkeypatch) -> None:
+    """Defect class (#4249): each row of a task list checks again whether the model catalog changed on disk."""
+    from lu_machinery.api import delegate_router, panel_values
+
+    checks = 0
+    read = panel_values.load_model_catalog
+
+    def counted() -> dict[str, Any]:
+        nonlocal checks
+        checks += 1
+        return read()
+
+    monkeypatch.setattr(panel_values, "load_model_catalog", counted)
+    rows = [{"task_id": f"task-{number}", "agent": "claude", "model": "claude-opus-5-6"} for number in range(5)]
+    shown = delegate_router._panel_tasks({"total": 5, "tasks": rows})
+    assert [row["model"] for row in shown["tasks"]] == ["claude-opus-5-6"] * 5
+    assert checks == 1

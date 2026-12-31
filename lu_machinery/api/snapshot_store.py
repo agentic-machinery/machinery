@@ -31,7 +31,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import parse_qsl
 
 from fastapi import Request, Response
@@ -453,8 +453,15 @@ def _page_source(snapshot: dict[str, Any]) -> bytes:
     return digest.digest()
 
 
-def collect_page_batch(ctx: MonitorContext, writer: SnapshotStoreWriter | None = None) -> PageBatch:
-    """Prepare separate records in the collector thread. No HTTP response carries the combined histories."""
+_KNOWN_PAGE_TEXTS: dict[bytes, tuple[tuple[int, int], ...]] = {}
+
+
+class StoredPages(Protocol):
+    def unchanged_pages(self, source: bytes) -> bytes | None: ...
+
+
+def collect_page_batch(ctx: MonitorContext, writer: StoredPages | None = None) -> PageBatch:
+    """Prepare separate records. No HTTP response carries the combined histories."""
     from lu_machinery.api import opsec_sanitize, page_life  # noqa: PLC0415  # lazy-ok: page_life uses the store
 
     snapshot = page_life.collect_page_life_snapshot(ctx)
@@ -464,7 +471,7 @@ def collect_page_batch(ctx: MonitorContext, writer: SnapshotStoreWriter | None =
         source = _page_source(snapshot)
         if (index := writer.unchanged_pages(source)) is not None:
             return PageBatch(index, [], source, opsec_sanitize.sanitize_text(stamp))
-    snapshot = opsec_sanitize.sanitize_document(snapshot)
+    snapshot = opsec_sanitize.sanitize_document(snapshot, known=_KNOWN_PAGE_TEXTS)
     index = bytes(JSONResponse(page_life.page_filter_index(snapshot)).body)
     views = _page_views(snapshot, compute_etag(index)) if snapshot.get("availability") == "ok" else []
     return PageBatch(index, views, source)
@@ -501,6 +508,14 @@ class SnapshotStoreWriter:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._page_source: tuple[bytes, int] | None = None
+
+    def page_source(self) -> bytes | None:
+        """The source of the page list that this writer stored, unless another writer changed the store since."""
+        with self._lock:
+            if self._conn is None or self._page_source is None:
+                return None
+            source, version = self._page_source
+            return source if version == self._conn.execute("PRAGMA data_version").fetchone()[0] else None
 
     def unchanged_pages(self, source: bytes) -> bytes | None:
         """Only reuse this writer's own committed projections. Any other writer invalidates the proof."""

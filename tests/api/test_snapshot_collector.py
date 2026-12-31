@@ -5204,3 +5204,249 @@ def test_only_monitor_prep_reads_visitor_history(tmp_path, visitor_reads, monkey
         asyncio.run(prepare())
     finally:
         collector.close()
+
+
+def test_a_late_page_list_is_stored_with_the_time_it_began(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): the finished list of a job past its limit is thrown away, so the page list never renews."""
+    import dataclasses
+
+    spec = dataclasses.replace(SNAPSHOT_SPECS_BY_KEY["state:pages:v1"], timeout_s=0.05)
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=[spec], include_metrics=False)
+    release = threading.Event()
+
+    def slow(*_args: Any) -> Any:
+        assert release.wait(timeout=10)
+        return snapshot_collector.PageBatch(b'{"availability":"ok","page_index":{}}', [("list", "e", b"{}", "e")])
+
+    monkeypatch.setattr(snapshot_collector, "collect_page_batch", slow)
+    stored = asyncio.Event()
+    write = collector.writer.write_snapshot
+
+    def written(**fields: Any) -> str:
+        etag = write(**fields)
+        stored.set()
+        return etag
+
+    monkeypatch.setattr(collector.writer, "write_snapshot", written)
+
+    async def run() -> tuple[float, float]:
+        before = time.time()
+        assert not await collector.collect_one(spec)
+        assert not await collector.collect_one(spec)  # the first one still runs
+        cut_off = time.time()
+        release.set()
+        await asyncio.wait_for(stored.wait(), timeout=10)
+        await asyncio.gather(*collector._bg_tasks)
+        assert not collector._in_flight
+        return before, cut_off
+
+    try:
+        before, cut_off = asyncio.run(run())
+        reader = SnapshotStoreReader(collector.db_path)
+        try:
+            row = reader.read_snapshot(spec.key)
+        finally:
+            reader.close()
+        assert row is not None and row.body == b'{"availability":"ok","page_index":{}}'
+        assert before <= row.collected_at <= cut_off
+    finally:
+        release.set()
+        collector.close()
+
+
+def _page_process_that_never_answers(pipe: Any) -> None:
+    with pipe:
+        pipe.recv()
+        pipe.send("ready")
+        pipe.recv()
+        pipe.recv()  # no second request comes: only termination ends this process
+
+
+def test_a_late_answer_does_not_open_a_closed_store_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): a late answer that waits for its turn while the collector closes is written afterwards."""
+    import dataclasses
+
+    spec = dataclasses.replace(SNAPSHOT_SPECS_BY_KEY["state:pages:v1"], timeout_s=0.05)
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=[spec], include_metrics=False)
+    release = threading.Event()
+
+    def slow(*_args: Any) -> Any:
+        assert release.wait(timeout=10)
+        return snapshot_collector.PageBatch(b"{}", [])
+
+    monkeypatch.setattr(snapshot_collector, "collect_page_batch", slow)
+    spawn = collector._spawn_bg
+
+    async def run() -> None:
+        queued = asyncio.Event()
+
+        def close_first(late: Any) -> Any:
+            collector.close()
+            queued.set()
+            return spawn(late)
+
+        monkeypatch.setattr(collector, "_spawn_bg", close_first)
+        assert not await collector.collect_one(spec)
+        release.set()
+        await asyncio.wait_for(queued.wait(), timeout=10)
+        await asyncio.gather(*collector._bg_tasks)
+
+    try:
+        asyncio.run(run())
+        assert collector.writer._conn is None
+        assert not collector._in_flight
+    finally:
+        release.set()
+        collector.close()
+
+
+def test_a_hung_page_process_is_ended_and_the_next_round_starts_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4249): one wedged git command keeps the page job in flight for ever, and its process alive."""
+    import psutil
+
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(_spawnable_context(tmp_path, monkeypatch), specs=[spec], include_metrics=False, page_process=True)
+    monkeypatch.setattr(snapshot_collector, "_serve_pages", _page_process_that_never_answers)
+    monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 60)
+    seen: list[psutil.Process] = []
+    ready = collector._ready_page_process
+
+    async def started() -> bool:
+        assert await ready()
+        assert collector._page_holder is not None
+        seen.append(psutil.Process(collector._page_holder.child.pid))
+        monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 0.1)
+        return True
+
+    monkeypatch.setattr(collector, "_ready_page_process", started)
+    collector.writer.open()
+    try:
+        for _ in range(2):
+            monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 60)
+            assert not asyncio.run(collector.collect_one(spec))
+            assert not seen[-1].is_running()
+            assert not collector._in_flight
+        assert len({process.pid for process in seen}) == 2
+    finally:
+        collector.close()
+
+
+def _page_process_that_still_reads(pipe: Any) -> None:
+    with pipe:
+        pipe.recv()
+        pipe.recv()  # it never says that it is ready
+
+
+def test_a_slow_start_of_the_page_process_has_its_own_status_and_starts_no_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4249): the time to read the whole task store at a start is counted nowhere, or it blocks a slot."""
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(
+        _spawnable_context(tmp_path, monkeypatch), specs=[spec], include_metrics=False, page_process=True,
+        prep_timeout_override_s=0.1,
+    )
+    monkeypatch.setattr(snapshot_collector, "_serve_pages", _page_process_that_still_reads)
+    monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 5)
+    collector.writer.open()
+    reader = SnapshotStoreReader(collector.db_path)
+
+    async def two_rounds() -> None:
+        assert not await collector.collect_one(spec)
+        holder = collector._page_holder
+        assert holder is not None
+        assert not await collector.collect_one(spec)
+        assert collector._page_holder is holder  # it still reads: no second process
+        collector.close()  # before the loop waits for the thread that listens to it
+
+    try:
+        asyncio.run(two_rounds())
+        assert {row.key: row.state for row in reader.read_statuses()} == {"prep:state:pages": "timeout"}
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_only_the_named_jobs_keep_a_late_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catch a late answer of a job that this repair (#4249) does not cover replacing its stored view."""
+    import dataclasses
+
+    specs = [dataclasses.replace(SNAPSHOT_SPECS_BY_KEY[key], timeout_s=0.05) for key in ("fleet:workers", "fleet:seats")]
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=specs, include_metrics=False)
+
+    async def run() -> None:
+        release = asyncio.Event()
+
+        async def slow(*_args: Any) -> tuple[int, dict[str, str], bytes]:
+            await release.wait()
+            return 200, {"content-type": "application/json"}, b"{}"
+
+        monkeypatch.setattr(collector, "_execute_spec", slow)
+        for spec in specs:
+            assert not await collector.collect_one(spec)
+        release.set()
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
+        await asyncio.gather(*collector._bg_tasks)
+        assert not collector._in_flight
+
+    try:
+        asyncio.run(run())
+        assert [collector.writer.has_good_snapshot(spec.key) for spec in specs] == [True, False]
+    finally:
+        collector.close()
+
+
+def test_the_page_process_keeps_running_and_reports_an_unchanged_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): each page round starts from nothing, or a list that did not change is stored again whole."""
+    import psutil
+
+    from tests.api.test_page_life import _git_commit_all, _init_git_repo, _sample_bio_workflow
+
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    workflow = _sample_bio_workflow()
+    page = repo / workflow["pages"]["page_file"].format(slug="first")
+    for path, data in ((repo / "plans/workflow/bio.json", workflow), (page, {"published": True})):
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(data))
+    _git_commit_all(repo, "One page")
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    ctx = _spawnable_context(tmp_path, monkeypatch).with_roots(project_root=repo)
+    (tmp_path / "repos.yaml").write_text(json.dumps({"repos": {
+        "public": {"github": "org/open", "local_name": "content", "role": "public-labs", "default": True},
+    }}))
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False, page_process=True)
+    collector.writer.open()
+    batches: list[Any] = []
+    write = collector.writer.write_snapshot
+    monkeypatch.setattr(collector.writer, "write_snapshot", lambda **fields: batches.append(fields["page_batch"]) or write(**fields))
+    reader = SnapshotStoreReader(collector.db_path)
+    try:
+        assert asyncio.run(collector.collect_one(spec))
+        first = reader.read_snapshot(spec.key)
+        assert collector._page_holder is not None
+        process = psutil.Process(collector._page_holder.child.pid)
+        assert asyncio.run(collector.collect_one(spec))
+        again = reader.read_snapshot(spec.key)
+        assert collector._page_holder.child.pid == process.pid
+        assert batches[0].rechecked_at is None and batches[0].views
+        assert {row.key: row.state for row in reader.read_statuses()}["prep:state:pages"] == "ok"
+        assert batches[1].rechecked_at is not None and not batches[1].views
+        assert again.body == first.body and again.collected_at > first.collected_at
+
+        # Another writer changed the store: the process must send the whole list again.
+        collector.writer._page_source = None
+        assert asyncio.run(collector.collect_one(spec))
+        assert batches[2].rechecked_at is None and batches[2].views
+
+        collector._page_holder.child.kill()
+        collector._page_holder.child.join()
+        assert asyncio.run(collector.collect_one(spec))
+        assert collector._page_holder.child.pid != process.pid
+        process = psutil.Process(collector._page_holder.child.pid)
+    finally:
+        reader.close()
+        collector.close()
+    assert not process.is_running()

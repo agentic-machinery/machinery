@@ -981,13 +981,13 @@ def _other_servers() -> list[str]:
 def _work_rows(*, tasks_dir: Path | None = None) -> Callable[..., dict[str, Any]]:
     """What a page may show of one task record: valid identifiers and its accounts, with the public card for :func:`_titled`."""
     catalog = cache(delegate_router._fleet_catalog)
-    projects = config.monitor_projects()
+    projects, model = config.monitor_projects(), panel_values.model_reader()
 
     def row(record: Mapping[str, Any], *, review: bool, ended: bool = False, queued: bool = False) -> dict[str, Any]:
         claimed, repos = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo"), catalog()
         if claimed in repos:  # a queue ticket holds the registry key alone
             claimed = repos[claimed].local_name
-        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
+        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects, model)
         private, card = record_visibility(record, repos=repos) != PUBLIC, record.get("ticket")
         repo_key = next((k for k, r in repos.items() if r.local_name == shown["repo"] and r.authorized_visibility == "public"), None)
         try:
