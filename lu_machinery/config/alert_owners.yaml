@@ -89,6 +89,7 @@ owners:
   ModelStatisticsMissing: "Monitor: API and pages"
   MonitorApiErrors: "Monitor: API and pages"
   MonitorApiSlowRoute: "Monitor: API and pages"
+  MonitorOpenFilesHigh: "Monitor: API and pages"
   NonLoopbackListener: Servers and security
   OffsiteBackupFreshnessUnknown: Servers and security
   OffsiteBackupOverdue: Servers and security
