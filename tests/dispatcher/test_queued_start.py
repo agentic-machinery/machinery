@@ -572,9 +572,13 @@ def test_owner_priority_is_inherited_by_reviews_and_helpers_without_consuming_ca
     assert ids.index("owner-rev") < ids.index("ord-rev")
     assert len(queue.active_owner_tasks()) == 4
 
-    # A settled owner parent no longer grants owner priority to later children.
+    # A settled owner parent grants nothing new, but the review it queued keeps its place.
     store._write(store.record_path("owner-parent"), {**running_parent, "status": "done", "finished_at": store.now()})
     assert cli._resolve_priority(review_args, "late-child", None) == (None, None, False)
+    monkeypatch.setenv(queue.TICKET_ENV, f"{child_rev.ticket['file']}:{child_rev.ticket['run_nonce']}")
+    retry = queue.Submission([])
+    assert cli._resolve_priority(review_args, "owner-rev", retry) == (prio, reason, inherited)
+    assert queue.view(retry.ticket)["priority"] == "owner"
 
 
 def test_unauthorized_caller_and_fifth_owner_start_are_refused(tmp_path, monkeypatch):
@@ -672,7 +676,7 @@ def test_unauthorized_caller_and_fifth_owner_start_are_refused(tmp_path, monkeyp
 
 
 def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_path, monkeypatch, configured_roots):
-    """Defect class (machinery#3622): an owner order waits behind the account's even-line pace hold, or bypasses hard limits."""
+    """A lead child skips the even line, a direct owner order waits for it, or priority bypasses hard limits."""
     from datetime import UTC, datetime, timedelta
 
     from lu_machinery.dispatcher import cli, git, host_admission, ownership, providers, store
@@ -701,10 +705,10 @@ def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_
         }},
     }
 
-    # Verify the dispatcher's own keeps_line flag: ordinary work keeps the line, --priority owner passes it.
+    # A coordinator's new work keeps the line too, even if the coordinator itself has owner priority.
     seen_keeps_line: list[bool] = []
     monkeypatch.setenv("SESSION_SEAT", "cto")
-    monkeypatch.setattr(cli, "_parent_linkage", lambda *_a: {})
+    monkeypatch.setattr("lu_machinery.orchestration.coordinator_handoff.child_dispatch_refusal", lambda *_a, **_k: None)
     monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *_a, **_k: None)
     monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
@@ -723,7 +727,11 @@ def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_
     assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
                      "--task-id", "own-line", "--prompt", "x", "--no-queue",
                      "--priority", "owner", "--priority-reason", "owner waiting"]) == 3
-    assert seen_keeps_line == [True, False]
+    _write_live_owner_record("turn-lead", orchestrator={"stream": "epic:101"}, include_orchestrator=True)
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn-lead")
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
+                     "--task-id", "child-line", "--prompt", "x", "--no-queue"]) == 3
+    assert seen_keeps_line == [True, False, True]
 
     # With keeps_line=True ordinary work hits ahead_of_line; with keeps_line=False owner work is admitted.
     ordinary_decision = adm.evaluate("workspace-write", tasks, placed=True, meter="codex:b",
@@ -740,7 +748,7 @@ def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_
 
 
 def test_placed_owner_parent_passes_priority_to_local_helper_via_scope_reply(tmp_path, monkeypatch):
-    """Defect class (PR #3627 F1 / AC-02): a helper started by a placed owner task on a peer loses owner priority."""
+    """A placed owner loses priority for a helper, or a placed coordinator gives its children the same privilege."""
     from lu_machinery.dispatcher import cli, ownership
     from lu_machinery.fleet_comms import peer_relay
 
@@ -770,6 +778,11 @@ def test_placed_owner_parent_passes_priority_to_local_helper_via_scope_reply(tmp
         "--task-id", "peer-helper", "--prompt", "check helper",
     ])
     assert cli._resolve_priority(helper_args, "peer-helper", None) == ("owner", "owner waiting on peer", True)
+
+    # A placed coordinator's scope projection omits its orchestrator field. Its bound inbox still identifies it.
+    with monkeypatch.context() as placed_turn:
+        placed_turn.setenv("LU_INBOX_WORKER", f"placed-owner-{parent_record['run_nonce']}")
+        assert cli._resolve_priority(helper_args, "peer-helper", None) == (None, None, False)
 
     # Older main reply without priority stays compatible and yields no inherited priority.
     legacy_reply = {k: v for k, v in reply.items() if k not in {"priority", "priority_reason"}}
@@ -1057,6 +1070,52 @@ def _write_live_owner_record(task_id: str, *, mode: object = "workspace-write", 
         record["orchestrator"] = orchestrator
     store._write(store.record_path(task_id), record, exclusive=True)
     return record
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_lead_work_cannot_keep_inherited_priority_ahead_of_an_owner_order_on_retry(tmp_path, monkeypatch, review):
+    """A queued lead child or a legacy child's review jumps ahead of the next direct owner order."""
+    from lu_machinery.dispatcher import cli, ownership, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    lead = _write_live_owner_record("turn-lead", orchestrator={"stream": "epic:101"}, include_orchestrator=True)
+    parent = lead
+    flags = []
+    if review:
+        # A writer launched before the change still has the lead's label. Its review has no turn of its own.
+        parent = _write_live_owner_record("legacy-writer")
+        parent.update(priority_inherited=True, parent_task_id=lead["task_id"],
+                      parent_run_nonce=lead["run_nonce"], parent_stream="epic:101")
+        store._write(store.record_path(parent["task_id"]), parent)
+        flags = ["--review-profile", "code"]
+    with monkeypatch.context() as caller:
+        caller.setenv(ownership.TASK_ID_ENV, parent["task_id"])
+        if not review:
+            caller.setenv("LU_INBOX_WORKER", f"turn-lead-{lead['run_nonce']}")
+        old = _queue_submit("queued-child", *flags, mode="read-only", brief=b"child", refusal=_capacity_refusal(),
+                            priority="owner", priority_reason="lead", priority_inherited=True, keeps_line=False).ticket
+        if not review:
+            queue._save({**old, "parent_stream": "epic:101"})
+    # The direct order arrives after the stale ticket. It gets the first place before the child's next attempt.
+    direct = _queue_submit("owner", "--priority", "owner", "--priority-reason", "direct",
+                           brief=b"direct", refusal=_capacity_refusal())
+    assert queue.view(direct.ticket)["position"] == 1
+    assert queue.active_owner_tasks() == ["owner"]
+    child = queue.waiting("queued-child")
+    assert queue.view(child)["priority"] == ("review" if review else "ordinary")
+    assert queue.view(child)["position"] == 2
+    assert child["keeps_line"] is not review
+    monkeypatch.setenv(ownership.TASK_ID_ENV, parent["task_id"])
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol",
+                                          "--mode", "read-only", "--prompt", "child", *flags])
+    assert cli._resolve_priority(args, "new-child", None) == (None, None, False)
+    store._write(store.record_path(parent["task_id"]), {**parent, "status": "done", "finished_at": store.now()})
+    monkeypatch.setenv(queue.TICKET_ENV, f"{old['file']}:{old['run_nonce']}")
+    retry = queue.Submission([])
+    assert cli._resolve_priority(args, "queued-child", retry) == (None, None, False)
+    retry.bind(args, "codex", "public", "queued-child", b"child")
+    assert all(retry.request[k] == old[k] for k in ("file", "task_id", "run_nonce", "queued_at"))
 
 
 def test_monitor_distinguishes_owner_places_from_queue_order(tmp_path, monkeypatch, configured_roots):

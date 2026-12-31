@@ -159,6 +159,20 @@ the same stream is still refused by its stream lease. Any active owner record
 with a missing, non-string, or unreadable `mode` (or a malformed `orchestrator`
 field) fails closed and counts as an order.
 
+Only the CTO seat can give an order `--priority owner` with a reason. The
+order's reviews and helpers inherit its place in the priority class. A
+coordinator turn keeps its own priority. Its children enter as ordinary
+work and follow the account's even line. Reviews keep their review rank
+and their usual exemption from the line.
+
+The queue applies this rule when reading older inherited tickets, before
+ordering or retrying them. A turn's ticket identifies the ordering run.
+For a review of a child started under the old rule, the writer's record
+identifies the inherited label and parent stream. A settled direct order
+can still prove an existing ticket's priority. Missing or unreadable proof
+gives no inherited priority. The job key, run nonce and queue time stay
+the same.
+
 When four counting orders are active, a fifth owner order hits a waitable
 capacity refusal (`priority_cap_reached`, naming the four orders that count,
 exit code 3, `never_started_reason: "admission_capacity"`,

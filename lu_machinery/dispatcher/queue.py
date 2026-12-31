@@ -214,12 +214,46 @@ def _locked() -> Iterator[None]:
         yield
 
 
+def passes_owner_priority(record: Mapping[str, Any]) -> bool:
+    """A turn's priority stops there, including on children launched under the old rule.
+
+    An explicit order from the CTO seat can itself have a parent_stream. Only an inherited
+    label on a stream child is evidence of the old rule.
+    """
+    return (record.get("priority") == OWNER_PRIORITY
+            and "orchestrator" not in record and record.get("mode") != "orchestrator"
+            and not (record.get("priority_inherited") and record.get("parent_stream") is not None))
+
+
+def _queued_owner_child(ticket: Ticket, tasks: Path) -> bool:
+    # A turn's own ticket carries its nonce, even if the turn is long over. A legacy
+    # child's review has no turn marker: check its writer in this queue's store.
+    if ticket.get("turn") or ticket.get("parent_stream") is not None:
+        return False
+    parent = ticket.get("parent_task_id", ticket.get("submitter"))
+    if not isinstance(parent, str):
+        return False
+    try:
+        record = store.read(parent, ticket.get("writer_run"), tasks_root=tasks)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return record is not None and passes_owner_priority(record)
+
+
 def _load(path: Path, run_nonce: str | None = None) -> Ticket | None:
     try:
         ticket = placement._read_json(path)
     except (FileNotFoundError, ValueError):  # writes are atomic: a damaged file is no ticket and must stop nobody
         return None
-    return ticket if run_nonce in (None, ticket["run_nonce"]) else None
+    if run_nonce not in (None, ticket["run_nonce"]):
+        return None
+    # Normalize before sorting, displaying or retrying. Never re-key or requeue the start.
+    if (ticket.get("priority") == OWNER_PRIORITY and ticket.get("priority_inherited")
+            and not _queued_owner_child(ticket, path.parent.parent)):
+        ticket.update(priority=None, priority_reason=None, priority_inherited=False)
+        if (ticket.get("turn") or ticket.get("parent_stream") is not None) and not ticket.get("review"):
+            ticket["keeps_line"] = True
+    return ticket
 
 
 def _held(ticket: Ticket) -> Ticket | None:
