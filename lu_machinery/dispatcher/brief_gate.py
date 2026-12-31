@@ -32,7 +32,11 @@ _HEADER = re.compile(
     re.I | re.M,
 )
 _FULL = re.compile(r"(?im)^[ \t]*/?full[- ](?:send|stop)\b")
-_REPORT_DELIVERY = re.compile(r"^report(?:[\s-]+only)?\.?$", re.I)
+# Only an explicit report-only label can qualify where the reply goes.
+_REPORT_DELIVERY = re.compile(
+    r"report(?:[\s-]+only(?:[ \t]+(?:inline|in (?:the |your )?(?:reply|final (?:answer|message))))?)?\.?",
+    re.I,
+)
 _MAX_BRIEF_BYTES = 4 * 1024 * 1024  # not-a-parameter: bounded file-read safety cap matching result sidecar reader
 # Match the requested object, not evidence such as "findings with file:line references".
 _FILE_REQUEST = re.compile(

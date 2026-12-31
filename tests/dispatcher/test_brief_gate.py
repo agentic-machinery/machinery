@@ -13,6 +13,7 @@ import pytest
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import brief_gate, checks, cli, git, queue, store, worker
 from lu_machinery.fleet import ignored_task_output
+from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.dispatcher.conftest import run_git
 from tests.helpers import current_sol
@@ -875,3 +876,41 @@ def test_report_delivery_reader_matches_only_unambiguous_report_headers(tmp_path
     bad_utf8 = tmp_path / "bad.prompt"
     bad_utf8.write_bytes(b"Delivery: report\n\xff\xfe")
     assert brief_gate.is_report_delivery_file(bad_utf8) is False
+
+
+@pytest.mark.parametrize("delivery", [
+    "report only in reply",
+    "report-only in the final answer.",
+    "REPORT ONLY inline",
+    "report-only in your final message",
+])
+def test_reply_destination_does_not_count_a_finished_report_as_lost(tmp_path, delivery):
+    prompt = tmp_path / "order.prompt"
+    prompt.write_text(f"Delivery: {delivery}\n", encoding="utf-8")
+    answer = tmp_path / "order.result"
+    answer.write_text("Audit findings.\n", encoding="utf-8")
+    record = {
+        "status": "no_deliverable",
+        "no_deliverable_reason": "no_commits_no_changes",
+        "worktree_dirty_on_exit": False,
+        "commits_ahead": 0,
+        "prompt_file": str(prompt),
+        "prompt_sha256": store.digest(prompt.read_bytes()),
+        "result_file": str(answer),
+        "result_sha256": store.digest(answer.read_bytes()),
+    }
+    assert not counts_as_lost_work(record)
+    answer.unlink()
+    assert counts_as_lost_work(record)
+
+
+@pytest.mark.parametrize("delivery", [
+    "report in reply",
+    "report only inline and push a fix",
+    "report-only in reply or PR",
+    "report only in artifacts",
+    "report-only in the final answer\nDelivery: full-stop",
+    "report only inline\n/full-send",
+])
+def test_reply_destination_cannot_excuse_an_ambiguous_or_mixed_order(delivery):
+    assert not brief_gate.is_report_delivery(f"Delivery: {delivery}\n")
