@@ -665,13 +665,17 @@ def test_other_sources_and_the_word_itself_are_not_the_forbidden_dictionary(node
     assert not sources_layer.names_sum11(node)
 
 
+@pytest.mark.parametrize("text_only", [False, True], ids=["structured", "json-text-only"])
 @pytest.mark.parametrize("only_tools", [False, True], ids=["tools", "only-tools"])
-def test_typed_error_with_a_false_wire_flag_is_an_error_for_both_clients(only_tools: bool) -> None:
+def test_typed_error_with_a_false_wire_flag_is_an_error_for_both_clients(only_tools: bool, text_only: bool) -> None:
     """A lookup the server calls failed is failed for the MCP client, for Codex and in the record; an ambiguous stress is not."""
     failed = {"status": "error", "error_code": "source_unavailable", "summary_prose": "UNAVAILABLE"}
     ambiguous = {"status": "error", "disposition": "ambiguous"}
-    for structured, is_error in ((failed, True), (ambiguous, False)):
-        result = {"content": [{"type": "text", "text": "UNAVAILABLE"}], "structuredContent": structured, "isError": False}
+    invalid = {"status": "error", "error_code": "invalid_input", "error": "invalid_input: word is required."}
+    for payload, is_error in ((failed, True), (invalid, True), (ambiguous, False), ({"status": "ok"}, False)):
+        result: dict[str, Any] = {"content": [{"type": "text", "text": "UNAVAILABLE"}], "structuredContent": payload, "isError": False}
+        if text_only:
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
         reply, record = _call_in_mode(result, only_tools=only_tools)
         assert reply["result"]["isError"] is is_error and record["is_error"] is is_error
         assert sources_layer.mcp_reply_to_dynamic_tool_response(reply)["success"] is not is_error

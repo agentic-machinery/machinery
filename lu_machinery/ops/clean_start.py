@@ -736,16 +736,33 @@ def _merge_tool_rows(base: CountReport, out_dir: Path, request_path: Path | None
 
 
 def count_session(out_dir: Path) -> CountReport:
-    """Detect and parse the captured request body or session record inside ``out_dir``."""
+    """Detect and parse the captured requests or session record inside ``out_dir``."""
+    return _read_session(out_dir)[0]
+
+
+def _read_session(out_dir: Path) -> tuple[CountReport, list[_LookupRecord], list[_ThoughtRecord], list[str], bool]:
+    """Read one output folder for both ``count`` and ``page``, with what a captured request #2 adds."""
     request_path = _detect_request_record(out_dir)
+    lookups: list[_LookupRecord] = []
+    thoughts: list[_ThoughtRecord] = []
+    answers: list[str] = []
+    has_hidden = False
     try:
         cli, session_path = _detect_session_record(out_dir)
     except FileNotFoundError:
-        if request_path is not None:
-            return parse_codex_request(request_path)
-        raise
-    base = parse_codex_app_server_events(session_path, out_dir=out_dir) if cli == "codex" else parse_agy_transcript(session_path)
-    return _merge_tool_rows(base, out_dir, request_path)
+        if request_path is None:
+            raise
+        report = parse_codex_request(request_path)
+    else:
+        if cli == "codex":
+            base, lookups, thoughts, answers, has_hidden = _parse_codex_app_server_session(session_path, out_dir=out_dir)
+        else:
+            base, lookups, thoughts, answers, has_hidden = _parse_agy_session(session_path)
+        report = _merge_tool_rows(base, out_dir, request_path)
+    if request_path is not None:
+        rows, test_calls = _read_second_request(request_path)
+        report, lookups = replace(report, rows=(*report.rows, *rows)), [*test_calls, *lookups]
+    return report, lookups, thoughts, answers, has_hidden
 
 
 def _format_token_bits(tu: Mapping[str, int], *, sep: str) -> list[str]:
@@ -1276,6 +1293,15 @@ def _verify_agy_sources_only(agy_bin: str, work_dir: Path, env: Mapping[str, str
         raise RuntimeError(f"expected agy mcp list to report exclusively the {expected_server!r} server")
 
 
+def _require_filter(language: str | None, tools_file: Path | None, only_tools_file: Path | None) -> None:
+    """Refuse a start whose dictionary answers nothing filters, unless English was chosen explicitly."""
+    if language != "en" and tools_file is None and only_tools_file is None:
+        raise ValueError(
+            "Refused: without --tools or --only-tools the dictionary answers reach the agent unfiltered. "
+            "Give a table, or choose --language en for an English start."
+        )
+
+
 def _load_set_inputs(set_dir: Path, message_file: Path | None) -> tuple[Path, str, str]:
     if not set_dir.is_dir():
         raise FileNotFoundError(f"set folder not found: {set_dir}")
@@ -1520,8 +1546,10 @@ def run_writer(
     tools_file: Path | None = None,
     only_tools_file: Path | None = None,
     timeout: float = _DEFAULT_RUN_TIMEOUT_S,
+    language: str | None = None,
 ) -> Path:
     """Run the clean-start Codex writer via isolated ``codex app-server`` and return ``clean_start_meta.json``."""
+    _require_filter(language, tools_file, only_tools_file)
     _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
     model, effort = _role_model_and_effort("writer")
     if effort is None:
@@ -1611,8 +1639,10 @@ def run_reviewer(
     tools_file: Path | None = None,
     only_tools_file: Path | None = None,
     timeout: float = _DEFAULT_RUN_TIMEOUT_S,
+    language: str | None = None,
 ) -> Path:
     """Run the clean-start AGY reviewer and return ``clean_start_meta.json``."""
+    _require_filter(language, tools_file, only_tools_file)
     _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
     model, _ = _role_model_and_effort("reviewer")
     if not (agy_bin := shutil.which("agy")):
@@ -1686,11 +1716,11 @@ def run_reviewer(
     return meta_path
 
 
-def _find_request_2_wrapper_violations(request_path: Path, *, allow_rest: Sequence[str] = ()) -> list[EnglishViolation]:
-    """Check whether Codex wrapped ``function_call_output`` in request #2 with extra English text."""
+def _read_second_request(request_path: Path) -> tuple[list[CountRow], list[_LookupRecord]]:
+    """Return what request #2 adds to request #1: new rows, the test call, and Codex's text around its answer as a row of its own."""
     request_2_path = request_path.parent / _REQUEST_BODY_2_FILE
     if not request_2_path.is_file():
-        return []
+        return [], []
     # A run folder holds copies of the requests; the events that belong to them stay in its preflight folder.
     preflight = request_path.parent / _PREFLIGHT_DIR
     events_path = (preflight if preflight.is_dir() else request_path.parent) / _APP_SERVER_EVENTS_FILE
@@ -1701,21 +1731,35 @@ def _find_request_2_wrapper_violations(request_path: Path, *, allow_rest: Sequen
             if isinstance(item, Mapping) and item.get("type") == "dynamicToolCall" and (cid := str(item.get("id") or "")):
                 returned_by_id[cid] = _extract_dynamic_tool_output(item.get("contentItems"))
 
-    body = json_depth.loads(request_2_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
-    raw_input = body.get("input") if isinstance(body, Mapping) else None
-    if not isinstance(raw_input, list):
-        return []
-    violations: list[EnglishViolation] = []
-    for item in raw_input:
-        if not isinstance(item, Mapping) or str(item.get("type") or "") not in _CODEX_TOOL_OUTPUT_TYPES:
+    rows: list[CountRow] = []
+    repeated = Counter(parse_codex_request(request_path).rows)
+    for row in parse_codex_request(request_2_path).rows:
+        if repeated[row]:
+            repeated[row] -= 1
+        elif row.block in _TOOL_DESC_BLOCKS:
+            rows.append(row)
+        elif not row.from_tool:  # the answers follow below, split from the text around them
+            rows.append(replace(row, origin=f"{row.origin} (request 2)"))
+
+    calls: dict[str, _LookupRecord] = {}
+    raw_input = json_depth.loads(request_2_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH).get("input")
+    for item in raw_input if isinstance(raw_input, list) else ():
+        if not isinstance(item, Mapping):
             continue
-        cid = str(item.get("call_id") or "")
-        sent_output = _extract_content_text(item.get("output"))
-        expected = returned_by_id.get(cid, "")  # without its event, all of the answer counts as wrapper text
-        residual = strip_allowed_text(sent_output.replace(expected, "", 1) if expected else sent_output, allow_rest)
-        if words := tuple(find_english_words(residual)):
-            violations.append(EnglishViolation("tool answer wrapper (request 2)", cid or "function_call_output", words, residual.strip()))
-    return violations
+        itype, cid = str(item.get("type") or ""), str(item.get("call_id") or "")
+        if itype in {"function_call", "custom_tool_call", "mcp_tool_call"}:
+            arguments = item.get("arguments") if item.get("arguments") is not None else item.get("input")
+            calls[cid] = _LookupRecord("test call (request 2)", str(item.get("name") or "tool"), _format_arguments(arguments), "(no output recorded)")
+        elif itype in _CODEX_TOOL_OUTPUT_TYPES:
+            call = calls.get(cid) or _LookupRecord("test call (request 2)", str(item.get("name") or "tool"), "", "")
+            sent, returned = _extract_content_text(item.get("output")), returned_by_id.get(cid, "")
+            answer = returned if returned in sent else ""  # without its event, all of the answer counts as wrapper text
+            calls[cid] = replace(call, answer=answer or sent)
+            if answer:
+                rows.append(_make_row("tool answer", f"{call.name} (request 2)", answer, from_tool=True))
+            if (wrapper := sent.replace(answer, "", 1) if answer else sent).strip():
+                rows.append(_make_row("tool answer wrapper (request 2)", cid or itype, wrapper, from_tool=False))
+    return rows, list(calls.values())
 
 
 def _check_captured_requests(
@@ -1728,8 +1772,8 @@ def _check_captured_requests(
     report_2: CountReport | None = None
     if request_2_path.is_file():
         report_2 = parse_codex_request(request_2_path)
-        violations.extend(find_english_violations(report_2, allow_rest=allow_rest, check_tool_descriptions=check_tools))
-        violations.extend(_find_request_2_wrapper_violations(request_path, allow_rest=allow_rest))
+        added = replace(report_2, rows=tuple(_read_second_request(request_path)[0]))
+        violations.extend(find_english_violations(added, allow_rest=allow_rest, check_tool_descriptions=check_tools))
     return report_1, report_2, violations
 
 
@@ -1761,6 +1805,7 @@ def run_clean_start(
     timeout: float = _DEFAULT_RUN_TIMEOUT_S,
 ) -> Path:
     """Run ``role`` with optional Ukrainian zero-English pre-flight gate before any live model call."""
+    _require_filter(language, tools_file, only_tools_file)
     allow_rest = load_allow_rest(allow_rest_file)
     captured_request_path: Path | None = None
 
@@ -1785,7 +1830,7 @@ def run_clean_start(
     runner = run_writer if role == "writer" else run_reviewer
     meta_path = runner(
         set_dir=set_dir, out_dir=out_dir, message_file=message_file, files_dir=files_dir,
-        tools_file=tools_file, only_tools_file=only_tools_file, timeout=timeout,
+        tools_file=tools_file, only_tools_file=only_tools_file, timeout=timeout, language=language,
     )
     if captured_request_path is not None and captured_request_path.is_file():
         shutil.copyfile(captured_request_path, out_dir.resolve() / _REQUEST_BODY_FILE)
@@ -1904,26 +1949,7 @@ def _count_roman_numerals(
 def build_session_proof(out_dir: Path) -> SessionProofData:
     """Assemble full session timeline, thoughts, lookups, answer, English words, and Roman numeral count."""
     meta = _load_meta(out_dir)
-    request_path = _detect_request_record(out_dir)
-    lookups: list[_LookupRecord] = []
-    thoughts: list[_ThoughtRecord] = []
-    answers: list[str] = []
-    has_hidden = False
-    try:
-        cli, session_path = _detect_session_record(out_dir)
-    except FileNotFoundError:
-        if request_path is None:
-            raise
-        report = parse_codex_request(request_path)
-    else:
-        if cli == "codex":
-            base, lookups, thoughts, answers, has_hidden = _parse_codex_app_server_session(session_path, out_dir=out_dir)
-        else:
-            base, lookups, thoughts, answers, has_hidden = _parse_agy_session(session_path)
-        report = _merge_tool_rows(base, out_dir, request_path)
-    if request_path is not None:
-        wrappers = [_make_row(v.block, v.origin, v.text, from_tool=False) for v in _find_request_2_wrapper_violations(request_path)]
-        report = replace(report, rows=(*report.rows, *wrappers))
+    report, lookups, thoughts, answers, has_hidden = _read_session(out_dir)
 
     recorded_requests = tuple(
         (f"{label} ({fname})", (out_dir / fname).read_text(encoding="utf-8"))
@@ -2110,8 +2136,8 @@ def _add_common_run_args(p: argparse.ArgumentParser, *, out_required: bool, defa
     p.add_argument("--files", dest="files_dir", type=Path, default=None, help="Folder of files copied read-only into the working folder")
     p.add_argument("--tools", dest="tools_file", type=Path, default=None, help="JSON tools table served via sources_layer")
     p.add_argument("--only-tools", dest="only_tools_file", type=Path, default=None, help="Expose only the English sources tools listed in FILE")
-    p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared prompt language (uk enforces zero-English gate)")
-    p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim allowed English blocks")
+    p.add_argument("--language", choices=("uk", "en"), default=None, help="Declared prompt language (uk enforces zero-English gate; a start without a tools table needs en)")
+    p.add_argument("--allow-rest", dest="allow_rest_file", type=Path, default=None, help="File of verbatim allowed English blocks (never replaces a tools table)")
     p.add_argument("--timeout", type=float, default=default_timeout, help=f"Subprocess timeout in seconds (default: {int(default_timeout)})")
 
 
@@ -2162,6 +2188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "request":
         temp_ctx = tempfile.TemporaryDirectory(prefix="clean-start-req-") if args.out_dir is None else None
         try:
+            _require_filter(args.language, args.tools_file, args.only_tools_file)
             request_path = record_codex_request(
                 set_dir=args.set_dir, out_dir=Path(temp_ctx.name) if temp_ctx else args.out_dir,
                 message_file=args.message_file, files_dir=args.files_dir, tools_file=args.tools_file,

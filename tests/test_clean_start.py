@@ -529,7 +529,7 @@ def test_run_writer_isolates_home_symlinks_auth_stages_files_and_supports_tools_
     sym_dir.mkdir()
     os.symlink(real_auth, sym_dir / "leak.json")
     with pytest.raises(ValueError, match="symlink"):
-        clean_start.run_writer(set_dir=set_dir, out_dir=tmp_path / "writer-sym", files_dir=sym_dir)
+        clean_start.run_writer(set_dir=set_dir, out_dir=tmp_path / "writer-sym", files_dir=sym_dir, tools_file=tools_file)
 
 
 def test_run_reviewer_isolates_agy_symlinks_token_and_wires_files_tools_and_only_tools(
@@ -801,3 +801,123 @@ def test_count_and_page_check_the_second_request_and_its_wrapper(tmp_path: Path,
     assert clean_start.main(["count", "--out", str(wrapped), "--language", "uk", "--check-tools"]) == 1
     assert "Wall" in capsys.readouterr().err
     assert "Zero English words" not in clean_start.render_session_page(wrapped)
+
+
+@pytest.mark.parametrize("allow_rest", [False, True], ids=["", "allow-rest"])
+@pytest.mark.parametrize("flag", [None, "--tools", "--only-tools"], ids=["no-table", "tools", "only-tools"])
+@pytest.mark.parametrize("language", [None, "uk", "en"], ids=["undeclared", "uk", "en"])
+def test_writer_gets_unfiltered_dictionary_answers_only_after_an_explicit_choice_of_english(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], language: str | None, flag: str | None, allow_rest: bool
+) -> None:
+    """Every combination of the options: without a table only --language en starts Codex, and with one the forbidden passage never reaches the writer."""
+    passage = "ЗДАЧА, і, жін. Дія за значенням здати."
+    fake = _patch_dynamic_bridge(monkeypatch)
+    monkeypatch.setattr(fake, "call_tool", lambda _name, _args: {"result": {"content": [{"type": "text", "text": f"СУМ-11\n{passage}"}], "isError": False}})
+    monkeypatch.setattr(clean_start.shutil, "which", lambda n: f"/fake/{n}")
+    sign_in = tmp_path / "auth.json"
+    sign_in.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(clean_start, "_real_codex_auth_path", lambda: sign_in)
+    starts: list[str] = []
+    writer_got: list[str] = []
+
+    def fake_app_server(**kwargs: Any) -> clean_start._AppServerRunResult:
+        starts.append("codex")
+        tool = kwargs["dynamic_tools"][0]
+        items = kwargs["tool_caller"](tool["name"], {next(iter(tool["inputSchema"]["properties"])): "здача"})["contentItems"]
+        message = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": kwargs["prompt_text"]}]}
+        body: dict[str, Any] = {"input": [message], "tools": [{**t, "parameters": t["inputSchema"]} for t in kwargs["dynamic_tools"]]}
+        codex_home = Path(kwargs["env"]["CODEX_HOME"])
+        if _post_fake_codex_request(codex_home, body, kwargs["env"]) is None:  # no recorder: this is the live writer
+            writer_got.append(items[0]["text"])
+            return _fake_app_result()
+        call = {"type": "function_call", "call_id": "c1", "name": tool["name"], "arguments": "{}"}
+        answer = {"type": "function_call_output", "call_id": "c1", "output": items[0]["text"]}
+        _post_fake_codex_request(codex_home, {**body, "input": [message, call, answer]}, kwargs["env"])
+        return _fake_app_result(events=({"method": "item/completed", "params": {"item": {"type": "dynamicToolCall", "id": "c1", "contentItems": items}}},))
+
+    monkeypatch.setattr(clean_start, "_run_codex_app_server", fake_app_server)
+    argv = ["run", "--role", "writer", "--set", str(_write_set(tmp_path)), "--out", str(tmp_path / "out")]
+    if language is not None:
+        argv += ["--language", language]
+    if flag is not None:
+        argv += [flag, str(_write_tools_table(tmp_path / "tools.json"))]
+    if allow_rest:  # permits every English tool description word for word
+        allowed = tmp_path / "allow.txt"
+        allowed.write_text("\n---\n".join(clean_start._format_tool_schema_text(t) for t in fake.tools), encoding="utf-8")
+        argv += ["--allow-rest", str(allowed)]
+
+    english_schemas_refused = language == "uk" and flag == "--only-tools" and not allow_rest
+    refused = (flag is None and language != "en") or english_schemas_refused
+    assert clean_start.main(argv) == int(refused), capsys.readouterr().err
+    assert len(writer_got) == int(not refused)
+    if flag is None and refused:
+        assert starts == [] and "--only-tools" in capsys.readouterr().err
+    assert any(passage in text for text in writer_got) is (flag is None and language == "en")
+
+
+@pytest.mark.parametrize("start", ["run_writer", "run_reviewer", "request", "reviewer"])
+def test_no_other_way_in_starts_without_a_table_unless_english_is_chosen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], start: str
+) -> None:
+    """The two start functions, the capture that announces a start and the reviewer command refuse before they look for a program."""
+    looked_for: list[str] = []
+    monkeypatch.setattr(clean_start.shutil, "which", looked_for.append)
+    set_dir, out = _write_set(tmp_path), tmp_path / "out"
+    if start.startswith("run_"):
+        with pytest.raises(ValueError, match="unfiltered"):
+            getattr(clean_start, start)(set_dir=set_dir, out_dir=out)
+        with pytest.raises(RuntimeError, match="not found on PATH"):
+            getattr(clean_start, start)(set_dir=set_dir, out_dir=out, language="en")
+    else:
+        argv = [*(["request"] if start == "request" else ["run", "--role", "reviewer"]), "--set", str(set_dir), "--out", str(out)]
+        for language in ([], ["--language", "uk"]):
+            assert clean_start.main([*argv, *language]) == 1
+            assert "unfiltered" in capsys.readouterr().err
+        assert clean_start.main([*argv, "--language", "en"]) == 1
+        assert "not found on PATH" in capsys.readouterr().err
+    assert len(looked_for) == 1
+
+
+@pytest.mark.parametrize("folder", ["capture", "run"])
+def test_count_and_page_show_what_the_second_request_adds(tmp_path: Path, capsys: pytest.CaptureFixture[str], folder: str) -> None:
+    """The test call, its answer, the text around it and a late message each appear once; the repeated message and tool do not appear again."""
+
+    def message(role: str, text: str) -> dict[str, Any]:
+        return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+
+    tool = {"type": "function", "name": "pereviryty_slovo", "description": "перевірити_слово: Опис.", "parameters": {}}
+    first = [message("developer", "Ти — автор."), message("user", "Перевір слово.")]
+    call = {"type": "function_call", "call_id": "c1", "name": "pereviryty_slovo", "arguments": '{"слово": "хата"}'}
+    answer = {"type": "function_call_output", "call_id": "c1", "output": "Час: 1\nстан: добре noun"}
+    (tmp_path / "request_body.json").write_text(json.dumps({"input": first, "tools": [tool]}), encoding="utf-8")
+    second = [*first, call, answer, message("developer", "Пиши Hello.")]
+    (tmp_path / "request_body_2.json").write_text(json.dumps({"input": second, "tools": [tool]}), encoding="utf-8")
+    item = {"type": "dynamicToolCall", "id": "c1", "contentItems": [{"type": "inputText", "text": "стан: добре noun"}]}
+    events_dir = tmp_path / "preflight" if folder == "run" else tmp_path
+    _write_jsonl(events_dir / "app_server_events.jsonl", [{"method": "item/completed", "params": {"item": item}}])
+    if folder == "run":
+        live = {"type": "agentMessage", "id": "a1", "text": "Готово."}
+        _write_jsonl(tmp_path / "app_server_events.jsonl", [{"method": "item/completed", "params": {"item": live}}])
+    else:
+        (tmp_path / "clean_start_meta.json").write_text('{"mode": "request", "cli": "codex"}', encoding="utf-8")
+
+    rows = [(r.block.split(" (")[0], r.full_text.strip(), r.from_tool) for r in clean_start.count_session(tmp_path).rows]
+    assert sorted(rows) == sorted(
+        [
+            ("developer message", "Ти — автор.", False),
+            ("user message", "Перевір слово.", False),
+            ("sent as tool description", "перевірити_слово: Опис.", True),
+            ("developer message", "Пиши Hello.", False),
+            ("tool answer", "стан: добре noun", True),
+            ("tool answer wrapper", "Час: 1", False),
+        ]
+    )
+    proof = clean_start.build_session_proof(tmp_path)
+    assert [(lk.name, lk.arguments, lk.answer) for lk in proof.lookups] == [("pereviryty_slovo", '{"слово": "хата"}', "стан: добре noun")]
+    assert {"Hello", "noun"} <= {w.word for w in proof.english_words}
+    page = clean_start.render_session_page(tmp_path)
+    assert "No tool calls" not in page and "Zero English words" not in page
+    assert clean_start.main(["count", "--out", str(tmp_path), "--language", "uk"]) == 1
+    shown = capsys.readouterr()
+    assert "Hello" in shown.err and "noun" not in shown.err
+    assert "стан: добре noun" in shown.out

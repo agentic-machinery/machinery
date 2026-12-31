@@ -998,6 +998,12 @@ def _result_is_error(result: Mapping[str, Any]) -> bool:
     if result.get("isError") is True:
         return True
     sc = result.get("structuredContent")
+    content = result.get("content")
+    if sc is None and isinstance(content, list) and len(content) == 1:  # some lookups send their error only as JSON text
+        try:
+            sc = json_depth.loads(content[0]["text"], max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            return False
     if not isinstance(sc, dict):
         return False
     if sc.get("error_code"):
