@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 from lu_machinery.ops import clean_start
 
 
@@ -711,3 +712,92 @@ def test_only_tools_routes_writer_and_reviewer_through_sources_layer_for_cut_fro
     assert "--only-tools" in srv.args
     assert srv.allowed_tools == ("query_slovnyk_me",)
     assert "verify_word" in srv.denied_tools
+
+
+@pytest.mark.parametrize("leak", ["instructions", "message", "tools", "none"])
+def test_uk_reviewer_start_is_refused_before_agy_gets_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], leak: str
+) -> None:
+    """English in the instructions, the message or the tool texts is named; without any, the start is refused because AGY shows no real request."""
+    set_dir = _write_set(tmp_path, instructions="Check слово." if leak == "instructions" else "Ти — рецензент.")
+    message = tmp_path / "message.md"
+    message.write_text("Перевір слово Hello." if leak == "message" else "Перевір слово.", encoding="utf-8")
+    token = tmp_path / "token"
+    token.write_text("tok", encoding="utf-8")
+    _patch_dynamic_bridge(monkeypatch)
+    monkeypatch.setattr(clean_start.shutil, "which", lambda n: f"/fake/{n}")
+    monkeypatch.setattr(clean_start, "_active_agy_token_path", lambda: token)
+    tool = {"name": "pereviryty_slovo", "description": "перевірити_слово: Опис.", "inputSchema": {"type": "object", "properties": {}}}
+    if leak == "tools":
+        tool = {"name": "verify_word", "description": "Verify word in VESUM.", "inputSchema": {}}
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", lambda _srv, **_: [tool])
+    agy_calls: list[list[str]] = []
+
+    def fake_agy(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        agy_calls.append(cmd)
+        if cmd[1:3] == ["mcp", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"NAME TRANSPORT\n{'sources' if leak == 'tools' else 'slovnyk'} stdio\n", stderr="")
+        _write_jsonl(Path(kwargs["env"]["AGY_APP_DATA_DIR"]) / "brain" / "transcript_full.jsonl", [{"type": "USER_INPUT", "content": "Привіт."}])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(clean_start.subprocess, "run", fake_agy)
+    flag = "--only-tools" if leak == "tools" else "--tools"
+    table = _write_tools_table(tmp_path / "tools.json")
+    argv = ["run", "--role", "reviewer", "--language", "uk", "--set", str(set_dir), "--message", str(message), "--out", str(tmp_path / "out"), flag, str(table)]
+    assert clean_start.main(argv) == 1
+    assert agy_calls == []
+    expected = {"instructions": "Check", "message": "Hello", "tools": "Verify", "none": "cannot show its real request"}[leak]
+    assert expected in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--tools", "--only-tools"])
+@pytest.mark.parametrize("start", [["request"], ["run", "--role", "writer"], ["run", "--role", "reviewer"]], ids=["request", "writer", "reviewer"])
+def test_table_with_a_persisting_tool_is_refused_before_any_tool_is_listed_or_called(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], start: list[str], flag: str
+) -> None:
+    """The server's own declaration decides: a lookup that writes a cache is refused in both table modes and on every launch path."""
+    fake = _patch_dynamic_bridge(monkeypatch)
+    server = Path(__file__).parent / "fixtures" / "product_tree" / ".mcp" / "servers" / "sources" / "server.py"
+    monkeypatch.setattr(clean_start, "_sources_launch", lambda: (Path("/fake/python"), server))
+    monkeypatch.setattr(clean_start, "sources_tool_sets", sources_tool_sets)
+    monkeypatch.setattr(clean_start.shutil, "which", lambda n: f"/fake/{n}")
+    for name in ("_real_codex_auth_path", "_active_agy_token_path"):
+        monkeypatch.setattr(clean_start, name, lambda: tmp_path / "sign-in")
+
+    def must_not_run(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a tool was listed or a program was started")
+
+    monkeypatch.setattr(fake, "list_tools", must_not_run)
+    monkeypatch.setattr(clean_start, "probe_mcp_tools", must_not_run)
+    monkeypatch.setattr(clean_start.subprocess, "run", must_not_run)
+    table = _write_tools_table(tmp_path / "tools.json", old_name="query_wikipedia")
+    assert clean_start.main([*start, "--set", str(_write_set(tmp_path)), "--out", str(tmp_path / "out"), flag, str(table)]) == 1
+    assert "query_wikipedia" in capsys.readouterr().err
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("folder", ["capture", "run"])
+def test_count_and_page_check_the_second_request_and_its_wrapper(tmp_path: Path, capsys: pytest.CaptureFixture[str], folder: str) -> None:
+    """Text that Codex puts around a tool answer fails count and shows on the page, for a capture folder and for a run that holds its copies."""
+
+    def write(out: Path, sent: str) -> None:
+        message = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Перевір слово."}]}
+        answer = {"type": "function_call_output", "call_id": "c1", "output": sent}
+        event = {"method": "item/completed", "params": {"item": {"type": "dynamicToolCall", "id": "c1", "tool": "t", "contentItems": [{"type": "inputText", "text": "добре ok"}]}}}
+        live_event = {"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "a1", "text": "Готово."}}}
+        events_dir = out / "preflight" if folder == "run" else out
+        _write_jsonl(events_dir / "app_server_events.jsonl", [event])
+        if folder == "run":
+            _write_jsonl(out / "app_server_events.jsonl", [live_event])
+        (out / "request_body.json").write_text(json.dumps({"input": [message]}), encoding="utf-8")
+        (out / "request_body_2.json").write_text(json.dumps({"input": [message, answer]}), encoding="utf-8")
+
+    clean, wrapped = tmp_path / "clean", tmp_path / "wrapped"
+    write(clean, "добре ok")
+    write(wrapped, "Wall time: 1\nдобре ok")
+    assert clean_start.main(["count", "--out", str(clean), "--language", "uk", "--check-tools"]) == 0
+    assert "Zero English words" in clean_start.render_session_page(clean)
+    capsys.readouterr()
+    assert clean_start.main(["count", "--out", str(wrapped), "--language", "uk", "--check-tools"]) == 1
+    assert "Wall" in capsys.readouterr().err
+    assert "Zero English words" not in clean_start.render_session_page(wrapped)

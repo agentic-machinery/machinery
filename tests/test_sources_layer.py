@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -13,6 +14,8 @@ from typing import Any
 import pytest
 
 from lu_machinery.ops import sources_layer
+
+PRODUCT_TREE = Path(__file__).parent / "fixtures" / "product_tree"
 
 
 def _make_table(
@@ -379,6 +382,7 @@ def test_cli_stdio_roundtrip_over_fake_upstream_subprocess(tmp_path: Path) -> No
         capture_output=True,
         timeout=20,
         check=True,
+        env={**os.environ, "LU_PRODUCT_ROOT": str(PRODUCT_TREE)},
     )
     replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     assert len(replies) == 3
@@ -511,8 +515,8 @@ def test_answer_without_cut_from_marker_stays_byte_for_byte_identical() -> None:
     assert srv_uk_cut.records[-1]["cut_chars"] == 0
 
 
-def test_sum11_outside_cut_strips_dictionary_list_entry_or_reports_non_list() -> None:
-    """'11 томах' outside cut_from is removed when standing in a dictionary list (bullet, inline, JSON) and otherwise reported in the record."""
+def test_sum11_outside_cut_strips_dictionary_list_entry_or_withholds_the_answer() -> None:
+    """'11 томах' outside cut_from is removed when standing in a dictionary list (bullet, inline, JSON) and otherwise the answer is withheld and the record says so."""
     table = _make_table(
         [
             {
@@ -564,7 +568,7 @@ def test_sum11_outside_cut_strips_dictionary_list_entry_or_reports_non_list() ->
     assert "Лишок грошей." in res_inline and "Словник української мови Грінченка" in res_inline
     assert srv_inline.records[-1]["sum11_outside_cut_reported"] is False
 
-    # 3. Non-list prose mentioning "11 томах" -> kept and reported in the record.
+    # 3. Non-list prose naming "11 томах" -> nothing shows which part is its passage, so all of it is withheld.
     prose_text = "У примітці згадано багатотомне видання в 11 томах без переліку джерел."
     srv_prose = sources_layer.SourcesLayerServer(
         table,
@@ -572,6 +576,145 @@ def test_sum11_outside_cut_strips_dictionary_list_entry_or_reports_non_list() ->
         only_tools=True,
     )
     res_prose = srv_prose.call_exposed_tool("query_slovnyk_me", {"word": "том"})["result"]["content"][0]["text"]
-    assert res_prose == prose_text
-    assert srv_prose.records[-1]["cut_chars"] == 0
+    assert res_prose == sources_layer._WITHHELD_TEXT
+    assert srv_prose.records[-1]["cut_chars"] == len(prose_text)
     assert srv_prose.records[-1]["sum11_outside_cut_reported"] is True
+
+
+_PASSAGE = "ЗДАЧА, і, ж. Решта грошей у колгоспній касі."
+
+
+def _word_table(old_name: str = "query_slovnyk_me", param: str = "word") -> sources_layer.ToolsTable:
+    return _make_table(
+        [
+            {
+                "old_name": old_name,
+                "new_name": "словник_мережевий",
+                "description": "Пошук.",
+                "parameters": {param: {"new_name": "слово", "description": "Слово."}},
+            }
+        ]
+    )
+
+
+def _call_in_mode(result: Any, *, only_tools: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the layer's reply and its record for one upstream *result* in one table mode."""
+    upstream = _FakeUpstream([], {"query_slovnyk_me": {"jsonrpc": "2.0", "id": 1, "result": result}})
+    srv = sources_layer.SourcesLayerServer(_word_table(), upstream, only_tools=only_tools)
+    if only_tools:
+        reply = srv.call_exposed_tool("query_slovnyk_me", {"word": "здача"})
+    else:
+        reply = srv.call_exposed_tool("slovnyk_merezhevyi", {"слово": "здача"})
+    return reply, srv.records[-1]
+
+
+@pytest.mark.parametrize("only_tools", [False, True], ids=["tools", "only-tools"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(f"**СУМ-11 — entry**\nverification_authority: false.\n\n{_PASSAGE}", id="heading"),
+        pytest.param(f"Словник української мови в 11 томах (СУМ-11)\n{_PASSAGE}\n\nВеликий тлумачний словник\nРешта.", id="heading-between-dictionaries"),
+        pytest.param(f"### Result 1\n- Soviet-occupation СУМ-11 (1970–1980)\n- **Contrast excerpt**: {_PASSAGE}\n- словник", id="bullets"),
+        pytest.param(f"{_PASSAGE} Словник української мови в 11 томах. Орфографічний словник.", id="sentences"),
+        pytest.param(f"{_PASSAGE}; Словник української мови в 11 томах; Орфографічний словник", id="semicolons"),
+        pytest.param(f"**URL**: https://slovnyk.me/dict/sum/zdacha\n\n{_PASSAGE}", id="address"),
+        pytest.param({"notice": "СУМ-11: contrast only", "definition": _PASSAGE}, id="json-notice-beside-passage"),
+        pytest.param({"query": {"dict": "sum"}, "text": _PASSAGE}, id="json-slug-beside-passage"),
+        pytest.param({"lines": ["СУМ-11", _PASSAGE]}, id="json-line-before-passage"),
+        pytest.param({"sum11": _PASSAGE}, id="json-key"),
+    ],
+)
+def test_passage_of_the_forbidden_dictionary_never_reaches_the_agent(answer: Any, only_tools: bool) -> None:
+    """An answer that names the dictionary where its passage cannot be separated is withheld, in text, in JSON and in both channels."""
+    text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+    results = [{"content": [{"type": "text", "text": text}]}]
+    if not isinstance(answer, str):  # the text channel alone does not say where the passage comes from
+        results.append({"content": [{"type": "text", "text": _PASSAGE}], "structuredContent": answer})
+    for result in results:
+        reply, record = _call_in_mode(result, only_tools=only_tools)
+        assert "ЗДАЧА" not in json.dumps(reply, ensure_ascii=False)
+        assert sources_layer._WITHHELD_TEXT in json.dumps(reply, ensure_ascii=False)
+        assert record["sum11_outside_cut_reported"] is True and record["cut_chars"] > 0
+
+
+@pytest.mark.parametrize("only_tools", [False, True], ids=["tools", "only-tools"])
+@pytest.mark.parametrize("name", [{"dictionary_slug": "sum"}, {"dictionary_label": "Словник української мови в 11 томах (СУМ-11)"}, {"source_id": "sum11"}])
+def test_mixed_records_lose_only_the_forbidden_one(name: dict[str, str], only_tools: bool) -> None:
+    """A record of the forbidden dictionary goes from both channels, with the summary that repeats it; its neighbour stays."""
+    other = {"dictionary_slug": "vts", "text": "здача: решта грошей"}
+    envelope = {"hits": [{**name, "text": _PASSAGE}, other], "summary_prose": _PASSAGE}
+    for result in (
+        {"content": [{"type": "text", "text": json.dumps(envelope, ensure_ascii=False)}]},
+        {"content": [{"type": "text", "text": _PASSAGE}], "structuredContent": envelope},
+    ):
+        reply, record = _call_in_mode(result, only_tools=only_tools)
+        assert "ЗДАЧА" not in json.dumps(reply, ensure_ascii=False)
+        assert json.loads(reply["result"]["content"][0]["text"]) == {"hits": [other]}
+        assert record["sum11_outside_cut_removed"] == 1 and record["sum11_outside_cut_reported"] is False
+
+
+@pytest.mark.parametrize("name", ["11 томах", "11\u00a0томах", "11-ти томах", "СУМ-11", "сум 11", "СУМ\u201111", "СУМ–11", "СУМ11", "**СУМ**-11", "sum11", "SUM_11", "query_sum11"])
+def test_every_spelling_of_the_forbidden_dictionary_is_one_name(name: str) -> None:
+    """Each joining sign and both alphabets give the same name, in text, as a JSON value and as a key."""
+    assert all(sources_layer.names_sum11(node) for node in (f"Джерело: {name}.", {"a": [name]}, {name: 1}))
+
+
+@pytest.mark.parametrize("node", ["СУМ-20", "ЕСУМ, том 11", "111 томах", "СУМ-110", "Мене бере сум. 11 травня.", "newsum", {"word": "сум"}, {"dict": "newsum"}])
+def test_other_sources_and_the_word_itself_are_not_the_forbidden_dictionary(node: Any) -> None:
+    """Allowed dictionaries and the ordinary word for sadness pass."""
+    assert not sources_layer.names_sum11(node)
+
+
+@pytest.mark.parametrize("only_tools", [False, True], ids=["tools", "only-tools"])
+def test_typed_error_with_a_false_wire_flag_is_an_error_for_both_clients(only_tools: bool) -> None:
+    """A lookup the server calls failed is failed for the MCP client, for Codex and in the record; an ambiguous stress is not."""
+    failed = {"status": "error", "error_code": "source_unavailable", "summary_prose": "UNAVAILABLE"}
+    ambiguous = {"status": "error", "disposition": "ambiguous"}
+    for structured, is_error in ((failed, True), (ambiguous, False)):
+        result = {"content": [{"type": "text", "text": "UNAVAILABLE"}], "structuredContent": structured, "isError": False}
+        reply, record = _call_in_mode(result, only_tools=only_tools)
+        assert reply["result"]["isError"] is is_error and record["is_error"] is is_error
+        assert sources_layer.mcp_reply_to_dynamic_tool_response(reply)["success"] is not is_error
+        assert sources_layer.mcp_reply_to_dynamic_tool_response({"result": result})["success"] is not is_error
+
+
+@pytest.mark.parametrize("only_tools", [False, True], ids=["tools", "only-tools"])
+@pytest.mark.parametrize("result", [{}, {"content": None}, {"content": "текст"}, {"content": [{"type": "text", "text": 7}]}, {"content": [{"type": "image", "data": "x"}]}])
+def test_malformed_content_is_a_recorded_error_not_an_empty_answer(result: dict[str, Any], only_tools: bool) -> None:
+    """Content that is no list of text items fails the call in the reply, in the record and for Codex."""
+    reply, record = _call_in_mode(result, only_tools=only_tools)
+    assert "malformed" in reply["error"]["message"] and record["is_error"] is True
+    assert sources_layer.mcp_reply_to_dynamic_tool_response(reply)["success"] is False
+    assert sources_layer.mcp_reply_to_dynamic_tool_response({"result": result})["success"] is False
+
+
+def test_table_that_does_not_fit_the_upstream_parameters_is_refused_before_the_tool_is_shown() -> None:
+    """A mistyped or left-out required parameter stops tools/list and is named; a left-out optional one does not."""
+    schema = {"type": "object", "properties": {"word": {"type": "string"}, "dict": {"type": "string"}}, "required": ["word"]}
+    upstream = _FakeUpstream([{"name": "query_slovnyk_me", "inputSchema": schema}], {})
+    for param, named in (("wrod", r"query_slovnyk_me.*'wrod'.*'word'"), ("dict", r"query_slovnyk_me.*\[\].*'word'")):
+        with pytest.raises(sources_layer.UpstreamError, match=named):
+            sources_layer.SourcesLayerServer(_word_table(param=param), upstream).list_exposed_tools()
+    listed = sources_layer.SourcesLayerServer(_word_table(), upstream).list_exposed_tools()
+    assert listed[0]["inputSchema"]["required"] == ["слово"]
+
+
+@pytest.mark.parametrize("flag", ["--tools", "--only-tools"])
+def test_layer_program_refuses_a_persisting_tool_before_it_starts_the_server(flag: str, tmp_path: Path) -> None:
+    """The program that AGY starts checks the table itself, so a table changed after the launcher's check is refused too."""
+    started = tmp_path / "started"
+    server = tmp_path / "server.py"
+    server.write_text(f"open({str(started)!r}, 'w')\n", encoding="utf-8")
+    table = tmp_path / "tools.json"
+    table.write_text(
+        json.dumps({"server": "словник", "tools": [{"old_name": "query_wikipedia", "new_name": "вікі", "description": "Пошук.", "parameters": {}}]}),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "lu_machinery.ops.sources_layer", flag, str(table), "--upstream-cmd", sys.executable, str(server)],
+        input='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}\n',
+        text=True, capture_output=True, timeout=20, check=False,
+        env={**os.environ, "LU_PRODUCT_ROOT": str(PRODUCT_TREE)},
+    )
+    assert proc.returncode != 0 and "query_wikipedia" in proc.stderr
+    assert not started.exists()

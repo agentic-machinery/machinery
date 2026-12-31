@@ -30,7 +30,7 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -61,9 +61,9 @@ _ROMAN_ENGLISH_WORDS: frozenset[str] = frozenset({"MIX"})
 ENGLISH_BLOCK_WORD_LIMIT = 0  # not-a-parameter: zero-English policy for Ukrainian runs
 PREVIEW_CHARS = 80  # not-a-parameter: table preview column width
 NOT_VISIBLE = "not visible"
-_PREFLIGHT_UK_SENTENCE = "Привітайся одним реченням."
 
 _META_FILE = "clean_start_meta.json"
+_PREFLIGHT_DIR = "preflight"
 _TOOL_DESC_FILE = "tool_descriptions.json"
 _REQUEST_BODY_FILE = "request_body.json"
 _REQUEST_BODY_2_FILE = "request_body_2.json"
@@ -849,23 +849,21 @@ def _resolve_mcp_server(
     """Resolve the stdio MCP server for AGY reviewer runs (``sources`` or ``sources_layer``)."""
     if tools_file is not None and only_tools_file is not None:
         raise ValueError("cannot combine --tools and --only-tools")
+    python_bin, sources_server = _sources_launch()
+    readers, writers = sources_tool_sets(sources_server)
     if tools_file is not None:
         resolved = tools_file.resolve()
-        table = sources_layer.load_tools_table(resolved)
+        table = sources_layer.load_tools_table(resolved, readers=readers)
         declared = None if names_mode == "cyrillic" else tuple(t.exposed_name(names_mode) for t in table.tools)
         args = ["-m", "lu_machinery.ops.sources_layer", "--tools", str(resolved), "--names", names_mode]
         if record_path is not None:
             args.extend(["--record", str(record_path)])
         return _McpServerSpec(table.server_wire_name, str(Path(sys.executable)), tuple(args), _sources_layer_env(), declared)
 
-    python_bin, sources_server = _sources_launch()
-    readers, writers = sources_tool_sets(sources_server)
     base_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
     if only_tools_file is not None:
         resolved = only_tools_file.resolve()
-        selected = tuple(t.old_name for t in sources_layer.load_tools_table(resolved).tools)
-        if unsupported := sorted(set(selected) - set(readers)):
-            raise ValueError(f"--only-tools contains non-read-only or unknown sources tools: {unsupported!r}")
+        selected = tuple(t.old_name for t in sources_layer.load_tools_table(resolved, readers=readers).tools)
         denied = tuple(sorted((set(readers) | set(writers)) - set(selected)))
         args = ["-m", "lu_machinery.ops.sources_layer", "--only-tools", str(resolved)]
         if record_path is not None:
@@ -959,18 +957,14 @@ class _DynamicToolBridge:
         else:
             cmd, env = sources_layer.default_sources_command()
             self._upstream = sources_layer.StdioUpstreamClient(cmd, env=env)
+        readers, _ = sources_tool_sets(_sources_launch()[1])
         if self.tools_file is not None:
-            table = sources_layer.load_tools_table(self.tools_file)
+            table = sources_layer.load_tools_table(self.tools_file, readers=readers)
             self.server_name = table.server_wire_name
             self._layer = sources_layer.SourcesLayerServer(table, self._upstream, record_path=self.record_path, names="latin")
             return self
-        _, sources_server = _sources_launch()
-        readers, _ = sources_tool_sets(sources_server)
         if self.only_tools_file is not None:
-            table = sources_layer.load_tools_table(self.only_tools_file)
-            selected = tuple(t.old_name for t in table.tools)
-            if unsupported := sorted(set(selected) - set(readers)):
-                raise ValueError(f"--only-tools contains non-read-only or unknown sources tools: {unsupported!r}")
+            table = sources_layer.load_tools_table(self.only_tools_file, readers=readers)
             self._layer = sources_layer.SourcesLayerServer(table, self._upstream, record_path=self.record_path, only_tools=True)
             self.server_name = "sources"
             return self
@@ -1692,14 +1686,16 @@ def run_reviewer(
     return meta_path
 
 
-def _find_request_2_wrapper_violations(
-    request_2_path: Path, events_path: Path, *, allow_rest: Sequence[str] = ()
-) -> list[EnglishViolation]:
+def _find_request_2_wrapper_violations(request_path: Path, *, allow_rest: Sequence[str] = ()) -> list[EnglishViolation]:
     """Check whether Codex wrapped ``function_call_output`` in request #2 with extra English text."""
-    if not request_2_path.is_file() or not events_path.is_file():
+    request_2_path = request_path.parent / _REQUEST_BODY_2_FILE
+    if not request_2_path.is_file():
         return []
+    # A run folder holds copies of the requests; the events that belong to them stay in its preflight folder.
+    preflight = request_path.parent / _PREFLIGHT_DIR
+    events_path = (preflight if preflight.is_dir() else request_path.parent) / _APP_SERVER_EVENTS_FILE
     returned_by_id: dict[str, str] = {}
-    for ev in _iter_jsonl(events_path):
+    for ev in _iter_jsonl(events_path) if events_path.is_file() else ():
         if ev.get("method") == "item/completed" and isinstance(ev.get("params"), Mapping):
             item = ev["params"].get("item")
             if isinstance(item, Mapping) and item.get("type") == "dynamicToolCall" and (cid := str(item.get("id") or "")):
@@ -1715,25 +1711,40 @@ def _find_request_2_wrapper_violations(
             continue
         cid = str(item.get("call_id") or "")
         sent_output = _extract_content_text(item.get("output"))
-        expected = returned_by_id.get(cid)
-        if expected is None or sent_output == expected:
-            continue
+        expected = returned_by_id.get(cid, "")  # without its event, all of the answer counts as wrapper text
         residual = strip_allowed_text(sent_output.replace(expected, "", 1) if expected else sent_output, allow_rest)
         if words := tuple(find_english_words(residual)):
             violations.append(EnglishViolation("tool answer wrapper (request 2)", cid or "function_call_output", words, residual.strip()))
     return violations
 
 
-def _check_captured_requests(request_path: Path, *, allow_rest: Sequence[str]) -> tuple[CountReport, CountReport | None, list[EnglishViolation]]:
+def _check_captured_requests(
+    request_path: Path, *, allow_rest: Sequence[str], check_tools: bool = True
+) -> tuple[CountReport, CountReport | None, list[EnglishViolation]]:
+    """Check both captured requests: the one list for ``request``, the writer's start and ``count``."""
     report_1 = parse_codex_request(request_path)
-    violations = find_english_violations(report_1, allow_rest=allow_rest, check_tool_descriptions=True)
+    violations = find_english_violations(report_1, allow_rest=allow_rest, check_tool_descriptions=check_tools)
     request_2_path = request_path.parent / _REQUEST_BODY_2_FILE
     report_2: CountReport | None = None
     if request_2_path.is_file():
         report_2 = parse_codex_request(request_2_path)
-        violations.extend(find_english_violations(report_2, allow_rest=allow_rest, check_tool_descriptions=True))
-        violations.extend(_find_request_2_wrapper_violations(request_2_path, request_path.parent / _APP_SERVER_EVENTS_FILE, allow_rest=allow_rest))
+        violations.extend(find_english_violations(report_2, allow_rest=allow_rest, check_tool_descriptions=check_tools))
+        violations.extend(_find_request_2_wrapper_violations(request_path, allow_rest=allow_rest))
     return report_1, report_2, violations
+
+
+def _check_reviewer_texts(
+    *, set_dir: Path, message_file: Path | None, tools_file: Path | None, only_tools_file: Path | None, allow_rest: Sequence[str]
+) -> list[EnglishViolation]:
+    """Check a reviewer's instructions, message and tool texts as the writer's captured request is checked, without AGY."""
+    _, instructions_text, prompt_text = _load_set_inputs(set_dir, message_file)
+    server = _resolve_mcp_server(tools_file, only_tools_file=only_tools_file)
+    rows = [
+        _make_row("basic instructions", "instructions.md", instructions_text, from_tool=False),
+        _make_row("user message", "user", prompt_text, from_tool=False),
+        *_extract_request_tool_rows(probe_mcp_tools(server), prefix=server.name),
+    ]
+    return find_english_violations(CountReport("agy", set_dir, tuple(rows)), allow_rest=allow_rest, check_tool_descriptions=True)
 
 
 def run_clean_start(
@@ -1751,33 +1762,27 @@ def run_clean_start(
 ) -> Path:
     """Run ``role`` with optional Ukrainian zero-English pre-flight gate before any live model call."""
     allow_rest = load_allow_rest(allow_rest_file)
-    runner = run_writer if role == "writer" else run_reviewer
     captured_request_path: Path | None = None
 
+    if language == "uk" and role == "reviewer":
+        if violations := _check_reviewer_texts(
+            set_dir=set_dir, message_file=message_file, tools_file=tools_file, only_tools_file=only_tools_file, allow_rest=allow_rest
+        ):
+            raise EnglishLeakError(format_violations(violations))
+        raise RuntimeError(
+            "Refused: AGY cannot show its real request before the model gets it, so a Ukrainian reviewer start cannot be checked. "
+            "The instructions, the message and the tool texts hold no English."
+        )
     if language == "uk":
-        out = _prepare_out_dir(out_dir)
-        preflight_dir = out / "preflight"
-        preflight_timeout = min(timeout, _PREFLIGHT_TIMEOUT_S)
-        if role == "writer":
-            captured_request_path = record_codex_request(
-                set_dir=set_dir, out_dir=preflight_dir, message_file=message_file, files_dir=files_dir,
-                tools_file=tools_file, only_tools_file=only_tools_file, timeout=preflight_timeout,
-            )
-            _, _, violations = _check_captured_requests(captured_request_path, allow_rest=allow_rest)
-        else:
-            canary_file = out / "_preflight_message.txt"
-            canary_file.write_text(_PREFLIGHT_UK_SENTENCE + "\n", encoding="utf-8")
-            try:
-                runner(
-                    set_dir=set_dir, out_dir=preflight_dir, message_file=canary_file, files_dir=files_dir,
-                    tools_file=tools_file, only_tools_file=only_tools_file, timeout=preflight_timeout,
-                )
-            finally:
-                canary_file.unlink(missing_ok=True)
-            violations = find_english_violations(count_session(preflight_dir), allow_rest=allow_rest, check_tool_descriptions=tools_file is not None)
+        captured_request_path = record_codex_request(
+            set_dir=set_dir, out_dir=_prepare_out_dir(out_dir) / _PREFLIGHT_DIR, message_file=message_file, files_dir=files_dir,
+            tools_file=tools_file, only_tools_file=only_tools_file, timeout=min(timeout, _PREFLIGHT_TIMEOUT_S),
+        )
+        _, _, violations = _check_captured_requests(captured_request_path, allow_rest=allow_rest)
         if violations:
             raise EnglishLeakError(format_violations(violations))
 
+    runner = run_writer if role == "writer" else run_reviewer
     meta_path = runner(
         set_dir=set_dir, out_dir=out_dir, message_file=message_file, files_dir=files_dir,
         tools_file=tools_file, only_tools_file=only_tools_file, timeout=timeout,
@@ -1916,6 +1921,9 @@ def build_session_proof(out_dir: Path) -> SessionProofData:
         else:
             base, lookups, thoughts, answers, has_hidden = _parse_agy_session(session_path)
         report = _merge_tool_rows(base, out_dir, request_path)
+    if request_path is not None:
+        wrappers = [_make_row(v.block, v.origin, v.text, from_tool=False) for v in _find_request_2_wrapper_violations(request_path)]
+        report = replace(report, rows=(*report.rows, *wrappers))
 
     recorded_requests = tuple(
         (f"{label} ({fname})", (out_dir / fname).read_text(encoding="utf-8"))
@@ -2186,15 +2194,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         report = count_session(args.out_dir)
         allow_rest = load_allow_rest(args.allow_rest_file)
+        check_tools = bool(args.check_tools or _load_meta(args.out_dir).get("uses_tools_layer"))
+        if (captured := _detect_request_record(args.out_dir)) is not None:
+            _, _, violations = _check_captured_requests(captured, allow_rest=allow_rest, check_tools=check_tools)
+        else:
+            violations = find_english_violations(report, allow_rest=allow_rest, check_tool_descriptions=check_tools)
     except _COMMAND_ERRORS as exc:
         print(f"clean_start count failed: {exc}", file=sys.stderr)
         return 2
     print(format_table(report))
-    if args.language == "uk":
-        check_tools = bool(args.check_tools or _load_meta(args.out_dir).get("uses_tools_layer"))
-        if violations := find_english_violations(report, allow_rest=allow_rest, check_tool_descriptions=check_tools):
-            print(format_violations(violations), file=sys.stderr)
-            return 1
+    if args.language == "uk" and violations:
+        print(format_violations(violations), file=sys.stderr)
+        return 1
     return 0
 
 
