@@ -5,6 +5,8 @@ Defect classes covered:
 - AC-02: missing reflink support, dirty/missing seed, mid-checkout stop after copy, or concurrent starts/renewals
   corrupt a checkout, leak ignored/dirty files, hang, or fail instead of falling back cleanly.
 - AC-03: ext4 hosts run extra Git commands or create seed directories when reflink is unsupported.
+- AC-02 also: a renewal stopped by a kill leaves an old seed or a metadata file for ever; changed ``.gitattributes``,
+  a seed changed during the copy, a repository hook, or withheld files reach a job's checkout.
 - AC-04: editing a shared checkout mutates the seed or another checkout created from the same seed.
 """
 
@@ -17,6 +19,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -119,6 +122,11 @@ def _make_fixture_repo(tmp_path: Path) -> tuple[Path, str, str, Path]:
     return repo, c1, c2, hook_log
 
 
+def _disable_reflink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take the plain Git way on every file system, also where the test folder is on XFS."""
+    monkeypatch.setattr(sc, "supports_reflink", lambda _d: False)
+
+
 def _enable_simulated_reflink(monkeypatch: pytest.MonkeyPatch) -> None:
     """Enable the full shared-checkout path on ext4 CI runners using ``cp -a --reflink=auto``."""
     monkeypatch.setattr(sc, "supports_reflink", lambda _d: True)
@@ -127,7 +135,7 @@ def _enable_simulated_reflink(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _make_host(tmp_path: Path, primary: Path, name: str = "state") -> hs.Host:
     state = tmp_path / name
-    state.mkdir(mode=0o700)
+    state.mkdir(mode=0o700, exist_ok=True)
     settings_path = tmp_path / f"{name}.json"
     settings = hs.ServeSettings(server="peer-a", state_root=state, wheel_sha256=WHEEL, repositories={ORIGIN: primary})
     return hs.Host(settings, settings_path)
@@ -145,9 +153,9 @@ def test_full_checkout_matches_plain_git_for_hands_serve_and_create_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC-01: full checkouts made via shared seed match plain Git byte-for-byte and keep unchanged inodes."""
-    repo, c1, c2, hook_log = _make_fixture_repo(tmp_path)
+    repo, c1, c2, _ = _make_fixture_repo(tmp_path)
 
-    # Plain checkouts (real ext4 -> no reflink).
+    _disable_reflink(monkeypatch)
     host_plain = _make_host(tmp_path, repo, "state-plain")
     nonce_p = "1" * 32
     h_p = pl.run_hash("t-plain", nonce_p)
@@ -177,7 +185,6 @@ def test_full_checkout_matches_plain_git_for_hands_serve_and_create_worktree(
     nonce_s1, nonce_s2 = "2" * 32, "3" * 32
     h_s1, h_s2 = pl.run_hash("t-s1", nonce_s1), pl.run_hash("t-s2", nonce_s2)
     host_shared.prepare(h_s1, "t-s1", nonce_s1, {"branch": "placed/s1", "origin_url": ORIGIN, "head": c1, "base": c1})
-    hook_lines_before = len(hook_log.read_text(encoding="utf-8").splitlines()) if hook_log.exists() else 0
     inodes_after_clone.clear()
     host_shared.prepare(h_s2, "t-s2", nonce_s2, {"branch": "placed/s2", "origin_url": ORIGIN, "head": c2, "base": c1})
     placed_shared = host_shared.run_dir(h_s2) / "checkout"
@@ -190,7 +197,6 @@ def test_full_checkout_matches_plain_git_for_hands_serve_and_create_worktree(
     assert not (placed_shared / "data").exists()
     assert ((placed_shared / "keep.txt").lstat().st_ino, (placed_shared / "keep.txt").lstat().st_mtime_ns) == inodes_after_clone["keep.txt"]
     assert ((placed_shared / "sub" / "exec.sh").lstat().st_ino, (placed_shared / "sub" / "exec.sh").lstat().st_mtime_ns) == inodes_after_clone["sub/exec.sh"]
-    assert len(hook_log.read_text(encoding="utf-8").splitlines()) > hook_lines_before
 
     # create_worktree full checkout: build seed at c1, then create c2 worktree.
     wt_seed = repo / ".worktrees" / "dispatch" / "codex" / "full-seed"
@@ -216,13 +222,14 @@ def test_full_checkout_matches_plain_git_for_hands_serve_and_create_worktree(
     assert _run_git(wt_ref, "rev-parse", "HEAD").stdout.strip() == c2
 
 
-def test_sparse_checkout_matches_plain_git_including_withheld(
+def test_sparse_checkout_matches_plain_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC-01: sparse checkouts (default excludes + withheld paths) match plain Git byte-for-byte."""
+    """AC-01: sparse checkouts (default excludes) match plain Git byte-for-byte."""
     repo, c1, c2, _ = _make_fixture_repo(tmp_path)
+    _disable_reflink(monkeypatch)
     wt_plain = repo / ".worktrees" / "dispatch" / "codex" / "sp-plain"
-    dispatch_git.create_worktree(repo, wt_plain, "codex/sp-plain", c2, full_checkout=False, withheld_paths=("withheld.txt",))
+    dispatch_git.create_worktree(repo, wt_plain, "codex/sp-plain", c2, full_checkout=False)
 
     _enable_simulated_reflink(monkeypatch)
     inodes_after_clone: dict[str, tuple[int, int]] = {}
@@ -237,14 +244,13 @@ def test_sparse_checkout_matches_plain_git_including_withheld(
     monkeypatch.setattr(sc, "clone_tree", record_clone)
     # Seed at c1, then sparse checkout at c2.
     wt_s1 = repo / ".worktrees" / "dispatch" / "codex" / "sp-seed"
-    dispatch_git.create_worktree(repo, wt_s1, "codex/sp-seed", c1, full_checkout=False, withheld_paths=("withheld.txt",))
+    dispatch_git.create_worktree(repo, wt_s1, "codex/sp-seed", c1, full_checkout=False)
     inodes_after_clone.clear()
     wt_shared = repo / ".worktrees" / "dispatch" / "codex" / "sp-shared"
-    dispatch_git.create_worktree(repo, wt_shared, "codex/sp-shared", c2, full_checkout=False, withheld_paths=("withheld.txt",))
+    dispatch_git.create_worktree(repo, wt_shared, "codex/sp-shared", c2, full_checkout=False)
 
     assert _snapshot_tree(wt_shared) == _snapshot_tree(wt_plain)
     assert not (wt_shared / "curriculum").exists()
-    assert not (wt_shared / "withheld.txt").exists()
     assert _run_git(wt_shared, "status", "--porcelain", "--ignored").stdout == ""
     assert _run_git(wt_shared, "config", "--worktree", "--list").stdout == _run_git(
         wt_plain, "config", "--worktree", "--list"
@@ -258,12 +264,11 @@ def test_sparse_checkout_matches_plain_git_including_withheld(
 def test_no_reflink_support_falls_back_once_with_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """AC-02: if cp --reflink=always fails, remove attempt, log once, and succeed via plain Git."""
+    """AC-02: if the reflink cp fails, remove attempt, log once, and succeed via plain Git."""
     repo, c1, c2, _ = _make_fixture_repo(tmp_path)
-    assert not sc.supports_reflink(tmp_path)
-
-    # Trick probe into returning True while leaving real `--reflink=always` on ext4 so `cp` fails.
+    # The probe says yes, and the real `cp` then refuses its option on every file system.
     monkeypatch.setattr(sc, "supports_reflink", lambda _d: True)
+    monkeypatch.setattr(sc, "_CP_REFLINK", "--reflink=refused-by-test")
     host = _make_host(tmp_path, repo)
     nonce = "4" * 32
     h = pl.run_hash("t-noreflink", nonce)
@@ -519,15 +524,160 @@ def test_two_starts_at_once_and_concurrent_seed_renewal(
         fb.result(timeout=15.0)
 
 
+def _checkout_both_ways(tmp_path: Path, repo: Path, commit: str, name: str) -> tuple[Path, Path]:
+    """One checkout of ``commit`` by each caller: ``Host.prepare`` and ``create_worktree``."""
+    host = _make_host(tmp_path, repo, f"state-{name}")
+    nonce = hashlib.sha256(name.encode()).hexdigest()[:32]
+    h = pl.run_hash(f"t-{name}", nonce)
+    host.prepare(h, f"t-{name}", nonce, {"branch": f"placed/{name}", "origin_url": ORIGIN, "head": commit, "base": commit})
+    worktree = repo / ".worktrees" / "dispatch" / "codex" / name
+    dispatch_git.create_worktree(repo, worktree, f"codex/{name}", commit, full_checkout=True)
+    return host.run_dir(h) / "checkout", worktree
+
+
+def _seed_both_callers(tmp_path: Path, repo: Path, commit: str, name: str) -> None:
+    """Build at ``commit`` the seeds that ``_checkout_both_ways(..., name)`` will use."""
+    (tmp_path / f"state-{name}").mkdir(mode=0o700)
+    for seed_root in (tmp_path / f"state-{name}" / "seeds", repo / ".git" / "dispatch-checkout-seed"):
+        with sc.acquire_seed(repo, seed_root, commit, timeout=15.0) as (_tree, sha):
+            assert sha == commit
+
+
+_STOPPED_RENEWAL = """
+import os, sys
+from pathlib import Path
+from lu_machinery.dispatcher import shared_checkout as sc
+
+repo, seed_root, commit, stop = sys.argv[1:]
+
+def cut_off_removal(path, *args, **kwargs):
+    os.unlink(Path(path) / "use.lock")
+    os._exit(9)
+
+if stop == "removal":
+    sc.shutil.rmtree = cut_off_removal
+else:
+    sc.os.replace = lambda *args, **kwargs: os._exit(9)
+with sc.acquire_seed(Path(repo), Path(seed_root), commit, timeout=15.0, max_age_s=-1.0):
+    pass
+"""
+
+
+@pytest.mark.parametrize("stop", ["removal", "publish"])
+def test_renewal_after_a_killed_renewal_leaves_only_the_current_seed(tmp_path: Path, stop: str) -> None:
+    """AC-02: what a renewal killed while it removes the old seed, or before it publishes, left behind stays for ever."""
+    repo, c1, c2, _ = _make_fixture_repo(tmp_path)
+    seed_root = tmp_path / "seeds"
+    with sc.acquire_seed(repo, seed_root, c1, timeout=15.0):
+        pass
+    killed = subprocess.run(
+        [sys.executable, "-c", _STOPPED_RENEWAL, str(repo), str(seed_root), c2, stop],
+        cwd=Path(sc.__file__).parents[2], capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert killed.returncode == 9, killed.stderr
+    repo_dir = _seed_repo_dir(seed_root, repo)
+    assert len(os.listdir(repo_dir / "generations")) == 2, "the stop must leave something to clean"
+
+    with sc.acquire_seed(repo, seed_root, c2, timeout=15.0, max_age_s=-1.0) as (tree, sha):
+        assert sha == c2
+        assert os.listdir(repo_dir / "generations") == [tree.parent.name]
+    assert sorted(os.listdir(repo_dir)) == ["current.json", "generations", "renew.lock"]
+
+
+@pytest.mark.parametrize("where", [".gitattributes", "sub/.gitattributes"])
+def test_changed_gitattributes_give_the_bytes_of_plain_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str,
+) -> None:
+    """AC-01: a file with the same blob keeps the seed's line endings when only its ``eol`` attribute changed."""
+    repo, _, _, _ = _make_fixture_repo(tmp_path)
+    (repo / "sub" / "same.txt").write_text("one\ntwo\n", encoding="utf-8")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-q", "-m", "before")
+    before = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / where).write_text("*.txt text eol=crlf\n", encoding="utf-8")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-q", "-m", "after")
+    after = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    _disable_reflink(monkeypatch)
+    plain = _checkout_both_ways(tmp_path, repo, after, "plain")
+    assert (plain[0] / "sub" / "same.txt").read_bytes() == b"one\r\ntwo\r\n"
+    _enable_simulated_reflink(monkeypatch)
+    _seed_both_callers(tmp_path, repo, before, "shared")
+    shared = _checkout_both_ways(tmp_path, repo, after, "shared")
+    assert [_snapshot_tree(tree) for tree in shared] == [_snapshot_tree(tree) for tree in plain]
+
+
+@pytest.mark.parametrize("change", ["edit", "untracked", "ignored"])
+def test_seed_changed_during_the_copy_never_reaches_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    """AC-02: bytes that enter after the seed was found clean are handed to the job as its checkout."""
+    repo, c1, c2, _ = _make_fixture_repo(tmp_path)
+    _run_git(repo, "config", "status.showUntrackedFiles", "no")  # must not hide the added file
+    _disable_reflink(monkeypatch)
+    plain = _checkout_both_ways(tmp_path, repo, c2, "plain")
+
+    _enable_simulated_reflink(monkeypatch)
+    _seed_both_callers(tmp_path, repo, c1, "shared")
+    real_clone = sc.clone_tree
+    copied: list[Path] = []
+
+    def changed_clone(seed_tree: Path, target: Path, *, timeout: float) -> None:
+        real_clone(seed_tree, target, timeout=timeout)
+        name = {"edit": "keep.txt", "untracked": "leak.txt", "ignored": "leak.ignored"}[change]
+        (target / name).write_text("other-job-work\n", encoding="utf-8")
+        copied.append(target)
+
+    monkeypatch.setattr(sc, "clone_tree", changed_clone)
+    shared = _checkout_both_ways(tmp_path, repo, c2, "shared")
+    assert len(copied) == 2, "both callers must have copied the changed seed"
+    assert [_snapshot_tree(tree) for tree in shared] == [_snapshot_tree(tree) for tree in plain]
+    assert not any(target.name.endswith(".partial") and target.exists() for target in copied)
+
+
+def test_shared_checkout_runs_no_post_checkout_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-02: the step that moves the copied seed to the wanted commit runs the repository's post-checkout hook."""
+    repo, c1, c2, hook_log = _make_fixture_repo(tmp_path)
+    _enable_simulated_reflink(monkeypatch)
+    _seed_both_callers(tmp_path, repo, c1, "shared")
+    for tree in _checkout_both_ways(tmp_path, repo, c2, "shared"):
+        assert _run_git(tree, "rev-parse", "HEAD").stdout.strip() == c2
+    assert not hook_log.exists()
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_withheld_files_never_lie_in_the_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full: bool) -> None:
+    """AC-02: the copy of the whole seed puts withheld files into the job's folder before the sparse rules remove them."""
+    repo, _, c2, _ = _make_fixture_repo(tmp_path)
+    trees = repo / ".worktrees" / "dispatch" / "codex"
+    _disable_reflink(monkeypatch)
+    dispatch_git.create_worktree(repo, trees / "plain", "codex/plain", c2, full_checkout=full, withheld_paths=("withheld.txt",))
+
+    _enable_simulated_reflink(monkeypatch)
+    real_clone = sc.clone_tree
+    seen: list[str] = []
+
+    def watching_clone(seed_tree: Path, target: Path, *, timeout: float) -> None:
+        real_clone(seed_tree, target, timeout=timeout)
+        seen.extend(str(path) for path in target.rglob("withheld.txt"))
+
+    monkeypatch.setattr(sc, "clone_tree", watching_clone)
+    dispatch_git.create_worktree(repo, trees / "shared", "codex/shared", c2, full_checkout=full, withheld_paths=("withheld.txt",))
+    assert seen == []
+    assert not (trees / "shared" / "withheld.txt").exists()
+    assert _snapshot_tree(trees / "shared") == _snapshot_tree(trees / "plain")
+
+
 # --------------------------------------------------------------------------------------------- AC-03
 
 
 def test_ext4_git_calls_unchanged_for_hands_serve_and_create_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC-03: on ext4 (no reflink support), both callers invoke the exact same Git commands as before."""
+    """AC-03: without reflink support (ext4), both callers invoke the exact same Git commands as before."""
     repo, c1, c2, _ = _make_fixture_repo(tmp_path)
-    assert not sc.supports_reflink(tmp_path), "this test verifies real non-reflink filesystem invariance"
+    _disable_reflink(monkeypatch)
 
     # 1) hands_serve.Host.prepare
     host = _make_host(tmp_path, repo)

@@ -756,7 +756,8 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
                     on_reserved()
                     path.mkdir()
                     reserved = True
-            if not shared_checkout.try_shared_worktree(
+            # The shared way copies the whole seed first, so withheld files would lie in the job's folder for a time.
+            if withheld_paths or not shared_checkout.try_shared_worktree(
                 repo, path, branch, sha, seed_root=seed_root, timeout=WORKTREE_LOCK_TIMEOUT,
                 run_git=run_git, repo_lock=lambda: worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT),
                 ensure_config=ensure_config, apply_sparse=apply_sparse,
