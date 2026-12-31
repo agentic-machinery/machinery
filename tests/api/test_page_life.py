@@ -3567,6 +3567,71 @@ def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke
     assert set(offline) == set(pages) and not any(p["release"]["ready"] for p in offline.values())
 
 
+def test_kubedojo_incomplete_coverage_keeps_only_revision_bound_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bad sibling must neither hide valid smoke nor let an unmatched page borrow it."""
+    from lu_machinery.api import lesson_acceptance
+
+    kd = tmp_path / telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY].local_name
+    docs = kd / "src/content/docs/linux"
+    docs.mkdir(parents=True)
+    layers = dict.fromkeys(("page_presence", "structural_checks", "lab_execution", "deployed_smoke"), "pass")
+    refs = {"reviewer_refs": ["review"], "evidence_refs": ["smoke"]}
+    receipts, rows = [], []
+    for case, override in {
+        "current": {},
+        "invalid": {"invalid": True},
+        "stale": {"stale": True},
+        "old": {"receipt_status": "stale"},
+        "edited": {},
+        "wrong-language": {"locale": "uk"},
+        "missing": {},
+        "no-references": {"references": {}},
+        "different-reviewer": {"references": {**refs, "reviewer_refs": ["other"]}},
+        "different-evidence": {"references": {**refs, "evidence_refs": ["other"]}},
+        "conflict": {"layers": {**layers, "deployed_smoke": "fail"}},
+    }.items():
+        source = docs / f"module-{case}.md"
+        source.write_text(f"---\ntitle: {case}\n---\n")
+        rel = f"linux/{source.name}"
+        digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+        if case == "edited":
+            source.write_text(source.read_text() + "Updated lesson\n")
+        if case != "missing":
+            receipts.append({"path": rel, "page_digest": digest, "disposition": "retain",
+                             "independent_statuses": layers, **refs})
+        rows.append({"path": rel, "locale": "en", "receipt_status": "current", "stale": False,
+                     "invalid": False, "references": refs, "layers": layers, **override})
+    _write_json(kd / "docs/content-upgrade/page-reviews.json", {"schema": "kubedojo.page_reviews.v1", "pages": receipts})
+    report = {"schema": "kubedojo.content_coverage.v1", "coverage_health": "unknown", "pages": rows}
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps(report).encode())
+
+    snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=tmp_path))
+    listing = page_life.project_dashboard_list(snapshot, kind="kubedojo-en")
+    assert len(listing["pages"]) == len(rows)
+    assert [row["title"] for row in listing["pages"] if "deployed_smoke" not in row["release"]["missing"]] == ["current"]
+    for row in listing["pages"]:
+        state = listing["row_states"][row["row_state"]]
+        detail = page_life.project_detail_response(snapshot, kind=row["kind"], slug=row["slug"])
+        assert detail is not None
+        steps = {step["id"]: step["status"] for step in state["steps"]}
+        assert steps == {step["id"]: step["status"] for step in detail["page"]["steps"]}
+        if row["title"] == "current":
+            assert steps == {
+                "page_presence": "done", "structural_checks": "done", "technical_source": "unknown",
+                "editorial_review": "unknown", "lab_execution": "done", "deployed_smoke": "done",
+                "acceptance": "unknown",
+            }
+        else:
+            assert steps["deployed_smoke"] == "unknown"
+    summary = listing["kubedojo"]
+    assert any(error["file"] == "KubeDojo" for error in listing["workflow_errors"])
+    assert summary["sources"]["coverage"] == "unavailable"
+    assert summary["totals"]["accepted"] is None
+    assert summary["tracks"][0]["accepted"] is None
+
+
 def test_kubedojo_missing_final_acceptance_does_not_hide_earlier_steps_or_not_applicable_lab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
