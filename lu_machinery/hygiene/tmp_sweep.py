@@ -101,17 +101,20 @@ from lu_machinery.hygiene.tmp_sweep_ledger import (
     LedgerError,
     LedgerPrefix,
     _read_digest,
+    audit_time,
     build_manifest,
     default_state_dir,
     digest_unverified,
     manifest_mismatches,
     new_id,
     new_run_id,
-    parse_iso,
     sync_directory,
     unproven_nodes,
     utc_iso,
     validate_state_dir,
+)
+from lu_machinery.hygiene.tmp_sweep_ledger import (
+    parse_iso as parse_iso,
 )
 from lu_machinery.orchestration.execution_safe_git import run_git
 from lu_machinery.orchestration.task_record_store import (
@@ -3580,8 +3583,11 @@ def sweep(
                 active_places=active_places, apply=apply and task_inv.complete,
             )
             report["errors"] += report["kept_sessions"]["errors"]
-        report["digest"] = plan_digest(report)
-        return report
+    if ledger.auto_compaction_error:
+        report["ledger_compaction_error"] = ledger.auto_compaction_error
+        report["errors"] += 1
+    report["digest"] = plan_digest(report)
+    return report
 
 
 def _sweep_locked(
@@ -3965,33 +3971,34 @@ def ledger_rows(
     manifest: bool = False,
 ) -> list[dict[str, Any]]:
     """Ledger records matching every given filter, in file order; each carries its entry's original path."""
-    records, _ = ledger.read()
+    records, malformed = ledger.read()
+    if malformed:
+        print(f"tmp-sweep ledger: skipped {malformed} damaged line(s)", file=sys.stderr)
     origins = {r["ledger_id"]: r.get("original_path", "") for r in records if r["event"] == "quarantine"}
     selected = []
+    bad_times = 0
     for record in records:
         origin = origins.get(record["ledger_id"], "")
         if (path and path not in origin) or (entry_id and record["ledger_id"] != entry_id):
             continue
-        pairs = [(record.get("run_id"), record.get("at"))]
-        if record.get("compacted") is True and ("outcome_run_id" in record or "outcome_at" in record):
-            pairs.append((record.get("outcome_run_id"), record.get("outcome_at")))
-
-        def _matches(rid: Any, ts: Any) -> bool:
-            if run_id and rid != run_id:
-                return False
-            try:
-                at = parse_iso(ts)
-            except (KeyError, TypeError, ValueError):
-                at = None
-            return not ((since is not None and (at is None or at < since)) or (until is not None and (at is None or at >= until)))
-
-        if not any(_matches(rid, ts) for rid, ts in pairs):
+        pairs = [(record.get("run_id"), audit_time(record.get("at")))]
+        if record.get("compacted") is True:
+            pairs.append((record.get("outcome_run_id"), audit_time(record.get("outcome_at"))))
+        bad_times += sum(at is None for _, at in pairs)
+        if not any(
+            (not run_id or rid == run_id)
+            and (since is None or (at is not None and at >= since))
+            and (until is None or (at is not None and at < until))
+            for rid, at in pairs
+        ):
             continue
         shown = {"original_path": origin} | record
         if not manifest:
             shown.pop("manifest", None)
             shown.pop("xattr_paths", None)
         selected.append(shown)
+    if bad_times:
+        print(f"tmp-sweep ledger: {bad_times} missing or damaged timestamp(s)", file=sys.stderr)
     return selected
 
 
@@ -4161,7 +4168,7 @@ def ledger_main(argv: list[str]) -> int:
             if days is not None and (not math.isfinite(days) or days <= 0):
                 parser.error("--quarantine-days must be finite and positive")
             rows = quarantine_rows(ledger, now=time.time(), quarantine_s=None if days is None else days * 86400)
-            columns = ("ledger_id", "state", "age_days", "allocated_bytes", "purge_after", "present", "original_path")
+            base_columns = ("ledger_id", "state", "age_days", "allocated_bytes", "purge_after", "present", "original_path")
         else:
             try:
                 since = _since(args.since) if args.since else None
@@ -4177,13 +4184,16 @@ def ledger_main(argv: list[str]) -> int:
                 entry_id=args.ledger_id,
                 manifest=args.manifest,
             )
-            columns = ("at", "event", "ledger_id", "run_id", "original_path", "reason", "outcome", "found", "error")
+            base_columns = ("at", "event", "ledger_id", "run_id", "original_path", "reason", "outcome", "found", "error")
     except LedgerError as error:
         print(f"ledger unavailable or not durable: {error}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(rows, sort_keys=True, indent=2))
         return 0
+    columns = list(base_columns)
+    if any(row.get("compacted") is True for row in rows):
+        columns.extend(("outcome_at", "outcome_run_id"))
     print("| " + " | ".join(columns) + " |")
     print("|" + "---|" * len(columns))
     for row in rows:
@@ -4424,6 +4434,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     except (ValueError, OSError):
         parser.error("invalid or unreadable temporary/task area; no deletion authorized")
+    if "ledger_compaction_error" in report:
+        print(f"ledger compaction failed: {report['ledger_compaction_error']}", file=sys.stderr)
     if args.json:
         print(json.dumps(report, sort_keys=True, indent=2))
     elif args.summary:
