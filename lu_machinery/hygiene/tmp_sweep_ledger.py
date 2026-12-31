@@ -18,6 +18,7 @@ so cleaning the temp area never takes the record of what was removed with it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -74,6 +75,10 @@ class DurabilityError(LedgerError):
     """A directory could not be synced, so a step cannot be recorded as complete; the run stops."""
 
 
+class _CompactionFull(LedgerError):
+    """The replacement ran out of space before it could replace the journal."""
+
+
 def sync_directory(directory: Path | int) -> None:
     """``fsync`` a directory (a path or an open descriptor) so its entries survive power loss.
 
@@ -107,6 +112,25 @@ def utc_iso(epoch: float) -> str:
 
 def parse_iso(value: str) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def audit_time(value: object) -> float | None:
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError, OverflowError, OSError):
+            return parse_iso(value)
+    return None
+
+
+def _required_time(record: dict[str, Any]) -> float:
+    at = audit_time(record.get("at"))
+    if at is None:
+        raise LedgerError("damaged ledger timestamp")
+    return at
+
+
+def _valid_event(record: dict[str, Any]) -> bool:
+    event = record.get("event")
+    return isinstance(event, str) and bool(event) and (event != "reconciled" or isinstance(record.get("outcome"), str))
 
 
 def new_id() -> str:
@@ -153,16 +177,16 @@ class Entry:
 
     @property
     def quarantined_at(self) -> float:
-        return parse_iso(self.intent["at"])
+        return _required_time(self.intent)
 
     @property
     def confirmed_at(self) -> float | None:
         # A copy creates new inodes. Only their write check gets a new
         # baseline. Retention always starts at the original intent.
         if self.relocation:
-            return parse_iso(self.relocation["at"])
+            return _required_time(self.relocation)
         confirmed = [r for r in self.records if r["event"] == "quarantined"]
-        return parse_iso(confirmed[-1]["at"]) if confirmed else None
+        return _required_time(confirmed[-1]) if confirmed else None
 
 
 @dataclass
@@ -274,6 +298,7 @@ class Ledger:
         self._synced = False
         self._locked = False
         self._prefix = prefix
+        self.auto_compaction_error: str | None = None
 
     def ensure_directory(self) -> None:
         """Create the directory (owner-only) and any missing ancestor; sync the chain before the first record.
@@ -322,6 +347,7 @@ class Ledger:
     @contextlib.contextmanager
     def exclusive(self, *, wait: bool) -> Iterator[None]:
         """Hold the writer lock; with ``wait=False`` a held lock raises ``LedgerError`` at once."""
+        self.auto_compaction_error = None
         with self._exclusive(wait=wait, auto_compact=wait):
             yield
 
@@ -346,7 +372,10 @@ class Ledger:
                 raise
             else:
                 if auto_compact:
-                    self._compact_locked(COMPACT_RECLAIM_BYTES)
+                    try:
+                        self._compact_locked(COMPACT_RECLAIM_BYTES)
+                    except _CompactionFull:
+                        self.auto_compaction_error = "ENOSPC"
             finally:
                 self._locked = False
         finally:
@@ -360,6 +389,7 @@ class Ledger:
             return self._compact_locked(min_reclaim_bytes)
 
     def _compact_locked(self, min_reclaim_bytes: int) -> CompactionResult:
+        replaced = False
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS)
         except FileNotFoundError:
@@ -390,13 +420,19 @@ class Ledger:
                     except (ValueError, RecursionError):
                         bad.append(lineno)
                         continue
-                    if not (isinstance(rec, dict) and isinstance(rec.get("ledger_id"), str) and rec.get("event")):
+                    if not (isinstance(rec, dict) and isinstance(rec.get("ledger_id"), str)):
                         bad.append(lineno)
                         continue
-                    if rec["event"] == "reconciled" and not isinstance(rec.get("outcome"), str):
+                    if not _valid_event(rec):
                         bad.append(lineno)
                         pre_tainted.add(rec["ledger_id"])
                         continue
+                    # Keep the intent in the fold so valid follow-ups aren't reported as orphans.
+                    if audit_time(rec.get("at")) is None or (
+                        rec.get("compacted") is True and audit_time(rec.get("outcome_at")) is None
+                    ):
+                        bad.append(lineno)
+                        pre_tainted.add(rec["ledger_id"])
                     if rec["event"] == "quarantine" and ("manifest" in rec or "xattr_paths" in rec):
                         with_manifest.add(rec["ledger_id"])
                         rec.pop("manifest", None)
@@ -421,7 +457,7 @@ class Ledger:
                             os.unlink(self.directory / stale)
                 tmp_path = self.directory / f"{COMPACT_TMP_PREFIX}{os.getpid()}.{secrets.token_hex(6)}.tmp"
                 tmp_fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600)
-                replaced, bytes_after = False, 0
+                bytes_after = 0
                 try:
                     handle.seek(0)
                     emitted: set[str] = set()
@@ -456,6 +492,8 @@ class Ledger:
         except LedgerError:
             raise
         except OSError as error:
+            if not replaced and error.errno == errno.ENOSPC:
+                raise _CompactionFull(f"ledger compaction failed: {error.strerror}") from error
             raise LedgerError(f"ledger compaction failed: {error.strerror}") from error
         self._synced = False
         sync_directory(self.directory)
@@ -528,7 +566,8 @@ class Ledger:
                     except OSError:
                         prefix.preview_quiet = None
                     prefix.stamp = None
-                if prefix is not None and prefix.size:
+                # A preview can skip malformed events. A writer must recheck them before acting.
+                if prefix is not None and prefix.size and not (self._locked and prefix.malformed):
                     remaining = prefix.size
                     while remaining and (block := handle.read(min(remaining, 1 << 20))):
                         digest.update(block)
@@ -554,15 +593,14 @@ class Ledger:
                     except (ValueError, RecursionError):
                         malformed += 1
                         continue
-                    if (
-                        isinstance(record, dict)
-                        and isinstance(record.get("ledger_id"), str)
-                        and record.get("event")
-                        and not (record["event"] == "reconciled" and not isinstance(record.get("outcome"), str))
-                    ):
-                        records.append(record)
-                    else:
+                    if not (isinstance(record, dict) and isinstance(record.get("ledger_id"), str)):
                         malformed += 1
+                    elif not _valid_event(record):
+                        if self._locked and not isinstance(record.get("event"), str):
+                            raise LedgerError("damaged ledger event")
+                        malformed += 1
+                    else:
+                        records.append(record)
                 # An append can change the meaning of an unterminated last line.
                 if prefix is not None and complete:
                     prefix.size, prefix.digest = handle.tell(), digest.digest()

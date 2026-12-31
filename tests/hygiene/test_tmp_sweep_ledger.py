@@ -1483,6 +1483,109 @@ def test_compaction_shortens_terminal_entries_and_preserves_held_restore(box, ca
     assert snapshot(held_path) == held_before
 
 
+def test_compacted_table_shows_matching_purge_and_original_quarantine(box, capsys):
+    ledger = ledger_mod.Ledger(box.state)
+    intent = dict(ledger_id="both", event="quarantine", run_id="first", at="2026-01-02T03:04:05Z")
+    outcome = dict(ledger_id="both", event="purged", run_id="later", at="2026-01-10T12:34:56Z")
+    ledger.append(intent)
+    ledger.append(outcome)
+    assert ledger.compact().compacted
+    assert sweep.main(["ledger", "--run-id", "later", "--since", "2026-01-10"]) == 0
+    table = capsys.readouterr().out
+    for row in (intent, outcome):
+        assert row["run_id"] in table and row["at"] in table
+    assert sweep.ledger_rows(ledger, run_id="first", since=ledger_mod.parse_iso(outcome["at"])) == []
+
+
+@pytest.mark.parametrize("damage", [{}, {"at": []}])
+def test_missing_timestamp_keeps_unbounded_audit_and_never_proves_a_date(box, capsys, damage):
+    ledger = ledger_mod.Ledger(box.state)
+    intent = ledger.append(dict(ledger_id="bad", event="quarantine", original_path="original", **damage))
+    outcome = ledger.append(dict(ledger_id="bad", event="purged", at="2026-03-08T00:00:00Z"))
+    original = ledger.path.read_bytes()
+    assert sweep.main(["ledger", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "timestamp" in captured.err
+    assert json.loads(captured.out)[0] == intent
+    assert sweep.main(["ledger", "--since", "2026-03-08", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [outcome | {"original_path": "original"}]
+    assert ledger.compact().damaged_lines == (1,)
+    assert ledger.path.read_bytes() == original
+
+
+def test_list_event_reports_damage_and_preserves_entire_history(box, capsys):
+    ledger = ledger_mod.Ledger(box.state, prefix=ledger_mod.LedgerPrefix())
+    for name in ("bad", "good"):
+        for event in ("quarantine", "purged"):
+            ledger.append(dict(ledger_id=name, event=event, at="2026-02-01T00:00:00Z"))
+        if name == "bad":
+            ledger.append(dict(ledger_id=name, event=["restored"], at="2026-02-02T00:00:00Z"))
+            original = ledger.path.read_bytes()
+    result = ledger.compact()
+    assert result.damaged_lines == (3,) and result.compacted_entries == 1
+    assert ledger.path.read_bytes().startswith(original)
+    assert ledger.read()[1] == ledger.entries()[1] == 1
+    assert not ledger.compact().compacted
+    capsys.readouterr()
+    assert sweep.main(["ledger", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "damaged" in captured.err
+    assert [r["ledger_id"] for r in json.loads(captured.out)] == ["bad", "bad", "good"]
+
+
+@pytest.mark.parametrize("damage", ["event", "at"])
+def test_damaged_held_evidence_refuses_apply_even_after_preview(box, damage):
+    box.tree()
+    box.run(apply=True)
+    entry = only(box.entries())
+    prefix = ledger_mod.LedgerPrefix()
+    ledger = ledger_mod.Ledger(box.state, prefix=prefix)
+    records = box.records()
+    if damage == "at":
+        del records[0]["at"]
+    else:
+        records.append(dict(ledger_id=entry.ledger_id, event=["purged"], at=records[0]["at"]))
+    original = b"".join((json.dumps(row) + "\n").encode() for row in records)
+    ledger.path.write_bytes(original)
+    ledger.entries()
+    box.at(8)
+    with pytest.raises(ledger_mod.LedgerError, match="damaged"):
+        box.run(apply=True, _prefix=prefix)
+    assert ledger.path.read_bytes() == original and entry.location.exists()
+
+
+def test_full_disk_during_auto_compaction_keeps_completed_pass_and_journal(box, monkeypatch, capsys):
+    ledger = ledger_mod.Ledger(box.state)
+    ledger.append(dict(ledger_id="done", event="quarantine", at="2026-01-01T00:00:00Z",
+                       original_path=str(box.root / "old"), manifest=[{"path": "x" * 2048}]))
+    ledger.append(dict(ledger_id="done", event="purged", at="2026-01-10T00:00:00Z"))
+    original = ledger.path.read_bytes()
+    monkeypatch.setattr(ledger_mod, "COMPACT_RECLAIM_BYTES", 1)
+    write = os.write
+
+    def full(fd, data):
+        if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(ledger_mod.COMPACT_TMP_PREFIX):
+            raise OSError(errno.ENOSPC, "full")
+        return write(fd, data)
+
+    monkeypatch.setattr(os, "write", full)
+    (box.root / "fresh").mkdir()
+    options = dict(temp_root=box.root, task_root=box.tasks, repo_root=box.tmp, settled_task_only=True, apply=True)
+    prefix = ledger_mod.LedgerPrefix()
+    for _ in range(2):
+        report = sweep._scheduled_summary("worker-scratch", _prefix=prefix, **options)
+        assert report["directories"] == 1 and report["purged_entries"] == 0
+        assert report["errors"] == 1 and report["ledger_compaction_error"] == "ENOSPC"
+        assert ledger.path.read_bytes() == original and only(box.entries()).state == "purged"
+        assert not list(box.state.glob(ledger_mod.COMPACT_TMP_PREFIX + "*"))
+    assert sweep.main(["--apply", "--temp-root", str(box.root), "--task-root", str(box.tasks), "--settled-task-only"]) == 1
+    captured = capsys.readouterr()
+    assert "directories=1" in captured.out and "ENOSPC" in captured.err
+    monkeypatch.setattr(os, "write", write)
+    assert sweep.sweep(_prefix=prefix, **options)["errors"] == 0
+    assert only(box.entries()).intent["compacted"] is True
+
+
 def test_compaction_stopped_halfway_leaves_original_ledger_intact(box, monkeypatch):
     """Defect class: interrupted compaction corrupts ledger.jsonl, leaks temp files, or leaves a stale prefix cache."""
     held_path = box.tree("held-item")
@@ -1635,14 +1738,15 @@ def test_compaction_keeps_and_names_damaged_lines_without_dropping(box, capsys):
         b'{"event":"purged","ledger_id":"orphan000001"}\n',
         b'{"event":"quarantine","compacted":true,"ledger_id":"badcomp","outcome":"quarantined"}\n',
         b'{"event":"quarantine","compacted":true,"ledger_id":"badlist","outcome":["purged"]}\n',
-        b'{"event":"quarantine","ledger_id":"tainted00001","original_path":"/tmp/t"}\n',
-        b'{"event":"purged","ledger_id":"tainted00001"}\n',
-        b'{"event":"mystery_event","ledger_id":"tainted00001"}\n',
-        b'{"event":"quarantine","ledger_id":"badrec000001","original_path":"/tmp/r"}\n',
-        b'{"event":"purged","ledger_id":"badrec000001"}\n',
-        b'{"event":"reconciled","ledger_id":"badrec000001","outcome":["missing"]}\n',
+        b'{"event":"quarantine","ledger_id":"tainted00001","at":"2026-03-03T00:00:00Z","original_path":"/tmp/t"}\n',
+        b'{"event":"purged","ledger_id":"tainted00001","at":"2026-03-03T00:00:00Z"}\n',
+        b'{"event":"mystery_event","ledger_id":"tainted00001","at":"2026-03-03T00:00:00Z"}\n',
+        b'{"event":"quarantine","ledger_id":"badrec000001","at":"2026-03-03T00:00:00Z","original_path":"/tmp/r"}\n',
+        b'{"event":"purged","ledger_id":"badrec000001","at":"2026-03-03T00:00:00Z"}\n',
+        b'{"event":"reconciled","ledger_id":"badrec000001","at":"2026-03-03T00:00:00Z","outcome":["missing"]}\n',
         b'{"event":"quarantine","ledger_id":"badutf000001","original_path":"/tmp/u\xff"}\n',
         b'{"event":"purged","ledger_id":"badutf000001"}\n',
+        b'{"event":"quarantine","ledger_id":"undated","original_path":"undated"}\n',
         big_broken,
         b"\xff\xfe not utf8\n",
         *(b"bad-extra\n" for _ in range(5)),
@@ -1658,8 +1762,8 @@ def test_compaction_keeps_and_names_damaged_lines_without_dropping(box, capsys):
     result = ledger_mod.Ledger(box.state).compact(min_reclaim_bytes=0)
     err = capsys.readouterr().err
     assert result.compacted and result.compacted_entries == 1
-    assert len(result.damaged_lines) == 16  # strict UTF-8 catches badutf000001 quarantine + orphaned purged
-    assert "kept 16 damaged line(s)" in err and "..." not in err
+    assert len(result.damaged_lines) == 17  # strict UTF-8, orphaned purged and undated intent
+    assert "kept 17 damaged line(s)" in err and "..." not in err
     assert str(result.damaged_lines[-1]) in err and "purged-ok" not in err and "held-ok" not in err
     after_bytes = path.read_bytes()
     for expected in (
@@ -1667,8 +1771,8 @@ def test_compaction_keeps_and_names_damaged_lines_without_dropping(box, capsys):
         b'{"event":"purged","ledger_id":"orphan000001"}\n',
         b'{"event":"quarantine","compacted":true,"ledger_id":"badcomp","outcome":"quarantined"}\n',
         b'{"event":"quarantine","compacted":true,"ledger_id":"badlist","outcome":["purged"]}\n',
-        b'{"event":"mystery_event","ledger_id":"tainted00001"}\n',
-        b'{"event":"reconciled","ledger_id":"badrec000001","outcome":["missing"]}\n',
+        b'{"event":"mystery_event","ledger_id":"tainted00001","at":"2026-03-03T00:00:00Z"}\n',
+        b'{"event":"reconciled","ledger_id":"badrec000001","at":"2026-03-03T00:00:00Z","outcome":["missing"]}\n',
         b'{"event":"quarantine","ledger_id":"badutf000001","original_path":"/tmp/u\xff"}\n',
         big_broken,
         b"\xff\xfe not utf8\n",
