@@ -764,67 +764,7 @@ PR head is available (one batch of runs counts as one), and reservations are not
 transport. The legacy-table edge case fails closed. These limits remain
 documented residuals, not additional recovery paths.
 
-## Green checks
-
-The five-minute Signals tick reads main and every open PR, including drafts, for the four
-registered projects. It reads scheduled Actions runs and publication separately because
-a new main commit cannot prove either recovered. A pending check, a partial inventory
-or a stale reply cannot resolve a case. A complete PR list can confirm that a PR closed.
-
-The private report comes from the same ledger as `signals status`. Keep its output private.
-
-```sh
-.venv/bin/python -m lu_machinery.ops.green_checks
-.venv/bin/python -m lu_machinery.ops.green_checks --weekly
-```
-
-The first command prints a single HTML page with the current assignments and the Guardrails
-list of repeated confirmed causes. The second prints the last complete Monday-to-Monday UTC
-week. Time runs from first observed failure to observed recovery, clipped to that week.
-Two repositories down for an hour contribute two hours. An incident spanning a boundary
-appears in both weeks. Without an assigned task's diagnosis the cause stays unknown.
-
-A delivery receipt confirms an assignment. The incident stays open until a fresh check
-passes or the PR closes. An unconfirmed start keeps the same task ID. On the next tick
-the handler checks the queue and task record before submitting that ID again. A new
-worker ID requires a settled predecessor. Missing evidence of settlement holds takeover.
-The page shows an unassigned incident as waiting. A PR writer who receives a message
-uses no worker slot. A live main repair also covers a failed publication or scheduled
-run at its original commit, even after main moves. Loss of a repository or a check source
-opens one source incident for the coordinator. Unaffected checks keep running. Pending
-checks alone do not trigger an incident.
-
-A confirmed admission hold preserves cooldown without spending a repair attempt.
-A final refusal at the attempt limit goes to the coordinator for takeover. A completed
-nightly or publication repair waits for a newer run or attempt before another start.
-The old failed run stays visible until fresh evidence shows recovery.
-
-### Repair decisions
-
-| Worker state | Same failed run | Pending or unreadable | Green | New failed run or attempt | Same red branch head | New red branch head |
-| --- | --- | --- | --- | --- | --- | --- |
-| Waiting for room | Assign when admitted | Wait | Resolve | Assign when admitted | Assign when admitted | Assign when admitted |
-| Running or queued | Wait | Wait | Resolve | Wait | Wait | Wait |
-| Settled with a fix or no changes needed | Wait | Wait | Resolve | Assign | Hand off once | Assign |
-| Settled unsuccessfully | Assign | Wait | Resolve | Assign | Assign | Assign |
-| Asked a person and settled | Wait | Wait | Resolve | Assign | Wait | Assign |
-| Attempts spent and no live worker | Hand off once | Wait | Resolve | Hand off once | Hand off once | Hand off once |
-
-A main assignment records scheduled and publication runs on the same commit, including
-runs still in progress. The loop records runs that first appear while that worker is
-active. These receipts do not extend main downtime. If the workflow worker started
-first, it holds the main assignment for that commit. After clean settlement the same
-failed runs stay covered, even when main moves. A new
-attempt, run or commit gets a fresh decision. A request to a person covers only
-the failure that prompted it.
-
-For scheduled runs and publication, compare the run ID and attempt. For a branch,
-compare the checked commit. A clean no-change result requires the dispatcher's
-`no_commits_no_changes` reason. It never proves a check passed. Missing settlement
-evidence prevents a successor. A live PR author receives the assignment first.
-At 30 minutes a live main worker gets one revert reminder per assignment. A pending
-reading preserves that receipt. The coordinator receives one notice after three
-consecutive unreadable ticks. The first red check still opens its case immediately.
+## Repairing failed checks
 
 For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
 A failed node or incomplete evidence rules out a retry. Only proven runner loss or a
@@ -832,8 +772,3 @@ download failure before tests permits one documented retry on the same head. Cou
 attempts already taken by the author or keeper. After 30 minutes on red main, use a
 reviewed revert PR and repair the cause separately. Stop before data loss. PR successors
 accept custody before pushing. Review and CI still apply to the exact head.
-
-Include the case reference and diagnosis in the assigned task's final reply, for example
-`CI report SIG-0123456789AB missing-wheel none`. Reuse the same cause slug across incidents.
-Replace `none` only for `login`, `money`, `content` or `loss` when a person must act.
-Routine failures stay off the operator notification ladder.

@@ -62,7 +62,6 @@ such as one PR's diff or an issue's comments. An `unknown` or `stale` answer, or
 | Stream membership and pending links | `/api/issues/streams`, checked against native GitHub issue parents and linked PRs |
 | Project goals and blockers | `/projects` |
 | Dispatch and idle-settle exceptions | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet progress` |
-| Signal registry, open cases, ack/accept, and owner-problem gate | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.signals {validate\|status\|tick\|ack\|accept\|circuit-reset\|problem}` (`docs/runbooks/signals.md`) |
 
 ## Journal and owner promises
 

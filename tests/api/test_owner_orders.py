@@ -28,7 +28,6 @@ from lu_machinery.api.product_contribution import EMPTY
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.orchestration.fleet_repos import FleetRepo
-from lu_machinery.signals.registry import load_registry
 
 
 def _make_cli(tmp_path: Path) -> Path:
@@ -121,8 +120,8 @@ def _repos() -> dict[str, FleetRepo]:
     }
 
 
-def test_owner_orders_route_contract_snapshot_and_signals_registered() -> None:
-    """Defect class: /api/state/owner-orders/v1 missing from route contracts, snapshot store, schedule, or signals registry."""
+def test_owner_orders_route_contract_and_snapshots_registered() -> None:
+    """Defect class: /api/state/owner-orders/v1 missing from route contracts, snapshot store or schedule."""
     contract = route_contracts.contract_for_route("/api/state/owner-orders/v1")
     assert contract is not None
     assert contract.match == "exact"
@@ -138,11 +137,6 @@ def test_owner_orders_route_contract_snapshot_and_signals_registered() -> None:
     req_monitor = Request({"type": "http", "method": "GET", "path": "/api/state/owner-orders/v1", "query_string": b"view=monitor", "headers": []})
     assert snapshot_store.resolve_request_snapshot(req_default)[0].key == "owner-orders:default"
     assert snapshot_store.resolve_request_snapshot(req_monitor)[0].key == "owner-orders:monitor"
-
-    reg = load_registry(check_imports=False, check_runbooks=False)
-    refs = {(s.kind, s.ref) for sig in reg.signals for s in sig.surfaces}
-    assert ("route", "/api/state/owner-orders/v1") in refs
-    assert ("ui_predicate", "index.html:renderBriefOwnerOrders") in refs
 
 
 def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner_quotes(

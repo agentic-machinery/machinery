@@ -638,7 +638,6 @@ def _operating_readers():
     from lu_machinery.review import contract_canary, model_catalog
     from lu_machinery.security import advisory_watch
     from lu_machinery.session_streams import t3_code
-    from lu_machinery.signals import registry as signals_registry
     from lu_machinery.telemetry import cost_report
 
     def cooldown() -> int | None:
@@ -688,7 +687,6 @@ def _operating_readers():
         "fleet_taxonomy.yaml": lambda: fleet_taxonomy.load_fleet_taxonomy().areas["infra"].aliases,
         "issue_streams.yaml": lambda: issue_stream_audit.load_registry().get("fixture"),
         "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
-        "signals.yaml": lambda: signals_registry.load_registry(check_imports=False, check_runbooks=False).global_mode,
         "stack_pins.yaml": lambda: load_pin_rows(packaged_config_path("stack_pins.yaml"))[0]["pinned"],
         "t3_seats.yaml": lambda: t3_code.timing()["renew_seconds"],
         "task_log_retention.yaml": lambda: task_log_retention.compression_settings()["min_bytes"],
@@ -739,7 +737,6 @@ def _operating_readers():
         ("fleet_taxonomy.yaml", "areas: {infra: {aliases: [fixture]}}", ("fixture",), "areas: []", "areas"),
         ("issue_streams.yaml", "streams: {fixture: {epics: [987654321]}}", [987654321], "streams: []", "streams"),
         ("launcher_stream_aliases.tsv", "fixture\tinfra-harness\tinfra\n", "infra-harness", "invalid", "line:1"),
-        ("signals.yaml", "global_mode: observe", "observe", "global_mode: invalid", "global_mode"),
         ("stack_pins.yaml", "1.2.3", "1.2.3", "pins: {}", "pins"),
         ("t3_seats.yaml", "renew_seconds: 45", 45, "renew_seconds: 900", "renew_seconds"),
         ("task_log_retention.yaml", "compression: {min_bytes: 8192}", 8192,

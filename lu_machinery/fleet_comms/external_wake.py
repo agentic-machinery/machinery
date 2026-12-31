@@ -28,8 +28,9 @@ from lu_machinery.fleet_comms.authority import (
 from lu_machinery.fleet_comms.efficiency_metrics import AUTHORITY_DELIVERY_ID_RE
 from lu_machinery.fleet_comms.migrations import verify_applied_migrations
 from lu_machinery.fleet_comms.paths import assert_store_write_allowed, default_plane_root
-from lu_machinery.signals.notify import BOT_CONFIG_ENV, BOT_SCRIPT_ENV
 
+BOT_SCRIPT_ENV = "LU_SIGNALS_BOT_SCRIPT"
+BOT_CONFIG_ENV = "LU_SIGNALS_BOT_CONFIG"
 SETTINGS_ENV = "LU_FLEET_EXTERNAL_WAKE"
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _BACKOFF = (5, 10, 20, 40, 60)  # not-a-parameter: fixed per-recipient wake retry sequence (#2779)

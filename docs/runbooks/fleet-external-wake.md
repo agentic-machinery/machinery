@@ -14,7 +14,7 @@ The sender is **switched off by default**. There is no timer or service. With
    gateway supports `wake`, and the bot deduplicates by delivery ID. Registration
    alone never enables wakes.
 2. In the sender's private environment, set `LU_SIGNALS_BOT_SCRIPT` and
-   `LU_SIGNALS_BOT_CONFIG` to the same regular files used by the signal notifier.
+   `LU_SIGNALS_BOT_CONFIG` to the gateway script and its configuration file, respectively. Both must be regular files.
    Keep credentials in the gateway configuration. The sender passes the files
    as inherited Linux file descriptors so the command line contains no private
    filenames. The gateway must accept these file references and use its config

@@ -6,16 +6,52 @@ import http.client
 import math
 import re
 import sqlite3
+import ssl
 import subprocess
+import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.config_layer import load_config
 from lu_machinery.orchestration.task_record_causes import counts_as_lost_work
 from lu_machinery.review.model_catalog import load_model_catalog
-from lu_machinery.signals.detectors.telemetry import DEFAULT_MONITOR_BASE_URL, default_json_fetcher
+
+DEFAULT_MONITOR_BASE_URL = "http://127.0.0.1:8765"
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_JSON_MAX_DEPTH = 64
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def default_json_fetcher(url: str, timeout_s: float) -> Mapping[str, Any]:
+    """Fetch a bounded JSON mapping from the local Monitor API over HTTP/HTTPS only."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("monitor URL must be http or https with a hostname")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    opener.addheaders = [("Accept", "application/json"), ("User-Agent", "health-round/1")]
+    with opener.open(url, timeout=timeout_s) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise ValueError(f"monitor returned HTTP {getattr(resp, 'status', 'unknown')}")
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(raw) > _MAX_RESPONSE_BYTES:
+        raise ValueError("monitor response exceeded size bound")
+    parsed_json = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    if not isinstance(parsed_json, Mapping):
+        raise ValueError("monitor response is not a JSON object")
+    return parsed_json
 
 # Waiting for a place, a shift change and cancelled work are no faults (rule 6 of the card).
 _NO_FAULT = re.compile(r"admission:|run:cancelled$|ci:cancelled$")

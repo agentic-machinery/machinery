@@ -497,6 +497,7 @@ tests/fleet_comms/test_github_pr_metrics.py
 tests/fleet_comms/test_grok_sealed_review_refuse.py
 tests/fleet_comms/test_inbox_pending.py
 tests/fleet_comms/test_kimi_sealed_review_refuse.py
+tests/fleet_comms/test_notify.py
 tests/fleet_comms/test_peer_relay.py
 tests/fleet_comms/test_request_executor_exactly_once.py
 tests/fleet_comms/test_seat_wait.py
@@ -578,7 +579,6 @@ tests/ops/test_context_guard_anchors.py
 tests/ops/test_cto_service.py
 tests/ops/test_driver_lanes.py
 tests/ops/test_error_digest.py
-tests/ops/test_green_checks.py
 tests/ops/test_host_stack_drift.py
 tests/ops/test_lane_relaunch.py
 tests/ops/test_lu_slice_apply.py
@@ -891,15 +891,6 @@ tests/security/test_alerts.py
 tests/test_retro_ledger.py
 # Track-agnostic curriculum-lifecycle pilot validator (machinery#2781).
 tests/orchestration/test_curriculum_lifecycle_pilot.py
-# Signal handling slice 1: registry, coverage, Postgres ledger, loop, detectors (machinery#3112).
-tests/signals/test_detectors_and_notify.py
-tests/signals/test_green_checks.py
-tests/signals/test_ledger_postgres.py
-tests/signals/test_loop_integration.py
-tests/signals/test_monitor_pages.py
-tests/signals/test_monitor_reports.py
-tests/signals/test_registry_and_coverage.py
-tests/signals/test_stalls.py
 tests/test_regular_prompts.py
 tests/api/test_prompts_router.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).
@@ -1083,7 +1074,6 @@ tests/review/fixtures/routing-11327.json
 tests/review/fixtures/word-card-tool-11084.json
 tests/review/test_model_catalog.py
 tests/rules_core_view.py
-tests/signals/__init__.py
 tests/sparse_trees.py
 tests/storage/__init__.py
 tests/test_sibling_git.py

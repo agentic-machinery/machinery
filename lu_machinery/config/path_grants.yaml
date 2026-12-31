@@ -29,7 +29,7 @@ repositories:
         files: [CHANGELOG.md]
       python-tests:
         directories: [tests/api, tests/credits, tests/drill, tests/goal_driver, tests/intake, tests/ops,
-                      tests/research, tests/session_canary, tests/signals, tests/telemetry, tests/work]
+                      tests/research, tests/session_canary, tests/telemetry, tests/work]
         prefix: test_
         suffix: .py
       test-list:  # CI refuses a test file that this list does not name

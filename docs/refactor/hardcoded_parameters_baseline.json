@@ -1300,6 +1300,11 @@
    "limit": 4,
    "recipient_channel": 1
   },
+  "lu_machinery/fleet_comms/notify.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "recipient_channel": 11
+  },
   "lu_machinery/fleet_comms/peer_relay.py": {
    "interval_timeout": 9,
    "limit": 13,
@@ -1636,6 +1641,10 @@
    "interval_timeout": 6,
    "limit": 7,
    "recipient_channel": 2
+  },
+  "lu_machinery/ops/health_round.py": {
+   "host_port": 1,
+   "limit": 2
   },
   "lu_machinery/ops/host_stack_drift.py": {
    "interval_timeout": 2
@@ -2248,36 +2257,6 @@
    "host_port": 4,
    "interval_timeout": 2,
    "limit": 6
-  },
-  "lu_machinery/signals/detectors/alerts.py": {
-   "interval_timeout": 2
-  },
-  "lu_machinery/signals/detectors/telemetry.py": {
-   "host_port": 1,
-   "interval_timeout": 3,
-   "limit": 2
-  },
-  "lu_machinery/signals/ledger.py": {
-   "interval_timeout": 1
-  },
-  "lu_machinery/signals/loop.py": {
-   "limit": 1,
-   "recipient_channel": 7,
-   "threshold": 1
-  },
-  "lu_machinery/signals/notify.py": {
-   "host_port": 1,
-   "interval_timeout": 10,
-   "limit": 1,
-   "provider_account": 1,
-   "recipient_channel": 11
-  },
-  "lu_machinery/signals/registry.py": {
-   "interval_timeout": 2,
-   "limit": 13
-  },
-  "lu_machinery/signals/types.py": {
-   "interval_timeout": 2
   },
   "lu_machinery/sql/operation_authority_v1.sql": {
    "interval_timeout": 1

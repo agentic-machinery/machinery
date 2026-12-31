@@ -136,8 +136,8 @@ records during a request; the settlement command performs that work.
 ## Silent running workers
 
 The provider watchdog checks for one stall interval without stdout or
-a live command. The interval comes from `stall_ladder.step_s` in
-`signals.yaml` and defaults to a quarter hour. An unreadable interval
+a live command. The interval comes from `worker_silence_s` in
+`fleet_communications.yaml` and defaults to a quarter hour. An unreadable interval
 disables the alert for that launch. A waiting child counts as work.
 The dispatcher sends one Fleet message per run to the ordering seat or
 its live successor. Use the

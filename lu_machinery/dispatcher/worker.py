@@ -2208,7 +2208,7 @@ def load_post_start_code(bound_review: bool = False) -> None:
     with contextlib.suppress(Exception):
         from lu_machinery.dispatcher import checks, host_admission, output_schema, review_attempt, scope  # noqa: F401
     with contextlib.suppress(Exception):
-        from lu_machinery.signals import notify  # noqa: F401
+        from lu_machinery.fleet_comms import notify  # noqa: F401
     with contextlib.suppress(Exception):
         from lu_machinery.api import pool_burn_attribution  # noqa: F401
         from lu_machinery.dispatcher import allowance_pacing, pace_ledger  # noqa: F401
