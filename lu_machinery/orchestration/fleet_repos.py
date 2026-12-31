@@ -1012,44 +1012,55 @@ def _read_fd_mount_id(fd: int) -> int | None:
     return None if mount_id is None else _parse_kernel_int(mount_id, max_value=_KERNEL_INT32_MAX)
 
 
-def _crosses_mount_boundary(resolved: Path) -> bool:
-    """Whether *resolved* or any ancestor below ``/`` crosses a mount boundary, or mount data is unavailable."""
+_GIT_NO_REPO_STDERR = b"fatal: not a git repository (or any of the parent directories): .git\n"
+_GIT_MOUNT_STOP_PREFIX = b"fatal: not a git repository (or any parent up to mount point "
+_GIT_MOUNT_STOP_SUFFIX = b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
+
+
+def _checkout_mount_table(resolved: Path) -> frozenset[str] | None:
+    """Verified mount points when no mount lies at or inside *resolved*, else ``None``."""
     table = _read_mount_table()
     if table is None:
-        return True
+        return None
     mounts = frozenset(table.values())
-    if any(str(ancestor) in mounts for ancestor in (resolved, *resolved.parents) if ancestor.parent != ancestor):
-        return True
+    resolved_str = str(resolved)
+    resolved_prefix = f"{resolved_str}/"
+    if any(mp == resolved_str or mp.startswith(resolved_prefix) for mp in mounts):
+        return None
+    deepest_mount = next((str(ancestor) for ancestor in resolved.parents if str(ancestor) in mounts), "/")
     flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        root_fd = os.open("/", flags)
+        parent_fd = os.open(resolved.parent, flags)
     except (OSError, ValueError):
-        return True
+        return None
     try:
-        try:
-            checkout_fd = os.open(resolved, flags)
-        except (OSError, ValueError):
-            return True
-        try:
-            root_mount_id = _read_fd_mount_id(root_fd)
-            checkout_mount_id = _read_fd_mount_id(checkout_fd)
-            if (
-                root_mount_id is None
-                or checkout_mount_id is None
-                or checkout_mount_id != root_mount_id
-                or table.get(root_mount_id) != "/"
-            ):
-                return True
-            try:
-                if os.fstat(checkout_fd).st_dev != os.lstat(resolved.parent).st_dev:
-                    return True
-            except (OSError, ValueError):
-                return True
-        finally:
-            os.close(checkout_fd)
+        checkout_fd = os.open(resolved, flags)
+    except (OSError, ValueError):
+        os.close(parent_fd)
+        return None
+    try:
+        parent_mount_id = _read_fd_mount_id(parent_fd)
+        checkout_mount_id = _read_fd_mount_id(checkout_fd)
+        if (
+            parent_mount_id is None
+            or checkout_mount_id is None
+            or checkout_mount_id != parent_mount_id
+            or table.get(checkout_mount_id) != deepest_mount
+        ):
+            return None
+        checkout_dev = os.fstat(checkout_fd).st_dev
+        if (
+            checkout_dev != os.fstat(parent_fd).st_dev
+            or checkout_dev != os.lstat(resolved.parent).st_dev
+            or os.lstat(resolved / ".git").st_dev != checkout_dev
+        ):
+            return None
+    except (OSError, ValueError):
+        return None
     finally:
-        os.close(root_fd)
-    return False
+        os.close(checkout_fd)
+        os.close(parent_fd)
+    return mounts
 
 
 def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None = None) -> FleetRepo | None:
@@ -1062,12 +1073,12 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
     unregistered root that keeps every Learn Ukrainian requirement. Only a standalone primary
     checkout is identified: Git must report ``root`` as the top of its work tree, ``root/.git``
     as its shared Git directory, no mount boundary (cross-device or same-filesystem bind mount)
-    may lie at ``root`` or any ancestor below ``/`` (strictly verified against
-    ``/proc/self/mountinfo`` and ``/proc/self/fdinfo/<fd>``, failing closed on unreadable or
-    malformed mount data), and an
-    execution-safe ``rev-parse --show-toplevel`` on ``root``'s parent must traverse all ancestors
-    and fail with Git's exact ``not a git repository (or any of the parent directories): .git``
-    diagnostic (reading no parent index or tree). A linked worktree, a
+    may lie at or inside ``root`` (strictly verified against ``/proc/self/mountinfo`` and
+    ``/proc/self/fdinfo/<fd>``, failing closed on unreadable or malformed mount data; a mount
+    strictly above ``root`` is allowed), and execution-safe ``rev-parse --show-toplevel``
+    starting at ``root``'s parent must traverse every ancestor up to ``/`` (continuing above any
+    verified mount point above ``root``) without finding an enclosing Git repository (reading no
+    parent index or tree). A linked worktree, a
     separate Git directory, a bare repository's worktree, or any checkout nested inside another
     Git repository (including an embedded-Git submodule) is never identified, because Git cannot
     name the checkout whose curriculum marker would decide it. ``None`` is also returned when Git
@@ -1130,16 +1141,33 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
     lines = [] if layout is None or layout.returncode != 0 else layout.stdout.split(b"\n")
     if len(lines) != 3 or lines[2] or [Path(os.fsdecode(line)) for line in lines[:2]] != [resolved, resolved / ".git"]:
         return None
-    if _crosses_mount_boundary(resolved):
+    mounts = _checkout_mount_table(resolved)
+    if mounts is None:
         return None
-    parent_top = git("rev-parse", "--path-format=absolute", "--show-toplevel", cwd=resolved.parent)
-    if (
-        parent_top is None
-        or parent_top.returncode != 128
-        or parent_top.stdout
-        or parent_top.stderr != b"fatal: not a git repository (or any of the parent directories): .git\n"
-    ):
-        return None
+    probe = resolved.parent
+    while True:
+        parent_top = git("rev-parse", "--path-format=absolute", "--show-toplevel", cwd=probe)
+        if parent_top is None or parent_top.returncode != 128 or parent_top.stdout:
+            return None
+        if parent_top.stderr == _GIT_NO_REPO_STDERR:
+            break
+        if not (
+            parent_top.stderr.startswith(_GIT_MOUNT_STOP_PREFIX)
+            and parent_top.stderr.endswith(_GIT_MOUNT_STOP_SUFFIX)
+        ):
+            return None
+        stop_raw = parent_top.stderr[len(_GIT_MOUNT_STOP_PREFIX) : -len(_GIT_MOUNT_STOP_SUFFIX)]
+        stop_text = _canonical_mount_point(os.fsdecode(stop_raw))
+        if stop_text is None:
+            return None
+        chain = (probe, *probe.parents)
+        try:
+            idx = chain.index(Path(stop_text))
+        except ValueError:
+            return None
+        if idx == 0 or str(chain[idx - 1]) not in mounts:
+            return None
+        probe = chain[idx]
     config = git("config", "--no-includes", "--null", "--get-regexp", _CHECKOUT_IDENTITY_KEYS)
     entries = [] if config is None or config.returncode != 0 else config.stdout.split(b"\0")[:-1]
     key = b"remote.origin.url\n"

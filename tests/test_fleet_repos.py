@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -935,3 +937,127 @@ def test_the_packaged_hramatka_tracker_is_an_epic_of_its_stream():
     config = fleet_repos._PACKAGED_CONFIG_PATH.parent
     epics = yaml.safe_load((config / "issue_streams.yaml").read_text(encoding="utf-8"))["streams"]["hramatka"]["epics"]
     assert load_fleet_repos(config / "fleet_repos.yaml")["public"].tracker("hramatka_epic") in epics
+
+
+def _init_checkout(path: Path, origin: str) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True, timeout=30)
+    subprocess.run(
+        ["git", "-C", str(path), "remote", "add", "origin", origin],
+        check=True, capture_output=True, timeout=30,
+    )
+    return path
+
+
+def test_fleet_repo_for_checkout_allows_mount_above_and_refuses_mount_at_or_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Defect class: a mount above the checkout (e.g. /home on XFS) breaks checkout identification,
+    or relaxing the mount check admits a mount AT/inside the checkout or a superproject above the mount."""
+    from lu_machinery.orchestration import execution_safe_git
+
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or os.stat(shm).st_dev == os.stat(tmp_path).st_dev:
+        pytest.skip("/dev/shm is not a distinct mount")
+
+    # 1. Real mount above the checkout (/dev/shm) without elevated privileges.
+    with tempfile.TemporaryDirectory(prefix="fleet-repo-shm-", dir=shm) as shm_dir:
+        checkout = _init_checkout(Path(shm_dir) / "machinery", "https://github.com/agentic-machinery/machinery.git")
+        found = fleet_repos.fleet_repo_for_checkout(checkout)
+        assert found is not None and found.key == "machinery"
+
+        resolved = checkout.resolve()
+        real_table = fleet_repos._read_mount_table()
+        assert real_table is not None
+
+        # Mount AT the checkout is still refused.
+        with monkeypatch.context() as mp:
+            mp.setattr(fleet_repos, "_read_mount_table", lambda: {**real_table, 999991: str(resolved)})
+            assert fleet_repos.fleet_repo_for_checkout(checkout) is None
+
+        # Mount INSIDE the checkout (.git or subdir) is still refused.
+        for inner in (resolved / ".git", resolved / "curriculum"):
+            with monkeypatch.context() as mp:
+                mp.setattr(fleet_repos, "_read_mount_table", lambda _p=str(inner): {**real_table, 999992: _p})
+                assert fleet_repos.fleet_repo_for_checkout(checkout) is None
+
+        # Sibling path sharing the checkout's name prefix is NOT falsely refused.
+        with monkeypatch.context() as mp:
+            mp.setattr(fleet_repos, "_read_mount_table", lambda: {**real_table, 999993: f"{resolved}-sibling"})
+            sibling_ok = fleet_repos.fleet_repo_for_checkout(checkout)
+            assert sibling_ok is not None and sibling_ok.key == "machinery"
+
+        # Same-filesystem bind mount AT checkout (mnt_id mismatch with parent) is still refused.
+        checkout_st = os.lstat(resolved)
+        real_fd_mount_id = fleet_repos._read_fd_mount_id
+
+        def fake_bind_at_checkout(fd: int) -> int | None:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == (checkout_st.st_dev, checkout_st.st_ino):
+                return 999994
+            return real_fd_mount_id(fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fleet_repos, "_read_fd_mount_id", fake_bind_at_checkout)
+            assert fleet_repos.fleet_repo_for_checkout(checkout) is None
+
+    # 2. Enclosing Git superproject ABOVE a mount point is still refused.
+    superproject = _init_checkout(
+        tmp_path / "learn-ukrainian", "https://github.com/learn-ukrainian/learn-ukrainian.github.io.git"
+    )
+    mounted_dir = superproject / "mounted"
+    nested = _init_checkout(mounted_dir / "machinery", "https://github.com/agentic-machinery/machinery.git")
+    resolved_super = superproject.resolve()
+    resolved_mounted = mounted_dir.resolve()
+    real_run_git = execution_safe_git.run_git
+    real_table = fleet_repos._read_mount_table()
+    assert real_table is not None
+
+    def stop_at_superproject(args: list[str], *, cwd: Path, **kwargs: object):
+        if Path(cwd).resolve() == resolved_mounted and "--show-toplevel" in args:
+            return subprocess.CompletedProcess(
+                args,
+                128,
+                b"",
+                f"fatal: not a git repository (or any parent up to mount point {resolved_super})\n"
+                "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n".encode(),
+            )
+        return real_run_git(args, cwd=cwd, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fleet_repos, "_read_mount_table", lambda: {**real_table, 999995: str(resolved_mounted)})
+        mp.setattr(fleet_repos, "_read_fd_mount_id", lambda _fd: 999995)
+        mp.setattr(execution_safe_git, "run_git", stop_at_superproject)
+        assert fleet_repos.fleet_repo_for_checkout(nested) is None
+
+    # 3. Mount above (simulated /home on XFS over / on ext4) succeeds when no repo encloses it,
+    #    while a mount-stop naming a non-mount ancestor is refused.
+    home_mount = tmp_path / "fake-home"
+    clone = _init_checkout(home_mount / "ops" / "machinery", "https://github.com/agentic-machinery/machinery.git")
+    resolved_home = home_mount.resolve()
+    resolved_home_parent = resolved_home.parent
+    resolved_clone_parent = clone.resolve().parent
+
+    def stop_at(target: Path):
+        def _runner(args: list[str], *, cwd: Path, **kwargs: object):
+            if Path(cwd).resolve() == resolved_clone_parent and "--show-toplevel" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    128,
+                    b"",
+                    f"fatal: not a git repository (or any parent up to mount point {target})\n"
+                    "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n".encode(),
+                )
+            return real_run_git(args, cwd=cwd, **kwargs)
+        return _runner
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fleet_repos, "_read_mount_table", lambda: {**real_table, 999996: str(resolved_home)})
+        mp.setattr(fleet_repos, "_read_fd_mount_id", lambda _fd: 999996)
+        mp.setattr(execution_safe_git, "run_git", stop_at(resolved_home_parent))
+        found_home = fleet_repos.fleet_repo_for_checkout(clone)
+        assert found_home is not None and found_home.key == "machinery"
+
+        # Stop naming an ancestor whose child is NOT in the mount table must fail closed.
+        mp.setattr(execution_safe_git, "run_git", stop_at(resolved_home))
+        assert fleet_repos.fleet_repo_for_checkout(clone) is None
