@@ -1202,8 +1202,9 @@ def _is_adoption_neon_b(entry: Mapping[str, object], catalog: dict[str, Any]) ->
     model = resolve_catalog_model_id(options.get("--model", ""), catalog)
     if model is None or model != seat["model_id"]:
         return False
-    wire = catalog["models"][model]["routing_wire_ids"]["agy"]
-    return options.get("--effort") == seat["routes"]["native_b"]["effort"] or options.get("--model") == wire
+    wire: str = catalog["models"][model]["routing_wire_ids"]["agy"]
+    effort: str = seat["routes"]["native_b"]["effort"]
+    return options.get("--effort") == effort or options.get("--model") == wire
 
 
 def _select_release_reviewer(
