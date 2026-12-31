@@ -2229,3 +2229,71 @@ def test_lessons_show_per_track_and_expire(goal_fleet, monkeypatch) -> None:
         "assert.match(text(end + 1), /Unknown \\(stale\\)/); assert.doesNotMatch(text(end + 1), /3 of/);\n"
         "console.log('ok');\n")
     assert page.strip() == "ok"
+
+
+def test_projects_show_stored_daily_visitors_without_filling_gaps_or_reviving_old_counts(goal_fleet, monkeypatch):
+    """A missing day, expired snapshot or failed read must never masquerade as zero or erase the goal."""
+    from datetime import timedelta
+
+    from lu_machinery.api import goatcounter_prometheus, project_status
+
+    fleet = goal_fleet
+    fleet.registry.write_text(fleet.registry.read_text() + """
+  public:
+    github: fixture/learn
+    local_name: learn
+    role: public-labs
+    goal_status: true
+    monitor: {key: lu, name: Learn, accent: "#123456", sources: [journal]}
+  other:
+    github: fixture/other
+    local_name: other
+    role: public-labs
+    monitor: {key: ot, name: Other, accent: "#123456", sources: [journal]}
+""")
+
+    def graphql(args, **kwargs):
+        response = fleet._graphql(args, **kwargs)
+        data = json.loads(response.stdout)["data"]
+        for index, name in enumerate(("learn", "other"), start=2):
+            data[f"r{index}"] = {"nameWithOwner": f"fixture/{name}", "isPrivate": False,
+                                 "pullRequests": {"totalCount": 1, "nodes": []}}
+        response.stdout = json.dumps({"data": data})
+        return response
+
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", graphql)
+    fleet.collect()
+    first, gap, last = [(fleet.now.date() - timedelta(days=n)).isoformat() for n in (3, 2, 1)]
+    replies = [{"kd": {first: 1357, last: 0}, "lu": {last: 2468}}, {}]
+    monkeypatch.setattr(goatcounter_prometheus, "visitor_history", lambda now: replies.pop(0))
+    project_status.refresh_visitors(fleet.ctx, now=fleet.now - timedelta(seconds=200))
+    view = fleet.payload()
+    kd, lu = view["project_status"]["projects"]
+    assert kd["visitors"]["value"][-3:] == [
+        {"date": first, "count": 1357}, {"date": gap, "count": None}, {"date": last, "count": 0}]
+    assert lu["visitors"]["value"][-1] == {"date": last, "count": 2468}
+    aged, changed = project_status.expire(kd, fleet.now + timedelta(seconds=11))
+    assert changed and aged["visitors"]["value"] is None and aged["done"] == kd["done"]
+    project_status.refresh_visitors(fleet.ctx, now=fleet.now)
+    failed = fleet.payload()["project_status"]["projects"][0]
+    assert failed["visitors"]["value"] is None and failed["done"] == kd["done"]
+
+    page = _run_projects_node(
+        f"const data = {json.dumps(view)}, [first, gap, last] = {json.dumps([first, gap, last])};\n"
+        r"""
+const clock = Date.parse(data.project_status.generated_at);
+const fresh = serverNow => ({serverNow, stale: false, elapsedS: 0, ageS: 0});
+const cards = time => renderProjectsOverview(data, analyzePlanning(null), time, null, fresh(time)).html
+  .split("<article").slice(1).map(s => s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "));
+const [kd, lu, other] = cards(clock);
+assert.ok(kd.includes(first + " 1357") && kd.includes(gap + " —") && kd.includes(last + " 0"));
+assert.ok(lu.includes(last + " 2468") && !lu.includes("1357"));
+assert.match(other, /not measured/);
+assert.notDeepEqual(goalStatusTimeKey(data, fresh(clock)), goalStatusTimeKey(data, fresh(clock + 11000)));
+assert.doesNotMatch(cards(clock + 11000).join(" "), /1357|2468/);
+for (const project of data.project_status.projects) delete project.visitors;
+assert.match(cards(clock)[0], /Ship the routes/);
+assert.doesNotMatch(cards(clock).join(" "), /1357|2468/);
+console.log("ok");
+""")
+    assert page.strip() == "ok"

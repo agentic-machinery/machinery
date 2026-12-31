@@ -5167,3 +5167,40 @@ def test_equal_page_reading_refreshes_time_without_building_or_writing_views(tmp
             assert client.get(path).json()["page"]["steps"][0]["prompt"]["text"] == "Second"
     finally:
         collector.close()
+
+
+@pytest.fixture(autouse=True)
+def visitor_reads(monkeypatch):
+    from lu_machinery.api import goatcounter_prometheus
+
+    calls = []
+
+    def fixture_history(now):
+        calls.append(now)
+        return {}
+
+    monkeypatch.setattr(goatcounter_prometheus, "visitor_history", fixture_history)
+    return calls
+
+
+def test_only_monitor_prep_reads_visitor_history(tmp_path, visitor_reads, monkeypatch):
+    """Monitor prep must warm visitor history, while default and cache-only renders must not read it."""
+    ctx = fixture_context(tmp_path)
+    collector = SnapshotCollector(ctx, specs=(), include_metrics=False)
+    monkeypatch.setattr(lesson_acceptance, "refresh_if_due", lambda _ctx: None)
+    monkeypatch.setattr(collector, "_prep_milestones", lambda: None)
+    monkeypatch.setattr(collector, "_milestones_history_due", lambda: False)
+
+    async def prepare():
+        await collector._run_prep_wave(3, {"milestones:default"})
+        assert not visitor_reads
+        await collector._run_prep_wave(3, {"milestones:monitor"})
+        await asyncio.gather(*collector._bg_tasks)
+        assert len(visitor_reads) == 1
+        collector._render_cache_only_milestones(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"])
+        assert len(visitor_reads) == 1
+
+    try:
+        asyncio.run(prepare())
+    finally:
+        collector.close()

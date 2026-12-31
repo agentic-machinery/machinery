@@ -14,11 +14,12 @@ from typing import Any
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 
 from . import git_hygiene_router as prs
-from . import lesson_acceptance, planning
+from . import goatcounter_prometheus, lesson_acceptance, planning
 from .config import MonitorProjects
 from .monitor_context import MonitorContext
 from .panel_values import mapping, parse_iso_datetime
 from .snapshot_store import VISIBILITY_FRESHNESS_BOUND_S
+from .state_helpers import cache_get_stored, cache_set, ctx_scoped_ttl_key
 
 SCHEMA_VERSION = "project-status.v1"
 GOAL_MARKER = "Goal:"
@@ -187,6 +188,27 @@ def _in_progress(ctx: MonitorContext, key: str, row: dict[str, Any], observed: o
     return {"scope": "project", "open_pull_requests": pulls, "live_workers": workers}
 
 
+def refresh_visitors(ctx: MonitorContext, *, now: datetime | None = None) -> None:
+    """Snapshot prep only. Replace both sites together, including gaps after a failed read."""
+    now = now or datetime.now(UTC)
+    history = goatcounter_prometheus.visitor_history(now)
+    cache_set(ctx_scoped_ttl_key(ctx, "visitor_history"), {"observed_at": _iso(now), "history": history})
+
+
+def _visitors(stored: dict[str, Any], key: str, at: _Readings) -> dict[str, Any]:
+    source, observed = "goatcounter_history", stored.get("observed_at")
+    counts = mapping(stored.get("history")).get(key)
+    if not counts:
+        return at.missing(source, "visitor_history_unavailable", observed=observed)
+    midnight = at.now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    if not isinstance(observed, str) or observed[:10] != midnight.date().isoformat():
+        return at.missing(source, "utc_day_changed", state="stale", observed=observed)
+    days = goatcounter_prometheus.visitor_days(midnight).values()
+    tomorrow = midnight + timedelta(days=1)  # not-a-parameter: the window rolls at UTC midnight
+    return at.ok(source, [{"date": day, "count": counts.get(day)} for day in days],
+                 [(observed, VISIBILITY_FRESHNESS_BOUND_S)], until=tomorrow)
+
+
 def _lessons(ctx: MonitorContext, at: _Readings) -> dict[str, Any]:
     source, stored = "kubedojo_lesson_report", lesson_acceptance.stored(ctx)
     if stored.get("value") is None:
@@ -223,6 +245,7 @@ def project_status(
     goal_keys = prs.goal_status_keys(registry)
     fleet, private = prs.stored_goal_fleet(ctx)
     observed = fleet.get("observed_at")
+    visitors = cache_get_stored(ctx_scoped_ttl_key(ctx, "visitor_history"))
     projects = []
     for key, project in monitor.named.items():
         if key not in goal_keys or key in private:
@@ -243,6 +266,8 @@ def project_status(
                 pace = _pace(history, key, row["repository"], item["number"], of_goal, history_bound_s)
             readings = {"goal": goal, "done": done, "in_progress": _in_progress(ctx, key, fleet_row, observed, at),
                         "blocked": blocked, "pace": pace}
+            if project.key in goatcounter_prometheus.VISITOR_PROJECTS.values():
+                readings["visitors"] = _visitors(mapping(visitors[0]) if visitors else {}, project.key, at)
             if key == lesson_acceptance.PROJECT_KEY:
                 readings["lessons"] = _lessons(ctx, at)
         projects.append({"project_key": project.key, "name": project.name, **readings})

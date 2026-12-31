@@ -69,6 +69,7 @@ from lu_machinery.api import (
     owner_orders_router,
     planning,
     pool_burn_attribution,
+    project_status,
     provider_limits,
     runtime_router,
     state_router,
@@ -882,7 +883,7 @@ class SnapshotCollector:
         self._next_repo_leftovers_due: float = 0.0
         self._in_flight: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._lesson_read: asyncio.Task[Any] | None = None
+        self._project_reads: tuple[asyncio.Task[Any], ...] = ()
         self._started_at = time.time()
         self._cycle_count = 0
         self._last_write_error: str | None = None
@@ -1232,8 +1233,12 @@ class SnapshotCollector:
                 )
         if wave == 3 and "milestones:monitor" in keys:
             # In the background, at startup too: a slow report must not hold back the wave. The next render shows it.
-            self._lesson_read = self._spawn_bg(self._run_bounded_sync_job(
-                "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
+            self._project_reads = (
+                self._spawn_bg(self._run_bounded_sync_job(
+                    "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0)),
+                self._spawn_bg(self._run_bounded_sync_job(
+                    "prep:visitor-history", partial(project_status.refresh_visitors, self.ctx), 3.0)),
+            )
         if wave == 1 and "provider-limits:v1" in keys:
             # In the background as well, for the same reason. The bound is fixed: reading the settings here would let a
             # refused override stop the whole wave. The schema keeps read_timeout_s below it.
@@ -1785,9 +1790,9 @@ class SnapshotCollector:
             CollectorTaskBatch(self._task_index).use(),
         ):
             results = await self._run_pass(self.specs)
-            if self._lesson_read is not None:
-                # No later tick shows a lesson report that arrived after this pass rendered.
-                await self._lesson_read
+            if self._project_reads:
+                # A one-shot pass has no later tick to show reports that arrived after rendering.
+                await asyncio.gather(*self._project_reads)
                 results["milestones:monitor"] = await self.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"])
             return results
 
