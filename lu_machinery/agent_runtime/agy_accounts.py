@@ -32,18 +32,25 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     _read_private_json,
 )
 from lu_machinery.common import user_config
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+from lu_machinery.config_layer.loader import load_packaged_config
 
-DEFAULT_AGY_ACCOUNT = "a"
-AGY_BOUND_ACCOUNTS = ("b",)
+DEFAULT_AGY_ACCOUNT = "a"  # not-a-parameter: stored identity of the user's own home
+# Compatibility snapshots for readers with fixed pool keys. Selection reads the live configuration.
+AGY_BOUND_ACCOUNTS = tuple(load_packaged_config("agent_defaults.yaml").data["accounts"]["agy"]["bound_accounts"])
 AGY_ACCOUNT_LABELS = (DEFAULT_AGY_ACCOUNT, *AGY_BOUND_ACCOUNTS)
-# Routing pool and Monitor usage key of each account's Gemini quota group. Account a keeps the
-# single-account names; account b's own pool exists only while its binding file does.
-AGY_ACCOUNT_POOLS = {"a": "agy:gemini", "b": "agy:gemini:b"}
-AGY_ACCOUNT_USAGE_KEYS = {"a": "gemini", "b": "gemini:b"}
-# Each account's Claude/GPT quota group, read from the same /usage probe as its Gemini group.
-AGY_CLAUDE_GPT_POOLS = {"a": "agy:claude_gpt", "b": "agy:claude_gpt:b"}
-# Their plan-headroom lanes (model_pause): a's keeps its historical name.
-AGY_CLAUDE_GPT_LANES = {"a": "agy_claude", "b": "agy_claude:b"}
+
+
+def _pool_key(key: str, label: str) -> str:
+    return key if label == DEFAULT_AGY_ACCOUNT else f"{key}:{label}"
+
+
+_GEMINI_POOL = "agy:gemini"  # not-a-parameter: stored Gemini pool key
+_SHARED_POOL = "agy:claude_gpt"  # not-a-parameter: stored Claude/GPT pool key
+AGY_ACCOUNT_POOLS = {label: _pool_key(_GEMINI_POOL, label) for label in AGY_ACCOUNT_LABELS}
+AGY_ACCOUNT_USAGE_KEYS = {label: _pool_key("gemini", label) for label in AGY_ACCOUNT_LABELS}
+AGY_CLAUDE_GPT_POOLS = {label: _pool_key(_SHARED_POOL, label) for label in AGY_ACCOUNT_LABELS}
+AGY_CLAUDE_GPT_LANES = {label: _pool_key("agy_claude", label) for label in AGY_ACCOUNT_LABELS}
 ACCOUNTS_FILE_ENV = "LU_AGY_ACCOUNTS_FILE"
 ACCOUNTS_FILE_NAME = "agy_accounts.json"
 # The login AGY keeps below a home, as path components (no component may be a symbolic link).
@@ -71,12 +78,19 @@ class AgyAccountRefused(ValueError):
         super().__init__(f"AGY_ACCOUNT_REFUSED: {code}")
 
 
-def resolve_agy_account_label(raw: object) -> str:
-    """``None`` is account ``a``; ``a`` and ``b`` are themselves; anything else refuses."""
+def _bound_accounts(environ: Mapping[str, str] | None) -> tuple[str, ...]:
+    return tuple(load_agent_defaults(env=environ)["accounts"]["agy"]["bound_accounts"])
+
+
+def resolve_agy_account_label(raw: object, environ: Mapping[str, str] | None = None) -> str:
+    """An absent stored label means the user's own home, independent of the dispatch default."""
     if raw is None:
         return DEFAULT_AGY_ACCOUNT
-    if isinstance(raw, str) and raw in AGY_ACCOUNT_LABELS:
-        return raw
+    if isinstance(raw, str):
+        row = load_agent_defaults(env=environ)["accounts"]["agy"]
+        label = row.get("aliases", {}).get(raw, raw)
+        if label == DEFAULT_AGY_ACCOUNT or label in row["bound_accounts"]:
+            return str(label)
     raise AgyAccountRefused("agy_account_unknown")
 
 
@@ -87,11 +101,11 @@ def resolve_dispatch_agy_account(
 ) -> tuple[str, str]:
     """An AGY dispatch's label and source: explicit flag, runtime config override, else built-in default."""
     if explicit is not None:
-        return resolve_agy_account_label(explicit), "explicit"
+        return resolve_agy_account_label(explicit, environ), "explicit"
     from lu_machinery.config_layer.agent_defaults import default_account_setting
 
     cfg_label, overridden = default_account_setting("agy", env=environ)
-    return resolve_agy_account_label(cfg_label), ("config-override" if overridden else "builtin")
+    return resolve_agy_account_label(cfg_label, environ), ("config-override" if overridden else "builtin")
 
 
 def accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
@@ -124,7 +138,7 @@ def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def configured_agy_accounts(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    return AGY_ACCOUNT_LABELS if agy_accounts_configured(environ) else (DEFAULT_AGY_ACCOUNT,)
+    return (DEFAULT_AGY_ACCOUNT, *_bound_accounts(environ)) if agy_accounts_configured(environ) else (DEFAULT_AGY_ACCOUNT,)
 
 
 def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, Path]:
@@ -142,7 +156,7 @@ def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, Path]:
         if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
                 or type(data["schema_version"]) is not int or data["schema_version"] != 1
                 or not isinstance(data["accounts"], dict) or not data["accounts"]
-                or not set(data["accounts"]) <= set(AGY_BOUND_ACCOUNTS)):
+                or not set(data["accounts"]) <= set(_bound_accounts(environ))):
             raise ValueError
         for label, entry in data["accounts"].items():
             if not isinstance(entry, dict) or set(entry) != {"agy_home"}:
@@ -170,7 +184,7 @@ def agy_account_home(label: object, environ: Mapping[str, str] | None = None) ->
     ``$HOME`` itself. Runs no subprocess.
     """
     env = os.environ if environ is None else environ
-    label = resolve_agy_account_label(label)
+    label = resolve_agy_account_label(label, environ)
     if label == DEFAULT_AGY_ACCOUNT:
         return default_agy_home(env)
     bindings = _load_bindings(env)
@@ -187,6 +201,8 @@ def agy_account_home(label: object, environ: Mapping[str, str] | None = None) ->
             raise AgyAccountRefused("agy_account_binding_is_default")
         if not resolved.is_relative_to(home):
             raise AgyAccountRefused("agy_account_home_outside_home")
+        if any(other != label and Path(os.path.realpath(path)) == resolved for other, path in bindings.items()):
+            raise AgyAccountRefused("agy_account_binding_invalid")
     except OSError:
         raise AgyAccountRefused("agy_account_home_unavailable") from None
     return directory
@@ -199,8 +215,7 @@ def is_claude_gpt_model(model: object) -> bool:
 
 def agy_pool(label: object, model: object) -> str:
     """The routing pool an AGY run of ``model`` on ``label`` draws."""
-    label = resolve_agy_account_label(label)
-    return (AGY_CLAUDE_GPT_POOLS if is_claude_gpt_model(model) else AGY_ACCOUNT_POOLS)[label]
+    return _pool_key(_SHARED_POOL if is_claude_gpt_model(model) else _GEMINI_POOL, resolve_agy_account_label(label))
 
 
 _MOUNT_ESCAPE = re.compile(rb"\\([0-7]{3})")
@@ -263,7 +278,7 @@ def open_agy_account_login(label: object, environ: Mapping[str, str] | None = No
 
     The write boundary binds this descriptor (``--bind-fd``), so the file it checked is the file it binds.
     """
-    label = resolve_agy_account_label(label)
+    label = resolve_agy_account_label(label, environ)
     if label == DEFAULT_AGY_ACCOUNT:
         raise AgyAccountRefused("agy_account_unbound")
     home = agy_account_home(label, environ)
@@ -282,7 +297,7 @@ def open_agy_account_state(label: object, environ: Mapping[str, str] | None = No
     :func:`open_agy_account_login` checks it; the login's content is not read. The native write projection binds
     this descriptor (``bwrap --bind-fd``), so the directory it checked is the directory AGY sees.
     """
-    label = resolve_agy_account_label(label)
+    label = resolve_agy_account_label(label, environ)
     if label == DEFAULT_AGY_ACCOUNT:
         raise AgyAccountRefused("agy_account_unbound")
     home = agy_account_home(label, environ)
@@ -310,7 +325,7 @@ def open_agy_account_state(label: object, environ: Mapping[str, str] | None = No
 
 def require_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> None:
     """Refuse a bound label whose home holds no private login; the login's content is never read."""
-    if resolve_agy_account_label(label) != DEFAULT_AGY_ACCOUNT:
+    if resolve_agy_account_label(label, environ) != DEFAULT_AGY_ACCOUNT:
         os.close(open_agy_account_login(label, environ))
 
 
@@ -321,7 +336,7 @@ def agy_login_home(label: object, environ: Mapping[str, str] | None = None) -> P
     ``agy_account_binding_missing`` say that this server has no such account, ``agy_account_not_logged_in`` that it
     has one without a login: for ``a``, that AGY has kept its state in ``$HOME`` and no login is there.
     """
-    label = resolve_agy_account_label(label)
+    label = resolve_agy_account_label(label, environ)
     if label != DEFAULT_AGY_ACCOUNT:
         home = agy_account_home(label, environ)
         require_agy_account_login(label, environ)
@@ -344,7 +359,7 @@ def bound_login_files(environ: Mapping[str, str] | None = None) -> list[Path]:
         bindings = _load_bindings(environ)
     except AgyAccountRefused:  # no readable path to check; the binding refuses every b dispatch
         return []
-    return [bindings[label].joinpath(*LOGIN_PARTS) for label in AGY_BOUND_ACCOUNTS if label in bindings]
+    return [home.joinpath(*LOGIN_PARTS) for home in bindings.values()]
 
 
 def read_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> bytes:
@@ -363,7 +378,7 @@ def agy_account_env(label: object, environ: Mapping[str, str]) -> dict[str, str]
     An ambient AGY credential or app-data override would silently run on another account, so a bound
     label refuses it instead of choosing.
     """
-    label = resolve_agy_account_label(label)
+    label = resolve_agy_account_label(label, environ)
     if label == DEFAULT_AGY_ACCOUNT:
         return dict(environ)
     if any(environ.get(name) for name in AMBIENT_AUTH_ENV):

@@ -589,6 +589,12 @@ def config_cache_key(
     )
 
 
+def load_packaged_config(name: str) -> ConfigResolution:
+    """Validate an installed compatibility contract without consulting the host's runtime overrides."""
+    path = packaged_config_path(name)
+    return _resolve(name, path, path.read_bytes(), None, None)
+
+
 def load_config(
     name: str,
     *,

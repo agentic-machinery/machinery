@@ -1529,6 +1529,18 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
     _require_number(disk_alert["retry_s"], file_path, "admission.disk_alert.retry_s", exclusive_min=0.0)
 
 
+def _account_aliases(row: dict[str, Any], home: str, bound: list[str], path: Path, key: str) -> dict[str, Any]:
+    labels = {home, *bound}
+    if len(labels) != len(bound) + 1 or any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) for name in bound):
+        _fail(path, f"{key}.bound_accounts", "expected distinct account labels excluding the host home")
+    aliases = _require_dict(row.get("aliases", {}), path, f"{key}.aliases")
+    for alias, target in aliases.items():
+        if (not isinstance(alias, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", alias)
+                or alias in labels or not isinstance(target, str) or target not in labels):
+            _fail(path, f"{key}.aliases", "expected distinct aliases pointing to canonical labels")
+    return aliases
+
+
 def _validate_agent_defaults(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -1583,21 +1595,16 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         _require_str(v, file_path, f"accounts.claude.subscription_labels[{i}]")
         for i, v in enumerate(_require_list(claude_acc["subscription_labels"], file_path, "accounts.claude.subscription_labels"))
     ]
-    allowed_claude_subs = {"a", "b"}
-    if not claude_subs or "a" not in claude_subs or not set(claude_subs) <= allowed_claude_subs:
-        _fail(
-            file_path,
-            "accounts.claude.subscription_labels",
-            f"must be a non-empty subset of {sorted(allowed_claude_subs)} containing 'a'",
-        )
+    if "a" not in claude_subs:
+        _fail(file_path, "accounts.claude.subscription_labels", "must include the host home")
     claude_api_keys = [
         _require_str(v, file_path, f"accounts.claude.api_key_labels[{i}]")
         for i, v in enumerate(_require_list(claude_acc["api_key_labels"], file_path, "accounts.claude.api_key_labels"))
     ]
     if set(claude_subs) & set(claude_api_keys):
-        _fail(file_path, "accounts.claude.api_key_labels", "api_key_labels must be disjoint from subscription_labels")
+        _fail(file_path, "accounts.claude.subscription_labels", "subscriptions must be disjoint from API keys")
     claude_default = _require_str(claude_acc["default"], file_path, "accounts.claude.default")
-    if claude_default not in claude_subs or claude_default not in allowed_claude_subs:
+    if claude_default not in claude_subs:
         _fail(
             file_path,
             "accounts.claude.default",
@@ -1616,28 +1623,17 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         _require_str(v, file_path, f"accounts.codex.bound_accounts[{i}]")
         for i, v in enumerate(_require_list(codex_acc["bound_accounts"], file_path, "accounts.codex.bound_accounts"))
     ]
-    if "sub" in codex_bound:
-        _fail(file_path, "accounts.codex.bound_accounts", "host-home label 'sub' must not appear in bound_accounts")
     codex_all = {"sub", *codex_bound}
     codex_subs = [
         _require_str(v, file_path, f"accounts.codex.subscription_accounts[{i}]")
         for i, v in enumerate(_require_list(codex_acc["subscription_accounts"], file_path, "accounts.codex.subscription_accounts"))
     ]
-    allowed_codex_subs = {"sub", "b-sub"}
-    if not codex_subs or not set(codex_subs) <= codex_all or not set(codex_subs) <= allowed_codex_subs:
-        _fail(
-            file_path,
-            "accounts.codex.subscription_accounts",
-            f"must be a non-empty subset of subscription labels {sorted(allowed_codex_subs)} (API-key routes are never subscription accounts)",
-        )
-    codex_aliases = _require_dict(codex_acc["aliases"], file_path, "accounts.codex.aliases")
-    for alias, target in codex_aliases.items():
-        tgt = _require_str(target, file_path, f"accounts.codex.aliases.{alias}")
-        if tgt not in codex_all:
-            _fail(file_path, f"accounts.codex.aliases.{alias}", f"target {tgt!r} is not in {sorted(codex_all)}")
+    if not codex_subs or not set(codex_subs) <= codex_all or len(set(codex_subs)) != len(codex_subs):
+        _fail(file_path, "accounts.codex.subscription_accounts", "expected distinct configured routes")
+    codex_aliases = _account_aliases(codex_acc, "sub", codex_bound, file_path, "accounts.codex")
     codex_default = _require_str(codex_acc["default"], file_path, "accounts.codex.default")
     canonical_codex_default = codex_aliases.get(codex_default, codex_default)
-    if canonical_codex_default not in codex_subs or canonical_codex_default not in allowed_codex_subs:
+    if canonical_codex_default not in codex_subs:
         _fail(
             file_path,
             "accounts.codex.default",
@@ -1650,17 +1646,16 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         file_path,
         "accounts.agy",
         required=frozenset({"default", "bound_accounts"}),
-        allowed=frozenset({"default", "bound_accounts"}),
+        allowed=frozenset({"default", "bound_accounts", "aliases"}),
     )
     agy_bound = [
         _require_str(v, file_path, f"accounts.agy.bound_accounts[{i}]")
         for i, v in enumerate(_require_list(agy_acc["bound_accounts"], file_path, "accounts.agy.bound_accounts"))
     ]
-    if "a" in agy_bound:
-        _fail(file_path, "accounts.agy.bound_accounts", "host-home label 'a' must not appear in bound_accounts")
+    agy_aliases = _account_aliases(agy_acc, "a", agy_bound, file_path, "accounts.agy")
     agy_all = {"a", *agy_bound}
     agy_default = _require_str(agy_acc["default"], file_path, "accounts.agy.default")
-    if agy_default not in agy_all:
+    if agy_aliases.get(agy_default, agy_default) not in agy_all:
         _fail(file_path, "accounts.agy.default", f"must be one of {sorted(agy_all)}, got {agy_default!r}")
 
     agents = _require_dict(root["agents"], file_path, "agents")
@@ -1858,7 +1853,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             _fail(file_path, f"{prefix}.sandbox", "must be 'read-only' or 'workspace-write'")
 
     aliases = _require_dict(root["agent_aliases"], file_path, "agent_aliases")
-    canonical_providers = {"codex", "claude", "cursor", "grok", "agy", "muse", "opencode"}
+    # Provider command names are reserved even when a provider is disabled.
+    canonical_providers = {"codex", "claude", "cursor", "grok", "agy", "muse", "opencode"}  # not-a-parameter: reserved CLI identities
     for alias, target in aliases.items():
         if alias in canonical_providers:
             _fail(
@@ -2418,6 +2414,17 @@ def _validate_lane_override(base: list[dict[str, Any]], merged: list[dict[str, A
 def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -> None:
     """A settings edit cannot redefine credentials, command execution or eligibility."""
     if name == "agent_defaults.yaml":
+        # Claude still has a fixed binding reader. Paid routes cannot become subscriptions.
+        original_accounts, accounts = base["accounts"], merged["accounts"]
+        if not set(accounts["claude"]["subscription_labels"]) <= set(original_accounts["claude"]["subscription_labels"]):
+            _fail(path, "accounts.claude.subscription_labels", "unsupported Claude subscription")
+        codex = original_accounts["codex"]
+        paid = set(codex["bound_accounts"]) - set(codex["subscription_accounts"])
+        if paid.intersection(accounts["codex"]["subscription_accounts"]):
+            _fail(path, "accounts.codex.subscription_accounts", "API-key routes are explicit only")
+        for provider in ("codex", "agy"):
+            if set(original_accounts[provider]["bound_accounts"]).intersection(accounts[provider].get("aliases", {})):
+                _fail(path, f"accounts.{provider}.aliases", "cannot redirect a recorded account")
         # A replace override must supply every setting a packaged adapter consumes.
         for section in ("agents", "acpx"):
             for agent, original in base[section].items():

@@ -39,6 +39,7 @@ accounts:
     default: a
     bound_accounts:
       - b
+    aliases: {}
 
 agents:
   codex:

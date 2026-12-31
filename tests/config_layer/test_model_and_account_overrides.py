@@ -342,6 +342,20 @@ def test_agent_defaults_rejects_api_key_or_unknown_account_as_fleet_default(
     assert exc_info.value.key_path == expected_key
 
 
+@pytest.mark.parametrize("account", [
+    "aliases: {api: sub}",
+    "aliases: {sub: b-sub}",
+    "bound_accounts: [api, b-sub, b-api, b-sub]",
+    "bound_accounts: [api, b-sub, b-api, '../other']",
+])
+def test_ambiguous_or_unsafe_account_identity_is_refused(tmp_path: Path, account: str) -> None:
+    """A stored label must name a single route, never an alias that can redirect it."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "agent_defaults.yaml", f"accounts:\n  codex:\n    {account}\n")
+    with pytest.raises(ConfigOverrideError):
+        load_config("agent_defaults.yaml", override_dir=directory)
+
+
 def test_codex_dispatch_default_refuses_non_subscription_label_defense_in_depth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

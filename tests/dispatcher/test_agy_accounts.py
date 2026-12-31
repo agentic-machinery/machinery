@@ -103,6 +103,51 @@ def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, conf
     assert statuses["agy:gemini"]["route"] is None and statuses["agy:gemini"]["target_model"] is None
 
 
+def test_configured_agy_alias_requires_a_distinct_private_home(account_b, tmp_path, monkeypatch):
+    """A new label must reach its own login, pool and canary, even with an explicit environment."""
+    override = tmp_path / "agent_defaults.yaml"
+    override.write_text("""accounts:
+  agy:
+    bound_accounts: [b, account-x]
+    aliases: {extra: account-x}
+    default: extra
+""")
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    binding = Path(os.environ[agy_accounts.ACCOUNTS_FILE_ENV])
+    data = json.loads(binding.read_text())
+    with pytest.raises(AgyAccountRefused, match="agy_account_unbound"):
+        agy_accounts.agy_account_env("account-x", os.environ)
+    data["accounts"]["account-x"] = {"agy_home": str(account_b)}
+    binding.write_text(json.dumps(data))
+    assert account_b.joinpath(*agy_accounts.LOGIN_PARTS) in agy_accounts.bound_login_files()
+    with pytest.raises(AgyAccountRefused, match="agy_account_binding_invalid"):
+        agy_accounts.agy_account_env("extra", os.environ)
+    home = account_b.parent / "extra"
+    home.mkdir(mode=0o700)
+    data["accounts"]["account-x"] = {"agy_home": str(home)}
+    binding.write_text(json.dumps(data))
+    with pytest.raises(AgyAccountRefused, match="agy_account_not_logged_in"):
+        agy_accounts.agy_account_env("extra", os.environ)
+    login = home.joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True)
+    login.write_bytes(b"fixture-login-x")
+    login.chmod(0o600)
+    assert admission.agy_account("agy", None, mode="read-only", model=GEMINI) == {"agy_account": "account-x"}
+    assert agy_accounts.agy_pool("extra", GEMINI) == "agy:gemini:account-x"
+    assert agy_accounts.agy_account_of_record({"agy_account": "account-x"}) == "account-x"
+    env = dict(os.environ)
+    monkeypatch.delenv("LU_CONFIG_DIR")
+    assert agy_accounts.agy_account_env("extra", env)["HOME"] == str(home)
+    assert login in agy_accounts.bound_login_files(env)
+    assert "account-x" in agy_accounts.configured_agy_accounts(env)
+    binding.unlink()
+    with pytest.raises(AgyAccountRefused, match="agy_account_binding_missing"):
+        agy_accounts.agy_account_env("account-x", env)
+    override.unlink()
+    with pytest.raises(AgyAccountRefused, match="agy_account_unknown"):
+        agy_accounts.agy_account_home("account-x", env)
+
+
 def test_a_missing_login_is_told_apart_from_an_account_that_is_not_here(account_b, monkeypatch):
     """Defect class (#2942): a server that never ran AGY reports a lost login, or a lost login reads as no account."""
     def code(label):

@@ -160,8 +160,7 @@
    "limit": 3
   },
   "lu_machinery/agent_runtime/agy_accounts.py": {
-   "limit": 2,
-   "provider_account": 11
+   "limit": 2
   },
   "lu_machinery/agent_runtime/agy_hook_config.py": {
    "limit": 3,
@@ -191,8 +190,7 @@
   },
   "lu_machinery/agent_runtime/codex_accounts.py": {
    "interval_timeout": 1,
-   "limit": 1,
-   "provider_account": 13
+   "limit": 1
   },
   "lu_machinery/agent_runtime/codex_hook_entry.sh": {
    "interval_timeout": 1,
@@ -904,7 +902,6 @@
   "lu_machinery/config_layer/schemas.py": {
    "interval_timeout": 2,
    "limit": 33,
-   "provider_account": 7,
    "recipient_channel": 6,
    "threshold": 1
   },
