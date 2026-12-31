@@ -9,6 +9,13 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.187"></a>
+## [0.1.187] - 2026-12-31
+
+### Added
+
+- Show per-edition steps, prompt language, and next version ([#4196](https://github.com/agentic-machinery/machinery/pull/4196))
+
 <a id="v0.1.186"></a>
 ## [0.1.186] - 2026-12-30
 
@@ -4657,7 +4664,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...HEAD
+[0.1.187]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...v0.1.187
 [0.1.186]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...v0.1.186
 [0.1.185]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...v0.1.185
 [0.1.184]: https://github.com/agentic-machinery/machinery/compare/v0.1.183...v0.1.184
