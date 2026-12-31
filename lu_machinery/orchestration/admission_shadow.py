@@ -137,7 +137,8 @@ def _memory_total_delta(current: object, previous: Mapping[str, Any]) -> int | N
 
 
 def observe(
-    directory: Path, pressure: dict[str, Any], context: dict[str, Any], *, now: datetime | None = None
+    directory: Path, pressure: dict[str, Any], context: dict[str, Any], *, now: datetime | None = None,
+    memory_admission: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Append under a non-waiting lock; failure affects diagnostics only.
 
@@ -159,7 +160,9 @@ def observe(
             row["psi"] = transition(pressure, previous, clock.timestamp())
             if "memory_psi_total" in context:
                 row["memory_psi_total_delta"] = _memory_total_delta(context.get("memory_psi_total"), previous)
-            payload = (json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode()
+            # Keep the join key and raw cgroup limits local. Callers also copy row into task and refusal records.
+            stored = row if memory_admission is None else {**row, "memory_admission": memory_admission}
+            payload = (json.dumps(stored, separators=(",", ":"), allow_nan=False) + "\n").encode()
             if (
                 len(payload) > MAX_ROW_BYTES
                 or (path.stat().st_size if path.exists() else 0) + len(payload) > MAX_DAY_BYTES

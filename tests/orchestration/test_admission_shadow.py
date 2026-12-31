@@ -539,3 +539,65 @@ def test_full_trial_report_accounts_for_lost_rows_and_correlates_only_prior_hour
     monkeypatch.setattr(full, "_now", lambda: start + 48 * 3600)
     adm.precheck("danger", thresholds=LIMITS)
     assert journal_file.read_bytes() == before
+
+
+def test_same_effective_limit_keeps_both_sampled_limits_and_old_rows(host, tmp_path, monkeypatch):
+    """70/100 cannot tell a soft limit from a fallback to memory.max."""
+    journal, _ = host
+    shadow.observe(journal, pressure(), context() | {"memory_psi_total": 1})
+    samples = iter([
+        SliceMemory(72, 2, 100, None), SliceMemory(72, 2, None, 100),
+        SliceMemory(72, 2, None, None), None,
+    ])
+    monkeypatch.setattr(adm, "probe_pool", lambda _: PoolCheck(0, SliceMemory(80, 0, 150, 200), dispatch=next(samples)))
+    for _ in range(4):
+        decision = adm.evaluate("read-only", tmp_path / "tasks", thresholds=LIMITS)
+        assert decision.admitted
+        assert "memory_admission" not in decision.to_record()["psi_shadow"]
+    path, = journal.glob("*.jsonl")
+    old, *rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert "memory_admission" not in old
+    assert shadow.compare_day(journal, path.stem)["samples"] == 5
+    assert [(r["attribution"]["dispatch_nonreclaimable_bytes"], r["attribution"]["dispatch_limit_bytes"])
+            for r in rows] == [(70, 100), (70, 100), (70, None), (None, None)]
+    assert [r["memory_admission"] for r in rows] == [
+        dict(stage="evaluate", rule_version="pool-headroom.v1", run_hash=None,
+             pool_high=150, pool_max=200, dispatch_high=high, dispatch_max=maximum)
+        for high, maximum in [(100, "max"), ("max", 100), ("max", "max"), (None, None)]
+    ]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_live_probe_journal_cannot_change_capacity_or_publish_free_text(host, tmp_path, monkeypatch, valid):
+    """Retry logging failures must never erase the pressure readings used by server admission."""
+    from lu_machinery.dispatcher.placement_base import run_hash
+
+    journal, _ = host
+    key = run_hash("private-worker", "ab" * 16) if valid else "private/path"
+    monkeypatch.setattr(shadow, "read_pressure", lambda _: pressure())
+    monkeypatch.setattr(adm, "scan_task_records", lambda *a, **kw: adm.WorkerScan(("private-worker",), ()))
+    monkeypatch.setattr(adm, "probe_pool", lambda _: PoolCheck(0, SliceMemory(72, 0, None, 150), dispatch=SliceMemory(70, 0, 100, 110)))
+    limits = adm.replace(LIMITS, server_full=adm.replace(LIMITS.server_full, enforce=True))
+    tasks = tmp_path / "tasks"
+    baseline = adm.evaluate("read-only", tasks, thresholds=limits, record_shadow=False)
+    assert baseline.admitted
+    assert not journal.exists()
+    for stage in ("placement", "queue", "retry"):
+        decision = adm.evaluate("read-only", tasks, thresholds=limits, record_shadow=False,
+                                trial_phase=stage, run_hash=key)
+        assert adm.replace(decision, psi_shadow=None) == adm.replace(baseline, psi_shadow=None)
+    path, = journal.glob("*.jsonl")
+    raw = path.read_text()
+    assert "private" not in raw
+    evidence = [json.loads(line)["memory_admission"] for line in raw.splitlines()]
+    assert evidence == [
+        dict(stage=stage, rule_version="pool-headroom.v1", run_hash=key if valid else None,
+             pool_high="max", pool_max=150, dispatch_high=100, dispatch_max=110)
+        for stage in ("placement", "queue", "retry")
+    ]
+
+    def broken(*a, **kw):
+        raise RuntimeError("observer failed")
+
+    monkeypatch.setattr(shadow, "observe", broken)
+    assert adm.evaluate("read-only", tasks, thresholds=limits, record_shadow=False, trial_phase="retry").admitted
