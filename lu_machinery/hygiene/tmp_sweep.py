@@ -42,6 +42,7 @@ import errno
 import fcntl
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -1434,6 +1435,11 @@ def _is_uv_cache_git_marker(dot_git: Path, root: Path, device: int) -> bool:
         return False
 
 
+def _looks_bare(names: list[str]) -> bool:
+    # Losing any one of these must not turn a damaged repository into plain scratch.
+    return ("objects" in names or "refs" in names) and len({"HEAD", "objects", "refs", "config"}.intersection(names)) >= 3
+
+
 def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = False) -> tuple[list[Path], str | None]:
     """Locate Git repos below ``path``; refuse external worktrees (both directions) and invalid ``.git``."""
     resolved_root, repos = path.resolve(), []
@@ -1456,12 +1462,17 @@ def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = Fals
                     repos.append(cur)
                 else:
                     cand = cur
-            elif (cur / "HEAD").is_file() and not (cur / "HEAD").is_symlink() and (cur / "objects").is_dir() and (cur / "refs").is_dir():
+            elif ((cur / "objects").is_dir() or (cur / "refs").is_dir()) and _looks_bare(os.listdir(cur)):
+                if (not (cur / "HEAD").is_file() or (cur / "HEAD").is_symlink()
+                        or not all(stat.S_ISDIR((cur / name).lstat().st_mode) for name in ("objects", "refs"))):
+                    return [], "git_metadata"
                 if screen and _plain_git(cur, bare=True):
                     repos.append(cur)
                     continue
-                if _git_run(cur, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
-                    cand = cur
+                layout = _git_run(cur, "rev-parse", "--is-bare-repository")
+                if layout.returncode or layout.stdout.strip() != "true":
+                    return [], "git_metadata"
+                cand = cur
             if cand is not None:
                 # Fixture repositories often have an unborn branch. Check that first,
                 # retaining the existing detached-HEAD fallback and worktree veto.
@@ -1469,7 +1480,7 @@ def _find_git_repos(path: Path, *, allow_stub: bool = False, screen: bool = Fals
                     _git_run(cand, "symbolic-ref", "--quiet", "HEAD").returncode == 0
                     or _git_run(cand, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
                 ) and (wt_res := _git_run(cand, "worktree", "list", "--porcelain")).returncode == 0
-                if not ok and not allow_stub:
+                if not ok and (not allow_stub or not os.path.lexists(ge)):
                     return [], "git_metadata"
                 if ok and any(os.path.lexists(wt := Path(ln[9:])) and not _path_under(wt.resolve(), resolved_root) for ln in wt_res.stdout.splitlines() if ln.startswith("worktree ")):
                     return [], "registered_worktree"
@@ -1501,6 +1512,83 @@ def _verify_recovery_bundle(saved_dir: Path, expected_sha256: str) -> bool:
         return isinstance(data, dict) and data.get("schema") == RECOVERY_SCHEMA and data.get("complete") is True and isinstance(files := data.get("files"), list) and bool(files) and all(isinstance(i, dict) and isinstance(i.get("name"), str) and "/" not in i["name"] and i["name"] not in {"", ".", ".."} and _reg_digest(saved_dir / i["name"]) == (i.get("sha256"), i.get("bytes")) for i in files)
     except (OSError, ValueError, TypeError, RecursionError):
         return False
+
+
+def _bare_partial(repo: Path) -> bool:
+    # Config and pack markers identify the layout only. Neither proves publication.
+    settings = _git_run(repo, "config", "--name-only", "--get-regexp",
+                        r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$")
+    if settings.returncode not in (0, 1):
+        raise ValueError("unreadable config")
+    return settings.returncode == 0 or any((repo / "objects/pack").glob("*.promisor"))
+
+
+def _bundle_pack_intact(bundle: Path, obj_fmt: str) -> bool:
+    """Git bundle verify checks prerequisites but accepts a truncated pack."""
+    digest = hashlib.new(obj_fmt, usedforsecurity=False)
+    with bundle.open("rb") as stream:
+        while (line := stream.readline()) and line != b"\n":
+            pass
+        if not line or stream.read(4) != b"PACK":
+            return False
+        digest.update(b"PACK")
+        trailer = b""
+        while chunk := stream.read(io.DEFAULT_BUFFER_SIZE):
+            data = trailer + chunk
+            digest.update(data[:-digest.digest_size])
+            trailer = data[-digest.digest_size:]
+        return digest.digest() == trailer
+
+
+def _partial_refs(repo: Path) -> bytes:
+    refs = _git_run(repo, "show-ref", "--head", binary=True)
+    if refs.returncode or refs.stderr or not isinstance(refs.stdout, bytes) or not refs.stdout:
+        raise ValueError("unreadable refs")
+    return refs.stdout
+
+
+def _published_bases(path: Path, repo: Path, tips: tuple[str, ...]) -> tuple[str, ...]:
+    """Exclude only commits independently reachable from registered clones' remote-tracking refs."""
+    history = _git_run(repo, "rev-list", "--parents", *tips)
+    if history.returncode or history.stderr or (repo / "shallow").exists() or (repo / "info/grafts").exists():
+        raise ValueError("incomplete history")
+    parents = {oid: rest for oid, *rest in map(str.split, history.stdout.splitlines())}
+    published: set[str] = set()
+    for clone in local_git_clones():
+        if _path_under(clone.resolve(), path.resolve()) or (git_dir := _clone_git_dir(clone)) is None:
+            continue
+        if (git_dir / "info/grafts").exists():
+            continue
+        remote = _git_run(clone, "rev-list", "--remotes")
+        if not remote.returncode and not remote.stderr:
+            published.update(parents.keys() & remote.stdout.splitlines())
+        if len(published) == len(parents):
+            break
+    # Keep the argument list proportional to branch tips, not history length.
+    ancestors = {parent for oid in published for parent in parents[oid]}
+    if not published or not ancestors <= published:
+        raise ValueError("publication unproven")
+    return tuple(sorted(published - ancestors))
+
+
+def _check_partial_history(repo: Path, tips: tuple[str, ...], stashes: list[str]) -> None:
+    """Hold commits left behind by a reset, even when bare reflogs are disabled."""
+    covered = stashes if len(stashes) > 1 else []
+    history = _git_run(repo, "rev-list", *tips, *covered)
+    # Git warns about absent promised blobs even on success. Enumerate
+    # present objects only and reject missing or unreadable records.
+    objects = _git_run(repo, "cat-file", "--batch-all-objects", "--unordered",
+                       "--batch-check=%(objecttype) %(objectname)")
+    if history.returncode or history.stderr or objects.returncode or not objects.stdout:
+        raise ValueError("unreadable history")
+    commits = set(history.stdout.splitlines())
+    for line in objects.stdout.splitlines():
+        kind, _, oid = line.partition(" ")
+        if kind in {"blob", "tree", "tag"} or (kind == "commit" and oid in commits):
+            continue
+        raise ValueError("uncovered history")
+
+
 def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, run_id: str, now: float, session: str | None = None) -> tuple[Path | None, str | None, str | None]:
     """Save and verify unpublished Git work under ``<recovery_dir>/<YYYYMMDD>/``; fail closed on any error."""
     staging, saved_files, repo_set, slug = None, [], {r.resolve() for r in repos}, re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:80] or "scratch"
@@ -1527,6 +1615,8 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
         os.mkdir(dest, 0o700)
         return dest
 
+    stage = "archive"
+    partial_refs: dict[Path, bytes] = {}
     try:
         if session and path not in repo_set:
             loose, pending = [], [path]
@@ -1541,18 +1631,46 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
                 staging = start()
                 archive(staging, path, "session", loose)
         for idx, repo in enumerate(repos):
+            stage = "inspection"
             bare, has_head, gdir_res = _git_run(repo, "rev-parse", "--is-bare-repository").stdout.strip() == "true", _git_run(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0, _git_run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
             if gdir_res.returncode != 0 or (not has_head and _git_run(repo, "symbolic-ref", "--quiet", "HEAD").returncode != 0):
                 raise ValueError("corrupt repo")
-            gdir, rev_args, obj_fmt = Path(gdir_res.stdout.strip()), ("--all", *(["HEAD"] if has_head else []), "--not", "--remotes"), _git_run(repo, "rev-parse", "--show-object-format").stdout.strip()
-            lone_res, d_res, u_res = _git_run(repo, "rev-list", *rev_args), (None if bare else _git_run(repo, "diff-index", "-p", "--binary", "HEAD" if has_head else ("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" if obj_fmt == "sha256" else "4b825dc642cb6eb9a060e54bf8d69288fbee4904"), binary=True)), (None if bare else _git_run(repo, "ls-files", "-o", *(() if session else ("--exclude-standard",)), "-z", binary=True))
-            if lone_res.returncode != 0 or (d_res and d_res.returncode != 0) or (u_res and u_res.returncode != 0):
+            gdir = Path(gdir_res.stdout.strip())
+            obj_fmt = _git_run(repo, "rev-parse", "--show-object-format").stdout.strip()
+            tips = ("--all", "HEAD") if has_head else ("--all",)
+            rev_args = (*tips, "--not", "--remotes")
+            bases: tuple[str, ...] = ()
+            if bare and _bare_partial(repo):
+                stage = "refs"
+                partial_refs[repo] = _partial_refs(repo)
+                stage = "publication"
+                bases = _published_bases(path, repo, tips)
+                rev_args = (*tips, "--not", *bases)
+                stage = "objects"
+                # A blobless clone must still have its trees, and all objects
+                # outside the published base must be available offline.
+                trees = _git_run(repo, "rev-list", "--objects", "--filter=blob:none", "--quiet", *tips)
+                if trees.returncode or trees.stderr:
+                    raise ValueError("incomplete trees")
+            walk = ("--objects", "--no-object-names") if bases else ()
+            lone_res = _git_run(repo, "rev-list", *walk, *rev_args)
+            d_res = u_res = None
+            if not bare:
+                empty = ("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+                         if obj_fmt == "sha256" else "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+                d_res = _git_run(repo, "diff-index", "-p", "--binary", "HEAD" if has_head else empty, binary=True)
+                u_res = _git_run(repo, "ls-files", "-o", *(() if session else ("--exclude-standard",)), "-z", binary=True)
+            if lone_res.returncode != 0 or (bases and lone_res.stderr) or (d_res and d_res.returncode != 0) or (u_res and u_res.returncode != 0):
                 raise ValueError("git inspection failed")
             lone, diff_bytes = [ln for ln in lone_res.stdout.splitlines() if ln.strip()], (d_res.stdout if d_res else b"")
             untracked = [x for x in ([os.fsdecode(p) for p in u_res.stdout.split(b"\0") if p] if u_res else []) if not (x.endswith("/") and (repo / x).resolve() in repo_set)]
             stashes = list(dict.fromkeys(p[1] for ln in slog.read_text(errors="surrogateescape").splitlines() if len(p := ln.split()) >= 2 and p[1].strip("0") and _git_run(repo, "cat-file", "-t", p[1]).stdout.strip() == "commit")) if (slog := gdir / "logs" / "refs" / "stash").is_file() and not slog.is_symlink() else []
+            if bases:
+                stage = "uncovered_history"
+                _check_partial_history(repo, tips, stashes)
             if not (lone or diff_bytes or untracked or len(stashes) > 1):
                 continue
+            stage = "archive"
             if staging is None:
                 staging = start()
             tag = f"{idx:02d}-{re.sub(r'[^A-Za-z0-9._-]+', '_', repo.relative_to(path).as_posix())[:60]}"
@@ -1561,30 +1679,51 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
             if untracked:
                 archive(staging, repo, tag, untracked)
             if lone:
-                if _git_run(repo, "bundle", "create", str(bundle := staging / f"{tag}.bundle"), *rev_args).returncode != 0 or _git_run(repo, "bundle", "verify", str(bundle)).returncode != 0:
+                stage = "bundle_create"
+                bundle = staging / f"{tag}.bundle"
+                if _git_run(repo, "bundle", "create", str(bundle), *rev_args).returncode:
                     raise ValueError("bundle failed")
+                stage = "bundle_verify"
+                if _git_run(repo, "bundle", "verify", str(bundle)).returncode:
+                    raise ValueError("invalid bundle")
+                if bases:
+                    heads = _git_run(repo, "bundle", "list-heads", str(bundle), binary=True)
+                    local = set(lone_res.stdout.encode().splitlines())
+                    expected = {line for line in partial_refs[repo].splitlines() if line.split()[0] in local}
+                    if (heads.returncode or not expected or not expected <= set(heads.stdout.splitlines())
+                            or not _bundle_pack_intact(bundle, obj_fmt)):
+                        raise ValueError("incomplete bundle")
                 saved_files.append({"name": bundle.name, **dict(zip(("sha256", "bytes"), _reg_digest(bundle, sync=True), strict=True))})
             if len(stashes) > 1:
+                stage = "stash_bundle"
                 tb = staging / f".stash-{idx:02d}"
                 try:
                     for rel_f, txt in (("HEAD", "ref: refs/heads/main\n"), ("config", f"[core]\n\trepositoryformatversion = {int(obj_fmt == 'sha256')}\n\tbare = true\n" + ("[extensions]\n\tobjectFormat = sha256\n" if obj_fmt == "sha256" else "")), ("objects/info/alternates", f"{gdir / 'objects'}\n"), *((f"refs/stashes/{si}", f"{sha}\n") for si, sha in enumerate(stashes))):
                         (tb / rel_f).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         (tb / rel_f).write_text(txt)
-                    if _git_run(tb, "bundle", "create", str(sb := staging / f"{tag}.stashes.bundle"), "--all").returncode != 0 or _git_run(repo, "bundle", "verify", str(sb)).returncode != 0:
+                    sb = staging / f"{tag}.stashes.bundle"
+                    exclude = ("--not", *bases) if bases else ()
+                    if (_git_run(tb, "bundle", "create", str(sb), "--all", *exclude).returncode
+                            or _git_run(repo, "bundle", "verify", str(sb)).returncode
+                            or (bases and not _bundle_pack_intact(sb, obj_fmt))):
                         raise ValueError("stash bundle failed")
                     saved_files.append({"name": sb.name, **dict(zip(("sha256", "bytes"), _reg_digest(sb, sync=True), strict=True))})
                 finally:
                     shutil.rmtree(tb, ignore_errors=True)
+        stage = "refs_changed"
+        if any(_partial_refs(repo) != refs for repo, refs in partial_refs.items()):
+            raise ValueError("refs changed")
         if staging is None:
             return None, None, None
+        stage = "manifest"
         m_info = _save_bytes(staging / "manifest.json", (json.dumps({"schema": RECOVERY_SCHEMA, "complete": True, "created_at": utc_iso(now), "run_id": run_id, "source_name": session or path.name, "files": saved_files}, sort_keys=True) + "\n").encode())
         sync_directory(staging)
         _rename_path(staging, dest := staging.parent / f"{slug}-{new_id()}")
-        return (dest, m_info["sha256"], None) if _verify_recovery_bundle(dest, m_info["sha256"]) else (None, None, "git_save_failed")
+        return (dest, m_info["sha256"], None) if _verify_recovery_bundle(dest, m_info["sha256"]) else (None, None, stage)
     except (OSError, subprocess.SubprocessError, tarfile.TarError, ValueError):
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
-        return None, None, "git_save_failed"
+        return None, None, stage
 def expire_recovery_dir(recovery_dir: Path, *, now: float, retention_s: float, tasks: TaskInventory, references: list[tuple[int, Path]], process_complete: bool, repo_root: Path, apply: bool) -> dict[str, Any]:
     """Expire verified ``YYYYMMDD`` recovery children (sweep or legacy CTO saved scratch) past ``retention_s``."""
     out: dict[str, Any] = dict.fromkeys(("expired_entries", "expired_bytes", "would_expire_entries", "would_expire_bytes", "kept_entries", "errors"), 0)
@@ -1734,7 +1873,7 @@ def tree_facts(
                 continue
             if stat.S_ISDIR(info.st_mode):
                 names = os.listdir(node)
-                if not allow_scratch_artifacts and {"HEAD", "objects", "refs"} <= set(names):
+                if not allow_scratch_artifacts and _looks_bare(names):
                     has_git = True
                 pending.extend([f"{node}/{name}" for name in names])
     except OSError:
@@ -2912,7 +3051,7 @@ def move_entry(
         run_id=run_id, now=time.time(), session=row.get("agy_session"),
     ) if git_checked and recovery_dir is not None else (None, None, "git_save_failed" if git_checked else None)
     if save_err:
-        return row | {"decision": "preserve", "reason": save_err}
+        return row | {"decision": "preserve", "reason": "git_save_failed", "git_save_stage": save_err}
     try:
         facts = build_manifest(
             path,
@@ -3905,6 +4044,14 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         {"task": row["task"], "bytes": row["bytes"]}
         for row in report["rows"] if row["reason"] in {"collected_files", "purge_collected_files"}
     ]
+    # Operators can locate the held folder by device and inode without
+    # sending an entry name, remote URL or Git diagnostic to the journal.
+    failures = [
+        {"device": row["identity"][0], "inode": row["identity"][1], "stage": row["git_save_stage"]}
+        for row in report["rows"] if row.get("git_save_stage")
+    ]
+    if failures:
+        summary["git_save_failures"] = failures
     return summary
 
 

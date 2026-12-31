@@ -387,6 +387,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None, tuple[
     "MonitorApiSlowRoute": (
         "One Monitor page is slow", "The Monitor works, but one of its pages takes longer than it should to load.",
         "The infrastructure lane profiles and speeds up that route.", None, ()),
+    "MonitorOpenFilesHigh": (
+        "The Monitor has many files open", "The Monitor has had at least 5,000 files open for ten minutes.",
+        "Check the trend in open files and look in the journal for connections that stay open.", None, ()),
     "NonLoopbackListener": (
         "Unexpected open port on a server", "A program on a server can be reached in a way we did not plan; we check what it is.",
         "The infrastructure lane stops it and finds out why.", "host", ()),
