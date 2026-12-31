@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.git_context import sanitized_git_env
 
 LOGGER = logging.getLogger(__name__)
 _FICLONE = 0x40049409  # Linux <linux/fs.h> _IOW(0x94, 9, int)
-_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _GEN_RE = re.compile(r"[0-9a-f]{16,32}")
 _CP_REFLINK = "--reflink=always"
 _JSON_DEPTH = 4  # not-a-parameter: flat seed metadata object
@@ -72,7 +72,7 @@ def _git_raw(args: list[str], *, timeout: float, env: dict[str, str] | None = No
 
 def _seed_clean(git_dir: Path, gen_dir: Path, commit: str, timeout: float) -> bool:
     tree, index = gen_dir / "tree", gen_dir / "index"
-    if (not _COMMIT_RE.fullmatch(commit) or tree.is_symlink() or not tree.is_dir()
+    if (not is_commit_id(commit) or tree.is_symlink() or not tree.is_dir()
             or index.is_symlink() or not index.is_file() or os.path.lexists(tree / ".git")):
         return False
     if _git_raw([f"--git-dir={git_dir}", "cat-file", "-t", commit], timeout=timeout).stdout != b"commit\n":
@@ -96,9 +96,8 @@ def _open_generation(git_dir: Path, gens_dir: Path, meta_path: Path, timeout: fl
     if not isinstance(doc, dict):
         return None
     gen, commit, created = doc.get("generation"), doc.get("commit"), doc.get("created_at")
-    if (not isinstance(gen, str) or not _GEN_RE.fullmatch(gen) or not isinstance(commit, str)
-            or not _COMMIT_RE.fullmatch(commit) or isinstance(created, bool)
-            or not isinstance(created, int | float) or not math.isfinite(created)):
+    if (not isinstance(gen, str) or not _GEN_RE.fullmatch(gen) or not is_commit_id(commit)
+            or isinstance(created, bool) or not isinstance(created, int | float) or not math.isfinite(created)):
         return None
     gen_dir = gens_dir / gen
     try:
@@ -117,7 +116,7 @@ def _open_generation(git_dir: Path, gens_dir: Path, meta_path: Path, timeout: fl
 
 
 def _build_and_publish(git_dir: Path, gens_dir: Path, meta_path: Path, commit: str, timeout: float) -> None:
-    if not _COMMIT_RE.fullmatch(commit):
+    if not is_commit_id(commit):
         raise SharedCheckoutError("invalid_commit")
     staging = gens_dir / f".staging-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     tree, index = staging / "tree", staging / "index"
