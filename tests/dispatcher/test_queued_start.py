@@ -2163,6 +2163,10 @@ def test_start_pressure_queues_once_and_carries_peak_through_retry(pressure_disp
     message = capsys.readouterr().err
     assert "lu-dispatch.slice" in message and "72%" in message and "70%" in message
     assert start("reader", 72) == 0 and len(queue.tickets()) == 1
+    # Prepared and older reader tickets lack both priority keys. A retry must still wait without crashing.
+    ticket.pop("priority")
+    ticket.pop("priority_inherited")
+    queue._save(ticket)
     own = f"{ticket['file']}:{ticket['run_nonce']}"
     monkeypatch.setenv(queue.TICKET_ENV, own)
     assert start("reader", 81) == os.EX_TEMPFAIL

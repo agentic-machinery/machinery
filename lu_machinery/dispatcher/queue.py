@@ -879,6 +879,7 @@ class Submission:
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
         self.passes_line = False  # forced, or the queue is off
+        self.direct_owner = False
         self.overrides_pace = False
         self.account_pinned = False
         self.asked = placement.MAIN  # the server the first placement of this try chose
@@ -929,6 +930,8 @@ class Submission:
         from lu_machinery.dispatcher.ownership import TASK_ID_ENV
         from lu_machinery.orchestration import dispatch_admission
 
+        # Only the current dispatch has validated priority. Prepared and older tickets can omit it.
+        self.direct_owner = priority == OWNER_PRIORITY and not priority_inherited
         self.brief = brief
         self.account_pinned = account is not None
         # ``no_queue`` is absent unless given.
@@ -1027,10 +1030,9 @@ class Submission:
         self._in_order(target)
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
         if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
-            direct_owner = self.request["priority"] == OWNER_PRIORITY and not self.request["priority_inherited"]
             now = host_admission.evaluate(
                 args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
-                check_start_pressure=not direct_owner, record_shadow=False, trial_phase="queue",
+                check_start_pressure=not self.direct_owner, record_shadow=False, trial_phase="queue",
             )
             if not now.admitted:
                 host_admission.report(now)
