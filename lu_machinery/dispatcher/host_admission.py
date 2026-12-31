@@ -166,6 +166,14 @@ def pace_decision(spec, hold, *, budget=None, budget_error=None, review=False, p
     return decision
 
 
+def observation_hash(task_id: object, nonce: object) -> str | None:
+    """The dispatcher's opaque run key, never the task name, raw nonce or an inferred identity."""
+    if (isinstance(task_id, str) and placement._ID.fullmatch(task_id)
+            and isinstance(nonce, str) and placement._NONCE.fullmatch(nonce)):
+        return placement.run_hash(task_id, nonce)
+    return None
+
+
 def evaluate(
     mode,
     *,
@@ -183,6 +191,7 @@ def evaluate(
     record_shadow=True,
     update_write_limit=False,
     trial_phase=None,
+    run_hash=None,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
@@ -204,7 +213,7 @@ def evaluate(
                 on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
                 meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
                 agent=agent, model=model, placed=placed, keeps_line=keeps_line, record_shadow=record_shadow,
-                update_write_limit=update_write_limit, trial_phase=trial_phase,
+                update_write_limit=update_write_limit, trial_phase=trial_phase, run_hash=run_hash,
             )
     except legacy.AdmissionLockTimeout as exc:
         failure = "dispatch admission lock unavailable during write limit update"
@@ -294,7 +303,7 @@ def report(decision, *, force_reason=None):
         )
 
 
-def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, record_trial=True):
+def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, record_trial=True, run_hash=None):
     # This early check only rejects on local worker memory/load. A peer has already passed its own
     # capacity check. The shared release and meter checks still run in evaluate(), including under lock.
     if force_reason is not None or placed:
@@ -307,7 +316,8 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, recor
                 # The locked check samples refused attempts too. It enforces
                 # the same host gates using the inputs it gives the scaler.
                 return
-        decision = legacy.precheck(mode, thresholds=thresholds, record_trial=record_trial, orchestrator=orchestrator)
+        decision = legacy.precheck(mode, thresholds=thresholds, record_trial=record_trial, orchestrator=orchestrator,
+                                   run_hash=run_hash)
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
@@ -318,7 +328,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, recor
 
 
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False,
-          keeps_line=False):
+          keeps_line=False, run_hash=None):
     """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
 
     Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
@@ -331,7 +341,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
             _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
         )
         gates = {"disk_guard": disk_guard, "orchestrator": orchestrator is not None, "agent": resolved_agent,
-                 "model": resolved_model, "placed": placed, "keeps_line": keeps_line}
+                 "model": resolved_model, "placed": placed, "keeps_line": keeps_line, "run_hash": run_hash}
         decision = evaluate(
             mode, sweep=not dry_run, meter=meter, budget=budget, budget_error=budget_error,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
@@ -448,6 +458,7 @@ def plan_placement(
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
     account: str | None = None, awaited: frozenset[str] = frozenset(), forced: bool = False,
+    run_hash: str | None = None,
 ) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
@@ -551,7 +562,7 @@ def plan_placement(
                 sweep=False,
                 thresholds=limits,
                 disk_guard=(mode in legacy.WRITE_CAPABLE_MODES),
-                record_shadow=False, trial_phase=None if dry_run else "placement",
+                record_shadow=False, trial_phase=None if dry_run else "placement", run_hash=run_hash,
             )
             if not allows(local, "forced" if forced else None):
                 main_refusal = next(iter(local.limits_hit), "local_capacity")
@@ -1471,6 +1482,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 resolved_model = (
                     _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
                 )
+                nonce = run_nonce or uuid.uuid4().hex
                 # No sweep: it takes other runs' record locks, and a relayed start holds its writer's before this gate.
                 current = evaluate(
                     mode, sweep=False, thresholds=decision.thresholds, disk_guard=disk_guard(),
@@ -1479,7 +1491,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     agent=resolved_agent,
                     model=resolved_model,
                     placed=placed,
-                    keeps_line=keeps_line, trial_phase="locked",
+                    keeps_line=keeps_line, trial_phase="locked", run_hash=observation_hash(task_id, nonce),
                 )
                 locked_eval = current
                 if allows(current, force_reason):
@@ -1497,7 +1509,6 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     if capacity_pool is not None:
                         _publish_capacity(capacity_pool, current, sampled_ns)
                     locked = current
-                    nonce = run_nonce or uuid.uuid4().hex
                     owner = legacy.new_admission_hold(nonce)
                     hold = dict(schema_version=2, task_id=task_id, agent=agent, run_nonce=nonce, status="spawning", pid=None,
                                 mode=mode, started_at=owner["admitted_at"], finished_at=None, admission_hold=owner,

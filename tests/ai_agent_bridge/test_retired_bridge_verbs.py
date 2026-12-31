@@ -240,8 +240,9 @@ def test_resolve_compat_model_tracks_pin_rotation(monkeypatch) -> None:
     """Rotating the registry pin updates the accepted pin and its display alias."""
     from lu_machinery.agent_runtime.adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS
 
+    # Patch only the writable layer so undo cannot turn a live fallback into an override.
     monkeypatch.setitem(
-        ACPX_SUPPORTED_PARTICIPANTS,
+        ACPX_SUPPORTED_PARTICIPANTS.maps[0],
         "agy",
         {"seat": "acpx-agy-shadow", "agent": "agy", "model": "gemini-9.9-flash-high"},
     )
@@ -266,7 +267,7 @@ def test_default_gemini_model_missing_registry_pin_fails_loudly(monkeypatch) -> 
 
     monkeypatch.delenv("AB_GEMINI_MODEL", raising=False)
     monkeypatch.setitem(
-        ACPX_SUPPORTED_PARTICIPANTS,
+        ACPX_SUPPORTED_PARTICIPANTS.maps[0],
         "agy",
         {"seat": "acpx-agy-shadow", "agent": "agy", "model": None},
     )

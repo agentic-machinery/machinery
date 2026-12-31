@@ -1721,10 +1721,13 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError("continue_schema_changed")
         return bindings
 
+    # Only a retry already has a ticket at placement and precheck.
+    ticket_nonce = submission.run_nonce if submission is not None and submission.request is not None else None
+    ticket_hash = host_admission.observation_hash(task_id, ticket_nonce)
     staged_digest: str | None = None
 
     def check_upload(staged: dict[str, bytes]) -> None:
-        # The nonce is allocated with the hold. Price its fixed-width wire value before choosing a host.
+        # A new run has no nonce yet. Price its fixed-width wire value before choosing a host.
         nonlocal staged_digest
         merged = dict(staged)
         for item in verified_task_inputs:
@@ -1785,7 +1788,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             origin=lambda: git.verification_origin(repo), model=args.model,
             account=getattr(args, f"{agent}_account", None),
             awaited=frozenset() if submission is None or server is not None else submission.awaited(),
-            forced=args.force_admission is not None,
+            forced=args.force_admission is not None, run_hash=ticket_hash,
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1854,7 +1857,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         if not intake and (submission is None or not submission.skips_early_checks):
             host_admission.precheck(
                 args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
-                record_trial=not args.dry_run,
+                record_trial=not args.dry_run, run_hash=ticket_hash,
             )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}
@@ -2204,6 +2207,15 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         else contextlib.nullcontext()
     )
 
+    # Allocate the ordinary hold's nonce before its first full check, which can itself take
+    # the admission lock. A retry or turn keeps the nonce it already owns.
+    start_nonce = turn_run_nonce or ticket_nonce
+    if start_nonce is None and not (placed or args.dry_run):
+        start_nonce = uuid.uuid4().hex
+        if submission is not None:
+            submission.pending_nonce = start_nonce
+    start_hash = host_admission.observation_hash(task_id, start_nonce)
+
     def check_capacity():
         if submission is not None:
             submission.confirmed(placement_decision, sha, keeps_line=bool(keeps_line))
@@ -2211,7 +2223,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             return host_admission.check(
                 args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
                 force_reason=force_reason,
-                spec=spec, orchestrator=orchestrator, **keeps_line,
+                spec=spec, orchestrator=orchestrator, run_hash=start_hash, **keeps_line,
                 **({"intake": True} if intake else {}),
                 **({"placed": True} if placed else {}),
             )
@@ -2395,7 +2407,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             launch_limits["memory_limits"] = admission.worker_scope_memory_limits(args.mode)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
-        turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
+        turn = {} if orchestrator is None else {"turn_ttl_s": turn_ttl_s}
+
+        def announce_hold(published):
+            if submission is not None:
+                submission.pending_nonce = None  # a later refusal cannot reuse an announced identity
+            _announce(task_id, published["run_nonce"])
 
         def reserve():
             gate = (queue.unclaimed(task_id, owner_cap=owner_cap) if submission is None or submission.request is None
@@ -2405,19 +2422,17 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                                                None if decision is None or decision.meter is None or decision.meter.line is None
                                                else {"meter": decision.meter.meter, **decision.meter.line}))
             queued: dict[str, object] = {} if gate is None else {"gate": gate}
-            if submission is not None and submission.run_nonce is not None:
-                queued["run_nonce"] = submission.run_nonce
             return stack.enter_context(host_admission.reserve(
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
-                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued, **keeps_line,
+                orchestrator=orchestrator, linkage=linkage, launch=launch, run_nonce=start_nonce, **turn, **queued, **keeps_line,
                 placement_decision=placement_decision, peer_room=peer_room,
                 write_scope=(info["key"], args.owned_path, args.refuse_on_overlap or worklist is not None)
                 if args.mode == "workspace-write" and args.owned_path else None,
                 review=read_only_review, observation=observation, priority_fields=priority_fields or None,
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
-                on_published=lambda published: _announce(task_id, published["run_nonce"]),
+                on_published=announce_hold,
             ))
 
         retry_on_main = None
@@ -2444,7 +2459,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             stack.close()
             with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
                 retry_on_main.arrive(args, agent, placement_decision)
-                host_admission.precheck(args.mode, force_reason=force_reason, placed=False, orchestrator=False)
+                host_admission.precheck(args.mode, force_reason=force_reason, placed=False, orchestrator=False,
+                                        run_hash=start_hash)
             check_local_reader()
             decision = check_capacity()
             review_facts = lock_start(stack)

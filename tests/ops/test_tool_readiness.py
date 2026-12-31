@@ -146,6 +146,77 @@ def test_exit_zero_with_the_wrong_content_fails() -> None:
     assert _judge(_codex("gh pr view 1", f"\nTR:{NONCE}:github:0"), "github")["github"]["status"] == tr.FAIL
 
 
+def _scan(count: str, state: str) -> str:
+    return (f"OPSEC: push scan: {count} commit(s) scanned; public default-branch head {state} "
+            "(1 public repository call(s)).")
+
+
+@pytest.mark.parametrize(("state", "count"), [
+    ("absent here", "8241"), ("unavailable", "73"), ("present", "0"), ("unverified here", "11"),
+])
+def test_refused_push_reports_scan_total_without_publishing_hits(state: str, count: str) -> None:
+    """The error excerpt loses the scanner summary and shows the flagged commits instead."""
+    hits = "; ".join(f"commit[abcdef12345{i}].message private detail" for i in range(4))
+    output = (f"{_scan(count, state)}\nOPSEC blocked: {hits}. " + "private " * 80
+              + f"\nerror: failed to push some refs to '/private/path'\nTR:{NONCE}:push:1")
+    failed = _judge(_codex("git push --dry-run", output), "push")["push"]
+    assert failed == {"status": tr.FAIL, "reason": "tool_failed",
+                      "error": f"category=opsec_blocked public_head={state.replace(' ', '_')} scanned={count}"}
+
+
+@pytest.mark.parametrize("output", [
+    "error: commit[abcdef123456].message private /private/denied",
+    _scan("-1", "present"), _scan("9" * 400, "present"), _scan("1", "private"),
+    _scan("2", "present") + " /private/path", _scan("3", "present") + "\n" + _scan("7", "absent here"),
+], ids=["missing", "negative", "oversize", "untyped", "trailing", "ambiguous"])
+def test_unreliable_scan_never_guesses_from_a_fragment(output: str) -> None:
+    log = _agy("git push --dry-run", f"{output}\nTR:{NONCE}:push:1")
+    assert _judge(log, "push")["push"]["error"] == "category=unknown public_head=unknown scanned=unknown"
+
+
+@pytest.mark.parametrize(("output", "category"), [
+    (json.dumps({"error": "github_rate_limited", "reason": "private" * 80}) * 2, "github_rate_limited"),
+    ('{"error":"github_http_error","status":503}', "github_http_error"),
+    ("GraphQL: Could not resolve to a PullRequest with the number of 1 in private.", "github_pr_not_found"),
+    ("HTTP 401: Bad credentials (/private/path)", "github_http_error"),
+    ("GraphQL: API rate limit exceeded for user ID 123.", "github_rate_limited"),
+    ("GraphQL: private message", "github_graphql_error"),
+    ("error connecting to private-name", "github_transport_unavailable"),
+    ('{"error":"github_private","reason":"github_rate_limited"}', "unknown"),
+    ('{"error":"github_http_error","error":"github_rate_limited"}', "unknown"),
+    ('{"error":"github_http_error"', "unknown"),
+    ("private failure /private/path key=private-value", "unknown"),
+    ("HTTP 401: Bad credentials\nerror connecting to private-name", "unknown"),
+], ids=["repeated", "typed-http", "missing-pr", "http", "limit", "graphql", "transport", "untyped", "duplicate", "malformed",
+        "unrecognized", "ambiguous"])
+def test_github_failure_publishes_only_a_supported_category(output: str, category: str) -> None:
+    """Neither a truncated relay response nor its private details belong in a failed cell."""
+    log = _claude("Bash", {"command": "gh pr view 1"}, f"{output}\nTR:{NONCE}:github:1")
+    assert _judge(log, "github")["github"] == {"status": tr.FAIL, "reason": "tool_failed",
+                                               "error": f"category={category}"}
+
+
+def test_writer_diagnostics_survive_replay_and_clear_on_success(tmp_path: Path) -> None:
+    """A repeated error loses its category in notices or leaves an old diagnostic on a passing check."""
+    refused = '{"error":"github_rate_limited","reset_at":null}'
+    failed = _codex("gh pr view 1", f"{refused}{refused}TR:{NONCE}:github:75")
+    summary = _scan("89", "absent here")
+    failed += _agy("git push --dry-run", f"{summary}\n{summary}\nTR:{NONCE}:push:1")
+    passed = _codex("gh pr view 1", f'{{"number":1}}\nTR:{NONCE}:github:0')
+    passed += _agy("git push --dry-run", f"TR:{NONCE}:push:0")
+    notices: list[str] = []
+    for number, log in enumerate([failed, failed + passed], start=1):
+        run = _run(number)
+        run["cells"][0]["tools"] = _judge(log, "github", "push")
+        tr.record_run(tmp_path, run, notify=lambda _, body, key: notices.append(body) is None)
+    runs = tr.read_runs(tmp_path).runs
+    expected = {"category=github_rate_limited", "category=unknown public_head=absent_here scanned=89"}
+    assert {row["error"] for row in tr.panel_rows(runs[:1], {})} == expected
+    assert all(error in notices[0] for error in expected)
+    assert not tr.replay(runs)[0]
+    assert {(row["status"], row["error"]) for row in tr.panel_rows(runs, {})} == {(tr.PASS, None)}
+
+
 def test_error_text_carries_no_host_path() -> None:
     """Defect class: a raw tool error puts a host path on a public panel."""
     assert tr.public_error("OSError: /srv/private/area/file.py missing") == "OSError: <path>"

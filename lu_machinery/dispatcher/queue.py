@@ -859,6 +859,7 @@ class Submission:
         self.brief = b""
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
+        self.pending_nonce: str | None = None  # first full check, until a hold is published or the start queues
         self.passes_line = False  # forced, or the queue is off
         self.overrides_pace = False
         self.account_pinned = False
@@ -1009,7 +1010,8 @@ class Submission:
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
         if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
             now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
-                                          record_shadow=False, trial_phase="queue")
+                                          record_shadow=False, trial_phase="queue",
+                                          run_hash=host_admission.observation_hash(self.ticket.get("task_id"), self.ticket.get("run_nonce")))
             if not now.admitted:
                 host_admission.report(now)
 
@@ -1216,7 +1218,7 @@ class Submission:
             argv = [*argv, f"--task-id={ticket['task_id']}"]
         payload = json.dumps({"argv": argv, "cwd": str(tasks_dir()), "brief": base64.b64encode(self.brief).decode(),
                               "account_pinned": self.account_pinned}).encode()
-        ticket["run_nonce"] = uuid.uuid4().hex
+        ticket["run_nonce"] = self.pending_nonce or uuid.uuid4().hex
         # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
         if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
             if not dispatch_admission.is_unspawned_terminal_record(previous):
@@ -1504,6 +1506,7 @@ def _main_full(ticket: Ticket) -> bool:
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
             update_write_limit=True, trial_phase="queue",
+            run_hash=host_admission.observation_hash(ticket.get("task_id"), ticket.get("run_nonce")),
         )
         return _known_host(decision, write=True) and set(decision.limits_hit) == set(ticket["waits_for"])
     started = time.monotonic()
@@ -1575,7 +1578,7 @@ def _waiting_for_turn(ticket: Ticket, meter: str, ordered: list[Ticket] | None =
         decision = host_admission.evaluate(
             ticket["mode"], sweep=False, thresholds=limits, agent=ticket["agent"], model=ticket["model"],
             meter=meter, budget=budget, keeps_line=keeps_line, record_shadow=scaled, update_write_limit=scaled,
-            trial_phase="queue",
+            trial_phase="queue", run_hash=host_admission.observation_hash(ticket.get("task_id"), ticket.get("run_nonce")),
         )
         # Dispatch must release or reclaim a turn whenever a second limit appears or clears.
         if (not _known_host(decision, write=ticket["write"])
