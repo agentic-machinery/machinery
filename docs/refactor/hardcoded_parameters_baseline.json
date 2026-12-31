@@ -114,8 +114,7 @@
    "host_port": 1,
    "interval_timeout": 2,
    "limit": 7,
-   "path": 6,
-   "provider_account": 2
+   "path": 6
   },
   "lu_machinery/agent_runtime/adapters/claude.py": {
    "host_port": 1,
@@ -246,8 +245,7 @@
   },
   "lu_machinery/agent_runtime/review_mcp.py": {
    "interval_timeout": 2,
-   "limit": 7,
-   "provider_account": 1
+   "limit": 7
   },
   "lu_machinery/agent_runtime/routes.py": {
    "provider_account": 2
@@ -956,8 +954,7 @@
    "host_port": 5,
    "interval_timeout": 12,
    "limit": 18,
-   "path": 29,
-   "provider_account": 2
+   "path": 29
   },
   "lu_machinery/dispatcher/allowance_pacing.py": {
    "interval_timeout": 2
@@ -981,7 +978,7 @@
   "lu_machinery/dispatcher/environment.py": {
    "limit": 1,
    "path": 1,
-   "provider_account": 2
+   "provider_account": 1
   },
   "lu_machinery/dispatcher/git.py": {
    "interval_timeout": 18,
