@@ -197,15 +197,16 @@ def monitor_reads_eligible(spec) -> bool:
     """Whether ``spec``'s route reads the Monitor: a Claude or Codex subscription login (an unknown label: no)."""
     from lu_machinery.agent_runtime.attempt_boundary import (
         claude_subscription_labels,
+        codex_review_subscriptions,
         resolve_claude_account_label,
     )
-    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+    from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
 
     try:  # each resolver refuses an unknown label with a ValueError (ClaudeAccountRefused, CodexAccountRefused)
         if spec.agent == "claude":
             return resolve_claude_account_label(spec.claude_account) in claude_subscription_labels()
         if spec.agent == "codex":
-            return resolve_codex_account_label(spec.codex_account) in CODEX_SUBSCRIPTION_ACCOUNTS
+            return resolve_codex_account_label(spec.codex_account) in codex_review_subscriptions()
     except ValueError:
         return False
     return False

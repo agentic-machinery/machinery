@@ -1059,6 +1059,14 @@ def _agy_attempt_login(label: object) -> bytes:
     return _real_agy_token().read_bytes()
 
 
+def codex_review_subscriptions() -> frozenset[str]:
+    """Configuration can narrow the existing review and Monitor grants, never expand them."""
+    from .codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+    configured = load_agent_defaults()["accounts"]["codex"]["subscription_accounts"]
+    return frozenset(CODEX_SUBSCRIPTION_ACCOUNTS).intersection(configured)
+
+
 def stage_codex_account_auth(label: object, write_home: Path) -> dict[str, str]:
     """Stage exactly ``label``'s Codex login into ``write_home``; never another account's.
 
@@ -1079,6 +1087,8 @@ def stage_codex_account_auth(label: object, write_home: Path) -> dict[str, str]:
 
     try:
         label = resolve_codex_account_label(label)
+        if label not in codex_review_subscriptions():
+            raise ReviewIsolationError("attempt_codex_account_unsupported")
         source = codex_account_env(label, os.environ)
     except CodexAccountRefused as exc:
         raise ReviewIsolationError(f"attempt_{exc.code}") from None

@@ -28,6 +28,7 @@ from lu_machinery.dispatcher import agy_canary, write_boundary
 from lu_machinery.ops import page_browser
 from tests.dispatcher.test_agy_accounts import account_b as account_b
 from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
+from tests.dispatcher.test_review_attempt import codex_accounts_ab as codex_accounts_ab
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import host_layout as host_layout
 from tests.ops.test_page_browser import calling
@@ -3581,3 +3582,35 @@ def test_configured_agy_launch_and_review_use_only_the_bound_login(account_b, tm
     monkeypatch.setattr(agy_sandbox, "_run", check_read)
     assert agy_sandbox.main(["--task-id", "fixture", "--worktree", ".", "--scratch", ".", "--receipt", "unused",
                              "--agy-account", "extra", "--", "agy"]) == 0
+
+
+def test_codex_route_removed_from_subscriptions_loses_monitor_reads(monkeypatch, tmp_path):
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "agent_defaults.yaml").write_text("accounts:\n  codex:\n    subscription_accounts: [sub]\n")
+    for label in ("b-sub", "b"):
+        assert not write_boundary.monitor_reads_eligible(SimpleNamespace(agent="codex", codex_account=label))
+    assert write_boundary.monitor_reads_eligible(SimpleNamespace(agent="codex", codex_account="a-sub"))
+
+
+def test_removed_subscription_cannot_claim_or_stage_a_still_bound_codex_login(codex_accounts_ab, tmp_path, monkeypatch):
+    from lu_machinery.agent_runtime.attempt_boundary import stage_codex_account_auth
+    from lu_machinery.dispatcher import review_attempt
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    _, second = codex_accounts_ab
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    config = tmp_path / "agent_defaults.yaml"
+    args = SimpleNamespace(agent="codex", codex_account="b-sub", review_access=None, output_schema=None, prompt_file=None)
+    config.write_text("accounts:\n  codex:\n    subscription_accounts: [sub]\n")
+    with pytest.raises(ValueError, match="review_attempt_account_unsupported"):
+        review_attempt.admit(args, b"", {}, tmp_path, "a" * 40)
+    with pytest.raises(ValueError, match="review_attempt_account_unsupported"):
+        review_attempt._bind_codex_account(args)
+    staged = tmp_path / "staged"
+    with pytest.raises(ReviewIsolationError, match="attempt_codex_account_unsupported"):
+        stage_codex_account_auth("b", staged)
+    assert not staged.exists()
+    config.unlink()
+    review_attempt._bind_codex_account(args)
+    stage_codex_account_auth("b", staged)
+    assert (staged / ".codex" / "auth.json").read_bytes() == (second / "auth.json").read_bytes()

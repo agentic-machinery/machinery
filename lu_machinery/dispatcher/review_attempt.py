@@ -62,9 +62,9 @@ def admit(
     if args.output_schema is not None:
         raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
                            "attempt_output_schema_unsupported: a bound attempt returns its review document")
-    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+    from lu_machinery.agent_runtime.attempt_boundary import codex_review_subscriptions
 
-    if args.codex_account not in (None, *CODEX_SUBSCRIPTION_ACCOUNTS):
+    if args.codex_account is not None and args.codex_account not in codex_review_subscriptions():
         # The runtime boundary stages the named subscription account's own login (_route); an API-billed route
         # has no per-attempt spending cap, so it is refused, never substituted.
         raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
@@ -345,6 +345,7 @@ def _bind_codex_account(spec: Any) -> None:
     """
     if spec.agent != "codex":
         return
+    from lu_machinery.agent_runtime.attempt_boundary import codex_review_subscriptions
     from lu_machinery.agent_runtime.codex_accounts import (
         DEFAULT_CODEX_ACCOUNT,
         codex_account_env,
@@ -352,6 +353,8 @@ def _bind_codex_account(spec: Any) -> None:
     )
 
     label = resolve_codex_account_label(spec.codex_account)
+    if label not in codex_review_subscriptions():
+        raise ValueError("review_attempt_account_unsupported")
     if label != DEFAULT_CODEX_ACCOUNT:
         os.environ["CODEX_HOME"] = codex_account_env(label, os.environ)["CODEX_HOME"]
 
