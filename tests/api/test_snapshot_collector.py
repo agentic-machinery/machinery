@@ -5313,11 +5313,12 @@ def test_a_hung_page_process_is_ended_and_the_next_round_starts_another(
     seen: list[psutil.Process] = []
     ready = collector._ready_page_process
 
-    async def started() -> None:
-        await ready()
+    async def started() -> bool:
+        assert await ready()
         assert collector._page_holder is not None
         seen.append(psutil.Process(collector._page_holder.child.pid))
         monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 0.1)
+        return True
 
     monkeypatch.setattr(collector, "_ready_page_process", started)
     collector.writer.open()
@@ -5328,6 +5329,71 @@ def test_a_hung_page_process_is_ended_and_the_next_round_starts_another(
             assert not seen[-1].is_running()
             assert not collector._in_flight
         assert len({process.pid for process in seen}) == 2
+    finally:
+        collector.close()
+
+
+def _page_process_that_still_reads(pipe: Any) -> None:
+    with pipe:
+        pipe.recv()
+        pipe.recv()  # it never says that it is ready
+
+
+def test_a_slow_start_of_the_page_process_has_its_own_status_and_starts_no_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4249): the time to read the whole task store at a start is counted nowhere, or it blocks a slot."""
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(
+        _spawnable_context(tmp_path, monkeypatch), specs=[spec], include_metrics=False, page_process=True,
+        prep_timeout_override_s=0.1,
+    )
+    monkeypatch.setattr(snapshot_collector, "_serve_pages", _page_process_that_still_reads)
+    monkeypatch.setattr(snapshot_collector, "_PAGE_ANSWER_SECONDS", 5)
+    collector.writer.open()
+    reader = SnapshotStoreReader(collector.db_path)
+
+    async def two_rounds() -> None:
+        assert not await collector.collect_one(spec)
+        holder = collector._page_holder
+        assert holder is not None
+        assert not await collector.collect_one(spec)
+        assert collector._page_holder is holder  # it still reads: no second process
+        collector.close()  # before the loop waits for the thread that listens to it
+
+    try:
+        asyncio.run(two_rounds())
+        assert {row.key: row.state for row in reader.read_statuses()} == {"prep:state:pages": "timeout"}
+    finally:
+        reader.close()
+        collector.close()
+
+
+def test_only_the_named_jobs_keep_a_late_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catch a late answer of a job that this repair (#4249) does not cover replacing its stored view."""
+    import dataclasses
+
+    specs = [dataclasses.replace(SNAPSHOT_SPECS_BY_KEY[key], timeout_s=0.05) for key in ("fleet:workers", "fleet:seats")]
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=specs, include_metrics=False)
+
+    async def run() -> None:
+        release = asyncio.Event()
+
+        async def slow(*_args: Any) -> tuple[int, dict[str, str], bytes]:
+            await release.wait()
+            return 200, {"content-type": "application/json"}, b"{}"
+
+        monkeypatch.setattr(collector, "_execute_spec", slow)
+        for spec in specs:
+            assert not await collector.collect_one(spec)
+        release.set()
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
+        await asyncio.gather(*collector._bg_tasks)
+        assert not collector._in_flight
+
+    try:
+        asyncio.run(run())
+        assert [collector.writer.has_good_snapshot(spec.key) for spec in specs] == [True, False]
     finally:
         collector.close()
 
@@ -5366,6 +5432,7 @@ def test_the_page_process_keeps_running_and_reports_an_unchanged_list(tmp_path: 
         again = reader.read_snapshot(spec.key)
         assert collector._page_holder.child.pid == process.pid
         assert batches[0].rechecked_at is None and batches[0].views
+        assert {row.key: row.state for row in reader.read_statuses()}["prep:state:pages"] == "ok"
         assert batches[1].rechecked_at is not None and not batches[1].views
         assert again.body == first.body and again.collected_at > first.collected_at
 

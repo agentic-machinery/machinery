@@ -814,6 +814,10 @@ def _serve_pages(output: Connection) -> None:
 
 _EVENT_BATCH_SECONDS = float(_COLLECTOR["event_batch_timeout_s"])
 _MODEL_BATCH_SECONDS = float(_COLLECTOR["model_batch_timeout_s"])
+_PAGE_START = "prep:state:pages"
+# The jobs whose finished answer is stored even after their limit: thrown away, a job that is always a little late
+# would never refresh its page.
+_KEPT_WHEN_LATE = ("state:pages:v1", "delegate:active", "fleet:workers", "coordinators:")
 _PAGE_ANSWER_SECONDS = 10 * SNAPSHOT_SPECS_BY_KEY["state:pages:v1"].timeout_s  # not-a-parameter: ends only a hung process
 
 
@@ -1433,17 +1437,14 @@ class SnapshotCollector:
         """A manually requested heavy job gets the same isolation as a scheduled wave."""
         if self._job_runner is None and (_model_window(spec.key) or spec.key.startswith("telemetry:process-report:")):
             return (await self._collect_analytics([spec]))[spec.key]
-        if spec.key == "state:pages:v1" and self._page_process and spec.key not in self._in_flight:
-            try:
-                await self._ready_page_process()
-            except (EOFError, OSError) as exc:  # the round below fails too, and records it
-                logger.warning("snapshot collector page process did not start: error=%s", type(exc).__name__)
+        if (spec.key == "state:pages:v1" and self._page_process and spec.key not in self._in_flight
+                and not await self._ready_page_process()):
+            return False
         return await self._collect_response(spec)
 
     async def _collect_response(
         self, spec: SnapshotSpec, *, rendered: tuple[int, dict[str, str], bytes] | PageBatch | None = None,
         rendered_proof: VisibilityProof | None = None, loaded_at: float | None = None,
-        seat_ended: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Collect and persist a single ``SnapshotSpec``. Returns True on a good write."""
         if rendered is None:
@@ -1478,10 +1479,10 @@ class SnapshotCollector:
                     and (batch := collector_task_batch(self._task_index.root)) is not None):
                 loaded_at = batch.once("trusted-coordinators-start", lambda: started_epoch)
             page_batch = None
+            seat_ended: list[dict[str, Any]] | None = [] if spec.key == "monitor:brief:v1" else None
             if rendered is not None:
                 result = rendered
             else:
-                seat_ended = [] if spec.key == "monitor:brief:v1" else None
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                     if spec.key == "state:pages:v1" and self._job_runner is None:
                         task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(self._collect_pages))
@@ -1495,20 +1496,15 @@ class SnapshotCollector:
                     duration_ms = (time.perf_counter() - started_mono) * 1000.0
                     logger.warning("snapshot collector job timed out: key=%s timeout_s=%.1f", spec.key, spec.timeout_s)
                     # Keep the key marked in-flight until the detached task settles so we never pile up duplicates.
-                    # Its late answer is stored with the time it began: thrown away, a job that is always a little
-                    # late would never refresh its page.
-                    if loaded_at is None and _event_window(spec.key):
-                        loaded_at = telemetry_router.wave_read_loaded_at()
                     began = started_epoch if loaded_at is None else min(started_epoch, loaded_at)
 
                     def _on_detached_done(done: asyncio.Task[Any]) -> None:
-                        if self._stopping or done.cancelled() or done.exception() is not None:
+                        if (self._stopping or done.cancelled() or done.exception() is not None
+                                or not spec.key.startswith(_KEPT_WHEN_LATE)):
                             self._finish_detached(spec.key, done)
                         else:
                             self._spawn_bg(self._store_late(
-                                spec, rendered=done.result(), rendered_proof=proof,
-                                loaded_at=began, seat_ended=seat_ended,
-                            ))
+                                spec, rendered=done.result(), rendered_proof=proof, loaded_at=began))
 
                     task.add_done_callback(_on_detached_done)
                     self._record_status_safe(
@@ -1782,14 +1778,18 @@ class SnapshotCollector:
         if holder is not None:
             holder.stop()
 
-    async def _ready_page_process(self) -> None:
-        """Start the page process when there is none. Like the jobs here, its round starts with the tasks read."""
+    async def _ready_page_process(self) -> bool:
+        """Start the page process when there is none. The start has its own status row: it reads the whole task store."""
+        if _PAGE_START in self._in_flight:
+            return False  # an earlier start is past its limit and still reads
         if self._page_holder is not None and not self._page_holder.child.is_alive():
             self._stop_page_process()
-        if self._page_holder is None and not self._stopping:
-            # On this thread: Linux ends the process together with the thread that started it.
-            self._page_holder = _AnalyticsHolder.start(_serve_pages, "monitor-pages")
-            await asyncio.to_thread(self._ask_page_process, (self._sendable_roots(), self.ctx.root))
+        if self._page_holder is not None or self._stopping:
+            return not self._stopping
+        # On this thread: Linux ends the process together with the thread that started it.
+        self._page_holder = _AnalyticsHolder.start(_serve_pages, "monitor-pages")
+        greeting = (self._sendable_roots(), self.ctx.root)
+        return await self._run_bounded_sync_job(_PAGE_START, partial(self._ask_page_process, greeting), 45.0)
 
     def _collect_pages(self) -> PageBatch:
         if not self._page_process:

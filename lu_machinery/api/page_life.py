@@ -242,7 +242,8 @@ def _resolve_under(root: Path, rel_path: str) -> Path | None:
         # root or a checkout reached through a link needs its canonical name too.
         # Thousands of files in each refresh: compare names as text, which costs far less than as paths.
         base, candidate = os.fspath(root), os.path.realpath(root / clean)
-        if not f"{candidate}/".startswith(f"{base}/") and not f"{candidate}/".startswith(f"{os.path.realpath(base)}/"):
+        if (not f"{candidate}/".startswith(f"{base.rstrip('/')}/")
+                and not f"{candidate}/".startswith(f"{os.path.realpath(base).rstrip('/')}/")):
             return None
     except (OSError, ValueError):
         return None
