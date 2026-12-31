@@ -1,4 +1,4 @@
-"""Fail-closed public GitHub branch cleanup; metadata races use Git's restore path."""
+"""Read-only GitHub branch preview. Only the control-plane sweep can archive closed PR heads."""
 
 from __future__ import annotations
 
@@ -36,8 +36,10 @@ def _mod(*parts: str) -> str:
 
 KEEP_PATH = ".github/branch-cleanup-keep.txt"
 API = "https://api.github.com"
-MIN_AGE = timedelta(hours=48)
-PROTECTED_PREFIXES = ("salvage/", "claude/cto-opus56-seat")
+CLOSED_PR_DAYS = 14  # not-a-parameter: mandatory P4 floor, configuration may only extend it
+# Legacy inventory mode (without --require-closed-pr) reports stale commits only.
+INVENTORY_AGE = timedelta(hours=48)
+PROTECTED_PREFIXES = ("rescue/", "salvage/", "claude/cto-opus56-seat")
 MERGE_QUEUE_PREFIX = "gh-readonly-queue/"
 
 
@@ -182,7 +184,7 @@ class GitHub:
                 aliases.add(f"p{i}")
                 fields.append(
                     f"p{i}:pullRequests(headRefName:$head{i},states:[CLOSED,MERGED],first:100,after:$after{i})"
-                    " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
+                    " {totalCount pageInfo {hasNextPage endCursor} nodes {number state closedAt headRefName headRefOid"
                     " headRepository {nameWithOwner}}}"
                 )
         return self._query(definitions, variables, fields, aliases)
@@ -342,7 +344,7 @@ def _read_branches(api: GitHub) -> dict[str, str]:
 
 
 def _read_open_prs(api: GitHub) -> frozenset[tuple[int, str, str, str, str]]:
-    """Page by creation cursor, rejecting incomplete evidence before authorizing any deletion."""
+    """Page by creation cursor and reject an incomplete open PR inventory."""
     prs = set()
     numbers = set()
     cursors: set[str] = set()
@@ -444,38 +446,61 @@ def read_candidate(api: GitHub, name: str) -> Candidate:
     return Candidate(name, head, utc_timestamp(committer.get("date")), protected)
 
 
-def has_matching_closed_pr(api: GitHub, candidate: Candidate) -> bool:
-    """Return True only when a closed PR in this repository matches the branch name and exact head SHA."""
+def latest_closed_pr(
+    rows: list[dict], repo: str, name: str, head: str, now: datetime, days: int = CLOSED_PR_DAYS,
+) -> int | None:
+    """Only a unique latest close can qualify. An older match never overrides it."""
+    closes: dict[int, datetime] = {}
+    matches: set[int] = set()
+    for row in rows:
+        number = row.get("number")
+        owner = row.get("headRepository")
+        if (
+            type(number) is not int or number <= 0 or number in closes
+            or row.get("headRefName") != name or row.get("state") not in ("CLOSED", "MERGED")
+            or "headRepository" not in row
+        ):
+            raise Unknown("malformed closed PR")
+        if owner is None:
+            return None
+        if not isinstance(owner, dict):
+            raise Unknown("unknown PR repository")
+        if repository(owner.get("nameWithOwner")).lower() != repo.lower():
+            return None
+        closes[number] = utc_timestamp(row.get("closedAt"))
+        if sha(row.get("headRefOid")) == head and row["state"] == "CLOSED":
+            matches.add(number)
+    if not closes:
+        return None
+    latest = max(closes.values())
+    last = [number for number, closed in closes.items() if closed == latest]
+    if len(last) != 1 or last[0] not in matches or now - latest <= timedelta(days=max(CLOSED_PR_DAYS, days)):
+        return None
+    return last[0]
+
+
+def _rest_closed_pr(api: GitHub, candidate: Candidate, now: datetime) -> int | None:
     owner = api.repo.split("/", 1)[0]
     head_filter = quote(f"{owner}:{candidate.name}", safe="")
-    normalized_repo = api.repo.lower()
+    rows = []
     for pr in api.pages(f"pulls?state=closed&head={head_filter}"):
         head, base = pr.get("head"), pr.get("base")
-        number = pr.get("number")
         if (
-            pr.get("state") != "closed"
-            or type(number) is not int
-            or number <= 0
-            or not isinstance(head, dict)
-            or not isinstance(base, dict)
+            pr.get("state") != "closed" or not isinstance(head, dict)
+            or not isinstance(base, dict) or "merged_at" not in pr
         ):
             raise Unknown("malformed closed PR")
         head_repo, base_repo = head.get("repo"), base.get("repo")
-        if not isinstance(base_repo, dict):
+        if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
             raise Unknown("unknown PR repository")
-        if repository(base_repo.get("full_name")).lower() != normalized_repo:
+        if repository(base_repo.get("full_name")).lower() != api.repo.lower():
             raise Unknown("PR base repository mismatch")
-        if head_repo is None:
-            continue
-        if not isinstance(head_repo, dict):
-            raise Unknown("unknown PR repository")
-        if (
-            repository(head_repo.get("full_name")).lower() == normalized_repo
-            and branch_name(head.get("ref")) == candidate.name
-            and sha(head.get("sha")) == candidate.sha
-        ):
-            return True
-    return False
+        rows.append({
+            "number": pr.get("number"), "state": "CLOSED" if pr["merged_at"] is None else "MERGED",
+            "closedAt": pr.get("closed_at"), "headRefName": head.get("ref"), "headRefOid": head.get("sha"),
+            "headRepository": {"nameWithOwner": head_repo.get("full_name")},
+        })
+    return latest_closed_pr(rows, api.repo, candidate.name, candidate.sha, now)
 
 
 def _excluded(evidence: Evidence, repo: str) -> frozenset[str]:
@@ -495,7 +520,6 @@ def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime)
         and not candidate.name.startswith(PROTECTED_PREFIXES)
         and not candidate.protected
         and timedelta(0) <= now - candidate.committed
-        and now - candidate.committed >= MIN_AGE
     )
 
 
@@ -543,61 +567,27 @@ def _next_pr_cursor(page: dict, count: int, cursors: set[str]) -> str | None:
     return cursor
 
 
-def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, numbers: set[int]) -> bool:
-    """Check all pages, including fork collisions and reused branch names."""
+def _closed_match(
+    api: GitHub, page: dict, name: str, head: str, ref: object, numbers: set[int], now: datetime,
+) -> int | None:
+    """Read the entire history even when an early page has a matching head."""
     total = page.get("totalCount") if isinstance(page, dict) else None
-    count = 0
+    rows = []
     cursors: set[str] = set()
-    match = False
     while True:
         for pr in _pr_nodes(page, total):
-            if (
-                not isinstance(pr, dict)
-                or type(pr.get("number")) is not int
-                or pr["number"] <= 0
-                or pr["number"] in numbers
-                or pr.get("state") not in ("CLOSED", "MERGED")
-                or pr.get("headRefName") != name
-                or "headRepository" not in pr
-            ):
+            number = pr.get("number")
+            if type(number) is not int or number in numbers:
                 raise Unknown("malformed closed PR")
-            numbers.add(pr["number"])
-            count += 1
-            owner = pr["headRepository"]
-            oid = sha(pr.get("headRefOid"))
-            if owner is None:
-                continue
-            if not isinstance(owner, dict):
-                raise Unknown("unknown PR repository")
-            if repository(owner.get("nameWithOwner")).lower() == api.repo.lower() and oid == head:
-                match = True
-        cursor = _next_pr_cursor(page, count, cursors)
+            numbers.add(number)
+            rows.append(pr)
+        cursor = _next_pr_cursor(page, len(rows), cursors)
         if cursor is None:
-            return match
+            return latest_closed_pr(rows, api.repo, name, head, now)
         more = api.batch((name,), {name: cursor})
         if more["r0"] != ref:
             raise Unknown("branch changed during closed PR pagination")
         page = more["p0"]
-
-
-def delete(candidate: Candidate) -> None:
-    name, head = branch_name(candidate.name), sha(candidate.sha)
-    ref = f"refs/heads/{name}"
-    output = git(
-        "-c",
-        "remote.origin.mirror=false",
-        "-c",
-        "push.followTags=false",
-        "push",
-        "--porcelain",
-        f"--force-with-lease={ref}:{head}",
-        "--no-follow-tags",
-        "origin",
-        f":{ref}",
-    )
-    # A zero exit alone can mean 'up to date'. Only Git's deletion receipt counts.
-    if f"-\t:{ref}\t[deleted]" not in output.splitlines():
-        raise Unknown("no confirmed deletion receipt; outcome unknown")
 
 
 def validate_source(api: GitHub, evidence: Evidence) -> None:
@@ -620,9 +610,11 @@ def cleanup(
     *,
     allow_private: bool = False,
     require_closed_pr: bool = False,
-    dry_run: bool = False,
+    dry_run: bool = True,
 ) -> dict:
+    """Always preview, including for callers that explicitly pass dry_run=False."""
     report: dict = {
+        "would_delete": [],
         "deleted": [],
         "retained": [],
         "failures": [],
@@ -630,16 +622,13 @@ def cleanup(
         "git_version": git("--version").strip(),
         "clock_utc": now.isoformat(),
     }
-    if dry_run:
-        report["would_delete"] = []
     try:
         if now.tzinfo != UTC:
             raise Unknown("clock must be UTC")
         initial, heads = read_evidence(api, allow_private=allow_private)
         validate_source(api, initial)
         report["source_sha"] = initial.revision
-        if dry_run:
-            report["default_protection"] = {"name": initial.default, "rest": initial.default in initial.protected}
+        report["default_protection"] = {"name": initial.default, "rest": initial.default in initial.protected}
         excluded = _excluded(initial, api.repo)
         pending = []
         for name in heads:
@@ -650,8 +639,9 @@ def cleanup(
             else:
                 pending.append(name)
 
-        # Validate all batches before spending individual REST reads on possible removals.
+        # Validate all batches before spending individual REST reads on candidates.
         candidates = []
+        matches: dict[str, int | None] = {}
         numbers: set[int] = set()
         for names in batched(pending, 50, strict=False):
             data = api.batch(names, {} if require_closed_pr else None)
@@ -659,16 +649,17 @@ def cleanup(
                 try:
                     ref = data[f"r{i}"]
                     candidate = _batch_head(ref, name)
-                    matched = not require_closed_pr or _closed_match(
-                        api, data[f"p{i}"], name, heads[name], ref, numbers
-                    )
+                    if require_closed_pr:
+                        matches[name] = _closed_match(api, data[f"p{i}"], name, heads[name], ref, numbers, now)
                     if candidate is None:
                         reason = "gone before read"
                     elif candidate.sha != heads[name]:
                         reason = "head changed before read"
-                    elif now - candidate.committed < MIN_AGE:
+                    elif candidate.committed > now or (
+                        not require_closed_pr and now - candidate.committed < INVENTORY_AGE
+                    ):
                         reason = "ineligible"
-                    elif not matched:
+                    elif require_closed_pr and matches[name] is None:
                         reason = "no matching closed PR"
                     else:
                         candidates.append(candidate)
@@ -678,16 +669,15 @@ def cleanup(
                     report["failures"].append({"name": name, "reason": str(exc)})
                     return report
 
-        # Completed deletions leave the inventory. Newly aged heads wait behind older work.
+        # Stable ordering keeps budget-limited previews reproducible.
         candidates.sort(key=lambda item: item.committed)
-        if dry_run:
-            report["candidates"] = len(candidates)
+        report["candidates"] = len(candidates)
         report["deferred"] = 0
         for index, candidate in enumerate(candidates):
             name = candidate.name
             try:
                 # Check protection on the exact head, then independently repeat it after fresh evidence.
-                # Reserving the entire minimum avoids authorizing a partially checked candidate.
+                # Reserve the minimum before starting the final checks.
                 if api.remaining < 8 + int(require_closed_pr):
                     raise BudgetReached
                 try:
@@ -717,7 +707,7 @@ def cleanup(
                     or current.sha != candidate.sha
                     or current.committed != candidate.committed
                     or not eligible(current, fresh, api.repo, now)
-                    or (require_closed_pr and not has_matching_closed_pr(api, current))
+                    or (require_closed_pr and _rest_closed_pr(api, current, now) != matches[name])
                 ):
                     report["retained"].append(
                         {
@@ -726,37 +716,29 @@ def cleanup(
                         }
                     )
                     continue
-                receipt = {"name": name, "sha": current.sha}
-                if dry_run:
-                    report["would_delete"].append(receipt)
-                else:
-                    delete(current)
-                    report["deleted"].append(receipt)
+                report["would_delete"].append({"name": name, "sha": current.sha})
             except BudgetReached:
                 # The cap is checked before each read, including retries and pagination.
-                # No push can start with partial evidence.
                 report["deferred"] = len(candidates) - index
                 break
             except Unknown as exc:
                 report["failures"].append({"name": name, "reason": str(exc)})
-                # Stop on unknown evidence or ambiguous operation; never infer success from absence.
                 break
     except Unknown as exc:
         report["failures"].append({"reason": str(exc)})
     finally:
-        if dry_run:
-            report["reads"] = api.reads
+        report["reads"] = api.reads
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Delete eligible GitHub branches at least 48 hours old.\n"
+        description="Preview remote branches without deleting anything.\n"
         "Use only in the default-branch scheduled/manual workflow; never for local worktree cleanup.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name --dry-run\n"
-        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; --dry-run reports would_delete without pushing.\n"
-        "Exit codes: 0 completed (possibly deferred by budget); 1 unknown evidence or deletion failure.\n"
+        "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; would_delete is informational only.\n"
+        "Exit codes: 0 completed (possibly deferred by budget); 1 unknown evidence.\n"
         "Related: docs/runbooks/remote-branch-cleanup.md, #10945.\n"
         "Requires GH_TOKEN and GitHub Actions event/ref/SHA environment; no local apply mode.",
     )
@@ -766,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Report eligible branches and read counts without deleting anything (default off)",
+        help="Retained for compatibility. Every run is a preview.",
     )
     parser.add_argument(
         "--allow-private",
@@ -776,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-closed-pr",
         action="store_true",
-        help="Delete only branches whose current HEAD matches a closed pull request in this repository",
+        help="Require the latest PR to have closed unmerged over 14 days ago at this exact tip",
     )
     args = parser.parse_args(argv)
     try:
@@ -793,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
     except Unknown as exc:
-        report = {"deleted": [], "failures": [{"reason": str(exc)}]}
+        report = {"deleted": [], "would_delete": [], "failures": [{"reason": str(exc)}]}
     rendered = json.dumps(report, ensure_ascii=True, indent=2)
     print(rendered)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

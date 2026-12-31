@@ -32,16 +32,17 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, overload
+from urllib.parse import quote
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import state_paths
-from lu_machinery.common import github_client, json_depth
+from lu_machinery.common import github_client, json_depth, task_store_paths
 from lu_machinery.common.git_context import UnsafeBranchNameError, sanitized_git_env, validate_plain_branch_name
 from lu_machinery.common.jsonl import jsonl_lines, physical_lines
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config
-from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH, utc_timestamp
+from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH, PROTECTED_PREFIXES, branch_record, latest_closed_pr
 from lu_machinery.orchestration import worktree_git as reaper
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches, run_gh
@@ -52,7 +53,7 @@ from lu_machinery.orchestration.task_record_store import (
     read_task_record_bytes,
     task_archive_lock,
 )
-from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
+from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES, identity_cache_publication_allowed
 from lu_machinery.storage import topology as storage_topology
 
 
@@ -189,8 +190,8 @@ def _git(
 
         try:
             urls = write_boundary._git(repo, "remote", "get-url", "--push", "--all", "origin").splitlines()
-            if len(urls) != 1:
-                raise write_boundary.Refused("host deletion requires one origin push URL")
+            if len(urls) != 1 or urls != write_boundary._git(repo, "remote", "get-url", "--all", "origin").splitlines():
+                raise write_boundary.Refused("host deletion requires one matching origin fetch and push URL")
             url = urls[0]
             credentials = [arg for setting in verification_credentials(url) for arg in ("-c", setting)]
             output = write_boundary._git(repo, *credentials, "push", "--quiet", "--no-verify", "--porcelain",
@@ -918,7 +919,7 @@ def _try_evidence(
     """Accept unique commits only by patch-id, or by a closed issue's merged pull request.
 
     Returns ``None`` when this path does not apply, so the caller keeps its existing reason.
-    A ``rescue/`` branch can match patch-ids only. The issue timeline is read at most once.
+    The issue timeline is read at most once.
     Merged-PR evidence also requires the tip on origin, a matching local tip when one
     exists, and no branch commit newer than the closing merge.
     """
@@ -967,9 +968,6 @@ def _try_evidence(
             "every unique commit matches a stable patch-id on origin/main since the merge base",
             evidence_kind="patch-id",
         )
-    # Rescue refs stay unless the patch-id proof above holds. File coverage is not enough.
-    if _rescue(branch.name):
-        return decided("report-only", "rescue branch requires patch-id evidence on origin/main")
     try:
         if messages is None:
             messages = [] if len(_numbers(_ISSUE_NUMBER_RE, branch.name)) == 1 else _commit_messages(repo, base, tip)
@@ -1183,7 +1181,9 @@ def _classify(
         )
 
     days = current_archive_after_days() if archive_after_days is None else archive_after_days
-    if name in protected_branches or not _candidate(name):
+    if _rescue(name):
+        return decision("report-only", "rescue branches are never removed")
+    if name in protected_branches or name.startswith(PROTECTED_PREFIXES) or not _candidate(name):
         return decision("protected", "outside agent/scratch candidate namespace or protected name")
     if not _valid(name, repo):
         return decision("report-only", "invalid or unsafe branch name")
@@ -1210,6 +1210,8 @@ def _classify(
         return decision("report-only", "branch has no readable tip")
     if any(pr.state == "CLOSED" and pr.head_sha == tip for pr in prs):
         return decision("report-only", "closed unmerged PR head matches branch tip", evidence_kind="closed-pr")
+    if any(pr.state == "CLOSED" for pr in prs):
+        return decision("report-only", "closed PR head does not match branch tip")
     if any(pr.state == "MERGED" and pr.head_sha == tip for pr in prs):
         return decision(
             "delete-merged",
@@ -1217,8 +1219,6 @@ def _classify(
             evidence_kind="merged-head",
             evidence_detail="merged PR head matches branch tip",
         )
-    if any(pr.state == "CLOSED" for pr in prs):
-        return decision("report-only", "closed PR head does not match branch tip")
     if screen_main is None:
         main = _git(repo, "rev-parse", "--verify", "refs/remotes/origin/main")
         if main.returncode:
@@ -1263,7 +1263,7 @@ def _classify(
     )
 
 
-def _remote_holds(repo: Path) -> set[str]:
+def _remote_holds(repo: Path, *, closed: bool) -> set[str]:
     """Fetch both ends of open PRs and the default branch's keep list together."""
     slug = reaper._github_owner_repo(repo)
     if not slug:
@@ -1271,7 +1271,7 @@ def _remote_holds(repo: Path) -> set[str]:
     query = (
         f"query{{repository(owner:{json.dumps(slug[0])},name:{json.dumps(slug[1])}){{"
         f'defaultBranchRef{{name}} keep:object(expression:"HEAD:{KEEP_PATH}"){{... on Blob{{text isTruncated}}}}'
-        " pullRequests(states:OPEN,first:100){nodes{headRefName baseRefName} pageInfo{hasNextPage}}}}"
+        " pullRequests(states:OPEN,first:100){totalCount nodes{number headRefName baseRefName} pageInfo{hasNextPage}}}}"
     )
     result = run_gh(["api", "graphql", "-f", f"query={query}"], cwd=repo)
     if result.returncode:
@@ -1282,6 +1282,11 @@ def _remote_holds(repo: Path) -> set[str]:
         raise RuntimeError("incomplete remote guards")
     if not isinstance(keep["text"], str) or not isinstance(prs["nodes"], list):
         raise RuntimeError("invalid remote guards")
+    if closed:
+        numbers = [pr["number"] for pr in prs["nodes"]]
+        if (type(prs["totalCount"]) is not int or len(numbers) != prs["totalCount"]
+                or any(type(n) is not int or n <= 0 for n in numbers) or len(set(numbers)) != len(numbers)):
+            raise RuntimeError("incomplete open PR inventory")
     names = {data["defaultBranchRef"]["name"]}
     names.update(line for line in keep["text"].splitlines() if line and not line.startswith("#"))
     names.update(pr[key] for pr in prs["nodes"] for key in ("headRefName", "baseRefName"))
@@ -1291,21 +1296,44 @@ def _remote_holds(repo: Path) -> set[str]:
 
 
 def _remote_archive_blocks(repo: Path, names: set[str], protected: set[str]) -> tuple[set[str], set[str]]:
-    blocked = protected | _remote_holds(repo)
     # A closed PR branch can be held by an archived task with an unrelated ID.
     tasks = {name.removeprefix("salvage/") for name in names} if all(n.startswith("salvage/") for n in names) else set()
+    closed = not tasks
+    if closed:
+        # A hosted or placed checkout has its own Git registrations, even if a
+        # local directory happens to look like the dispatch store.
+        store = task_store_paths.tasks_dir()
+        if (os.environ.get("GITHUB_ACTIONS") or os.environ.get("LU_PLACED_WORKTREE")
+                or not identity_cache_publication_allowed(repo, store)
+                or store != state_paths.tasks_dir(reaper.control_plane_root(repo))
+                or (store / "archive").is_symlink()):
+            raise RuntimeError("authoritative task and worktree visibility required")
+    blocked = protected | _remote_holds(repo, closed=closed)
     for path, state in _task_records(repo, salvage=tasks):
         status = state.get("status")
         held = state.get("worktree_retention_hold", False) is not False
         if held or not isinstance(status, str) or status not in RELEASED_TASK_STATUSES:
-            blocked.update(_task_branch_names(state))
+            refs = _task_branch_names(state)
             blocked.add(f"salvage/{state.get('task_id', path.stem)}")
-            for key in ("publish_branch", "review_branch", "worktree_base_ref"):
-                if isinstance(ref := state.get(key), str):
-                    blocked.add(ref.removeprefix("refs/remotes/").removeprefix("origin/"))
+            prep = state.get("worktree_prep")
+            if prep is not None and not isinstance(prep, dict):
+                raise RuntimeError("unreadable task worktree claim")
+            claims = [state.get(key) for key in (
+                "worktree_branch", "branch", "publish_branch", "review_branch", "worktree_base_ref",
+            )]
+            if isinstance(prep, dict):
+                claims.append(prep.get("branch"))
+            for claim in claims:
+                if claim is not None:
+                    if not isinstance(claim, str):
+                        raise RuntimeError("unreadable task branch claim")
+                    refs.add(claim)
+            for ref in refs:
+                blocked.add(ref)
+                blocked.add(ref.removeprefix("refs/heads/").removeprefix("refs/remotes/").removeprefix("origin/"))
     trees = _occupied_worktrees(repo)
     blocked.update(tree.branch for tree in trees if tree.branch)
-    return blocked, {tree.head for tree in trees if tree.detached and tree.head}
+    return blocked, {tree.head for tree in trees if tree.head}
 
 
 def _closed_pr(repo: Path, branch: Branch, days: int) -> int | None:
@@ -1339,20 +1367,20 @@ def _read_closed_pr(repo: Path, branch: Branch, days: int) -> int | None:
             or page["totalCount"] != len(rows) or page["pageInfo"]["hasNextPage"] is not False
             or str(data["nameWithOwner"]).lower() != "/".join(slug).lower()):
         return None
-    closes: dict[int, datetime] = {}
-    for row in rows:
-        number = row["number"]
-        if (type(number) is not int or number <= 0 or number in closes or row["state"] not in {"CLOSED", "MERGED"}
-                or row["headRefName"] != branch.name or row["headRepository"]["nameWithOwner"] != data["nameWithOwner"]
-                or not SHA_RE.fullmatch(row["headRefOid"])):
-            return None
-        closes[number] = utc_timestamp(row["closedAt"])
-    latest = max(closes.values())
-    last = [row for row in rows if closes[row["number"]] == latest]
-    if (len(last) != 1 or last[0]["state"] != "CLOSED" or last[0]["headRefOid"] != branch.remote_sha
-            or (datetime.now(UTC) - latest).total_seconds() <= days * 86400):
+    if not all(isinstance(row, dict) for row in rows) or not branch.remote_sha:
         return None
-    latest_number: int = last[0]["number"]
+    latest_number = latest_closed_pr(rows, "/".join(slug), branch.name, branch.remote_sha, datetime.now(UTC), days)
+    if latest_number is None:
+        return None
+    # The bulk lookup only lists known protected names. Require positive
+    # evidence for this exact ref, including protection supplied by rulesets.
+    endpoint = f"repos/{slug[0]}/{slug[1]}/branches/{quote(branch.name, safe='')}"
+    response = run_gh(["api", endpoint], cwd=repo)
+    if response.returncode:
+        return None
+    record = github_client.loads_strict_json(response.stdout)
+    if not isinstance(record, dict) or branch_record(record) != (branch.name, branch.remote_sha, False):
+        return None
     ref = f"refs/pull/{latest_number}/head"
     if _checked(repo, "ls-remote", "origin", ref).splitlines() != [f"{branch.remote_sha}\t{ref}"]:
         return None
@@ -1361,23 +1389,28 @@ def _read_closed_pr(repo: Path, branch: Branch, days: int) -> int | None:
 
 def _sweep_remote(
     repo: Path, decisions: list[Decision], branches: list[Branch], apply: bool,
-    protected: set[str], protected_lookup: Callable[[Path], set[str]],
+    protected: set[str], protected_lookup: Callable[[Path], set[str]], pr_lookup: PrLookup,
 ) -> None:
     closed = {d.branch for d in decisions if d.evidence_kind == "closed-pr" and not _rescue(d.branch)}
     candidates = {b.name: b for b in branches if b.remote_sha and (b.name in closed or b.name.startswith("salvage/"))}
     if not candidates:
         return
+
+    def no_pr(name: str) -> bool:
+        prs, error = pr_lookup(repo, name)
+        return error is None and not prs
+
     indexes = {d.branch: i for i, d in enumerate(decisions)}
     selected: list[tuple[Decision, Branch]] = []
     try:
         settings = load_config("branch_sweep.yaml").data
         days = settings["salvage_after_days"]
-        blocked, detached = _remote_archive_blocks(repo, set(candidates), protected)
+        blocked, occupied = _remote_archive_blocks(repo, set(candidates), protected)
         for name, branch in candidates.items():
             index = indexes[name]
             remote = replace(branch, local_sha=None, local_date=None)
             verdict = replace(decisions[index], age_days=_age(remote))
-            if not _valid(name, repo) or name in blocked or branch.remote_sha in detached:
+            if not _valid(name, repo) or name in blocked or branch.remote_sha in occupied:
                 decisions[index] = _retain_archive(verdict, "remote archive guard")
             elif name in closed:
                 number = _closed_pr(repo, branch, days)
@@ -1388,6 +1421,8 @@ def _sweep_remote(
                     verdict, classification="archive-closed-pr", reason=f"expired closed PR #{number}", pr_number=number
                 )
                 selected.append((decisions[index], remote))
+            elif not no_pr(name):
+                decisions[index] = _retain_archive(verdict, "salvage requires confirmed absence of PR history")
             elif branch.remote_date is None or datetime.now(UTC).timestamp() - branch.remote_date <= days * 86400:
                 decisions[index] = _retain_archive(verdict, "salvage age not proven")
             elif _origin_head(repo, name) != branch.remote_sha:
@@ -1407,17 +1442,25 @@ def _sweep_remote(
             _write_archive_receipts(repo, selected, bundle_path=bundle, relative=relative, remote=True)
             for verdict, remote in selected:
                 def veto(branch: Branch = remote, number: int | None = verdict.pr_number) -> bool:
-                    held, tips = _remote_archive_blocks(repo, {branch.name}, protected_lookup(repo))
-                    if (branch.name in held or branch.remote_sha in tips or _bundle_sha256(bundle) != checksum
-                            or load_config("branch_sweep.yaml").data != settings):
-                        return True
                     if number is not None:
                         current = next((b for b in _refs(repo) if b.name == branch.name), None)
                         if (current is None or current.local_symref or current.local_sha not in (None, branch.remote_sha)
                                 or current.remote_sha != branch.remote_sha
                                 or _closed_pr(repo, branch, days) != number):
                             return True
-                    return False
+                    elif not no_pr(branch.name):
+                        return True
+                    held, tips = _remote_archive_blocks(repo, {branch.name}, protected_lookup(repo))
+                    if (branch.name in held or branch.remote_sha in tips or _bundle_sha256(bundle) != checksum
+                            or load_config("branch_sweep.yaml").data != settings):
+                        return True
+                    receipts = _controlled_file(repo, RECEIPT_PATH, refusal="archive receipt path changed")
+                    return not any(
+                        row.get("branch") == branch.name and row.get("sha") == branch.remote_sha
+                        and row.get("pr_number") == number and row.get("bundle") == relative
+                        and row.get("sha256") == checksum
+                        for row in _parse_archive_receipts(_read_from(receipts, 0))
+                    )
 
                 decisions[indexes[remote.name]] = _apply(repo, remote, verdict, veto=veto)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
@@ -1526,7 +1569,7 @@ def sweep(
                 classification_snapshot=archive_snapshot,
             )
         if not archive_only and protection_error is None:
-            _sweep_remote(repo, decisions, branches, apply, set(protected), protected_lookup)
+            _sweep_remote(repo, decisions, branches, apply, set(protected), protected_lookup, pr_lookup)
         decisions.extend(_review_bundle_decisions(repo))
         if apply and not archive_only:
             _checked(repo, "fetch", "--prune", "origin")
@@ -1897,6 +1940,14 @@ def _write_verified_bundle(
         _checked(repo, "bundle", "create", str(temporary), *expected, *exclusions)
         _seal_regular_file(temporary)
         _verify_bundle_heads(repo, temporary, expected)
+        if remote:
+            # verify and list-heads inspect the header. Exercise the pack and its
+            # entire object graph without borrowing objects from the source.
+            with tempfile.TemporaryDirectory(dir=TMPDIR) as scratch:
+                empty = Path(scratch)
+                _checked(empty, "init", "--bare", "--template=")
+                _checked(empty, "bundle", "unbundle", str(temporary))
+                _checked(empty, "fsck", "--connectivity-only", "--no-dangling", *expected.values())
         # link() is atomic and refuses an existing destination, even a symlink.
         # A cross-filesystem scratch root fails closed; never copy into a live archive name.
         os.link(temporary, bundle_path, follow_symlinks=False)

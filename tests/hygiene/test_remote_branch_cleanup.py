@@ -49,10 +49,14 @@ def _pr(
     base_name: str = "main",
     head_repo: object = ...,
     base_repo: object = ...,
+    closed_at: str | None = "2026-12-01T12:00:00Z",
+    merged: bool = False,
 ) -> dict:
     return {
         "number": number,
         "state": state,
+        "closed_at": closed_at,
+        "merged_at": closed_at if merged else None,
         "head": {
             "repo": {"full_name": repo} if head_repo is ... else head_repo,
             "ref": name,
@@ -162,7 +166,8 @@ class StubAPI(m.GitHub):
                     "nodes": [
                         {
                             "number": row["number"],
-                            "state": row["state"].upper(),
+                            "state": "MERGED" if row["merged_at"] else row["state"].upper(),
+                            "closedAt": row["closed_at"],
                             "headRefName": row["head"]["ref"],
                             "headRefOid": row["head"]["sha"],
                             "headRepository": {"nameWithOwner": repo["full_name"]}
@@ -206,6 +211,8 @@ def _wire_source_env(monkeypatch: pytest.MonkeyPatch) -> None:
     real_git = m.git
 
     def source_git(*args: str) -> str:
+        if "push" in args:
+            pytest.fail("preview tried to push")
         if args[0] == "remote":
             return f"https://github.com/{REPO}.git\n"
         if args[0] == "rev-parse":
@@ -215,7 +222,7 @@ def _wire_source_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "git", source_git)
 
 
-def test_branch_churn_keeps_complete_inventory_and_only_deletes_proven_old_head(monkeypatch):
+def test_branch_churn_keeps_complete_inventory_and_only_previews_proven_old_head(monkeypatch):
     """Insertion before a page boundary repeats a head and deletion after it hides another."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
@@ -245,11 +252,9 @@ def test_branch_churn_keeps_complete_inventory_and_only_deletes_proven_old_head(
 
     monkeypatch.setattr(api, "ls_remote", ls_remote)
     api.on_get = moving_pages
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
     report = m.cleanup(api, NOW)
     assert not report["failures"]
-    assert [c.name for c in deleted] == ["stale"]
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
     assert {r["name"] for r in report["retained"]} == {row["name"] for row in original} - {"stale"}
     assert reads[0] == {row["name"] for row in original}
     assert api.batches == [["gone", "stale", "unknown"]]
@@ -274,11 +279,9 @@ def test_open_pr_cursor_survives_open_and_close_before_boundary(monkeypatch):
         return data
 
     monkeypatch.setattr(api, "get", change_after_first_page)
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
     report = m.cleanup(api, NOW)
     # The old first page and the new second page now contain more PRs than totalCount.
-    assert report["failures"] and not deleted
+    assert report["failures"] and not report["would_delete"]
     assert not api.batches
 
 
@@ -301,9 +304,8 @@ def test_rest_protection_must_be_explicitly_false_on_both_reads(monkeypatch, pro
 
     api.on_get = protect
     client, _ = _wire_http(monkeypatch, api, lambda _: None)
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("unverified protection allowed deletion"))
     report = m.cleanup(client, NOW)
-    assert not report["failures"] and not report["deleted"]
+    assert not report["failures"] and not report["would_delete"]
     assert api.calls.count("branches/stale") == read
     assert "stale" in {r["name"] for r in report["retained"]}
 
@@ -317,14 +319,12 @@ def test_open_pr_second_page_excludes_local_heads_and_bases(monkeypatch):
     first = [_pr(name="stale", repo="other/machinery", number=n) for n in range(1, 101)]
     last = _pr(name="stale", base_name="base", number=101)
     api.pages_by_endpoint["pulls?state=open"] = [first, [last]]
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
     report = m.cleanup(api, NOW)
-    assert not report["failures"] and not deleted
+    assert not report["failures"] and not report["would_delete"]
     assert {row["name"] for row in report["retained"]} == {"main", "stale", "base"}
     api.pages_by_endpoint["pulls?state=open"] = [first, [_pr(name="topic", base_name="base", number=101)]]
     report = m.cleanup(api, NOW)
-    assert not report["failures"] and [candidate.name for candidate in deleted] == ["stale"]
+    assert not report["failures"] and report["would_delete"] == [{"name": "stale", "sha": OLD}]
 
 
 def test_open_pr_same_page_duplicate_still_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -333,7 +333,6 @@ def test_open_pr_same_page_duplicate_still_refuses(monkeypatch: pytest.MonkeyPat
     _wire_source_env(monkeypatch)
     dup = _pr(name="other", number=5)
     api.pages_by_endpoint["pulls?state=open"] = [[dup, dup]]
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after same-page duplicate PR"))
 
     report = m.cleanup(api, NOW)
     assert report["deleted"] == []
@@ -359,7 +358,6 @@ def test_open_pr_duplicate_across_cursors_fails_closed(monkeypatch: pytest.Monke
         return page
 
     monkeypatch.setattr(api, "open_pr_page", repeat)
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after persistent pagination shift"))
 
     report = m.cleanup(api, NOW)
     assert report["deleted"] == []
@@ -371,10 +369,8 @@ def test_duplicate_git_refs_refuse_deletion(monkeypatch):
     api = StubAPI()
     _wire_source_env(monkeypatch)
     monkeypatch.setattr(api, "ls_remote", lambda: _advertisement(api.pages_by_endpoint["branches"][0]) * 2)
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
     report = m.cleanup(api, NOW)
-    assert report["failures"] and not deleted
+    assert report["failures"] and not report["would_delete"]
 
 
 def test_private_repository_refused_by_default_and_allowed_with_flag(
@@ -383,8 +379,6 @@ def test_private_repository_refused_by_default_and_allowed_with_flag(
     """Defect class: private repository accepted without --allow-private, refused with it, or ignores visibility flip."""
     api = StubAPI(private=True)
     _wire_source_env(monkeypatch)
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
     monkeypatch.setattr(m, "GitHub", lambda *args: api)
 
     assert m.main(["--repo", REPO]) == 1
@@ -395,9 +389,8 @@ def test_private_repository_refused_by_default_and_allowed_with_flag(
     assert m.main(["--repo", REPO, "--allow-private"]) == 0
     allowed_report = json.loads(capsys.readouterr().out)
     assert allowed_report["failures"] == []
-    assert allowed_report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert allowed_report["would_delete"] == [{"name": "stale", "sha": OLD}]
 
-    deleted.clear()
     repo_reads = 0
 
     def flip_private(endpoint: str):
@@ -416,34 +409,36 @@ def test_private_repository_refused_by_default_and_allowed_with_flag(
 
 
 def test_protected_prefixes_salvage_and_cto_seat_retained(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: salvage/ or claude/cto-opus56-seat* branches older than 48h deleted by cleanup."""
+    """Defect class: rescue, salvage or reserved seat names included in the preview."""
     api = StubAPI()
     _wire_source_env(monkeypatch)
+    rescue = "rescue/old-work"
+    api.objects[f"branches/{quote(rescue, safe='')}"] = _branch(rescue)
     salvage = "salvage/old-work"
     seat = "claude/cto-opus56-seat56b"
     api.objects[f"branches/{quote(salvage, safe='')}"] = _branch(salvage, OLD, False)
     api.objects[f"branches/{quote(seat, safe='')}"] = _branch(seat, OLD, False)
     api.pages_by_endpoint["branches"] = [[
         _branch("main", HEAD, True),
+        _branch(rescue),
         _branch(salvage, OLD, False),
         _branch(seat, OLD, False),
         _branch("stale", OLD, False),
     ]]
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     report = m.cleanup(api, NOW)
     assert report["failures"] == []
-    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert retained[rescue] == "ineligible"
     assert retained[salvage] == "ineligible"
     assert retained[seat] == "ineligible"
 
 
-def test_require_closed_pr_retains_no_pr_and_moved_head_and_deletes_matching_closed_pr(
+def test_require_closed_pr_retains_no_pr_and_moved_head_and_previews_matching_closed_pr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: --require-closed-pr deletes no-PR or post-PR-pushed branches, or misses exact closed-PR match."""
+    """Defect class: --require-closed-pr lists no-PR or post-PR-pushed branches, or misses exact closed-PR match."""
     api = StubAPI()
     _wire_source_env(monkeypatch)
     owner = REPO.split("/", 1)[0]
@@ -462,12 +457,10 @@ def test_require_closed_pr_retains_no_pr_and_moved_head_and_deletes_matching_clo
     api.pages_by_endpoint[f"pulls?state=closed&head={quote(f'{owner}:matching-pr', safe='')}"] = [[
         _pr(name="matching-pr", number=12, state="closed", head_sha=OLD),
     ]]
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     report = m.cleanup(api, NOW, require_closed_pr=True)
     assert report["failures"] == []
-    assert report["deleted"] == [{"name": "matching-pr", "sha": OLD}]
+    assert report["would_delete"] == [{"name": "matching-pr", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
     assert retained["no-pr"] == "no matching closed PR"
     assert retained["moved-head"] == "no matching closed PR"
@@ -481,8 +474,6 @@ def test_require_closed_pr_refuses_malformed_payload_and_ignores_deleted_fork(
     _wire_source_env(monkeypatch)
     owner = REPO.split("/", 1)[0]
     key = f"pulls?state=closed&head={quote(f'{owner}:stale', safe='')}"
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     api.pages_by_endpoint[key] = [[_pr(name="stale", number=20, state="closed", head_sha=OLD, head_repo=None)]]
     report = m.cleanup(api, NOW, require_closed_pr=True)
@@ -520,23 +511,8 @@ def local_remote(tmp_path, monkeypatch):
     return run, remote, local, first, second
 
 
-def test_actual_git_lease_deletion_and_moved_ref_refusal(local_remote):
-    """Defect class: git push --force-with-lease fails to delete matching ref or overwrites a moved ref."""
+def test_cleanup_handles_unusual_refs_without_pushing_even_with_dry_run_false(local_remote, monkeypatch):
     run, remote, local, first, second = local_remote
-    run("fetch", str(local), f"{first}:refs/heads/matching", f"{second}:refs/heads/moved", cwd=remote)
-    m.delete(m.Candidate("matching", first, NOW, False))
-    assert run("ls-remote", "origin", "refs/heads/matching") == ""
-    with pytest.raises(m.Unknown):
-        m.delete(m.Candidate("moved", first, NOW, False))
-    assert run("ls-remote", "origin", "refs/heads/moved") == f"{second}\trefs/heads/moved"
-
-
-def test_cleanup_handles_unusual_refs_and_never_credits_an_absent_ref(local_remote, monkeypatch):
-    run, remote, local, first, second = local_remote
-    with pytest.raises(m.Unknown):
-        m.delete(m.Candidate("absent", first, NOW, False))
-
-    # From a local Git advertisement through discovery and the final check to a real leased push.
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     names = ["-option", "topic/quote'\";$(false)", "topic/`false`"]
     run(
@@ -559,13 +535,11 @@ def test_cleanup_handles_unusual_refs_and_never_credits_an_absent_ref(local_remo
     api.objects[f"git/commits/{first}"] = {"sha": first, "committer": {"date": "2026-12-20T12:00:00Z"}}
     for name in names:
         api.objects["branches/" + quote(name, safe="")] = _branch(name, first)
-    report = m.cleanup(api, NOW)
+    before = run("ls-remote", "--heads", "origin")
+    report = m.cleanup(api, NOW, dry_run=False)
     assert not report["failures"] and report["source_sha"] == second
-    assert {item["name"] for item in report["deleted"]} == set(names)
-    assert run("ls-remote", "--heads", "origin").splitlines() == [
-        f"{second}\trefs/heads/main",
-        f"{second}\trefs/heads/moved",
-    ]
+    assert {item["name"] for item in report["would_delete"]} == set(names)
+    assert not report["deleted"] and run("ls-remote", "--heads", "origin") == before
 
 
 def test_machinery_workflow_and_keep_file_contract() -> None:
@@ -620,12 +594,10 @@ def test_merge_queue_branches_skipped_before_read_and_reported(monkeypatch: pyte
 
     monkeypatch.setattr(api, "ls_remote", ls_remote)
     api.on_get = on_get
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     report = m.cleanup(api, NOW)
     assert report["failures"] == []
-    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
     assert retained[queue_branch] == "merge queue branch"
     assert not any(call.startswith("branches/gh-readonly-queue") for call in api.calls)
@@ -688,19 +660,16 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
 
     monkeypatch.setattr(client.opener, "open", open_request)
     monkeypatch.setattr(client, "ls_remote", lambda: _advertisement(branch_listing))
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     report = m.cleanup(client, NOW)
     assert report["failures"] == []
-    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
     assert branch_reads == ["branches/vanished-reread"]
     assert retained["vanished-first"] == "gone before read"
     assert retained["vanished-reread"] == "gone before read"
 
     # A non-404 error on a branch read must still stop the run.
-    deleted.clear()
     branch_listing[:] = [_branch("main", HEAD, True), _branch("broken", OLD, False), _branch("stale", OLD, False)]
     error_status.clear()
     error_status["branches/broken"] = 500
@@ -709,7 +678,6 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
     assert err_report["failures"] == [{"name": "broken", "reason": "API unavailable or malformed"}]
 
     # A 404 on a commit object (not a vanished branch) must still stop the run.
-    deleted.clear()
     branch_listing[:] = [_branch("main", HEAD, True), _branch("missing-commit", MOVED, False), _branch("stale", OLD, False)]
     error_status.clear()
     error_status[f"git/commits/{MOVED}"] = 404
@@ -736,7 +704,6 @@ def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkey
         api.objects[f"branches/topic-{i}"] = row
         branches.append(row)
     api.pages_by_endpoint["branches"] = [branches[i : i + 100] for i in range(0, size, 100)]
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("unmatched branch deleted"))
     report = m.cleanup(api, NOW, require_closed_pr=True)
     assert not report["failures"] and len(report["retained"]) == size
     assert len(api.calls) + len(api.batches) == requests
@@ -780,9 +747,8 @@ def test_default_change_stops_before_any_deletion(monkeypatch, change):
         return None
 
     api.on_get = change_default
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("deletion after default changed"))
     report = m.cleanup(api, NOW)
-    assert report["failures"] and not report["deleted"]
+    assert report["failures"] and not report["would_delete"]
     assert api.calls.count("branches/stale") == 1  # Discovery only. No final read after the default change.
 
 
@@ -792,7 +758,6 @@ def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_match
     api = StubAPI()
     key = "pulls?state=closed&head=agentic-machinery%3Astale"
     api.pages_by_endpoint[key] = [[_pr(state="closed")]]
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("stale batch authorized deletion"))
     for change in ("head", "pr"):
 
         def changed(endpoint, change=change):
@@ -804,7 +769,7 @@ def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_match
 
         api.on_get = changed
         report = m.cleanup(api, NOW, require_closed_pr=True)
-        assert not report["failures"] and not report["deleted"]
+        assert not report["failures"] and not report["would_delete"]
         assert {"name": "stale", "reason": "eligibility evidence changed"} in report["retained"]
 
 
@@ -884,9 +849,8 @@ def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, f
             del repo["p0"]["nodes"][0]["headRepository"]
 
     client, calls = _wire_http(monkeypatch, api, break_batch)
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("accepted incomplete discovery"))
     report = m.cleanup(client, NOW, require_closed_pr=True)
-    assert report["failures"] and not report["deleted"]
+    assert report["failures"] and not report["would_delete"]
     assert calls[-1] == f"{m.API}/graphql"
 
 
@@ -910,19 +874,16 @@ def test_moved_head_between_listing_and_batch_retains_branch_and_continues(
         repo["r1"]["target"]["oid"] = MOVED
 
     client, _ = _wire_http(monkeypatch, api, move_active)
-    deleted: list[m.Candidate] = []
-    monkeypatch.setattr(m, "delete", deleted.append)
 
     report = m.cleanup(client, NOW, require_closed_pr=require_closed_pr)
     assert report["failures"] == []
-    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
-    assert [item.name for item in deleted] == ["stale"]
+    assert report["would_delete"] == [{"name": "stale", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
     assert retained["active"] == "head changed before read"
 
 
 def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monkeypatch, capsys):
-    """Defect class: budget exhaustion during removals fails the run or drops deferred candidates instead of resuming next day."""
+    """A budget pause must leave deferred candidates available to the next inventory."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.pages_by_endpoint["branches"][0].append(_branch("second"))
@@ -930,28 +891,22 @@ def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monk
     for number, name in enumerate(("stale", "second"), 1):
         key = f"pulls?state=closed&head=agentic-machinery%3A{name}"
         api.pages_by_endpoint[key] = [[_pr(name=name, state="closed", number=number)]]
-    deleted = []
 
-    def remove(candidate):
-        deleted.append(candidate.name)
-        api.pages_by_endpoint["branches"][0].remove(api.objects[f"branches/{candidate.name}"])
-
-    monkeypatch.setattr(m, "delete", remove)
     with monkeypatch.context() as first_day:
         first, calls = _wire_http(first_day, api, lambda _: None, remaining=515)
         first_day.setattr(m, "GitHub", lambda *args: first)
         assert m.main(["--repo", REPO, "--require-closed-pr"]) == 0
         report = json.loads(capsys.readouterr().out)
-        assert deleted == ["stale"] and report["deferred"] == 1
+        assert report["would_delete"] == [{"name": "stale", "sha": OLD}] and report["deferred"] == 1
         assert first.reads == len(calls) == 15
     second, _ = _wire_http(monkeypatch, api, lambda _: None)
     next_day = m.cleanup(second, NOW + timedelta(days=1), require_closed_pr=True)
     assert not next_day["failures"] and next_day["deferred"] == 0
-    assert deleted == ["stale", "second"]
+    assert [row["name"] for row in next_day["would_delete"]] == ["stale", "second"]
 
 
 def test_reused_name_requires_all_pages_and_retains_fork_collision_at_age_boundary(monkeypatch):
-    """Defect class: reused branch names miss closed PRs on later pages, accept fork collisions, or delete below 48h."""
+    """Reused names require later pages, fork checks and a strict cutoff at 14 days."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.objects[f"git/commits/{OLD}"]["committer"]["date"] = "2026-12-23T12:00:00Z"
@@ -962,19 +917,19 @@ def test_reused_name_requires_all_pages_and_retains_fork_collision_at_age_bounda
         api.objects[f"branches/{name}"] = row
     prefix = "pulls?state=closed&head=agentic-machinery%3A"
     api.pages_by_endpoint[prefix + "stale"] = [
-        [_pr(number=1, state="closed", head_sha=MOVED)],
+        [_pr(number=1, state="closed", head_sha=MOVED, closed_at="2026-11-30T00:00:00Z")],
         [_pr(number=2, state="closed")],
     ]
     api.pages_by_endpoint[prefix + "fork"] = [[_pr(name="fork", number=3, state="closed", repo="other/machinery")]]
-    api.pages_by_endpoint[prefix + "young"] = [[_pr(name="young", number=4, state="closed", head_sha=MOVED)]]
-    deleted = []
-    monkeypatch.setattr(m, "delete", deleted.append)
+    api.pages_by_endpoint[prefix + "young"] = [[
+        _pr(name="young", number=4, state="closed", head_sha=MOVED, closed_at="2026-12-11T12:00:00Z")
+    ]]
     report = m.cleanup(api, NOW, require_closed_pr=True)
-    assert not report["failures"] and [item.name for item in deleted] == ["stale"]
+    assert not report["failures"] and report["would_delete"] == [{"name": "stale", "sha": OLD}]
     assert {row["name"]: row["reason"] for row in report["retained"]} == {
         "main": "ineligible",
         "fork": "no matching closed PR",
-        "young": "ineligible",
+        "young": "no matching closed PR",
     }
 
 
@@ -984,11 +939,10 @@ def test_extra_final_pr_page_cannot_overrun_budget_or_authorize_partial_match(mo
     api = StubAPI()
     api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [
         [_pr(state="closed")],
-        [_pr(state="closed", number=2)],
+        [_pr(state="closed", number=2, closed_at="2026-11-30T00:00:00Z")],
     ]
     client, calls = _wire_http(monkeypatch, api, lambda _: None)
     client.remaining = 16  # 5 inventory + 2 batches + 1 protection + 8 final, one short of the second REST page
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("partial final PR evidence"))
     report = m.cleanup(client, NOW, require_closed_pr=True)
     assert not report["failures"] and report["deferred"] == 1
     assert len(calls) == 16 and "state=closed" in calls[-1]
@@ -1039,7 +993,6 @@ def test_workflow_only_previews_even_when_deletion_requested(tmp_path, monkeypat
     api = StubAPI()
     api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
     monkeypatch.setattr(m, "GitHub", lambda *args: api)
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("workflow attempted deletion"))
     assert m.main(argv[2:]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["source_sha"] == HEAD
@@ -1057,7 +1010,6 @@ def test_preview_counts_protection_reads_and_defers_before_exceeding_budget(monk
     api.objects["branches/next"] = _branch("next")
     client, calls = _wire_http(monkeypatch, api, lambda _: None)
     client.remaining = 14
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("preview called delete"))
     report = m.cleanup(client, NOW, dry_run=True)
     assert report["would_delete"] == [{"name": "stale", "sha": OLD}] and not report["deleted"]
     assert not report["failures"] and report["candidates"] == 2 and report["deferred"] == 1
@@ -1068,7 +1020,6 @@ def test_preview_counts_protection_reads_and_defers_before_exceeding_budget(monk
 @pytest.fixture
 def guarded_api(monkeypatch):
     _wire_source_env(monkeypatch)
-    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("untrusted evidence allowed deletion"))
     return StubAPI()
 
 
@@ -1210,7 +1161,7 @@ def test_final_verification_vetoes_changed_evidence(guarded_api, change):
 
     api.on_get = mutate
     report = m.cleanup(api, NOW)
-    assert api.calls.count("") == 2 and not report["deleted"]
+    assert api.calls.count("") == 2 and not report["would_delete"]
     if change == "id":
         assert report["failures"][0]["name"] == "stale"
     else:
@@ -1340,13 +1291,8 @@ def test_cli_transport_failure_keeps_only_prior_receipts_and_appends_sanitized_s
         api.pages_by_endpoint[CLOSED.replace("stale", name)] = [[_pr(number=number, name=name, state="closed")]]
     client, _ = _wire_http(monkeypatch, api, lambda _: None)
     original = client.opener.open
-    confirmed = []
     summary = tmp_path / "summary"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-
-    def remove(candidate):
-        confirmed.append(candidate.name)
-        rows.remove(api.objects[f"branches/{candidate.name}"])
 
     def broken(request, timeout):
         if "%3Asecond" not in request.full_url:
@@ -1371,14 +1317,14 @@ def test_cli_transport_failure_keeps_only_prior_receipts_and_appends_sanitized_s
 
     monkeypatch.setattr(client.opener, "open", broken)
     monkeypatch.setattr(m, "GitHub", lambda *args: client)
-    monkeypatch.setattr(m, "delete", remove)
     expected_summary = ""
     for receipts in ([{"name": "stale", "sha": OLD}], []):
         assert m.main(["--repo", REPO, "--require-closed-pr"]) == 1
         captured = capsys.readouterr()
         report = json.loads(captured.out)
-        assert report["deleted"] == receipts and report["failures"][0]["name"] == "second"
-        assert confirmed == ["stale"] and not captured.err
+        assert report["would_delete"] == receipts and report["failures"][0]["name"] == "second"
+        assert not report["deleted"] and not captured.err
+        rows[:] = [api.objects["branches/main"], api.objects["branches/second"]]
         assert all(text not in captured.out for text in ("private-payload", "https://", "Bearer", "fixture"))
         expected_summary += "## Remote branch cleanup\n\n" + "".join(
             "    " + line for line in captured.out.splitlines(True)
@@ -1402,57 +1348,37 @@ def test_cli_help_and_missing_authentication_exit(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["deleted"] == []
 
 
-@pytest.mark.parametrize("failure", ["refused", "timeout", "spawn", "no-receipt"])
-def test_failed_git_operation_never_implies_deletion_from_absence(monkeypatch, capsys, tmp_path, failure):
-    """No receipt for the vanished second branch, no leaked diagnostics and no shell interpolation."""
+@pytest.mark.parametrize("late", [False, True], ids=["discovery", "final"])
+@pytest.mark.parametrize("change", ["recent", "boundary", "missing", "merged", "different-tip", "tie"])
+def test_preview_needs_unique_latest_unmerged_close_older_than_fourteen_days(monkeypatch, late, change):
+    """An old matching PR cannot authorize a reused branch or a recent re-close."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
-    first = "-quote'\";$(false)"
-    api.objects["branches/" + quote(first, safe="")] = _branch(first)
-    rows = api.pages_by_endpoint["branches"][0]
-    rows.insert(1, _branch(first))
-    original = subprocess.run
-    attempts = []
+    prior = _pr(state="closed")
+    latest = _pr(number=2, state="closed", closed_at="2026-12-03T00:00:00Z",
+                 merged=change == "merged", head_sha=MOVED if change == "different-tip" else OLD)
+    dates = {"recent": "2026-12-23T12:00:00Z", "boundary": "2026-12-11T12:00:00Z",
+             "missing": None, "tie": prior["closed_at"]}
+    if change in dates:
+        latest["closed_at"] = dates[change]
+    api.pages_by_endpoint[CLOSED] = [[prior]]
+    if late:
+        api.on_get = lambda endpoint: ([prior, latest], "") if endpoint.startswith(CLOSED) else None
+    else:
+        api.pages_by_endpoint[CLOSED].append([latest])
+    report = m.cleanup(api, NOW, require_closed_pr=True, dry_run=True)
+    assert not report["would_delete"] and not report["deleted"]
+    assert bool(report["failures"]) == (change == "missing")
+    assert ("branches/stale" in api.calls) == late
 
-    def run(args, **kwargs):
-        if "push" not in args:
-            return original(args, **kwargs)
-        name = (first, "stale")[len(attempts)]
-        attempts.append(name)
-        ref = f"refs/heads/{name}"
-        assert args == [
-            "git",
-            "-c",
-            "remote.origin.mirror=false",
-            "-c",
-            "push.followTags=false",
-            "push",
-            "--porcelain",
-            f"--force-with-lease={ref}:{OLD}",
-            "--no-follow-tags",
-            "origin",
-            f":{ref}",
-        ]
-        assert not kwargs.get("shell") and kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
-        rows.remove(_branch(name))
-        if name == first:
-            return subprocess.CompletedProcess(args, 0, f"-\t:{ref}\t[deleted]\n", "")
-        if failure == "spawn":
-            raise OSError("private diagnostics")
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired(args, 60, stderr="private diagnostics")
-        return subprocess.CompletedProcess(
-            args, int(failure == "refused"), f"=\t:{ref}\t[up to date]\n", "private diagnostics"
-        )
 
-    summary = tmp_path / "summary"
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+@pytest.mark.parametrize("flags", [[], ["--require-closed-pr"]])
+def test_cli_without_dry_run_only_previews(monkeypatch, capsys, flags):
+    """Older workflows omit --dry-run. Neither invocation can push."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint[CLOSED] = [[_pr(state="closed")]]
     monkeypatch.setattr(m, "GitHub", lambda *args: api)
-    monkeypatch.setattr(subprocess, "run", run)
-    assert m.main(["--repo", REPO]) == 1
-    captured = capsys.readouterr()
-    assert "private diagnostics" not in captured.out + summary.read_text() and not captured.err
-    report = json.loads(captured.out)
-    assert attempts == [first, "stale"] and report["failures"][0]["name"] == "stale"
-    assert report["deleted"] == [{"name": first, "sha": OLD}]
-    assert json.loads(summary.read_text().split("\n\n", 1)[1]) == report
+    assert m.main(["--repo", REPO, *flags]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert not report["deleted"] and report["would_delete"] == [{"name": "stale", "sha": OLD}]

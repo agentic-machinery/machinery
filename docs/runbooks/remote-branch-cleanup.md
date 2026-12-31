@@ -1,35 +1,37 @@
 # Remote branch cleanup
 
-Fleet repositories (`learn-ukrainian/learn-ukrainian.github.io`,
-`agentic-machinery/machinery`, `agentic-machinery/machinery-infra` and
-`kube-dojo/kube-dojo.github.io`) run `stale-branch-cleanup.yml` daily and
-through **Run workflow**. Both events run the same standard-library helper
-(`python -m lu_machinery.hygiene.remote_branch_cleanup`).
-HTTP reads use `lu_machinery.common.github_client` with fresh, uncached responses
-and the helper's redirect refusal policy. In `agentic-machinery/machinery`, the
-workflow runs the checked-out `lu_machinery` package directly; the other
-repositories install the hash-pinned `lu-machinery` release wheel (in an
-isolated temporary venv on self-hosted runners).
-Select the default branch for manual runs. Branch and tag selections elsewhere
-are refused. There is no local apply mode, host timer or local worktree purge.
+## What runs
 
-In machinery, **Run workflow** defaults to a dry run. Leave `dry_run`
-checked to run the same eligibility checks without calling Git push.
-The JSON and job summary list proposed removals in `would_delete` and
-leave `deleted` empty. Clearing the checkbox enables deletion. Scheduled
-runs still delete eligible branches. The other repositories have their
-own workflows. Check their inputs before starting a manual run.
+In `agentic-machinery/machinery`, the daily schedule and **Run workflow**
+both run `stale-branch-cleanup.yml` from the default branch. Both are
+**report only**, even with the compatibility checkbox cleared. The checked-out
+`python -m lu_machinery.hygiene.remote_branch_cleanup` helper has no deletion
+operation. Omitting `--dry-run` also produces a preview.
+
+The JSON and job summary keep `deleted` empty. The `would_delete` list
+contains heads that passed the remote checks. It cannot authorize removal.
+The shallow Actions checkout cannot inspect the fleet's task holds and
+worktrees or keep durable recovery bundles. Only the
+[control-plane branch sweep](worktree-cleanup.md#branch-sweep-evidence-9909)
+can remove closed unmerged heads. Keep Actions read-only pending proof
+of the safeguards and explicit CTO confirmation.
+
+The other three repositories, `learn-ukrainian/learn-ukrainian.github.io`,
+`agentic-machinery/machinery-infra` and `kube-dojo/kube-dojo.github.io`,
+install pinned release wheels. Changes here leave their workflows and
+pins untouched. Older helpers can delete branches. Check each repository's
+workflow, permissions and installed version before using its controls.
 
 A preview reports the REST protection flag on the default branch in
 `default_protection.rest`. The `reads` count includes each API request and
-Git listing. The `candidates` count covers old heads that passed the batch
+Git listing. The `candidates` count covers heads that passed the batch
 checks, before individual protection and final checks. See `retained` for
 each reason and `deferred` for heads left unchecked.
 
-The job grants only `contents: write` and `pull-requests: read`. Checkout pins
+The machinery job grants only `contents: read` and `pull-requests: read`. Checkout pins
 the event SHA and does not persist credentials. The helper verifies the
 repository identity, canonical GitHub origin URL and current default-branch
-HEAD before deleting anything. Private repositories are refused by default and
+HEAD before reporting candidates. Private repositories are refused by default and
 require `--allow-private` in their workflow; private workflows also follow
 `PRIVATE_CI_RUNNER` (self-hosted when configured) and keep `LU_GITHUB_CACHE_DIR`
 and Python virtual environments inside `RUNNER_TEMP`. A queued run whose source
@@ -40,25 +42,25 @@ starting with `#` are ignored. Use the keep file for exact branch names that
 must be retained outside the built-in rules, including `codex/` or `claude/`
 branches named in open issues and explicit holds such as the head of
 `agentic-machinery/machinery-infra#2393`. An inaccessible or malformed file
-stops deletion.
+stops the report.
 
-A branch qualifies only when its verified HEAD commit's **committer date** is
-at least 48 hours old against the run's explicit UTC clock. The helper always
-retains `main`, the default branch, protected branches, keep entries,
-`salvage/` branches, `claude/cto-opus56-seat*` branches, and all open PR heads
-(and bases) belonging to this repository, including draft and reopened PRs.
-GitHub merge-queue branches under `gh-readonly-queue/` are skipped before any
-per-branch read and recorded as `merge queue branch`; any other listed branch
-that returns HTTP 404 when read is recorded as `gone before read` without
-failing the run, while all other API errors still fail closed.
-With `--require-closed-pr`, a branch also qualifies only when at least one
-closed pull request in the same repository has `head.ref` equal to the branch
-name and `head.sha` equal to the branch's current HEAD SHA, so branches without
-any pull request and branches with commits pushed after their pull request
-closed are retained and every deleted branch stays restorable on GitHub.
-Fork heads are repository-qualified, so an unrelated fork/name collision does
-not exclude a local branch. Unknown PR repository identity fails closed.
-Future or malformed timestamps never qualify.
+## Which heads appear
+
+Machinery passes `--require-closed-pr`. The unique latest PR for a name
+must have closed unmerged **more than 14 days ago** at the current tip
+in the same repository. The clock starts at the latest close, including
+a close after reopening. A tie, unknown repository, fork, newer merge,
+different tip or missing date cannot qualify. The commit date orders
+candidates and a future commit is refused. It cannot establish the age
+of the closure. Without the PR flag the legacy inventory lists commits
+at least 48 hours old, with no claim about PR eligibility.
+
+The helper excludes `main`, the default branch, protected branches, keep
+entries, `rescue/*`, `salvage/*`, `claude/cto-opus56-seat*`, merge queue
+branches and both ends of open PRs, including drafts and reopens.
+A fork head with the same name does not hold a local branch open.
+An unreadable open PR identity stops the report. A branch that disappears
+between listing and reading is recorded as `gone before read`.
 
 ## Discovery and request budget
 
@@ -80,7 +82,7 @@ head name, checks the head repository and SHA, and follows additional
 cursors for reused names. A null ref means the branch is gone
 (`gone before read`). A changed SHA retains the branch
 (`head changed before read`). Missing aliases, GraphQL errors and
-contradictory results stop discovery before any deletion.
+contradictory results stop discovery.
 
 With one open-PR page, only the default branch excluded and at most 100
 closed PRs per name, the first pass costs the following.
@@ -99,9 +101,8 @@ when REST rate headers show less room above the shared client's reserve.
 It processes the oldest eligible heads first. If another final check cannot fit, even during
 pagination, the helper discards partial evidence and reports the number
 of unchecked candidates in `deferred` in JSON and the Actions summary.
-This is a successful pause. The next daily run inventories the remaining
-refs again. Deleted refs have left that list, and no eligibility decision
-is carried forward. A failed request or incomplete discovery still fails
+This is a successful pause. Each daily run takes a fresh inventory. No eligibility
+decision carries forward. A failed request or incomplete discovery still fails
 the job.
 
 ## Final checks
@@ -111,37 +112,26 @@ head, or any protection value other than the boolean `false`, including a
 missing flag, retains the branch. The final REST branch read must independently
 return `false` on that same head.
 
-Before each deletion the helper repeats the Git listing, GraphQL open-PR
+Before listing a head the helper repeats the Git listing, GraphQL open-PR
 query and REST reads of the repository, default branch and keep file.
 It checks the candidate's head, protection and commit date again through
 REST. When required, it independently checks the closed PRs through REST
 with the same repository, head name and SHA. A full final page of 100
 requires an empty page to confirm completion. A changed default branch,
 revision or default protection stops the run. Changed candidate, keep or
-open-PR evidence retains the candidate. Unknown evidence stops the run. Git
-receives an argument array with an explicit expected-SHA condition:
-
-```bash
-git push --force-with-lease=refs/heads/<branch>:<sha> origin :refs/heads/<branch>
-```
-
-The implementation also requests porcelain receipts and disables follow-tags
-and remote mirror behavior. Git atomically refuses a moved ref. It does not
-transactionally bind GitHub metadata to that ref update. A PR, keep entry or
-protection change arriving after the final eligibility check and before the
-conditional delete is an accepted residual race, with the restore path below.
-Do not describe this race as prevented. Include this statement neutrally in the
-PR description.
-
-The JSON log and Actions step summary name each actually deleted branch and its
-exact SHA. A successful Git deletion receipt is required. A refusal, timeout,
-API failure or later absence never counts as a deletion; failures make the job
-fail. Summaries include the source SHA, UTC clock and actual Git version.
+open-PR evidence retains the candidate. A different latest PR number
+also retains it. Unknown evidence stops the run. The report includes the
+source SHA, UTC clock and Git version.
 
 ## Restore a branch
 
-Use the exact name and SHA from the successful deletion summary. In a checkout
-that still has the commit object, restore with the existing Git operation:
+For a swept PR head, find the branch, PR number, tip, checksum and bundle
+location in `batch_state/branch-archive/stale-local-receipts.jsonl`. Follow
+[the bundle restore instructions](worktree-cleanup.md#branch-sweep-evidence-9909).
+Verify the recovered tip in an empty repository before republishing.
+
+For a historical deletion by an older workflow, use its successful deletion
+summary. If a checkout still has the exact commit, the recovery command is
 
 ```bash
 git push origin <sha>:refs/heads/<branch>
@@ -152,30 +142,10 @@ an update over another writer's branch. For an eligible closed PR, open the PR
 and use **Restore branch** when GitHub offers it. Confirm the restored head.
 A missing action or unavailable commit object means recovery is unverified;
 escalate to codex-infra. Git SHA recoverability is temporary: unreachable objects
-may be garbage-collected, and a SHA alone is not a permanent backup. This unit
-adds no retention system or recovery guarantee.
+may be garbage-collected. A SHA alone cannot guarantee recovery.
 
-## Delete one exact branch
-
-For an owner-approved deletion that the daily helper does not cover, use the
-closed publisher verb; raw `gh api` writes stay refused:
-
-```sh
-.venv/bin/python -m lu_machinery.publish branch-delete \
-  --repo OWNER/REPO --branch salvage/old-attempt
-```
-
-The name is used exactly: no pattern, no prefix, and no issue number is read
-from it. Before the DELETE the verb refuses the default branch, a branch GitHub
-reports as protected, a branch any ruleset rule applies to, and a branch that is
-the head (in this repository, or with unknown head repository) or the base of
-an open PR. Success is a read-back 404 and a JSON receipt with the deleted SHA
-for the restore step above. GitHub's reference DELETE takes no expected SHA, so
-a push or PR that arrives between those reads and the DELETE is an accepted
-residual race, as for the helper. Exit 3 means the DELETE may have landed and
-is unverified: read the branch before doing anything else. Exit 75 means a
-rate limit refused a request, locally or by GitHub at the DELETE; nothing was
-deleted, and a rerun after the reset repeats every check.
+The separate owner-approved `publish branch-delete` operation has no tip
+lease. Never use it to remove closed unmerged PR heads or `rescue/*`.
 
 ## Validate and land
 
@@ -186,12 +156,10 @@ Independent critical review freezes an unseen case against the exact source SHA
 before execution. Prompt critique, author tests and Git mechanism proof do not
 replace that held-out case or exact-head cross-family approval.
 
-The driver obtains separate workflow code-owner/delegated approval, same-head
-branch and merge-group CI, confirms merge and performs common cleanup. After
-merge, record a scheduled and a manual run's ID, event and source SHA, confirm
-that the real helper executed, and inspect safe actual behavior. A skipped job
-or zero deletions alone proves neither trigger nor helper behavior. Pair this
-proof with the local positive deletion/refusal oracle before closing #10945.
+Check that both workflow triggers keep read-only permissions, the same
+preview arguments and an empty `deleted` field. A skipped job or a zero
+deletion count alone cannot establish that the preview ran. Use disposable
+local remotes for positive recovery and refusal checks.
 
 References: [Git push lease semantics](https://git-scm.com/docs/git-push),
 [branch API](https://docs.github.com/en/rest/branches/branches),
