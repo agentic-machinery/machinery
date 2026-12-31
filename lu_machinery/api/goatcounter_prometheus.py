@@ -150,12 +150,12 @@ class GoatCounterCollector:
                         next_fetch = max(next_fetch, monotonic() + delay)
                     return previous.failed("rate_limited", next_fetch)
             return previous.failed("upstream", next_fetch)
-        except HTTPException, OSError, ValueError:
+        except (HTTPException, OSError, ValueError):
             return previous.failed("upstream", next_fetch)
 
         try:
             payload = json_depth.loads(body, max_depth=_MAX_JSON_DEPTH) if len(body) <= _MAX_RESPONSE_BYTES else None
-        except ValueError, RecursionError:
+        except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict) and _count(payload.get("total")) and _count(payload.get("total_events")):
             counts = _Counts(payload["total"], payload["total_events"], _visitor_days(payload.get("stats")))
