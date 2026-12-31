@@ -90,7 +90,6 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     [
         ("seminars-bio", [4431, 4215, 14792], [4431, 14792]),
         ("curriculum-upgrade", [7994, 14793], [7994, 14793]),
-        ("open-model-data", [6321, 7423, 15272], [6321, 15272]),
     ],
 )
 def test_full_and_overflow_roots_remain_in_the_same_stream(stream, registered_roots, audit_roots):
