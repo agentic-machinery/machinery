@@ -1505,7 +1505,7 @@ class SnapshotCollector:
                         if self._stopping or done.cancelled() or done.exception() is not None:
                             self._finish_detached(spec.key, done)
                         else:
-                            self._spawn_bg(self._collect_response(
+                            self._spawn_bg(self._store_late(
                                 spec, rendered=done.result(), rendered_proof=proof,
                                 loaded_at=began, seat_ended=seat_ended,
                             ))
@@ -1619,6 +1619,12 @@ class SnapshotCollector:
             )
             self._in_flight.discard(spec.key)
             return False
+
+    async def _store_late(self, spec: SnapshotSpec, **late: Any) -> None:
+        if self._stopping:  # closed since the answer came: a write would open the store again
+            self._in_flight.discard(spec.key)
+        else:
+            await self._collect_response(spec, **late)
 
     def _finish_detached(self, key: str, done_task: asyncio.Task[Any]) -> None:
         self._in_flight.discard(key)

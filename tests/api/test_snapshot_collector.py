@@ -5262,6 +5262,44 @@ def _page_process_that_never_answers(pipe: Any) -> None:
         pipe.recv()  # no second request comes: only termination ends this process
 
 
+def test_a_late_answer_does_not_open_a_closed_store_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#4249): a late answer that waits for its turn while the collector closes is written afterwards."""
+    import dataclasses
+
+    spec = dataclasses.replace(SNAPSHOT_SPECS_BY_KEY["state:pages:v1"], timeout_s=0.05)
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=[spec], include_metrics=False)
+    release = threading.Event()
+
+    def slow(*_args: Any) -> Any:
+        assert release.wait(timeout=10)
+        return snapshot_collector.PageBatch(b"{}", [])
+
+    monkeypatch.setattr(snapshot_collector, "collect_page_batch", slow)
+    spawn = collector._spawn_bg
+
+    async def run() -> None:
+        queued = asyncio.Event()
+
+        def close_first(late: Any) -> Any:
+            collector.close()
+            queued.set()
+            return spawn(late)
+
+        monkeypatch.setattr(collector, "_spawn_bg", close_first)
+        assert not await collector.collect_one(spec)
+        release.set()
+        await asyncio.wait_for(queued.wait(), timeout=10)
+        await asyncio.gather(*collector._bg_tasks)
+
+    try:
+        asyncio.run(run())
+        assert collector.writer._conn is None
+        assert not collector._in_flight
+    finally:
+        release.set()
+        collector.close()
+
+
 def test_a_hung_page_process_is_ended_and_the_next_round_starts_another(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

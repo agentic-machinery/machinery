@@ -5558,7 +5558,7 @@ def test_an_unchanged_page_file_is_compared_with_its_commit_once(tmp_path: Path,
     """Defect class (#4249): each round compares the same words again, or keeps the answer after the page changed."""
     def git(*args: str) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path,
-                              check=True, capture_output=True, text=True).stdout.strip()
+                              check=True, capture_output=True, text=True, timeout=30).stdout.strip()
 
     story = tmp_path / "story.json"
     story.write_text('{"text": "Перший рядок", "date": "1"}', encoding="utf-8")
