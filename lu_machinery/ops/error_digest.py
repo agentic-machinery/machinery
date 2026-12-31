@@ -742,20 +742,53 @@ def _command(setting: str) -> str:
     raise DigestError(f"egress: unavailable ({setting}_missing_or_invalid)")
 
 
-def _send(command: list[str], target: str, deadline: float, **kwargs: Any) -> None:
+def _send(command: list[str], target: str, deadline: float, *, read: bool = False, **kwargs: Any) -> bytes:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise DigestError(f"{target}: unavailable (timeout)")
     try:
         # Only the configured executables receive fixed argv and scanned data.
-        subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            command, stdout=subprocess.PIPE if read else subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
             timeout=min(_EGRESS_TIMEOUT_S, remaining), **kwargs,
         )
+        return result.stdout or b""
     except subprocess.TimeoutExpired:
         raise DigestError(f"{target}: unavailable (timeout)") from None
     except (OSError, ValueError, subprocess.CalledProcessError):
-        raise DigestError(f"{target}: unavailable (write_refused)") from None
+        reason = "read_refused" if read else "write_refused"
+        raise DigestError(f"{target}: unavailable ({reason})") from None
+
+
+def _journal_published(cli: str, day: date, deadline: float) -> bool:
+    """The multipart writer posted part one last, after all continuations succeeded."""
+    daily = f"error-digest:{day}"
+    completed = re.compile(rf"{daily}:[0-9a-f]{{64}}:part:1")
+    # A completed day's note can only have been posted after its UTC window.
+    since = _window(day)[1].isoformat()
+    offset = 0
+    limit = 100  # not-a-parameter: maximum page size accepted by journal list
+    while True:
+        payload = _send(
+            [cli, "journal", "list", "--json", "--project", "fleet", "--type", "note",
+             "--since", since, "--limit", str(limit), "--offset", str(offset)],
+            "journal lookup", deadline, read=True, stdin=subprocess.DEVNULL,
+        )
+        try:
+            page = json_depth.loads(payload, max_depth=8)  # not-a-parameter: parser bound for journal.v1
+            entries, total = page["entries"], page["total"]
+            if (page["schema"] != "journal.v1" or type(total) is not int or not isinstance(entries, list)
+                    or len(entries) != min(limit, total - offset)):
+                raise ValueError
+            for entry in entries:
+                key = entry["source_key"]
+                if key is not None and (key == daily or completed.fullmatch(key)):
+                    return True
+            offset += len(entries)
+            if offset == total:
+                return False
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise DigestError("journal lookup: unavailable (invalid_page)") from None
 
 
 def _post_journal(
@@ -795,7 +828,7 @@ def _window_line(day: date) -> str:
 
 
 def _journal_summary(
-    report: dict, new_count: int | None, new_kinds: list[dict[str, Any]], banner: str,
+    report: dict, new_kinds: list[dict[str, Any]] | None, banner: str,
 ) -> tuple[str, str]:
     day = report["day"]
     units = report["journal"]["units"]
@@ -805,7 +838,7 @@ def _journal_summary(
     totals = Counter(report["totals"])
     for kind in host_kinds:
         totals[kind["severity"]] -= kind["count"]
-    new = f"{new_count} new" if new_count is not None else "new kind count unknown"
+    new = f"{len(new_kinds)} new" if new_kinds is not None else "new kind count unknown"
     headline = (
         f'Error digest {day}: {totals["error"]} errors, {totals["warning"]} warnings, '
         f'{len(kinds)} kinds ({new}); {unproven} units unproven'
@@ -819,19 +852,22 @@ def _journal_summary(
         summary.append("Task counts unavailable.")
 
     def footer(more: int) -> str:
-        if new_count is None:
+        if new_kinds is None:
             return "Full report saved with error-digest reports."
         return f"{more} more new kinds; full report saved with error-digest reports."
 
     summary_text = "\n".join(summary)
     shown_lines: list[str] = []
-    for kind in _rank(new_kinds)[:_TOP_KINDS]:
+    ranked = _rank(new_kinds or [])
+    for kind in ranked:
         line = _kind_line(kind, show_source=True, protect=True)
-        candidate = "\n".join([summary_text, *shown_lines, line, footer(len(new_kinds) - (len(shown_lines) + 1))])
+        candidate = "\n".join([summary_text, *shown_lines, line, footer(len(ranked) - len(shown_lines) - 1)])
         if len(candidate) > _JOURNAL_BODY_LIMIT:
-            break
+            continue
         shown_lines.append(line)
-    last_line = footer(len(new_kinds) - len(shown_lines))
+        if len(shown_lines) == _TOP_KINDS:
+            break
+    last_line = footer(len(ranked) - len(shown_lines))
     prefix = "\n".join([summary_text, *shown_lines])[:_JOURNAL_BODY_LIMIT - len(last_line) - 1]
     return headline, f"{prefix}\n{last_line}"
 
@@ -882,10 +918,9 @@ def _backfill_start(day: date, saved: set[date], deadline: float) -> date:
 
 
 def _collect_for_publish(
-    directory: Path, day: date, *, backfill: bool, ledger: dict, ledger_error: str,
+    directory: Path, day: date, *, saved: set[date], backfill: bool, ledger: dict, ledger_error: str,
     state: dict, recovered_day: date | None, cli: str, sender: str, deadline: float,
-) -> tuple[list[dict[str, Any]], dict, int | None, list[dict[str, Any]]]:
-    saved = _saved_days(directory, day)
+) -> tuple[list[dict[str, Any]], dict, list[dict[str, Any]] | None]:
     # Leave time for the last day's Fleet attempt and journal note.
     report_deadline = deadline - 2 * _EGRESS_TIMEOUT_S
     start = _backfill_start(day, saved, report_deadline) if backfill else day
@@ -905,8 +940,7 @@ def _collect_for_publish(
                               f"{_window_line(current)}\n{exc}", sender, deadline)
             raise
         report_day = current.isoformat()
-        new_sigs = set()
-        new_kinds: list[dict[str, Any]] = []
+        new_kinds: dict[str, dict[str, Any]] = {}
         for kind in report["kinds"]:
             raw_kind = kind
             if kind["source"] == "host":
@@ -914,31 +948,33 @@ def _collect_for_publish(
                 sig = signature("journal", "/".join(kind["group"]), kind["severity"], kind["template"])
                 kind = {**kind, "source": "journal", "sig": sig}
             sig = kind["sig"]
-            if known := ledger.get(sig):
-                # A Fleet success can precede a failed journal write. The
-                # ledger preserves the original day for the retried note.
-                if known["first_seen"] == report_day:
-                    new_sigs.add(sig)
-                    new_kinds.append(raw_kind)
-                continue
-            if sig in candidates:
-                candidates[sig]["count"] += kind["count"]
-            else:
-                candidates[sig] = {**kind, "first_seen": report_day}
-                new_sigs.add(sig)
-                new_kinds.append(raw_kind)
-        count = None if ledger_error else len(new_sigs)
-        new_for_journal = [] if ledger_error else new_kinds
+            known = ledger.get(sig)
+            if known is None:
+                if sig in candidates:
+                    candidates[sig]["count"] += kind["count"]
+                else:
+                    candidates[sig] = {**kind, "first_seen": report_day}
+                known = candidates[sig]
+            # Fleet may have succeeded before the note failed. Use the same
+            # first day in either case, but count only this report's occurrences.
+            if known["first_seen"] == report_day:
+                if previous := new_kinds.get(sig):
+                    new_kinds[sig] = {**kind, "count": previous["count"] + kind["count"]}
+                else:
+                    new_kinds[sig] = raw_kind
+        new_for_journal = None if ledger_error else list(new_kinds.values())
         if current in due and current != day:
+            if current in saved and _journal_published(cli, current, deadline):
+                continue
             banner = "\n".join(filter(None, (ledger_error, _pending_note(state))))
-            headline, body = _journal_summary(report, count, new_for_journal, banner)
+            headline, body = _journal_summary(report, new_for_journal, banner)
             _post_journal(cli, current, headline, body, sender, deadline)
     # The target is the last day in the collection. Its note includes the
     # outcome of this invocation's Fleet attempt.
     # A capped proposal leaves kinds unrecorded; the saved reports collect them
     # again. Oldest first, so later and busier kinds cannot starve them.
     queue = sorted(_rank(list(candidates.values())), key=lambda kind: kind["first_seen"])
-    return queue, report, count, new_for_journal
+    return queue, report, new_for_journal
 
 
 def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> tuple[str, dict[str, Any]]:
@@ -1027,8 +1063,9 @@ def _publish_run(day: date, directory: Path, sender: str, *, backfill: bool, max
                 _write_state(state_path, _json_bytes(state), replace=True)
             else:
                 failure = _deliver(state, state_path, ledger, ledger_path, deadline)
-        kinds, report, count, new_for_journal = _collect_for_publish(
-            directory, day, backfill=backfill, ledger=ledger, ledger_error=ledger_error,
+        saved = _saved_days(directory, day)
+        kinds, report, new_for_journal = _collect_for_publish(
+            directory, day, saved=saved, backfill=backfill, ledger=ledger, ledger_error=ledger_error,
             state=state, recovered_day=recovered_day, cli=cli, sender=sender, deadline=deadline,
         )
         if not failure and kinds and not any(row["proposal_day"] == day.isoformat() for row in ledger.values()):
@@ -1050,8 +1087,9 @@ def _publish_run(day: date, directory: Path, sender: str, *, backfill: bool, max
                     _write_state(state_path, _json_bytes(state), replace=True)
                     failure = _deliver(state, state_path, ledger, ledger_path, deadline)
         banner = "\n".join(filter(None, (str(failure) if failure else "", _pending_note(state))))
-        headline, body = _journal_summary(report, count, new_for_journal, banner)
-        _post_journal(cli, day, headline, body, sender, deadline)
+        if day not in saved or not _journal_published(cli, day, deadline):
+            headline, body = _journal_summary(report, new_for_journal, banner)
+            _post_journal(cli, day, headline, body, sender, deadline)
         if failure:
             raise failure
     finally:
