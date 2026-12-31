@@ -3049,11 +3049,13 @@ def maybe_alert_disk(
     except OSError as exc:
         _logger.warning("dispatch admission: disk alert state unavailable: %s", exc)
         return redact_paths(f"epics alert not sent: state unavailable ({exc})")
+    locked = False
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return "epics alert in progress in another admission"
+        locked = True
         state = _read_alert_state(descriptor)
         try:
             posted = _finite_time(state, "posted_at")
@@ -3096,6 +3098,10 @@ def maybe_alert_disk(
         _logger.warning("dispatch admission: disk alert state unavailable: %s", exc)
         return redact_paths(f"epics alert not sent: state unavailable ({exc})")
     finally:
+        # A duplicated or fork-inherited descriptor can keep the flock alive after close().
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
 
 
