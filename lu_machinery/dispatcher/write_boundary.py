@@ -3089,7 +3089,7 @@ class _Boundary:
             return None
         config = cursor_sources_mcp_config().encode()
         _write_private(boundary / _SOURCES_MCP, config, 0o600)
-        self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}
+        self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}  # not-a-parameter: MCP receipt format
         return home / _CURSOR_MCP_HOME
 
     def _cursor_build(self, executable: str) -> str:

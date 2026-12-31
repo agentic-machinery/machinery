@@ -537,9 +537,9 @@ class CursorAdapter:
 
         requested_model = _requested_model_from_plan(plan, default=self.default_model)
         model_attribution = {
-            "requested_provider": "cursor",
+            "requested_provider": "cursor",  # not-a-parameter: provider identity in launch receipt
             "requested_model": requested_model,
-            "actual_provider": "cursor",
+            "actual_provider": "cursor",  # not-a-parameter: provider identity in launch receipt
             # Keep the raw actual value empty when no trusted model was
             # reported. The dispatch layer records the explicit
             # ``resolved_model: unattested-harness`` companion field (#6953).
@@ -1033,7 +1033,7 @@ def probe_cursor_provider_windows(*, timeout_s: float = 8.0) -> dict[str, Any]:
         grok_block["probe_state"] = "NEED_PROBE"
     provider_windows: dict[str, Any] = {
         "auto": auto_block,
-        "api": api_block,
+        "api": api_block,  # not-a-parameter: Cursor usage window key
         "grok_bot": grok_block,
     }
     if total_pct is not None:
