@@ -4605,6 +4605,7 @@ def test_bundle_placed_work_does_not_execute_clean_filter_or_fsmonitor(tmp_path)
     "wrong_base", "fork", "no_parent", "no_child", "ambiguous", "offline", "missing_parent_ref",
     "missing_child_ref", "outside_parent", "outside_child", "rival", "unknown_owner", "on_main",
     "late_parent", "late_child", "late_replacement", "late_rival", "late_scope", "late_main", "late_handoff",
+    "recover", "late_recover",
 ])
 def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp_path, monkeypatch, case):
     """Refuse an unproven stack at either check, but settle its exact published child without pushing."""
@@ -4704,7 +4705,23 @@ def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp
         return git.land_placed_commits(record, tree, bundle, lambda paths: worker._outside_cause(paths, owned),
                                        allow_push=False)
 
-    if case not in {"single", "parent_tip", "child_recorded", "child_granted", "child_tip"} and not case.startswith("late_"):
+    if case in {"recover", "late_recover"}:
+        # The sidecar commits, but the supervisor dies before its final task record write.
+        record.update(schema_version=2, run_nonce="a" * 32, status="running", pid=123, process_start="gone",
+                      model=MODEL, effort=None, claude_account=None, provider=None, placement={"server": "peer"},
+                      prompt_file=str(tmp_path / "prompt"), result_file=str(tmp_path / "result"))
+        store.replace(record)
+        run = Mock()
+        run.imported_output.return_value = bundle.read_bytes()
+        run.read.return_value = dict(status="done", error=None, landing={"state": "landed"})
+        monkeypatch.setattr(worker, "_open_placed_run", lambda *_: run)
+        monkeypatch.setattr(worker, "_identity", lambda _: None)
+        monkeypatch.setattr("lu_machinery.orchestration.dead_worker_state.worker_liveness", lambda _: False)
+        assert worker._land_placed_commits(run, 1, spec, record, allow_push=False) is None
+        record = store.read(TASK)
+    elif case in {"single", "parent_tip", "child_recorded", "child_granted", "child_tip"} or case.startswith("late_"):
+        record["placement_landed_commit"] = land()
+    else:
         with pytest.raises(git.PlacedLandingRefused) as refused:
             land()
         if case.startswith("outside_"):
@@ -4712,9 +4729,8 @@ def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp
         assert run_git(tree, "rev-parse", "HEAD") == start
         return
 
-    record["placement_landed_commit"] = land()
     assert run_git(tree, "rev-parse", "HEAD") == tip
-    if case in {"late_parent", "late_child"}:
+    if case in {"late_parent", "late_child", "late_recover"}:
         run_git(local_origin, "update-ref", "refs/heads/" + (parent if case == "late_parent" else child), start)
     if case == "late_replacement":
         pulls[child]["number"] = 10
@@ -4728,8 +4744,12 @@ def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp
         run_git(local_origin, "update-ref", "refs/heads/main", tip)
     if case == "late_scope":
         owned.remove("first.txt")
-    record.update(git.snapshot_delivery(spec, record))
-    worker._enforce_delivery(record)
+    if case in {"recover", "late_recover"}:
+        worker._observe(record, placement_reconcile=False)
+        record = store.read(TASK)
+    else:
+        record.update(git.snapshot_delivery(spec, record))
+        worker._enforce_delivery(record)
     if case.startswith("late_"):
         assert record["status"] == "no_deliverable"
         if case == "late_scope":
@@ -4741,7 +4761,8 @@ def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp
     assert record["head_sha"] == record["remote_head_sha"] == tip
     assert record["push_state"] == "pushed" and "delivery_merge_sha" not in record
     assert record["remote_ref"] == "refs/heads/" + (parent if tip == first else child)
-    assert sorted(record["audit_committed"]) == (["first.txt"] if tip == first else owned)
+    audited = record["change_audit"]["actual"]["files"] if case == "recover" else record["audit_committed"]
+    assert sorted(audited) == (["first.txt"] if tip == first else owned)
     assert run_git(local_origin, "rev-parse", parent) == first
 
 

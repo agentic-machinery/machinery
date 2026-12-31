@@ -415,6 +415,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 ).total_seconds()
                 if not _peer_only_reader(current):
                     current.update(git.snapshot_delivery(_spec(current, {}), current))
+                    if "placement_open_stack" in current and current["status"] == "done":
+                        _enforce_delivery(current)
                 change_audit.settle(current, _spec(current, {}).worktree, placed=bool(_placed_server(current)))
                 if current.get("worktree_disposition_reason") != "task_record_damaged":
                     current["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
@@ -4377,8 +4379,8 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
         try:
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside, allow_push=allow_push)
-            if record.get("placement_followup"):
-                # Recovery must be able to name the branch even if we die as the sidecar commits.
+            if record.get("placement_followup") or record.get("placement_open_stack"):
+                # Recovery needs the branch or stack proof even if we die as the sidecar commits.
                 store.replace(record, require_existing=True)
         except git.PlacedLandingRefused as exc:
             if exc.code in (
