@@ -217,6 +217,63 @@ def test_incident_minute_preserves_starts_reviews_and_ordinary_reads(tmp_path, m
     assert len(arrivals) == burst + background + 22
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("release", [True, False], ids=["last-slot-commits", "writer-stays-busy"])
+def test_busy_writer_never_allows_an_unreserved_send(tmp_path, monkeypatch, native, release):
+    """A competing 60th reservation must commit before we can find the next opening or defer."""
+    clock = Minute(monkeypatch)
+    sent = []
+
+    def observe(timeout):
+        sent.append((clock.now, timeout))
+        with client._db() as reader:
+            assert reader.execute(
+                "SELECT count(*) FROM usage WHERE at=? AND status IS NULL AND outcome='sent'", (clock.now,)
+            ).fetchone() == (1,)
+
+    def send(method, endpoint, headers, body, timeout):
+        observe(timeout)
+        return gh.Response(200, {}, b"{}")
+
+    def runner(argv, **kwargs):
+        observe(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    client = gh.GitHubClient(cache_dir=tmp_path, env={}, clock=clock.time, transport=send, runner=runner)
+    with client._db() as db:
+        for _ in range(59):
+            gh.github_usage.record(db, endpoint="GET user", status=200, now=START - 57)
+
+    with client._db() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        gh.github_usage.record(writer, endpoint="GET user", status=None, now=START)
+        advance = clock.sleep
+
+        def during_retry(seconds):
+            assert not sent
+            if release:
+                writer.commit()
+            advance(seconds)
+
+        monkeypatch.setattr(clock, "sleep", during_retry)
+        with gh.time_limit(5 if release else 0.5):
+            if native:
+                result = gh.run(VIEW, client=client, native=True, timeout=30, capture_output=True)
+            else:
+                result = client.request("GET", "user", timeout=30, fresh=True)
+
+    if release:
+        assert (result.returncode == 0 if native else result.error is None)
+        assert sent == [(START + 3, 2)]
+    else:
+        assert not sent and clock.now <= START + 0.5
+        if native:
+            assert result.returncode == 75
+            result = result.github_result
+        assert (result.error, result.reason) == ("github_rate_limited", "pacing")
+        assert result.reset_at > clock.now
+
+
 @pytest.mark.parametrize("native", [True, False])
 def test_last_slot_is_reserved_before_io_and_wait_honours_total_deadline(tmp_path, monkeypatch, native):
     """A second client can't spend a slot in flight; waiting keeps the call timeout and honours time_limit."""

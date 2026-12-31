@@ -82,6 +82,7 @@ CACHE_SCHEMA = (
 )
 
 CALLS_PER_MINUTE = 60
+_USAGE_BUSY_SECONDS = 0.25  # not-a-parameter: SQLite usage transaction lock timeout and retry interval
 PACE_WAIT_SECONDS = 900  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
 """How long one call without its own time_limit may wait for a pacing slot, independent of its single-read timeout.
 
@@ -2167,10 +2168,16 @@ class GitHubClient:
             # before connecting, so a replacement that appears afterwards is never taken for it.
             generation = github_usage.file_identity(path) if self.cache_dir is not None else None
             try:
-                db = self._memory_db if self._memory_db is not None else _open_cache(path)
-                if quick:
-                    # Optional work (the usage count) waits a quarter second at most, from the first statement on.
-                    db.execute("PRAGMA busy_timeout=250")
+                if self._memory_db is not None:
+                    db = self._memory_db
+                elif quick:
+                    # Reservations and best-effort counts share the caller's remaining time.
+                    busy = _USAGE_BUSY_SECONDS
+                    if (end := _REQUESTS_END.get()) is not None:
+                        busy = max(0, min(busy, end - time.monotonic()))
+                    db = sqlite3.connect(path, timeout=busy)
+                else:
+                    db = _open_cache(path)
                 if self.cache_dir is None:
                     self._memory_db = db
                 else:
@@ -2268,14 +2275,18 @@ class GitHubClient:
                         slot = db.execute("SELECT last_insert_rowid()").fetchone()[0], at
                         break
                     db.rollback()
-            except (sqlite3.Error, OSError):
-                slot = None  # Usage is best effort, independently of admission and budget observations.
-                break
+            except (sqlite3.Error, OSError) as error:
+                slot = None  # Even the commit of a provisional row can time out.
+                if not _transient_lock(error):
+                    break  # Unavailable usage storage remains best effort.
+                # Another writer may be taking the last slot. Retry the whole
+                # transaction after closing this connection, just as for a full window.
+                row = None
             finally:
                 self.cache_dir, self._memory_db = kept
             if request.inspect is not None and request.inspect():
                 break
-            wait = max(0.0, row[0] + 60 - time.time())
+            wait = _USAGE_BUSY_SECONDS if row is None else max(0.0, row[0] + 60 - time.time())
             if time.monotonic() + wait >= wait_end:
                 return timeout, None, ("pacing", math.ceil(self.clock() + (wait or 1)))
             if wait:
