@@ -15,6 +15,7 @@ from lu_machinery.api import ops_router
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.ops_router import router
 from lu_machinery.common import test_slots
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import placement
 
 ROUTE = "/api/ops/v1/test-slots"
@@ -832,7 +833,7 @@ def test_packaged_systemd_units_and_alert_rule_unit_check_prevent_drift(
         '        expr: node_systemd_unit_state{name=~"learn-ukrainian-.*\\\\.service"} == 1\n',
         encoding="utf-8",
     )
-    units = [repo_root / "packaging/systemd", repo_root / "lu_machinery/packaging/systemd"]
+    units = [repo_root / "packaging/systemd", machinery_path("packaging/systemd")]
     assert ops_router.missing_alert_units(rule_files=[clean_rules], systemd_dirs=units) == ([], [])
 
     # Unlisted units (regex alternation, dotted literal label, dotted exact matcher, single-quoted, backtick) fail validate.
