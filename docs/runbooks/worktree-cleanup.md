@@ -516,8 +516,9 @@ a fork pull request that names the issue is not a closer. Merged-PR evidence
 is accepted only when the branch exists on origin, the remote tip equals the
 local tip when a local ref exists, and every branch commit's committer date is
 no later than the closing merge commit's committer date. A local-only branch
-is refused, because recovery needs the tip on GitHub. `rescue/` branches can
-use only the patch-id proof. An open pull request, a registered worktree, or a
+is refused, because recovery needs the tip on GitHub. The sweep always keeps
+`rescue/*` and reserved `claude/cto-opus56-seat*` branches, even with merge,
+ancestry or patch evidence. An open pull request, a registered worktree, or a
 task record that has not finished (including `spawning` and `running`) keeps
 the branch. The issue timeline is read once per run, up to 50 pages; a longer
 one, a failed read or a malformed page keeps the branch and is named in the
@@ -529,6 +530,12 @@ records the branch, tip SHA, evidence kind, evidence detail, and UTC time. It
 does not by itself claim that the deletion succeeded. While GitHub still has
 the object, `git fetch origin <tip-sha>` recovers it.
 
+The [scheduled and manual Actions reports](remote-branch-cleanup.md) cannot
+authorize deletion. For closed unmerged branches use only this sweep from
+the registered control-plane checkout with the authoritative dispatch
+store. Hosted runners, placed worker checkouts and missing or conflicting
+task stores cannot establish the required visibility.
+
 Count `archive-closed-pr` decisions in the dry run separately from `archive-salvage`.
 Both use the same setting, but only the latter uses the commit date. For a closed
 branch the latest same-repository PR must have closed unmerged
@@ -536,17 +543,29 @@ more than `salvage_after_days` ago (default 14 in `branch_sweep.yaml`, extend on
 Missing dates, forks, `rescue/*`, a different local tip or an ambiguous latest close
 keep the branch. Both the recorded head and `refs/pull/<number>/head` must match
 the live remote tip. The same guards and full offline bundle procedure below apply.
-The receipt includes `pr_number`. All checks run again before the exact leased
-remote deletion. A local branch stays.
+Before recording recovery, the sweep unpacks the remote bundle into an
+empty bare repository and checks connectivity from each expected tip.
+Each receipt binds `pr_number`, branch, exact SHA, bundle location, SHA-256
+and restore command. The sweep checks the receipt and bundle again before
+the leased remote deletion. A local branch stays.
 
-Without an exact merged head, a closed PR with a mismatched tip keeps the branch
+It rechecks the full PR history, exact pull ref, branch protection on the
+exact tip, open PR heads and bases, keep entries, tasks and worktrees.
+An incomplete read, an ambiguous close, a changed tip or a hold keeps the
+branch. The tip lease cannot lock GitHub metadata or local registrations.
+A new hold after the last check can still race with the push. Use the
+verified bundle to recover in that case.
+
+A closed PR with a mismatched tip keeps the branch
 even when ancestry or patch equivalence would otherwise allow deletion. This
 also protects local-only branches. A task may hold a branch under an unrelated
 task ID, so a batch containing closed PR candidates checks every archived task.
 An unreadable record keeps the whole remote batch, including salvage branches.
 
 Refresh tracking refs and count `archive-salvage` decisions in `branch_sweep --json`.
-Remote `salvage/*` tips must exceed `branch_sweep.yaml`'s `salvage_after_days` by
+Any PR history or unknown lookup prevents a salvage branch from using
+commit age, including at the final check. Remote `salvage/*` tips must
+exceed `branch_sweep.yaml`'s `salvage_after_days` by
 committer date (default 14 days, overrides may extend it). Apply verifies a full
 bundle and reads back `stale-local-receipts.jsonl` before each leased deletion.
 The sweep rechecks PR heads and bases, `.github/branch-cleanup-keep.txt`, protection,

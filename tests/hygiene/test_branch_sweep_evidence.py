@@ -620,7 +620,7 @@ def test_unreadable_evidence_is_one_refusal_and_keeps_the_branch(repo: Path) -> 
     assert git(repo, "ls-remote", "--heads", "origin", "codex/impl-2002")
 
 
-def test_rescue_branch_ignores_file_coverage_and_accepts_patch_id(repo: Path) -> None:
+def test_rescue_branch_survives_file_coverage_and_patch_id(repo: Path) -> None:
     start(repo, "rescue/grok/impl-3003")
     commit_files(repo, "rescue/grok/impl-3003", {"alpha.txt": "branch\n"}, "rescue rewrite")
     commit_files(repo, "main", {"alpha.txt": "landed\n"}, "land rescue work (#3003) (#5555)")
@@ -637,14 +637,13 @@ def test_rescue_branch_ignores_file_coverage_and_accepts_patch_id(repo: Path) ->
     assert calls == []
     assert git(repo, "ls-remote", "--heads", "origin", "rescue/grok/impl-3003")
 
-    git(repo, "push", "origin", "--delete", "rescue/grok/impl-3003")
-    git(repo, "branch", "-D", "rescue/grok/impl-3003")
-    tip = same_change(repo, "rescue/grok/impl-3004")
-    accepted = only(repo, "rescue/grok/impl-3004", apply=True, issues=lookup)
-    assert accepted.classification == "delete-evidence"
-    assert accepted.evidence_kind == "patch-id"
-    assert calls == []
-    assert ledger_rows(repo)[0]["tip_sha"] == tip
+    name = "rescue/grok/impl-3004"
+    tip = same_change(repo, name)
+    retained = only(repo, name, apply=True, issues=lookup)
+    assert not retained.local_deleted and not retained.remote_deleted
+    assert git(repo, "rev-parse", name) == tip
+    assert git(repo, "ls-remote", "--heads", "origin", name) == f"{tip}\trefs/heads/{name}"
+    assert not calls and not ledger(repo).exists()
 
 
 def test_issue_number_comes_from_the_commit_when_the_name_has_none(repo: Path) -> None:
