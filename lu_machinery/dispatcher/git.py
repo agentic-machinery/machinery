@@ -1501,13 +1501,25 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
             delivery["push_state"] = "not_applicable"
             delivery["push_state_reason"] = "read_only"
         else:
-            refs = _delivery_refs(record)
             remote_url = record["worktree_remote_url"]
             if verification_origin(spec.worktree) != remote_url:
                 raise ValueError("origin URL changed since dispatch")
-            with _private_remote_git(record["task_id"], remote_url) as (run, _):
-                remote = run("ls-remote", "--heads", "origin", *refs)
-            heads = {ref: sha for sha, ref in (line.split() for line in remote.splitlines()) if ref in refs}
+            if "placement_open_stack" in record:
+                # The landing receipt pins the pair to look up. It grants no additional delivery ref.
+                repo, _ = _repo_and_base(record)
+                if not repo or head != record.get("placement_landed_commit") or not scoped:
+                    raise ValueError("unverified placed stack")
+                parent, = _branch_pulls(repo, record["worktree_branch"])
+                stack = _open_stack(record, parent, head, remote_default(record)[0])
+                if stack != record["placement_open_stack"]:
+                    raise ValueError("placed stack changed")
+                refs = [stack["ref"]]
+                heads = {stack["ref"]: head}
+            else:
+                refs = _delivery_refs(record)
+                with _private_remote_git(record["task_id"], remote_url) as (run, _):
+                    remote = run("ls-remote", "--heads", "origin", *refs)
+                heads = {ref: sha for sha, ref in (line.split() for line in remote.splitlines()) if ref in refs}
             matched = next((ref for ref in refs if heads.get(ref) == delivery["head_sha"]), None)
             delivery["remote_ref"] = matched
             delivery["remote_head_sha"] = heads[matched] if matched else next(iter(heads.values()), None)
@@ -1685,7 +1697,7 @@ def _delivery_prs(record: dict, repo: str) -> list[int]:
     return sorted(numbers)
 
 
-def _commit_pull_candidates(repo: str, commit_sha: str, seen: set[int]) -> Iterator[int]:
+def _commit_pulls(repo: str, commit_sha: str) -> Iterator[dict]:
     # --slurp keeps every page on the client's conditional path: without it a page that is not
     # a list is re-sent as a native gh read, which is never conditional.
     listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{commit_sha}/pulls", missing_commit=True)
@@ -1698,6 +1710,12 @@ def _commit_pull_candidates(repo: str, commit_sha: str, seen: set[int]) -> Itera
         candidate = pr.get("number")
         if type(candidate) is not int or candidate <= 0:
             raise ValueError("commit pull-request row has invalid number")
+        yield pr
+
+
+def _commit_pull_candidates(repo: str, commit_sha: str, seen: set[int]) -> Iterator[int]:
+    for pr in _commit_pulls(repo, commit_sha):
+        candidate = pr["number"]
         if candidate not in seen and _same_repo_pr(pr, repo):
             seen.add(candidate)
             yield candidate
@@ -2376,8 +2394,67 @@ class PlacedLandingRefused(ValueError):
         self.code, self.pushed = code, pushed
 
 
+def _open_stack(record: dict, parent: dict, tip: str, default: str) -> dict:
+    """Prove one open task PR and its direct child, including exclusive ownership and both live refs."""
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.fleet_comms import peer_relay
+
+    repo, base = _repo_and_base(record)
+    branch = record["worktree_branch"]
+    if (not repo or base != default or record.get("mode") != "workspace-write"
+            or record.get("publish_branch") or ownership.given_prs(record) or not ownership.effective_scope(record)
+            or branch != f"{record['agent']}/{record['task_id']}" or not _same_repo_pr(parent, repo)):
+        raise ValueError("unverified stack scope")
+    child, = _commit_pulls(repo, tip)
+    if not _same_repo_pr(child, repo):
+        raise ValueError("cross-repository stack")
+    try:
+        first = parent["head"]["sha"]
+        second = child["head"]["ref"]
+        if (not is_commit_id(first) or first in (tip, record["worktree_start_sha"])
+                or record.get("pr") not in (None, parent["number"])
+                or parent["base"]["ref"] != base or parent["head"]["ref"] != branch
+                or child["base"]["ref"] != branch or child["base"]["sha"] != first
+                or child["head"]["sha"] != tip or not isinstance(second, str)
+                or second in (branch, default) or parent["number"] == child["number"]):
+            raise ValueError("not a direct stack")
+        for pr in (parent, child):
+            if (pr["state"] != "open" or pr["merged_at"] is not None
+                    or type(pr["number"]) is not int or pr["number"] <= 0
+                    or not peer_relay._owns_branch(record, repo, pr["number"], pr["head"]["sha"], pr["head"]["ref"])):
+                raise ValueError("unverified stack owner")
+    except (KeyError, TypeError, peer_relay.Refused):
+        raise ValueError("incomplete stack evidence") from None
+    ref = f"refs/heads/{second}"
+    expected = {f"refs/heads/{branch}": first, ref: tip}
+    with _private_remote_git(record["task_id"], record["worktree_remote_url"], tip) as (run, _):
+        run("check-ref-format", ref)
+        rows = run("ls-remote", "--heads", "origin", *expected).splitlines()
+    if sorted(rows) != sorted(f"{sha}\t{name}" for name, sha in expected.items()):
+        raise ValueError("stack refs changed")
+    return dict(repo=repo, parent=parent["number"], parent_sha=first, child=child["number"], ref=ref, tip=tip)
+
+
+def _placed_task_commits(record: dict, run: Callable[..., str], tip: str, *bases: str) -> set[str]:
+    """Every commit beyond the verified bases must name just this task."""
+    author = f"{record['agent']}/{record['task_id']}"
+    commits = run("log", "--format=%H %(trailers:key=X-Agent,valueonly,separator=%x2C)",
+                  tip, "--not", *bases).splitlines()
+    if not commits or any(row.partition(" ")[2] != author for row in commits):
+        raise ValueError("unattributed placed commit")
+    return {row.partition(" ")[0] for row in commits}
+
+
+def verify_stack_history(record: dict, run: Callable[..., str], stack: dict) -> None:
+    """Prove start → parent → child and attribute both legs from the original start."""
+    start, first, tip = record["worktree_start_sha"], stack["parent_sha"], stack["tip"]
+    run("merge-base", "--is-ancestor", start, first)
+    if first not in _placed_task_commits(record, run, tip, start):
+        raise ValueError("placed parent is not in the child's history")
+
+
 def _published_pull_request(record: dict, branch: str, tip: str, default: str) -> dict | None:
-    """Find an exact publication or a single earlier merge to check for follow-up work."""
+    """Find an exact publication, or a single earlier merge or open parent for further verification."""
     repo, base = _repo_and_base(record)
     if repo is None:
         return None
@@ -2389,7 +2466,8 @@ def _published_pull_request(record: dict, branch: str, tip: str, default: str) -
                   and pr["base"].get("ref") in (base, default)]
     matches = [pr for pr in candidates if pr["head"].get("sha") == tip]
     if not matches and len(pulls) == 1 and branch == record["worktree_branch"] and not record.get("publish_branch"):
-        matches = [pr for pr in candidates if pr.get("merged_at") and pr["base"]["ref"] == default
+        matches = [pr for pr in candidates if (pr.get("merged_at") or pr.get("state") == "open")
+                   and pr["base"]["ref"] == default
                    and pr["head"].get("sha") != record["worktree_start_sha"]]
     if len(matches) != 1 or type(matches[0].get("number")) is not int or matches[0]["number"] <= 0:
         raise ValueError("ambiguous placed publication")
@@ -2410,12 +2488,7 @@ def _placed_followup_paths(record: dict, run: Callable[..., str], pr: dict, tip:
             or delivery["merge_sha"] != merge or delivery["head"] != head or delivery["branch"] != pr["head"]["ref"]):
         raise ValueError("unverified earlier delivery")
     # A continuation can descend from the original PR head or from its squash on main.
-    commits = run("log", "--format=%H %(trailers:key=X-Agent,valueonly,separator=%x2C)",
-                  tip, "--not", upstream, start).splitlines()
-    author = f"{record['agent']}/{record['task_id']}"
-    if not commits or any(row.partition(" ")[2] != author for row in commits):
-        raise ValueError("unattributed placed follow-up")
-    if not any(row.partition(" ")[0] == head for row in commits):
+    if head not in _placed_task_commits(record, run, tip, upstream, start):
         run("merge-base", "--is-ancestor", merge, tip)
     return list(delivery["paths"])
 
@@ -2429,7 +2502,7 @@ def _is_head_of(record: dict, given: dict, tip: str) -> bool:
 
 
 def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: str, tip: str,
-                     held: str | None) -> tuple[str, bool, list[str] | None]:
+                     held: str | None) -> tuple[str, bool, list[str] | None, dict | None]:
     """Bind the ownership walk to the advertised default, before this PR entered its history."""
     from lu_machinery.dispatcher import ownership
 
@@ -2456,9 +2529,15 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
     common = fork_point(upstream)
     pr = None
     earlier_paths = None
+    stack = None
     if held != tip or common == tip:
         try:
             pr = _published_pull_request(record, branch, tip, default)
+            if pr and pr.get("merged_at") is None and pr["head"]["sha"] != tip:
+                if held != pr["head"]["sha"] or common != start:
+                    raise ValueError("stack parent or base moved")
+                stack = _open_stack(record, pr, tip, default)
+                verify_stack_history(record, run, stack)
         except ValueError:
             raise PlacedLandingRefused("placement_landing_refused:publication_unverifiable") from None
     if pr is not None and pr.get("merged_at") is not None:
@@ -2482,7 +2561,7 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
     # delivered_paths(commits_expected=True) refuses an empty walk even if the tip is on main.
     if recorded == default:
         run("merge-base", "--is-ancestor", base, common)
-    return common, pr is not None and earlier_paths is None, earlier_paths
+    return common, pr is not None and earlier_paths is None, earlier_paths, stack
 
 
 PLACED_UNFINISHED_REF = "refs/placed/unfinished"
@@ -2863,7 +2942,7 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
                 branch, ref, held = given["branch"], f"refs/heads/{given['branch']}", seen
                 break
         try:
-            upstream, published, earlier_paths = _placed_upstream(record, tree, run, branch, tip, held)
+            upstream, published, earlier_paths, stack = _placed_upstream(record, tree, run, branch, tip, held)
             paths = sorted(set(ownership.delivered_paths(
                 run, tip, upstream, start, commits_expected=True,
                 record=record)).union(earlier_paths or ()) - {""})
@@ -2947,6 +3026,8 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         # Pushed, but the tree did not follow: settlement reads the tree, finds it behind and refuses the delivery.
         raise unknown(f"worktree_{type(exc).__name__}") from None
+    if stack is not None:
+        record["placement_open_stack"] = stack
     return tip
 
 

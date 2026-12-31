@@ -1687,6 +1687,14 @@ def _enforce_delivery(record: dict) -> None:
                 _, start_sha = ownership.task_base_and_start(record)
                 with git.ownership_git(record) as run:
                     upstream_sha = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
+                    if "placement_open_stack" in record:
+                        # The snapshot rechecked the PRs and refs. Walk the same range as landing,
+                        # from the original start, with objects fetched independently of the bundle.
+                        stack = record["placement_open_stack"]
+                        if (stack["tip"] != record["head_sha"] or stack["ref"] != record["remote_ref"]
+                                or run("merge-base", "--all", stack["tip"], upstream_sha) != start_sha):
+                            raise ValueError("stack snapshot changed")
+                        git.verify_stack_history(record, run, stack)
                     paths = ownership.delivered_paths(run, record["head_sha"], upstream_sha, start_sha,
                                                       commits_expected=True,
                                                       record=record)

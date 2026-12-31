@@ -4599,6 +4599,152 @@ def test_bundle_placed_work_does_not_execute_clean_filter_or_fsmonitor(tmp_path)
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("case", [
+    "single", "parent_tip", "child_recorded", "child_granted", "child_tip",
+    "foreign_branch", "foreign_parent", "foreign_middle", "mixed_child", "detached_child",
+    "wrong_base", "fork", "no_parent", "no_child", "ambiguous", "offline", "missing_parent_ref",
+    "missing_child_ref", "outside_parent", "outside_child", "rival", "unknown_owner", "on_main",
+    "late_parent", "late_child", "late_replacement", "late_rival", "late_scope", "late_main", "late_handoff",
+])
+def test_placed_open_stack_settles_without_republishing(world, local_origin, tmp_path, monkeypatch, case):
+    """Refuse an unproven stack at either check, but settle its exact published child without pushing."""
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.review import record_cf_verdict
+
+    parent = f"codex/{TASK}"
+    child = "codex/another" if case == "foreign_branch" else parent + "-gate"
+    tree = world.repo
+    start = run_git(tree, "rev-parse", "HEAD")
+    recorded = child if case == "child_recorded" else parent
+    run_git(tree, "checkout", "-qb", recorded)
+    peer = tmp_path / "peer"
+    run_git(tmp_path, "clone", "-q", str(local_origin), str(peer))
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    pulls, commits = {}, {}
+
+    def publish(number, branch, base, path):
+        (peer / path).write_text(branch)
+        run_git(peer, "add", path)
+        author = "other" if case == "foreign_parent" and number == 8 else TASK
+        message = f"Deliver {path}\n\nX-Agent: codex/{author}"
+        if case == "mixed_child" and number == 9:
+            message += "\nX-Agent: codex/another"
+        run_git(peer, *identity, "commit", "-qm", message)
+        head = run_git(peer, "rev-parse", "HEAD")
+        run_git(local_origin, "fetch", "-q", str(peer), f"HEAD:refs/heads/{branch}")
+        commits[number] = [{"sha": head, "commit": {"message": message}}]
+        pulls[branch] = dict(number=number, state="open", merged_at=None,
+                             head=dict(ref=branch, sha=head, repo={"full_name": REPO}),
+                             base=dict(ref=base, sha=run_git(local_origin, "rev-parse", base), repo={"full_name": REPO}))
+        return head
+
+    first = publish(8, parent, "main", "first.txt")
+    if case == "foreign_middle":  # The forge's list omits a commit visible in the actual bundle.
+        run_git(peer, *identity, "commit", "--allow-empty", "-qm", "Other work\n\nX-Agent: codex/another")
+    if case == "detached_child":
+        run_git(peer, "checkout", "-q", "--detach", start)
+    if case != "single":
+        publish(9, child, parent, "second.txt")
+    if case == "parent_tip":
+        run_git(peer, "checkout", "-q", "--detach", first)
+    tip = run_git(peer, "rev-parse", "HEAD")
+    bundle = tmp_path / "worker.bundle"
+    run_git(peer, "bundle", "create", str(bundle), "HEAD", "^" + start)
+    owned = ["first.txt", "second.txt"]
+    record = dict(task_id=TASK, agent="codex", mode="workspace-write", status="done", error=None,
+                  repo="machinery", repository=REPO, worktree_path=str(tree), worktree_remote_url=str(local_origin),
+                  worktree_branch=recorded, worktree_base_ref="origin/main", worktree_base_sha=start,
+                  worktree_start_sha=start, started_at=store.now(), owned_paths=owned, audit_before={})
+    if case == "child_granted":
+        record["owned_path_grants"] = [dict(task_id=TASK, run_nonce=None, grant_id="grant", owned_paths=owned,
+                                            pull_request=dict(number=9, branch=child, head=first))]
+    if case == "wrong_base":
+        pulls[child]["base"]["ref"] = "main"
+    if case == "fork":
+        pulls[child]["head"]["repo"]["full_name"] = "fork/repo"
+    if case == "no_parent":
+        pulls.pop(parent)
+    if case == "on_main":
+        run_git(local_origin, "update-ref", "refs/heads/main", tip)
+    if case in {"missing_parent_ref", "missing_child_ref"}:
+        run_git(local_origin, "update-ref", "-d", "refs/heads/" + (parent if case == "missing_parent_ref" else child))
+    if case in {"outside_parent", "outside_child"}:
+        owned.remove("first.txt" if case == "outside_parent" else "second.txt")
+
+    def rival():
+        other = dict(task_id=TASK + "-gate", mode="workspace-write", repository=REPO, worktree_branch=child)
+        (world.tasks / f"{TASK}-gate.json").write_text(json.dumps(other))
+
+    if case == "rival":
+        rival()
+    if case == "unknown_owner":
+        monkeypatch.setattr(pr_ownership, "load", Mock(side_effect=pr_ownership.OwnershipError("unavailable")))
+    spec = TaskSpec(TASK, "codex", MODEL, None, record["mode"], tree, tmp_path / "prompt", tmp_path / "result")
+    monkeypatch.setattr(git, "_repo_and_base", lambda _: (REPO, "main"))
+    monkeypatch.setattr(git, "_branch_pulls", lambda repo, branch: [pulls[branch]] if branch in pulls else [])
+    monkeypatch.setattr(record_cf_verdict, "_pages", lambda request: commits[request.fields["number"]])
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: pytest.fail("unexpected push"))
+
+    def github(*args, missing_commit=False):
+        if missing_commit:
+            assert args[-1] == f"repos/{REPO}/commits/{tip}/pulls"
+            if case == "offline":
+                raise ValueError("unavailable")
+            rows = [] if case == "no_child" else [pulls[child]]
+            if case == "ambiguous":
+                rows.append(dict(pulls[child], number=10))
+            return json.dumps([rows])
+        if args[:2] == ("pr", "view"):
+            return json.dumps({"state": "OPEN"})
+        raise AssertionError(args)
+
+    monkeypatch.setattr(git, "_gh", github)
+
+    def land():
+        return git.land_placed_commits(record, tree, bundle, lambda paths: worker._outside_cause(paths, owned),
+                                       allow_push=False)
+
+    if case not in {"single", "parent_tip", "child_recorded", "child_granted", "child_tip"} and not case.startswith("late_"):
+        with pytest.raises(git.PlacedLandingRefused) as refused:
+            land()
+        if case.startswith("outside_"):
+            assert refused.value.code == "placement_landing_refused:outside_owned_paths"
+        assert run_git(tree, "rev-parse", "HEAD") == start
+        return
+
+    record["placement_landed_commit"] = land()
+    assert run_git(tree, "rev-parse", "HEAD") == tip
+    if case in {"late_parent", "late_child"}:
+        run_git(local_origin, "update-ref", "refs/heads/" + (parent if case == "late_parent" else child), start)
+    if case == "late_replacement":
+        pulls[child]["number"] = 10
+        commits[10] = commits[9]
+    if case == "late_rival":
+        rival()
+    if case == "late_handoff":
+        handoffs = {pr_ownership.pr_key(REPO, 8): {"successor": "another"}}
+        monkeypatch.setattr(pr_ownership, "load", lambda _: {"handoffs": handoffs, "history": []})
+    if case == "late_main":
+        run_git(local_origin, "update-ref", "refs/heads/main", tip)
+    if case == "late_scope":
+        owned.remove("first.txt")
+    record.update(git.snapshot_delivery(spec, record))
+    worker._enforce_delivery(record)
+    if case.startswith("late_"):
+        assert record["status"] == "no_deliverable"
+        if case == "late_scope":
+            assert record["error"] == "outside_owned_paths: first.txt"
+        elif case != "late_main":
+            assert record["push_state"] != "pushed"
+        return
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["head_sha"] == record["remote_head_sha"] == tip
+    assert record["push_state"] == "pushed" and "delivery_merge_sha" not in record
+    assert record["remote_ref"] == "refs/heads/" + (parent if tip == first else child)
+    assert sorted(record["audit_committed"]) == (["first.txt"] if tip == first else owned)
+    assert run_git(local_origin, "rev-parse", parent) == first
+
+
 def _placed_after_merge(world, local_origin, tmp_path, monkeypatch, case, *, answer=""):
     """Build a real peer and remote, with the forge reporting the generated squash merge."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
