@@ -84,6 +84,7 @@ MergeQueueStalled
 ModelStatisticsMissing
 MonitorApiErrors
 MonitorApiSlowRoute
+MonitorOpenFilesHigh
 NonLoopbackListener
 OffsiteBackupFreshnessUnknown
 OffsiteBackupOverdue
