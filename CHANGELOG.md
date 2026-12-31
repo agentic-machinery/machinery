@@ -9,6 +9,37 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.189"></a>
+## [0.1.189] - 2026-12-31
+
+### Added
+
+- Show stored daily visitors on Projects ([#4222](https://github.com/agentic-machinery/machinery/pull/4222))
+- Explain the high open-file alert ([#4232](https://github.com/agentic-machinery/machinery/pull/4232))
+- Link memory observations to starts and retries ([#4235](https://github.com/agentic-machinery/machinery/pull/4235))
+
+### Changed
+
+- Use configured models for admission, placement and launch ([#4218](https://github.com/agentic-machinery/machinery/pull/4218))
+- Use catalog roles in review, orchestration and reports ([#4221](https://github.com/agentic-machinery/machinery/pull/4221))
+- Select and bind configured Codex and AGY accounts ([#4228](https://github.com/agentic-machinery/machinery/pull/4228))
+
+### Fixed
+
+- Honor new handoffs in the first watched second ([#4215](https://github.com/agentic-machinery/machinery/pull/4215))
+- Require a pacing slot when the usage database is busy ([#4214](https://github.com/agentic-machinery/machinery/pull/4214))
+- Renew complete 0.9 proofs within the publication window ([#4216](https://github.com/agentic-machinery/machinery/pull/4216))
+- Expire prepaid figures on their own display deadlines ([#4217](https://github.com/agentic-machinery/machinery/pull/4217))
+- Retry a quarantine purge after a late borrower leaves ([#4219](https://github.com/agentic-machinery/machinery/pull/4219))
+- Retain visitor days across GoatCounter snapshot ticks ([#4220](https://github.com/agentic-machinery/machinery/pull/4220))
+- Keep KubeDojo smoke for the revision that passed ([#4223](https://github.com/agentic-machinery/machinery/pull/4223))
+- Keep handoff answers out of a replacement prompt ([#4224](https://github.com/agentic-machinery/machinery/pull/4224))
+- Explain failed Sources readiness checks without exposing replies ([#4226](https://github.com/agentic-machinery/machinery/pull/4226))
+- Release SQLite connections when reader threads exit ([#4230](https://github.com/agentic-machinery/machinery/pull/4230))
+- Release the disk alert lock when publishing finishes ([#4231](https://github.com/agentic-machinery/machinery/pull/4231))
+- Prove published bases before sweeping bare partial clones ([#4225](https://github.com/agentic-machinery/machinery/pull/4225))
+- Honor queued lease confirmations after resume ([#4233](https://github.com/agentic-machinery/machinery/pull/4233))
+
 <a id="v0.1.188"></a>
 ## [0.1.188] - 2026-12-31
 
@@ -4688,7 +4719,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...HEAD
+[0.1.189]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...v0.1.189
 [0.1.188]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...v0.1.188
 [0.1.187]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...v0.1.187
 [0.1.186]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...v0.1.186
