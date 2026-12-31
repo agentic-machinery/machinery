@@ -1019,7 +1019,7 @@ class Guard:
     tmux: Tmux
     log: Callable[[str], None]
     send: Callable[[str, str, str, str], bool | None]  # (recipient, body, key, kind); False when it failed
-    handoff_posted: Callable[[str, str], bool]
+    handoff_posts: Callable[[str, str], set[str] | None]
     unread_count: Callable[[str], int | None] = _unknown_unread
     seat_work: Callable[[], SeatWork] = SeatWork
     wake_paused: Callable[[], bool] = _never_paused
@@ -1134,13 +1134,24 @@ class Guard:
         s["done_marks"] = baseline
         return marks > baseline
 
-    def _enter_handoff(self, s: dict[str, Any], pct: int | None, *, done: bool) -> None:
-        floor = None
-        if done:
-            # A post before the prompt is older than ``since``, so it counts from the watch of this agent. Times have
-            # whole seconds: a post in the first one can be the predecessor's.
+    def _start_watch(self, lane: Lane, s: dict[str, Any]) -> None:
+        # Fleet stamps have whole seconds. A post already visible at the first
+        # observation of this pane and agent could belong to their predecessor.
+        s["watch_since"] = iso(self.now())
+        posts = self.handoff_posts(lane.sender, s["watch_since"])
+        s["initial_posts"] = sorted(posts) if posts is not None else None
+
+    def _posted(self, lane: Lane, s: dict[str, Any], since: str) -> bool:
+        initial = s.get("initial_posts")
+        if not isinstance(initial, list) or not all(isinstance(mid, str) and mid for mid in initial):
+            # An unreadable first lookup or older saved state cannot prove ordering.
             next_second = dt.timedelta(seconds=1)  # not-a-parameter: the precision of iso()
-            floor = iso(parse_iso(s["watch_since"]) + next_second)
+            since = max(since, iso(parse_iso(s["watch_since"]) + next_second))
+            initial = []
+        posts = self.handoff_posts(lane.sender, since)
+        return bool(posts and posts.difference(initial))
+
+    def _enter_handoff(self, s: dict[str, Any], pct: int | None, *, done: bool) -> None:
         s.update(
             phase="handoff",
             since=iso(self.now()),
@@ -1152,7 +1163,7 @@ class Guard:
             done_seen=done,
             nudges=0,
             last_nudge=None,
-            done_floor=floor,
+            done_floor=s["watch_since"] if done else None,
             anchor_sendbacks=0,
             anchor_alerts=[],
             anchor_blocked=False,
@@ -2353,10 +2364,11 @@ class Guard:
                 self.log(f"{lane.name} watch: retrying the relaunch once after the launcher's single-instance refusal")
                 self._relaunch(lane, st, s, None, snap)
             return
-        if (s.get("agent_id"), s.get("pane_id")) != (snap.agent, snap.pane):
+        new_session = (s.get("agent_id"), s.get("pane_id")) != (snap.agent, snap.pane)
+        if new_session:
             # A new agent process (or pane) is a new session: earlier HANDOFF-DONE posts and compactions were
             # its predecessor's.
-            s["watch_since"] = iso(self.now())
+            self._start_watch(lane, s)
             s.pop("compactions", None)
             s.pop("claude_compactions", None)
             s.pop("post_compact_base_tokens", None)
@@ -2377,7 +2389,7 @@ class Guard:
             extra += f" compacting_now={'Compacting context' in text}"
         self.log(f"{lane.name} watch ctx_pct={pct}{extra}")
         pane_done = self._pane_done(s, done_lines(text), snap)
-        if pane_done or self.handoff_posted(lane.sender, s["watch_since"]):
+        if pane_done or (not new_session and self._posted(lane, s, s["watch_since"])):
             self.log(f"{lane.name} watch: HANDOFF-DONE seen before the prompt -> handoff (done)")
             self._enter_handoff(s, pct, done=True)
             self._record_scope(lane, st, s, snap, pct)
@@ -2510,16 +2522,15 @@ class Guard:
             st[lane.session] = {
                 **{key: s[key] for key in ("last_handoff", "last_pct_at_trigger") if key in s},
                 "phase": "watch",
-                "watch_since": iso(self.now()),
                 "agent_id": snap.agent,
                 "pane_id": snap.pane,
                 "done_marks": done_lines(text),
             }
+            self._start_watch(lane, st[lane.session])
             return
+        floor = s.get("done_floor") or s["since"]
         if snap.agent is None:
-            s["done_seen"] = bool(s.get("done_seen")) or self.handoff_posted(
-                lane.sender, s.get("done_floor") or s["since"]
-            )
+            s["done_seen"] = bool(s.get("done_seen")) or self._posted(lane, s, floor)
             if not s["done_seen"]:
                 self.log(f"{lane.name} handoff ctx_pct={pct}: agent gone without HANDOFF-DONE; no relaunch")
                 self._stall_alert(lane, s, waited)
@@ -2544,15 +2555,14 @@ class Guard:
             self.log(f"{lane.name} handoff ctx_pct={pct}: handoff cannot meet the anchor check; pane left as is")
             return
         pane_done = self._pane_done(s, done_lines(text), snap)
-        floor = s.get("done_floor") or s["since"]
-        done = bool(s.get("done_seen")) or pane_done or self.handoff_posted(lane.sender, floor)
+        done = bool(s.get("done_seen")) or pane_done or self._posted(lane, s, floor)
         s["done_seen"] = done
         idle = self._idle(lane, text)
         # After two swallowed exits an idle, completed handoff takes the guarded
         # relaunch path even if an exit dialog remains on screen.
         force_exit = lane.kind == "claude" and done and idle and int(s.get("quit_attempts", 0)) >= 2
         if force_exit and question_open(text):
-            force_exit = self.handoff_posted(lane.sender, floor)
+            force_exit = self._posted(lane, s, floor)
         if not force_exit and self._answer_exit_dialog(lane, s, text, pct, snap, recorded=recorded):
             return
         quit_due = (
@@ -2898,26 +2908,26 @@ def file_logger(path: Path) -> Callable[[str], None]:
     return log
 
 
-def comms_reader(db: Path | None, log: Callable[[str], None]) -> Callable[[str, str], bool]:
-    def handoff_posted(sender: str, since: str) -> bool:
+def comms_reader(db: Path | None, log: Callable[[str], None]) -> Callable[[str, str], set[str] | None]:
+    def handoff_posts(sender: str, since: str) -> set[str] | None:
+        """Return matching message IDs, distinguishing an empty result from an unavailable read."""
         if db is None:
-            return False
+            return None
         # A lane may post as its codex-* or claude-* name.
-        names = sorted({sender, sender.replace("codex-", "claude-", 1), sender.replace("claude-", "codex-", 1)})
-        marks = ",".join("?" for _ in names)
+        names = (sender, sender.replace("codex-", "claude-", 1), sender.replace("claude-", "codex-", 1))
         try:
             with contextlib.closing(open_readonly(db, timeout=10)) as con:
                 rows = con.execute(
-                    f"select body_inline from comms_messages where sender in ({marks}) and created_at>=? "
+                    "select message_id, body_inline from comms_messages where sender in (?, ?, ?) and created_at>=? "
                     "and body_inline like '%HANDOFF-DONE%'",
                     (*names, since),
                 ).fetchall()
         except sqlite3.Error as exc:
             log(f"comms read error {exc}")
-            return False
-        return any(done_lines(row[0] or "") for row in rows)
+            return None
+        return {mid for mid, body in rows if isinstance(mid, str) and mid and isinstance(body, str) and done_lines(body)}
 
-    return handoff_posted
+    return handoff_posts
 
 
 def unread_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[str], int | None]:
@@ -3189,7 +3199,7 @@ def main(argv: list[str] | None = None) -> int:
             tmux=Tmux(),
             log=log,
             send=fleet_sender(registry.guard_sender, log),
-            handoff_posted=comms_reader(db, log),
+            handoff_posts=comms_reader(db, log),
             unread_count=unread_reader(db.parent if db is not None else None, log),
             seat_work=seat_work_reader(db.parent if db is not None else None, log),
             wake_paused=cto_lane_paused,
