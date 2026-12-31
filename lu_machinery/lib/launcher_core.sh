@@ -1375,12 +1375,18 @@ launcher_driver_lease_slice() {
     elif (( $? > 128 )); then
       LC_DRIVER_PARTIAL+="$end"
     else
-      break
+      # EOF is fatal when a renewer owns the write end.
+      [ -z "$LC_DRIVER_RENEW_PID" ] || return 1
+      return 0
     fi
-    read -r -t 0 -u 213 || break
+    read -r -t 0 -u 213 && continue
+    [ -n "$LC_DRIVER_RENEW_PID" ] || return 0
+    (( SECONDS < LC_DRIVER_DEADLINE )) && break
+    # We may have been suspended after the empty probe. Check for queued
+    # confirmations after observing expiry, without waiting for a renewal.
+    read -r -t 0 -u 213 || return 1
   done
-  [ -z "$LC_DRIVER_RENEW_PID" ] ||
-    { (( SECONDS < LC_DRIVER_DEADLINE )) && kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null; }
+  kill -0 "$LC_DRIVER_RENEW_PID" 2>/dev/null
 }
 
 launcher_driver_cleanup() {
