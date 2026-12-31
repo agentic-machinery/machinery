@@ -82,7 +82,7 @@ CACHE_SCHEMA = (
 )
 
 CALLS_PER_MINUTE = 60
-_USAGE_BUSY_MS = 250  # not-a-parameter: SQLite usage transaction lock timeout and retry interval
+_USAGE_BUSY_SECONDS = 0.25  # not-a-parameter: SQLite usage transaction lock timeout and retry interval
 PACE_WAIT_SECONDS = 900  # not-a-parameter: fixed rolling-minute slot wait bound (#3170)
 """How long one call without its own time_limit may wait for a pacing slot, independent of its single-read timeout.
 
@@ -2168,13 +2168,16 @@ class GitHubClient:
             # before connecting, so a replacement that appears afterwards is never taken for it.
             generation = github_usage.file_identity(path) if self.cache_dir is not None else None
             try:
-                db = self._memory_db if self._memory_db is not None else _open_cache(path)
-                if quick:
+                if self._memory_db is not None:
+                    db = self._memory_db
+                elif quick:
                     # Reservations and best-effort counts share the caller's remaining time.
-                    busy_ms = _USAGE_BUSY_MS
+                    busy = _USAGE_BUSY_SECONDS
                     if (end := _REQUESTS_END.get()) is not None:
-                        busy_ms = int(max(0, min(busy_ms, (end - time.monotonic()) * 1000)))
-                    db.execute(f"PRAGMA busy_timeout={busy_ms}")
+                        busy = max(0, min(busy, end - time.monotonic()))
+                    db = sqlite3.connect(path, timeout=busy)
+                else:
+                    db = _open_cache(path)
                 if self.cache_dir is None:
                     self._memory_db = db
                 else:
@@ -2283,7 +2286,7 @@ class GitHubClient:
                 self.cache_dir, self._memory_db = kept
             if request.inspect is not None and request.inspect():
                 break
-            wait = _USAGE_BUSY_MS / 1000 if row is None else max(0.0, row[0] + 60 - time.time())
+            wait = _USAGE_BUSY_SECONDS if row is None else max(0.0, row[0] + 60 - time.time())
             if time.monotonic() + wait >= wait_end:
                 return timeout, None, ("pacing", math.ceil(self.clock() + (wait or 1)))
             if wait:
