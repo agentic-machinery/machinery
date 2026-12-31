@@ -376,8 +376,9 @@ def _push_failure(calls: Sequence[Call]) -> str:
             category = "opsec_blocked"
         elif re.search(r"^(?:remote: )?Permission (?:denied\b|to use Bash .* has been denied\.)", output, re.I | re.M):
             category = "permission_denied"
-        summaries = [line.rstrip("\r") for line in output.split("\n") if line.startswith("OPSEC: push scan:")]
-        if len(summaries) == 1 and (summary := _SCAN_SUMMARY.fullmatch(summaries[0])):
+        # Chained hooks can print the same summary twice.
+        summaries = {line.rstrip("\r") for line in output.split("\n") if line.startswith("OPSEC: push scan:")}
+        if len(summaries) == 1 and (summary := _SCAN_SUMMARY.fullmatch(summaries.pop())):
             count, state = summary.groups()
     return f"category={category} public_head={state.replace(' ', '_')} scanned={count}"
 

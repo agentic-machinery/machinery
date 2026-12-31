@@ -200,7 +200,8 @@ def test_writer_diagnostics_survive_replay_and_clear_on_success(tmp_path: Path) 
     """A repeated error loses its category in notices or leaves an old diagnostic on a passing check."""
     refused = '{"error":"github_rate_limited","reset_at":null}'
     failed = _codex("gh pr view 1", f"{refused}{refused}TR:{NONCE}:github:75")
-    failed += _agy("git push --dry-run", f"{_scan('89', 'absent here')}\nTR:{NONCE}:push:1")
+    summary = _scan("89", "absent here")
+    failed += _agy("git push --dry-run", f"{summary}\n{summary}\nTR:{NONCE}:push:1")
     passed = _codex("gh pr view 1", f'{{"number":1}}\nTR:{NONCE}:github:0')
     passed += _agy("git push --dry-run", f"TR:{NONCE}:push:0")
     notices: list[str] = []
