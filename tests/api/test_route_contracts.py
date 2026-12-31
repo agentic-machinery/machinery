@@ -153,7 +153,7 @@ def test_unknown_browser_path_gets_html_404_with_nav(tmp_path):
     browser = {"accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
     assert client.get("/fleet", headers=browser).text == "<p>fleet.html</p>"
     by_file = {page.file: page for page in route_contracts.PAGE_CONTRACTS}
-    links = [by_file[lead_file].url for _, _, lead_file in route_contracts.NAV_GROUPS] + ["/"]
+    links = [by_file[lead_file].url for _, _, lead_file in route_contracts.NAV_GROUPS] + ["https://claude.ai/code", "/"]
     for path in ("/not-a-monitor-page", "/a/b/", "/fleet/", "/fleet.html/", "/machinery/", "/index.html/", "/apix", "/files-x"):
         response = client.get(path, headers=browser)
         assert (response.status_code, response.headers["content-type"]) == (404, "text/html; charset=utf-8"), path
@@ -223,16 +223,20 @@ def test_monitor_navigation_lists_the_pages_the_product_declares(tmp_path, monke
     request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(product=product))})
     context = SimpleNamespace(roots=SimpleNamespace(dashboards_dir=tmp_path))
     by_file = {c.file: c for c in route_contracts.PAGE_CONTRACTS}
-    primary = [(by_file[lead_file].url, html.escape(group_label)) for _, group_label, lead_file in route_contracts.NAV_GROUPS]
-    lead_by_group = {g: f for g, _, f in route_contracts.NAV_GROUPS}
+    lead_files = {lead_file for _, _, lead_file in route_contracts.NAV_GROUPS}
+    companions_by_group: dict[str, list[route_contracts.PageContract]] = {}
+    for page in route_contracts.PAGE_CONTRACTS:
+        if page.file not in lead_files:
+            companions_by_group.setdefault(page.nav_group, []).append(page)
     for contract in route_contracts.PAGE_CONTRACTS:
-        # The product's home owns /index.html, so the Brief's file alias is /index.
-        sub = [
-            (c.url, html.escape(c.nav_label))
-            for c in route_contracts.PAGE_CONTRACTS
-            if c.nav_group == contract.nav_group and c.file != lead_by_group[contract.nav_group]
-        ]
-        expected = primary + sub
+        # The shared nav lists the ten primary entries in order, active group's companion links, and Talk to the CTO.
+        expected: list[tuple[str, str]] = []
+        for group_key, group_label, lead_file in route_contracts.NAV_GROUPS:
+            expected.append((by_file[lead_file].url, html.escape(group_label)))
+            if group_key == contract.nav_group:
+                for comp in companions_by_group.get(group_key, []):
+                    expected.append((comp.url, html.escape(comp.label)))
+        expected.append(("https://claude.ai/code", "Talk to the CTO"))
         for path in (contract.url.lstrip("/"), "index" if contract.file == "index.html" else contract.file):
             body = main.serve_static(path, request, context).body.decode("utf-8")
             links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', body)
@@ -240,7 +244,7 @@ def test_monitor_navigation_lists_the_pages_the_product_declares(tmp_path, monke
             assert stripped == expected, path
             # Declared product pages are served, and none of their labels is a navigation entry.
             assert not any(label in {
-                "Home", "Curriculum dashboard", "Q&amp;A &quot;x&quot;", "Blank", "ab c", "Space",
+                "Curriculum dashboard", "Q&amp;A &quot;x&quot;", "Blank", "ab c", "Space",
                 "Machinery", "Reports", "Notes", "Again notes", "Nul", "Tab", "Dup notes", "Dashes", "/--",
             } for _, label in stripped), path
             assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [contract.url], path
@@ -493,11 +497,29 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     for asset in ("machinery.css", "machinery.js"):
         response = main.serve_static(asset, request, context)
         assert response.path == dashboards / asset
-    by_file = {contract.file: contract for contract in route_contracts.PAGE_CONTRACTS}
-    lead_by_group = {group: lead for group, _, lead in route_contracts.NAV_GROUPS}
-    assert len(route_contracts.NAV_GROUPS) == 4
-    assert {page.nav_group for page in route_contracts.PAGE_CONTRACTS} == set(lead_by_group)
-    assert "/api/journal" in by_file["index.html"].source_of_truth
+    expected_primary_nav = [
+        ("/machinery", "Home"),
+        ("/pages", "Lessons and results"),
+        ("/projects", "Projects"),
+        ("/subscriptions", "Accounts"),
+        ("/fleet", "Agents"),
+        ("/model-stats", "Model statistics and efficiency"),
+        ("/telemetry", "Servers and problems"),
+        ("/news", "News"),
+        ("/journal", "Journal"),
+        ("/retros", "Decisions"),
+    ]
+    expected_companions: dict[str, list[tuple[str, str]]] = {
+        "/projects": [("/pull-requests", "Pull requests")],
+        "/subscriptions": [("/ai-accounts", "AI Accounts")],
+        "/fleet": [("/prompts", "Regular prompts")],
+        "/telemetry": [("/routing", "Routing"), ("/comms", "Comms"), ("/releases", "Releases")],
+    }
+    parent_by_url = {
+        comp_url: lead_url
+        for lead_url, comps in expected_companions.items()
+        for comp_url, _ in comps
+    }
     for page in route_contracts.PAGE_CONTRACTS:
         slug = page.url.lstrip("/")
         response = main.serve_static(slug, request, context)
@@ -512,21 +534,28 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             assert main.serve_static("index", request, context).body == response.body
         else:
             assert main.serve_static(page.file, request, context).body == response.body
-        # The shared navigation is in the served HTML (no script needed): four primary group leads on row 1,
-        # the current group's other pages on row 2, and current-page aria + visually hidden text.
+        # The shared navigation is in the served HTML (no script needed): ten primary entries in order,
+        # companion links under their active parent, and Talk to the CTO below.
         nav = re.search(r'<nav class="pages" id="machinery-nav"[^>]*>(.*?)</nav>', body, re.S)
         assert nav, page.file
         links = re.findall(r'<a href="([^"]*)"([^>]*)>(.*?)</a>', nav.group(1))
-        expected_urls = [by_file[lead].url for _, _, lead in route_contracts.NAV_GROUPS] + [
-            c.url for c in route_contracts.PAGE_CONTRACTS
-            if c.nav_group == page.nav_group and c.file != lead_by_group[page.nav_group]
+        active_parent = parent_by_url.get(page.url, page.url)
+        expected_links: list[tuple[str, str]] = []
+        for lead_url, lead_label in expected_primary_nav:
+            expected_links.append((lead_url, lead_label))
+            if lead_url == active_parent:
+                expected_links.extend(expected_companions.get(lead_url, []))
+        expected_links.append(("https://claude.ai/code", "Talk to the CTO"))
+        rendered_links = [
+            (href, re.sub(r"<[^>]+>", "", re.sub(r'<span class="visually-hidden">.*?</span>', "", inner)).strip())
+            for href, _, inner in links
         ]
-        assert [href for href, _, _ in links] == expected_urls, page.file
+        assert rendered_links == expected_links, page.file
         assert [href for href, attrs, _ in links if 'aria-current="page"' in attrs] == [page.url], page.file
         assert [href for href, _, inner in links if '<span class="visually-hidden"> (current page)</span>' in inner] == [page.url], page.file
         in_group_links = [href for href, attrs, _ in links if 'class="in-group"' in attrs]
-        if page.file != lead_by_group[page.nav_group]:
-            assert in_group_links == [by_file[lead_by_group[page.nav_group]].url], page.file
+        if page.url in parent_by_url:
+            assert in_group_links == [parent_by_url[page.url]], page.file
         else:
             assert in_group_links == [], page.file
         assert not any("product" in attrs for _, attrs, _ in links)
@@ -541,15 +570,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     assert any(page.file == "projects.html" and page.url == "/projects" for page in route_contracts.PAGE_CONTRACTS)
 
     expected_apis = {
-        "index.html": {
-            "/api/monitor/brief/v1",
-            "/api/state/pace/v1",
-            "/api/ai-accounts/v1",
-            "/api/journal",
-            "/api/ops/v1/alerts",
-            "/api/ops/v1/disk",
-            "/api/ops/v1/tool-readiness",
-        },
+        "index.html": {"/api/monitor/brief/v1"},
         "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
         "subscriptions.html": {
             "/api/state/pace/v1",
@@ -641,24 +662,32 @@ const extractScript = (file, until) => {
   return inline.slice(0, inline.indexOf(until));
 };
 
-// Daily brief renderers on Overview (index.html)
-const overviewBody = extractScript('index.html', '\nconst FOLD_PANELS = {');
-const overview = new Function('Machinery', overviewBody + '\nreturn {renderBriefBlocked, renderBriefLimits, renderBriefDelivered, renderBriefMachinery, renderRepoStatus, briefSectionState};')(M);
+// Home renderers (index.html)
+const overviewBody = extractScript('index.html', '\nstartBrief();');
+const overview = new Function('Machinery', overviewBody + '\nreturn {renderNeeds, renderStandsStill, renderRuns, renderNewSinceYesterday, renderAccounts, renderProblems, briefSectionState};')(M);
 
 const staleReading = {receivedAt: Date.parse('2030-01-01T00:05:00Z')};
-const unknownBlocked = overview.renderBriefBlocked({source: 'coordinators,pull_requests,planning', state: 'unknown', age_s: null, bound_s: 60, reason: 'unavailable', items: [], total: null});
-assert.match(unknownBlocked, /Unknown:/);
-assert.doesNotMatch(unknownBlocked, /Nothing blocked/);
-const partialBlocked = overview.renderBriefBlocked({source: 'coordinators,pull_requests', state: 'partial', age_s: 10, bound_s: 60, reason: 'some_repositories_unreadable', items: [], total: 0, private_count: 0});
-assert.match(partialBlocked, /Partial:/);
-assert.doesNotMatch(partialBlocked, /Nothing blocked/);
-assert.match(overview.renderBriefBlocked({source: 'coordinators,pull_requests', state: 'fresh', age_s: 10, bound_s: 60, reason: null, items: [], total: 0, private_count: 0}), /Nothing blocked\./);
+const unknownProblems = overview.renderProblems({
+  machinery: {alerts: {source: 'alerts', state: 'unknown', age_s: null, bound_s: 60}, failures: {source: 'telemetry', state: 'unknown', age_s: null, bound_s: 60}},
+  blocked: {sources: {coordinators: {state: 'unknown'}, pull_requests: {state: 'unknown'}, planning: {state: 'unknown'}}, items: []},
+});
+assert.match(unknownProblems.html, /Nothing we measure is down\. Not measured:/);
+assert.doesNotMatch(unknownProblems.html, /Nothing you use is down/);
+const healthyProblems = overview.renderProblems({
+  machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, public_site_measured: true, items: []},
+    failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
+  blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}}, items: []},
+});
+assert.match(healthyProblems.html, /Nothing you use is down\./);
 
-const unknownLimits = overview.renderBriefLimits({source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], total: null, unknown_count: 2});
-assert.match(unknownLimits, /Unknown:/);
-assert.doesNotMatch(unknownLimits, /on pace/);
-const healthyLimits = overview.renderBriefLimits({source: 'ai_accounts', state: 'fresh', age_s: 10, bound_s: 900, reason: null, items: [], total: 0, fine_count: 2, unknown_count: 0});
-assert.match(healthyLimits, /All 2 measured limits on pace\./);
+const unknownLimits = overview.renderAccounts({running_out: {source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'no_limit_reading', items: [], unknown_count: 2}});
+assert.match(unknownLimits.html, /Could not read accounts/);
+assert.doesNotMatch(unknownLimits.html, /enough/);
+const healthyLimits = overview.renderAccounts({
+  pace: {state: 'fresh', age_s: 10, bound_s: 900, accounts: [{pool: 'claude:a', account: 'Claude a', reading_status: 'fresh', used_pct: 20, verdict: 'ok'}]},
+  running_out: {source: 'ai_accounts', state: 'fresh', age_s: 10, bound_s: 900, reason: null, items: [], unknown_count: 0},
+});
+assert.match(healthyLimits.html, /Claude a.*80%.*enough/);
 
 const unreadableRepoPrs = {
   status: 'ok',
@@ -1102,19 +1131,24 @@ void staleReading;
     assert.doesNotMatch(rolledFleet, /CI green/, 'F1: rolling the monotonic clock back does not freshen an expired snapshot');
     assert.doesNotMatch(rolledFleet, /queued 1/);
 
-    // F6 Overview brief: monotonic expiry flips a fresh brief section to stale without a reload, and rolling back never re-freshens.
-    const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderBriefBlocked};')(M);
+    // F6 Home brief: monotonic expiry flips a fresh brief section to stale without a reload, and rolling back never re-freshens.
+    const briefApi = new Function('Machinery', extractScript('index.html', '\nstartBrief();') + '\nreturn {briefSectionState, renderProblems};')(M);
     const briefRead = {receivedAt: fakeNow, receivedMono: monoNow};
-    const sec = {source: 'coordinators,pull_requests', state: 'fresh', age_s: 55, bound_s: 60, reason: null, items: [], total: 0, private_count: 0,
-      sources: {coordinators: {source: 'coordinators', state: 'fresh', age_s: 55, bound_s: 60, reason: null}, pull_requests: {source: 'pull_requests', state: 'fresh', age_s: 10, bound_s: 210, reason: null}}};
-    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'fresh');
-    assert.match(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Nothing blocked\./);
+    const freshBrief = {
+      machinery: {alerts: {source: 'alerts', state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, public_site_measured: true, items: []},
+        failures: {source: 'telemetry', state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
+      blocked: {source: 'coordinators,pull_requests', state: 'fresh', age_s: 55, bound_s: 60, reason: null, items: [], total: 0, private_count: 0,
+        sources: {coordinators: {source: 'coordinators', state: 'fresh', age_s: 55, bound_s: 60, reason: null},
+          pull_requests: {source: 'pull_requests', state: 'fresh', age_s: 10, bound_s: 210, reason: null},
+          planning: {source: 'planning', state: 'fresh', age_s: 10, bound_s: 210, reason: null}}},
+    };
+    assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'fresh');
+    assert.match(briefApi.renderProblems(freshBrief, briefRead, fakeNow).html, /Nothing you use is down/);
     monoNow += 10000;
-    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'stale');
-    assert.match(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Stale reading/);
-    assert.doesNotMatch(briefApi.renderBriefBlocked(sec, briefRead, fakeNow), /Nothing blocked\./);
+    assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'stale');
+    assert.match(briefApi.renderProblems(freshBrief, briefRead, fakeNow).html, /New numbers come in about half a minute/);
     monoNow -= 20000;
-    assert.equal(briefApi.briefSectionState(sec, briefRead, fakeNow).state, 'stale');
+    assert.equal(briefApi.briefSectionState(freshBrief.blocked, briefRead, fakeNow).state, 'stale');
 
     // F6 Pull requests: 240s server age with -120s browser clock qualifies queued rows as cached.
     customAgeS = 240; customOffsetS = -120; customPartial = false;
@@ -1312,8 +1346,8 @@ const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'index.htm
 const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
-const body = inline.slice(0, inline.indexOf('\nconst FOLD_PANELS = {'));
-const {renderBriefDelivered} = new Function('Machinery', body + '\nreturn {renderBriefDelivered};')(M);
+const body = inline.slice(0, inline.indexOf('\nstartBrief();'));
+const {renderNewSinceYesterday} = new Function('Machinery', body + '\nreturn {renderNewSinceYesterday};')(M);
 
 const sixteenPrs = {
   status: 'ok',
@@ -1327,21 +1361,36 @@ const sixteenPrs = {
   ],
 };
 
-// Fresh 2-minute-old reading renders the exact plain wording for both chip and brief delivered summary.
+// Fresh 2-minute-old reading renders the exact plain wording for both chip and new-since-yesterday card.
 const freshChip = M.prChips(sixteenPrs, '/pull-requests', 'fresh', 125).join('');
 assert.match(freshChip, /<b>16<\/b> open PRs, 0 queued \(2 min old\)/);
 assert.doesNotMatch(freshChip, /observed|cached/);
-const freshDelivered = renderBriefDelivered({source: 'milestones_history', state: 'fresh', age_s: 125, bound_s: 5400, total_24h: 1, private_24h_total: 0, unreadable_repositories: [], items: [{kind: 'pr', project: 'Machinery', number: 1, title: 'Fix', url: 'https://github.com/o/r/pull/1'}], more_url: '/projects'});
-assert.match(freshDelivered, /2 min old/);
-assert.doesNotMatch(freshDelivered, /observed|cached/);
+const nowMs = Date.parse('2026-12-30T14:00:00Z');
+const freshNew = renderNewSinceYesterday({
+  new_since_yesterday: {
+    source: 'page_history,journal', state: 'fresh', age_s: 125, bound_s: 5400, total: 1,
+    sources: {pages: {state: 'fresh', age_s: 125, bound_s: 5400}, journal: {state: 'fresh', age_s: 125, bound_s: 5400}},
+    items: [{kind: 'page', title: 'Lesson 1', what_changed: 'Added audio', version: '1.1', at: '2026-12-30T13:00:00Z', url: 'https://learn-ukrainian.github.io/a1/lesson-01/'}],
+  },
+  unread_lessons: {state: 'fresh', age_s: 125, bound_s: 5400, total: 0, url: '/pages'},
+}, null, nowMs);
+assert.equal(freshNew.heading, 'New since yesterday: 1');
+assert.doesNotMatch(freshNew.html, /observed|cached/);
 
-// Stale 7-minute-old reading keeps the same plain wording with a stale note, never 'observed' or 'cached'.
+// Stale reading uses plain reader-clock old-reading wording, never 'observed', 'cached', or 'stale'.
 const staleChip = M.prChips(sixteenPrs, '/pull-requests', 'expired', 441).join('');
 assert.match(staleChip, /<b>16<\/b> open PRs, 0 queued \(7 min old, stale\)/);
 assert.doesNotMatch(staleChip, /observed|cached/);
-const staleDelivered = renderBriefDelivered({source: 'milestones_history', state: 'stale', age_s: 441, bound_s: 300, total_24h: 1, private_24h_total: 0, unreadable_repositories: [], items: [], more_url: '/projects'});
-assert.match(staleDelivered, /7 min old/);
-assert.doesNotMatch(staleDelivered, /observed|cached|snapshot is expired/i);
+const staleNew = renderNewSinceYesterday({
+  new_since_yesterday: {
+    source: 'page_history,journal', state: 'stale', age_s: 441, bound_s: 300, total: 1,
+    sources: {pages: {state: 'stale', age_s: 441, bound_s: 300, observed_at: '2026-12-30T13:52:00Z'}, journal: {state: 'fresh', age_s: 10, bound_s: 300}},
+    items: [{kind: 'page', title: 'Lesson 1', what_changed: 'Added audio', version: '1.1', at: '2026-12-30T13:00:00Z', url: 'https://learn-ukrainian.github.io/a1/lesson-01/'}],
+  },
+  unread_lessons: {state: 'fresh', age_s: 10, bound_s: 5400, total: 0, url: '/pages'},
+}, null, nowMs);
+assert.match(staleNew.html, /Counted .*New numbers come in about half a minute/);
+assert.doesNotMatch(staleNew.html, /observed|cached|snapshot is expired|stale/i);
 
 // A healthy collector cannot establish zero after the Monitor configuration removed its rows.
 const unreadable = {status: 'ok', repositories: [], coverage_partial: true,
@@ -1372,22 +1421,25 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const M = require(process.argv[1]);
 const indexPage = fs.readFileSync(process.argv[2], 'utf8');
-assert.match(indexPage, /id="brief-owners"/);
+assert.match(indexPage, /id="home-problems"/);
 assert.doesNotMatch(indexPage, /id="coordinators-content"/);
 const idxInline = indexPage.split('<script>')[1].split('</script>')[0];
-const idxFns = idxInline.slice(0, idxInline.indexOf('\nconst FOLD_PANELS = {'));
-const renderBriefOwners = new Function('Machinery', idxFns + '\nreturn renderBriefOwners;')(M);
-const oneLine = renderBriefOwners({
-  state: 'fresh', age_s: 5, bound_s: 300,
-  owners: {working: 2, waiting: 1, attention: 1, unowned: 1, resting: 1, unknown: 0, total: 6},
+const idxFns = idxInline.slice(0, idxInline.indexOf('\nstartBrief();'));
+const {renderProblems, renderRuns} = new Function('Machinery', idxFns + '\nreturn {renderProblems, renderRuns};')(M);
+const probOut = renderProblems({
+  machinery: {alerts: {state: 'fresh', age_s: 5, bound_s: 60, firing: 0, heartbeat: true, items: []},
+    failures: {state: 'fresh', age_s: 5, bound_s: 60, failed_work: 0}},
+  blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60}, pull_requests: {state: 'fresh', age_s: 5, bound_s: 60}, planning: {state: 'fresh', age_s: 5, bound_s: 60}},
+    items: [{kind: 'coordinator', title: 'Our films', detail: 'ended without a successor', who: 'CTO / launcher'}]},
 });
-assert.match(oneLine, /Owners:/);
-assert.match(oneLine, /<strong>3<\/strong> working/);
-assert.match(oneLine, /<strong class="bad">1<\/strong> needs attention/);
-assert.match(oneLine, /<strong class="warn">1<\/strong> without owner/);
-assert.match(oneLine, /1 resting/);
-assert.match(oneLine, /href="\/fleet#owners"/);
-assert.match(renderBriefOwners({state: 'unknown', reason: 'unavailable'}), /unknown.*unavailable/);
+assert.match(probOut.html, /1 small problem waits/);
+assert.match(probOut.html, /href="\/telemetry#errors"/);
+const nowMs = Date.parse('2026-12-30T10:00:00Z');
+const runsOut = renderRuns({
+  running: {state: 'fresh', age_s: 5, bound_s: 60, total: 0, items: []},
+  blocked: {sources: {coordinators: {state: 'fresh', age_s: 5, bound_s: 60, planned_starts: [{name: 'A1 lessons', at: '2026-12-30T09:02:00Z'}]}}},
+}, null, nowMs);
+assert.match(runsOut.html, /A1 lessons starts today, \d\d:\d\d/);
 
 const fleetPage = fs.readFileSync(process.argv[3], 'utf8');
 assert.match(fleetPage, /id="owners-content"/);
@@ -1553,5 +1605,6 @@ def test_owner_page_reads_stay_warm_without_waking_analytics():
         request = Request({"type": "http", "path": path, "query_string": query.encode(), "headers": []})
         if matched := snapshot_store.resolve_request_snapshot(request):
             reads.add(matched[0].key)
-    assert reads == snapshot_collector.OWNER_PAGE_READS
+    assert reads <= snapshot_collector.OWNER_PAGE_READS
+    assert "monitor:brief:v1" in reads
     assert not any(snapshot_collector._event_window(key) or snapshot_collector._model_window(key) for key in reads)

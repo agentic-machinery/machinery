@@ -47,11 +47,9 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_health_unreachable"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_healthy"}
       - {kind: ui_predicate, ref: "machinery.js:pageAsOf"}
-      - {kind: ui_predicate, ref: "index.html:sectionMetaFooter"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefMachinery"}
-      - {kind: ui_predicate, ref: "index.html:renderChips"}
       - {kind: ui_predicate, ref: "index.html:paintBrief"}
       - {kind: ui_predicate, ref: "index.html:refreshBrief"}
+      - {kind: ui_predicate, ref: "index.html:oldReadingNote"}
       - {kind: ui_predicate, ref: "telemetry.html:renderServers"}
 
   # The act-now ladder sends the first notice. Running the proposal handler too would send a duplicate.
@@ -530,9 +528,6 @@ signals:
       - {kind: alert, ref: TempHygieneUnreadable}
       - {kind: alert, ref: TempRootBytesHigh}
       - {kind: alert, ref: TempoDiskUsageOverBudget}
-      - {kind: ui_predicate, ref: "index.html:diskRow"}
-      - {kind: ui_predicate, ref: "index.html:diskFilesystem"}
-      - {kind: ui_predicate, ref: "index.html:renderDisk"}
 
   - id: service-and-scrape-availability
     source: {kind: alert, ref: "Alertmanager service, systemd, scrape, log-burst, and cluster readiness signals"}
@@ -597,8 +592,6 @@ signals:
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_collect_for_publish"}
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_deliver"}
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_publish_run"}
-      - {kind: ui_predicate, ref: "index.html:alertRow"}
-      - {kind: ui_predicate, ref: "index.html:renderAlerts"}
 
   - id: scheduled-job-overdue
     source: {kind: timer, ref: "Packaged systemd timers and scheduled intake/rehearsal jobs"}
@@ -672,12 +665,10 @@ signals:
       - {kind: route, ref: /api/session-streams/v1/coordinators}
       - {kind: route, ref: /api/fleet/deliveries}
       - {kind: route, ref: /api/ops/v1/tool-readiness}
-      - {kind: ui_predicate, ref: "index.html:renderTools"}
       - {kind: route, ref: /api/git/pull-requests}
       - {kind: route, ref: /api/issues/upkeep}
       - {kind: route, ref: /api/state/owner-waits/v1}
       - {kind: route, ref: /api/state/owner-orders/v1}
-      - {kind: ui_predicate, ref: "index.html:renderBriefOwnerOrders"}
       - {kind: route, ref: "/api/state/page/v1/{kind}/{slug}"}
       - {kind: route, ref: "/api/state/page-live/v1"}
       - {kind: route, ref: "/api/state/page-live/v1/{kind}/{slug}"}
@@ -751,17 +742,11 @@ signals:
       - {kind: ui_predicate, ref: "fleet.html:cloudResultCell"}
       - {kind: ui_predicate, ref: "fleet.html:contactCells"}
       - {kind: ui_predicate, ref: "fleet.html:renderCloudSessions"}
-      - {kind: ui_predicate, ref: "index.html:workName"}
-      - {kind: ui_predicate, ref: "index.html:runningRow"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefRunning"}
-      - {kind: ui_predicate, ref: "index.html:cloudRow"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefCloud"}
-      - {kind: ui_predicate, ref: "index.html:endedRow"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefEnded"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
-      - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefOwners"}
+      - {kind: ui_predicate, ref: "index.html:renderNeeds"}
+      - {kind: ui_predicate, ref: "index.html:renderStandsStill"}
+      - {kind: ui_predicate, ref: "index.html:renderRuns"}
+      - {kind: ui_predicate, ref: "index.html:renderNewSinceYesterday"}
+      - {kind: ui_predicate, ref: "index.html:renderProblems"}
       - {kind: ui_predicate, ref: "fleet.html:ownerStateOf"}
       - {kind: ui_predicate, ref: "fleet.html:ownerLandedCell"}
       - {kind: ui_predicate, ref: "fleet.html:ownerNeedsCell"}
@@ -876,8 +861,8 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:renderAccountPlanCell"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountReadingCell"}
       - {kind: ui_predicate, ref: "machinery.js:tickAccountReadingAges"}
-      - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefLimits"}
+      - {kind: ui_predicate, ref: "index.html:accountWorkingEntry"}
+      - {kind: ui_predicate, ref: "index.html:renderAccounts"}
       - {kind: ui_predicate, ref: "machinery.js:renderPaceTable"}
       - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
       - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}

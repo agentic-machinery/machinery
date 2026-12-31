@@ -27,9 +27,10 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
@@ -67,6 +68,21 @@ _GAP_SHORT = {"dependency_unknown": "dep_unk", "scope_unknown": "scope_unk", "wo
 # Freshness bounds (seconds) for sections whose producer has no bound of its own in the reading.
 OWNER_WAITS_FRESH_S = 90.0
 TELEMETRY_FRESH_S = 300.0
+_PROMPTS_FRESH_S = 600.0  # not-a-parameter: matches prompts.html 10-minute age display bound
+_HOME_BRIEF_ITEMS_LIMIT = 25  # not-a-parameter: agreed Home brief result bound (#3973)
+_COMMIT_PREFIX_RE = re.compile(
+    r"^(?:feat|fix|chore|docs|refactor|perf|test|build|ci|style|revert)(?:\([^)]+\))?!?:\s*",
+    re.IGNORECASE,
+)
+_UNREAD_OWNER_STEP_STATES = frozenset({
+    "missing",
+    "outdated",
+    "next",
+    "does not count",
+    "done under an older plan",
+    "unknown",
+})
+_UNOWNED_AREA_STATES = frozenset({"unowned", "ended_without_successor", "missing"})
 
 
 def _map(value: object) -> Mapping[str, Any]:
@@ -169,8 +185,13 @@ def _readers() -> Any:
         ops_router,
         opsec_sanitize,
         owner_orders_router,
+        page_life,
+        page_life_router,
+        page_live,
         planning,
+        prompts_router,
         session_streams_router,
+        snapshot_store,
         state_helpers,
         state_router,
         subscription_usage,
@@ -181,8 +202,10 @@ def _readers() -> Any:
     return SimpleNamespace(account_logins=account_logins, ai_accounts=ai_accounts,
                            sanitize=occupancy_sanitize, config=config, delegate=delegate_router, prs=git_hygiene_router,
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
-                           ops=ops_router, opsec=opsec_sanitize, owner_orders=owner_orders_router, planning=planning,
-                           session_streams=session_streams_router, state_helpers=state_helpers, state=state_router,
+                           ops=ops_router, opsec=opsec_sanitize, owner_orders=owner_orders_router,
+                           page_life=page_life, page_life_router=page_life_router, page_live=page_live, planning=planning,
+                           prompts=prompts_router, session_streams=session_streams_router,
+                           snapshot_store=snapshot_store, state_helpers=state_helpers, state=state_router,
                            sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router,
                            workers=fleet_workers_router)
 
@@ -493,6 +516,33 @@ def _safe_url(value: object) -> str | None:
     return value if isinstance(value, str) and _GITHUB_URL.fullmatch(value) else None
 
 
+def _github_url_slug(url: str) -> str | None:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or (parsed.hostname or "").lower() != "github.com":
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    return f"{parts[0]}/{parts[1]}".lower() if len(parts) >= 2 else None
+
+
+def _safe_page_url(value: object, content_site: str | None) -> str | None:
+    if not isinstance(value, str) or any(ch.isspace() or not ch.isprintable() for ch in value):
+        return None
+    if _safe_url(value) or (content_site and value.startswith(f"{content_site}/")):
+        return value
+    return None
+
+
+def _registry_key(key: str, monitor: Any) -> str:
+    """Resolve a Monitor display key (e.g. ``lu``, ``kd``) back to its fleet registry key."""
+    return next((rk for rk, p in monitor.named.items() if p.key == key), key)
+
+
+def _is_confirmed_repo(reg_key: str, slug: str, confirmed: frozenset[tuple[str, str]] | None) -> bool:
+    if confirmed is None:
+        return True
+    return (reg_key, slug) in confirmed if slug else any(k == reg_key for k, _s in confirmed)
+
+
 def _repo_label(key: str, raw_name: object, private: bool, monitor: Any, readers: Any) -> str:
     if private:
         return "Private infrastructure" if key == "infra-private" else "Private repository"
@@ -555,6 +605,14 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     public = not is_private and repo_public
     withheld = item["title_withheld"] or (item["title"] is not None and not public)
     # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
+    if "results" in item:
+        raw_res = item.get("results")
+        safe_res = (
+            [r for r in raw_res if isinstance(r, Mapping) and (_safe_url(r.get("url")) or (isinstance(u := r.get("url"), str) and u.startswith("/") and not u.startswith("//")))]
+            if public and isinstance(raw_res, list) else []
+        )
+    else:
+        safe_res = None
     return {
         **item,
         "repository": repo if repo_public else None,
@@ -562,7 +620,7 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
         "title": None if withheld else _clean_text(item["title"], readers),
         "title_withheld": withheld,
         **({"progress": None} if not public and "progress" in item else {}),
-        **({"results": []} if not public and "results" in item else {}),
+        **({"results": safe_res} if safe_res is not None else {}),
     }
 
 
@@ -577,11 +635,24 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
     reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"] else None)
+    public_areas = _public_area_names()
+    stack: list[tuple[int, str | None]] = []
     items = []
     for item in work["items"]:
+        depth = item.get("depth") if isinstance(item.get("depth"), int) else 0
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        ancestor_area = next((a for _, a in reversed(stack) if a), None)
+        own_area = (
+            item["area"] if isinstance(item.get("area"), str) and item["area"] in public_areas
+            else item["title"] if not item.get("private") and isinstance(item.get("title"), str) and item["title"] in public_areas
+            else None
+        )
+        resolved_area = own_area or ancestor_area
+        stack.append((depth, resolved_area))
         started = _stamp(item["started_at"])
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
-        items.append({**_confirmed_title(item, confirmed, readers),
+        items.append({**_confirmed_title(item, confirmed, readers), "area": resolved_area,
                       "age_s": round(since) if since is not None and since >= 0 else None})
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
     return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None, "items": items}
@@ -646,47 +717,85 @@ def _brief_cloud(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
             "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
 
 
+@cache
+def _area_catalog() -> tuple[frozenset[str], dict[str, str]]:
+    """Public area allowlist and stream/lane/alias -> public area name map (never external_areas)."""
+    from lu_machinery.config_layer import ConfigLayerError, load_config_data  # noqa: PLC0415 - server reader only
+
+    names: set[str] = {"CTO"}
+    epic_labels: dict[int, str] = {}
+    labels: dict[str, str] = {"cto": "CTO"}
+    try:
+        rep = load_config_data("coordinator_reporting.yaml")
+    except (ConfigLayerError, OSError, ValueError):
+        rep = {}
+    for stream in (rep.get("streams") if isinstance(rep, Mapping) else None) or []:
+        if isinstance(stream, Mapping) and isinstance(nm := (stream.get("area_name") or stream.get("name")), str) and nm.strip():
+            clean = nm.strip()
+            names.add(clean)
+            if isinstance(ep := stream.get("epic"), int):
+                epic_labels[ep] = clean
+                labels[f"epic:{ep}"] = clean
+    for area in (rep.get("areas") if isinstance(rep, Mapping) else None) or []:
+        if isinstance(area, Mapping) and isinstance(nm := area.get("name"), str) and nm.strip():
+            clean = nm.strip()
+            names.add(clean)
+            if isinstance(aid := area.get("id"), str) and aid.strip():
+                k = aid.strip().lower()
+                labels[k] = labels[f"area:{k}"] = clean
+    try:
+        tax = load_config_data("fleet_taxonomy.yaml")
+    except (ConfigLayerError, OSError, ValueError):
+        tax = {}
+    for area_key, area_cfg in ((tax.get("areas") if isinstance(tax, Mapping) else None) or {}).items():
+        if not isinstance(area_key, str) or not isinstance(area_cfg, Mapping):
+            continue
+        matched = next((epic_labels[e["number"]] for e in area_cfg.get("epics") or [] if isinstance(e, Mapping) and isinstance(e.get("number"), int) and e["number"] in epic_labels), None)
+        if matched is not None:
+            for k in (area_key, *(a for a in (area_cfg.get("aliases") or []) if isinstance(a, str))):
+                labels.setdefault(k.strip().lower(), matched)
+    return frozenset(names), labels
+
+
+def _public_area_names() -> frozenset[str]:
+    return _area_catalog()[0]
+
+
+def _lane_display_name(lane: object) -> str | None:
+    if not isinstance(lane, str) or not lane.strip():
+        return None
+    raw = lane.strip()
+    return raw if raw == "Withheld" else _area_catalog()[1].get(raw.lower(), raw)
+
+
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     payload, bound = readers.journal.stored_owner_waits(ctx), int(OWNER_WAITS_FRESH_S)
     if payload is None or payload.get("availability") != "available":
         reason = "owner_waits_pending" if payload is None else f"owner_waits_{_token(payload.get('availability')) or 'unknown'}"
         return {**_brief_src("owner_waits", None, bound, now, reason=reason), "total": None, "items": [], "owner_waits": payload}
     projected = readers.journal._monitor_owner_waits(payload, monitor, confirmed)
-    meta, items = _brief_src("owner_waits", projected.get("as_of"), bound, now), projected.get("items") or []
+    meta = _brief_src("owner_waits", projected.get("as_of"), bound, now)
+    raw_items = projected.get("items") or []
+    items = [
+        {**item, "lane_label": _lane_display_name(item.get("lane"))}
+        if isinstance(item, Mapping) else item
+        for item in raw_items
+    ]
     known = meta["state"] != "unknown"
     return {**meta, "total": len(items) if known else None, "items": items if known else [], "owner_waits": projected}
 
 
-def _brief_owner_orders(
-    ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime,
-) -> dict[str, Any]:
+def _brief_owner_orders(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     payload, bound = readers.owner_orders.stored_owner_orders(ctx), int(OWNER_WAITS_FRESH_S)
     if payload is None or payload.get("availability") != "available":
-        reason = (
-            "owner_orders_pending"
-            if payload is None
-            else f"owner_orders_{_token(payload.get('availability')) or 'unknown'}"
-        )
-        return {
-            **_brief_src("owner_orders", None, bound, now, reason=reason),
-            "total_unproven": None,
-            "groups_total": None,
-            "overflow": None,
-            "counts": None,
-            "items": [],
-        }
+        reason = "owner_orders_pending" if payload is None else f"owner_orders_{_token(payload.get('availability')) or 'unknown'}"
+        return {**_brief_src("owner_orders", None, bound, now, reason=reason), "total_unproven": None, "groups_total": None, "overflow": None, "counts": None, "items": []}
     projected = readers.owner_orders._monitor_owner_orders(payload, monitor, confirmed)
     meta = _brief_src("owner_orders", projected.get("as_of"), bound, now)
     known = meta["state"] != "unknown"
-    items = (projected.get("items") or [])[:10] if known else []
-    return {
-        **meta,
-        "total_unproven": projected.get("total_unproven") if known else None,
-        "groups_total": projected.get("groups_total") if known else None,
-        "overflow": projected.get("overflow") if known else None,
-        "counts": projected.get("counts") if known else None,
-        "items": items,
-    }
+    return {**meta, "total_unproven": projected.get("total_unproven") if known else None, "groups_total": projected.get("groups_total") if known else None,
+            "overflow": projected.get("overflow") if known else None, "counts": projected.get("counts") if known else None,
+            "items": (projected.get("items") or [])[:10] if known else []}
 
 
 def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wait_whats: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
@@ -705,6 +814,10 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             "reporting_policy_unavailable" if data.get("reporting_policy_available") is not True else "coordinators_unavailable")
         return _brief_src("coordinators", None, bound, now, reason=reason), [], True
     meta, items = _brief_src("coordinators", None, bound, now, age_s=age), []
+    planned_starts: list[dict[str, str]] = []
+    areas_without_lead: list[dict[str, Any]] = []
+    stalled_areas: list[dict[str, Any]] = []
+    project_reasons: dict[str, str] = {}
     counts = {"working": 0, "waiting": 0, "attention": 0, "unowned": 0, "resting": 0, "unknown": 0, "total": 0}
     for row in data.get("coordinators") or []:
         # External registrations have no local turn to monitor in the brief.
@@ -712,6 +825,38 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             continue
         counts["total"] += 1
         os_val = row.get("owner_state")
+        name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
+        need_text = _clean_text(row.get("need"), readers, max_len=120)  # not-a-parameter: UI text clamp (#3973)
+        next_text = _clean_text(row.get("next"), readers, max_len=120)  # not-a-parameter: UI text clamp (#3973)
+        recorded_blocker = blocker if blocker and blocker.lower() != "none reported" else None
+        recorded_reason = need_text or recorded_blocker or next_text
+        row_repo = _token(row.get("repository"))
+        planned_at = _stamp(row.get("next_start")) if os_val == "planned" else None
+        if planned_at is not None:
+            counts["resting"] += 1
+            planned_starts.append({"name": name, "at": planned_at})
+            if row_repo and row_repo not in project_reasons:
+                project_reasons[row_repo] = recorded_reason or "planned to start"
+            continue
+        if row_repo and row_repo not in project_reasons:
+            if recorded_reason:
+                project_reasons[row_repo] = recorded_reason
+            elif row.get("resting") is True or os_val == "resting":
+                project_reasons[row_repo] = "resting"
+        if isinstance(os_val, str) and os_val in _UNOWNED_AREA_STATES:
+            areas_without_lead.append({
+                "name": name, "owner_state": os_val, "has_lead": False,
+                "since": _stamp(row.get("ended_at") or row.get("last_report_at")),
+                "owner_reason": None, "url": "/fleet#owners",
+            })
+        elif name != "CTO" and (row.get("owner_kind") in ("turn", "driver") or row.get("state") in ("running", "waiting")) and (
+            os_val == "silent" or (os_val == "waits" and isinstance(w_rows := row.get("workers"), list) and len(w_rows) == 0)
+        ):
+            stalled_areas.append({
+                "name": name, "owner_state": str(os_val), "has_lead": True,
+                "since": _stamp(row.get("last_report_at") or row.get("since_at")),
+                "owner_reason": None, "url": "/fleet#owners",
+            })
         if row.get("attention") is True:
             counts["attention"] += 1
         elif os_val == "works" or (os_val is None and row.get("state") == "running"):
@@ -724,7 +869,6 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             counts["resting"] += 1
         else:
             counts["unknown"] += 1
-        name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
         # What a coordinator reported before it ended blocks nobody any more.
         has_blocker = bool(row.get("roster_state") == "assigned" and blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
         is_missing = row.get("state") == "missing"
@@ -736,29 +880,57 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
         details = [*([ "ended without a successor"] if is_ended_no_succ else ["not running"] if is_missing else []),
                    *(["late report (overdue)" if late_only else "report overdue"] if is_overdue else []),
                    *([blocker] if has_blocker and blocker else [])]
-        who = "CTO / launcher" if (is_missing or is_ended_no_succ) else (f"{name} coordinator" if name != "CTO" else "CTO")
+        who = "CTO" if (is_missing or is_ended_no_succ) else (name if name != "CTO" else "CTO")
+        next_step = (
+            "The CTO starts a successor" if (is_missing or is_ended_no_succ)
+            else "Expected to report in" if late_only
+            else "Working on the blocker" if has_blocker
+            else "The CTO checks on it"
+        )
         items.append({"_tier": 5 if late_only else 1, "kind": "coordinator", "source": "coordinators", "title": name, "who": who,
+                      "next_step": next_step,
                       "detail": " · ".join(details) or "needs attention", "url": "/fleet#owners",
                       "project_name": None, "since": _stamp(row.get("last_report_at"))})
     meta["owners"] = counts
+    meta["planned_starts"] = sorted(planned_starts, key=lambda x: (x["at"], x["name"].lower()))
+    meta["areas_without_lead"] = sorted(areas_without_lead, key=lambda x: x["name"].lower())
+    meta["stalled_areas"] = sorted(stalled_areas, key=lambda x: x["name"].lower())
+    meta["project_reasons"] = project_reasons
     return meta, items, bool(items) or meta["state"] != "fresh"
 
 
 def _brief_sign_ins(readers: Any, now: datetime) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Codex logins that only a person can repair, from the Monitor's last round over all servers."""
+    """Account logins that only a person can repair, from the Monitor's last round over all servers."""
     bound, stored = int(readers.account_logins.TTL_S * 2), readers.account_logins.needed_sign_ins()
     if stored is None:
         return _brief_src("sign_ins", None, bound, now, reason="sign_ins_not_checked_yet"), []
     asked_at, rows = stored
     items = []
     for row in rows:
-        server = row["server"] if row["server"] == "main" or readers.sanitize.opaque_host_id(row["server"]) else "another server"
-        end = row["expires_at"]
-        ended = not row["logged_in"] or end is None or datetime.fromisoformat(end) <= now
-        items.append({"_tier": 0, "kind": "sign_in", "source": "sign_ins", "title": f"{row['account']} on {server}", "who": "Owner",
-                      "detail": "sign in again" + (", it does not work now" if ended else f" before {end[:10]}, it works until then"),
-                      "url": "/subscriptions", "project_name": None, "since": None})
-    return _brief_src("sign_ins", None, bound, now, age_s=max(0.0, (now - asked_at).total_seconds())), items
+        if not isinstance(row, Mapping):
+            continue
+        raw_srv = row.get("server")
+        server = raw_srv if raw_srv == "main" or (isinstance(raw_srv, str) and readers.sanitize.opaque_host_id(raw_srv)) else "another server"
+        acct_name = str(row.get("account") or "Account")
+        end = _stamp(row.get("expires_at"))
+        ended = row.get("logged_in") is not True or end is None or datetime.fromisoformat(end.replace("Z", "+00:00")) <= now
+        items.append({"_tier": 0, "kind": "sign_in", "source": "sign_ins", "title": f"{acct_name} on {server}", "who": "Owner",
+                      "account": acct_name, "pool_id": readers.subscriptions.POOL_IDS.get(acct_name),
+                      "detail": "sign in again" + (", it does not work now" if (ended or end is None) else f" before {end[:10]}, it works until then"),
+                      "urgent": ended, "url": "/subscriptions", "project_name": None, "since": None})
+    cached_fn = getattr(readers.account_logins, "cached_snapshot", None)
+    snap = cached_fn(now) if callable(cached_fn) else None
+    coverage_gap = False
+    if isinstance(snap, Mapping):
+        for group_key in ("accounts", "servers"):
+            raw_group = snap.get(group_key)
+            if isinstance(raw_group, list) and any(isinstance(r, Mapping) and r.get("logged_in") is None for r in raw_group):
+                coverage_gap = True
+                break
+    return _brief_src(
+        "sign_ins", None, bound, now, age_s=max(0.0, (now - asked_at).total_seconds()),
+        state="partial" if coverage_gap else None, reason="some_sign_ins_unreadable" if coverage_gap else None,
+    ), items
 
 
 def _is_auto_dep_pr(pr: Mapping[str, Any]) -> bool:
@@ -768,7 +940,14 @@ def _is_auto_dep_pr(pr: Mapping[str, Any]) -> bool:
 
 
 def _brief_prs_and_repos(
-    ctx: Any, readers: Any, monitor: Any, now: datetime, wait_refs: set[str],
+    ctx: Any,
+    readers: Any,
+    monitor: Any,
+    now: datetime,
+    wait_refs: set[str],
+    active_task_ids: frozenset[str] = frozenset(),
+    active_pr_urls: frozenset[str] = frozenset(),
+    confirmed: frozenset[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int, dict[str, Any], list[str]]:
     prs, bound = readers.prs, int(readers.prs.PULL_REQUESTS_FRESHNESS_BOUND_S)
     stored = prs.stored_pull_requests(ctx, schedule_refresh=False)
@@ -778,25 +957,36 @@ def _brief_prs_and_repos(
     # Read live_by_repository strictly cache-only (wake=False); git_hygiene_router._live_workers wakes a dormant writer.
     active_reading = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
     live_workers: dict[str, int] | None = None
+    running_task_ids: set[str] = set(active_task_ids)
     if active_reading is not None and active_reading[1] <= prs.LIVE_WORKERS_MAX_AGE_S:
         raw_counts = active_reading[0].get("live_by_repository") if isinstance(active_reading[0], dict) else None
         if isinstance(raw_counts, dict):
             live_workers = {k: v for k, v in raw_counts.items() if isinstance(k, str) and type(v) is int}
+        raw_tasks = active_reading[0].get("tasks") if isinstance(active_reading[0], dict) else None
+        if isinstance(raw_tasks, list):
+            for task in raw_tasks:
+                if isinstance(task, Mapping) and isinstance(tid := task.get("task_id"), str) and tid:
+                    running_task_ids.add(tid)
     payload = prs._with_live_workers(stored[0], live_workers)
     if payload.get("status") != "ok":
         return _brief_src("pull_requests", payload.get("observed_at"), bound, now, reason=f"pull_requests_{_token(payload.get('reason')) or 'unknown'}"), [], 0, empty_repos, []
     items: list[dict[str, Any]] = []
     auto_deps: list[tuple[str, bool]] = []
     private_count, repo_rows, unreadable, main_ci_problem = 0, [], [], False
+    open_prs_by_repo: dict[tuple[str, int], dict[str, Any]] = {}
     for row in payload.get("repositories") or []:
-        if not isinstance(row, Mapping) or (key := _token(row.get("key"))) is None or key in monitor.hidden:
+        if not isinstance(row, Mapping) or (key := _token(row.get("key"))) is None:
             continue
-        private = row.get("private") is not False
-        label, main_ci = _repo_label(key, row.get("name"), private, monitor, readers), _token(_map(row.get("default_branch")).get("ci"))
+        reg_key = _registry_key(key, monitor)
+        if key in monitor.hidden or reg_key in monitor.hidden:
+            continue
+        repo_slug = str(row.get("repository") or "").strip().lower()
+        private = row.get("private") is not False or not _is_confirmed_repo(reg_key, repo_slug, confirmed)
+        label, main_ci = _repo_label(reg_key, row.get("name"), private, monitor, readers), _token(_map(row.get("default_branch")).get("ci"))
         main_ci_problem = main_ci_problem or main_ci in {"failure", "error"}
         pr_list = row.get("pull_requests") or []
         summary = {
-            "name": label, "private": private, "status": _token(row.get("status")) or "unknown",
+            "key": None if private else reg_key, "name": label, "private": private, "status": _token(row.get("status")) or "unknown",
             "reason": _token(row.get("reason")), "unknown_since": _stamp(row.get("unknown_since")),
             "open": _count(row.get("open_total")), "missing": _count(row.get("missing")),
             "coverage_note": row.get("coverage_note"), "missing_heads": _count(row.get("missing_heads")), "main_ci": main_ci,
@@ -816,9 +1006,16 @@ def _brief_prs_and_repos(
             drafts += draft
             held += on_hold
             queued += bool(pr.get("queue"))
+            if not private and repo_slug and (pr_num := _count(pr.get("number"))) is not None:
+                open_prs_by_repo[(repo_slug, pr_num)] = {"number": pr_num, "title": str(pr.get("title") or ""), "created_at": _stamp(pr.get("created_at")), "draft": draft}
             if draft or on_hold:
                 continue
             if not (ci_bad or ms in {"blocked", "dirty", "behind"}):
+                continue
+            # Pull requests whose author is still working on them are not wrong.
+            pr_task = pr.get("task_reference")
+            pr_url = _safe_url(pr.get("url"))
+            if (isinstance(pr_task, str) and pr_task in running_task_ids) or (pr_url and pr_url in active_pr_urls):
                 continue
             if private:
                 private_count += 1
@@ -830,13 +1027,15 @@ def _brief_prs_and_repos(
                 auto_deps.append((label, ci_bad))
                 continue
             why = "checks failed" if ci_bad else {"dirty": "merge conflict", "behind": "behind main"}.get(str(ms), "cannot merge")
+            needs_repair = ci_bad or ms in {"dirty", "behind"}
             items.append({"_tier": 3 if ci_bad else 4,
-                          "kind": "pull_request", "source": "pull_requests",
+                          "kind": "pull_request", "source": "pull_requests", "repository": reg_key,
                           "title": _clean_text(pr.get("title"), readers, max_len=110) or f"PR #{num}",
                           "ref_label": f"#{num}" if num else None, "project_name": label,
-                          "who": "PR author" if ci_bad or ms in {"dirty", "behind"} else "Reviewer / PR author",
+                          "who": "Nobody has it yet" if needs_repair else "Waiting for a reviewer",
+                          "next_step": "Needs a worker to repair and merge" if needs_repair else "Waiting for review approval",
                           "detail": why,
-                          "url": _safe_url(pr.get("url")) or "/pull-requests", "since": _stamp(pr.get("created_at"))})
+                          "url": pr_url or "/pull-requests", "since": _stamp(pr.get("created_at"))})
         summary.update(drafts=drafts, held=held, queued=queued)
     if auto_deps:
         dep_repos = list(dict.fromkeys(r for r, _ in auto_deps))
@@ -846,12 +1045,16 @@ def _brief_prs_and_repos(
         items.append({"_tier": 6, "kind": "dependency_updates", "source": "pull_requests", "count": n,
                       "title": f"{n} automated dependency update{'s' if n != 1 else ''}", "ref_label": None,
                       "project_name": dep_repos[0] if len(dep_repos) == 1 else None,
-                      "who": "PR author", "detail": dep_why, "url": "/pull-requests", "since": None})
+                      "who": "Technical debt and hygiene", "next_step": "Updates or closes them",
+                      "detail": dep_why, "url": "/pull-requests", "since": None})
     reason = "some_repositories_unreadable" if unreadable or payload.get("coverage_partial") else None
     if not reason and any(row["coverage_note"] for row in repo_rows):
         reason = "pull_request_counts_incomplete"
     meta = _brief_src("pull_requests", payload.get("observed_at"), bound, now, state="partial" if reason else None, reason=reason)
-    return meta, items, private_count, {"repositories": repo_rows, "unattributed_workers": _count(payload.get("live_workers_unattributed")), "main_ci_problem": main_ci_problem}, unreadable
+    return meta, items, private_count, {
+        "repositories": repo_rows, "unattributed_workers": _count(payload.get("live_workers_unattributed")),
+        "main_ci_problem": main_ci_problem, "_open_prs_by_repo": open_prs_by_repo,
+    }, unreadable
 
 
 def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime, wait_refs: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
@@ -887,7 +1090,7 @@ def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime
         resolved = _clean_text(row.get("title") or issue_titles.get(ref.lower()), readers, max_len=100)
         items.append({"_tier": 2, "_weight": -(total or 0), "_direct": -(direct or 0),
                       "kind": "issue", "source": "planning", "title": resolved or f"Issue #{num}",
-                      "ref_label": f"#{num}" if resolved else None, "project_name": proj, "who": f"{proj} stream",
+                      "ref_label": f"#{num}" if resolved else None, "project_name": proj, "who": f"{proj} lead",
                       "detail": f"blocks {total} issue{'s' if total != 1 else ''}" if total else "blocks other issues",
                       "url": _safe_url(f"https://github.com/{slug}/issues/{num}") or "/projects", "since": _stamp(row.get("created_at"))})
     state = status if status in {"partial", "stale"} else None
@@ -955,41 +1158,21 @@ def _brief_credit_rows(
     return credit_rows, credit_statuses, credit_models
 
 
-def _brief_pace_credit_rows(
-    ctx: Any,
-    readers: Any,
-    credit_rows: list[dict[str, Any]],
-    credit_models: Mapping[str, Any],
-) -> list[dict[str, Any]]:
+def _brief_pace_credit_rows(ctx: Any, readers: Any, credit_rows: list[dict[str, Any]], credit_models: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Ensure brief.pace shows 'not measured' for configured pools & Google AI plans when ai_accounts cache is cold."""
     ai, subs = readers.ai_accounts, readers.subscriptions
     stored = readers.state_helpers.cache_get_stored(readers.state_helpers.ctx_scoped_ttl_key(ctx, ai._SCHEMA))
     if stored is not None and isinstance(stored[0], dict):
         return credit_rows
-    out = list(credit_rows)
-    seen = {str(r.get("id") or "") for r in out}
+    out, seen, unk = list(credit_rows), {str(r.get("id") or "") for r in credit_rows}, ai._figure(None, "unknown", None)
     for pool, model in credit_models.items():
-        if pool in seen or not isinstance(model, Mapping) or not model.get("enabled"):
-            continue
-        acct_name = model.get("account")
-        if not isinstance(acct_name, str) or not acct_name:
-            continue
-        unit = ai.panel_values.choice(model.get("unit"), subs.CREDIT_UNITS) or "USD"
-        out.append(ai._credit(
-            pool, acct_name, unit,
-            left=ai._figure(None, "unknown", None),
-            expiry=ai._figure(None, "unknown", None),
-        ))
-        seen.add(pool)
-    for account_key in ("a", "b"):  # not-a-parameter: Google AI plan slots shown as unmeasured while local cache warms
-        cid = f"gemini:{account_key}:api_credit"
-        if cid not in seen:
-            out.append(ai._credit(
-                cid, f"Google AI plan {account_key}", "USD",
-                spent=ai._figure(None, "unknown", None),
-                left=ai._figure(None, "unknown", None),
-                expiry=ai._figure(None, "unknown", None),
-            ))
+        if pool not in seen and isinstance(model, Mapping) and model.get("enabled") and isinstance(acct := model.get("account"), str) and acct:
+            unit = ai.panel_values.choice(model.get("unit"), subs.CREDIT_UNITS) or "USD"
+            out.append(ai._credit(pool, acct, unit, left=unk, expiry=unk))
+            seen.add(pool)
+    for key in ("a", "b"):  # not-a-parameter: Google AI plan slots shown as unmeasured while local cache warms
+        if (cid := f"gemini:{key}:api_credit") not in seen:
+            out.append(ai._credit(cid, f"Google AI plan {key}", "USD", spent=unk, left=unk, expiry=unk))
     return out
 
 
@@ -1050,10 +1233,27 @@ def _brief_running_out(
         fault = "no_limit_reading"
     meta = _brief_src("ai_accounts", min(stamps) if stamps else None, int(subs.STALE_AFTER_S), now,
                       reason=fault, state="partial" if fault and stamps else None)
-    ranked = [*limits["runs_out"], *limits["unspent"]]
-    return {**meta, "lead": limits["lead"], "items": ranked[:10], "total": len(ranked),
+    routed_pools = set((config or {}).get("subscription_pools") or ())
+
+    def _is_primary_routed(item: Mapping[str, Any]) -> bool:
+        return item.get("window") != "credit" and (config is None or str(item.get("pool_id") or "") in routed_pools)
+
+    runs_out_sorted = [
+        {**item, "routed_primary": _is_primary_routed(item)}
+        for item in sorted(limits["runs_out"], key=lambda i: (0 if _is_primary_routed(i) else 1, 0 if i.get("exhausted") else 1, i["runs_out_in_s"] if i.get("runs_out_in_s") is not None else math.inf, -(i.get("shortfall_s") or 0), i.get("id") or ""))
+    ]
+    ranked = [*runs_out_sorted, *({**item, "routed_primary": _is_primary_routed(item)} for item in limits["unspent"])]
+    unmeasured_weekly = sorted({
+        name for name, pool_id in subs.shown_pool_ids().items()
+        if (config is None or pool_id in routed_pools) and _map((row := rows.get(name, {})).get("plan")).get("ended") is not True
+        and (_map(row.get("reading")).get("status") != "fresh" or _map(row.get("weekly")).get("status") != "ok" or subs._window_used_pct(_map(row.get("weekly"))) is None)
+    })
+    unforecast_primary_count = sum(1 for item in limits["unknown"] if isinstance(item, Mapping) and item.get("window") == "weekly" and _is_primary_routed(item) and str(item.get("account") or "") not in unmeasured_weekly)
+    return {**meta, "lead": runs_out_sorted[0] if runs_out_sorted else limits["lead"], "items": ranked[:20], "total": len(ranked),
             "runs_out_count": len(limits["runs_out"]), "unspent_count": len(limits["unspent"]),
             "fine_count": len(limits["fine"]), "unknown_count": len(limits["unknown"]),
+            "unmeasured_weekly_accounts": unmeasured_weekly,
+            "unforecast_primary_count": unforecast_primary_count,
             "unknown_items": limits["unknown"][:5], "more_url": "/subscriptions"}
 
 
@@ -1065,16 +1265,20 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
     h_bound, h_obs = int(ms.HISTORY_FRESHNESS_BOUND_SECONDS), _stamp(history.get("observed_at"))
     items: list[dict[str, Any]] = []
     unreadable: list[str] = []
+    public_by_project: dict[str, int] = {}
     total_24h, private_24h, covered_repos = 0, 0, 0
     if history.get("status") == "pending" or h_obs is None:
         h_meta = _brief_src("milestones_history", None, h_bound, now, reason=f"milestones_history_{_token(history.get('status')) or 'pending'}")
     else:
         cutoff = datetime.fromisoformat(h_obs.replace("Z", "+00:00")) - timedelta(hours=24)
         for repo in history.get("repositories") or []:
-            if not isinstance(repo, Mapping) or (key := _token(repo.get("key"))) is None or key in monitor.hidden:
+            if not isinstance(repo, Mapping) or (key := _token(repo.get("key"))) is None:
+                continue
+            reg_key = _registry_key(key, monitor)
+            if key in monitor.hidden or reg_key in monitor.hidden:
                 continue
             private = repo.get("private") is not False
-            label, n24 = _repo_label(key, repo.get("name"), private, monitor, readers), _count(repo.get("landed_24h_total"))
+            label, n24 = _repo_label(reg_key, repo.get("name"), private, monitor, readers), _count(repo.get("landed_24h_total"))
             if repo.get("status") != "ok" or repo.get("covered") is not True or n24 is None:
                 unreadable.append(label)
                 continue
@@ -1082,12 +1286,14 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
             if private:
                 private_24h += n24
                 continue
+            if n24 > 0:
+                public_by_project[label] = public_by_project.get(label, 0) + n24
             for pr in repo.get("landed_recently") or []:
                 if not isinstance(pr, Mapping) or (at := _stamp(pr.get("merged_at"))) is None or datetime.fromisoformat(at.replace("Z", "+00:00")) < cutoff:
                     continue
                 num = _count(pr.get("number"))
                 items.append({"kind": "pr", "source": "milestones_history", "project": label,
-                              "project_key": monitor.named[key].key if key in monitor.named else None, "number": num,
+                              "project_key": monitor.named[reg_key].key if reg_key in monitor.named else None, "number": num,
                               "title": _clean_text(pr.get("title"), readers, max_len=110) or f"PR #{num}",
                               "url": _safe_url(pr.get("url")) or "/projects", "at": at})
         h_meta = (
@@ -1132,6 +1338,7 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
                     if e["type"] in {"decision", "applied"} and occurred >= cutoff:
                         proj_row = visible[e["project"]]
                         journal_count += 1
+                        public_by_project[proj_row["label"]] = public_by_project.get(proj_row["label"], 0) + 1
                         items.append({"kind": e["type"], "source": "journal", "project": proj_row["label"], "project_key": proj_row["key"],
                                       "number": None, "title": _clean_text(e.get("headline"), readers, max_len=110) or e["type"], "url": "/journal", "at": at})
                 j_truncated = j_payload.get("next_offset") is not None and (oldest is None or oldest > cutoff)
@@ -1146,11 +1353,399 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
             else:
                 j_meta = j_raw_meta
     items.sort(key=lambda i: i.get("at") or "", reverse=True)
+    by_project: list[dict[str, Any]] = [
+        {"project": label, "count": count, "private": False}
+        for label, count in public_by_project.items()
+        if count > 0
+    ]
+    if private_24h > 0:
+        by_project.append({"project": "Private work", "count": private_24h, "private": True})
+    by_project.sort(key=lambda r: (-r["count"], r["project"].lower()))
     sources = {"milestones_history": h_meta, "journal": j_meta}
     comb = _combine_brief(sources)
     return {**comb, "sources": sources, "total_24h": total_24h + journal_count if covered_repos > 0 else None,
             "journal_24h_total": journal_count if j_meta["state"] in {"fresh", "partial"} else None,
-            "private_24h_total": private_24h, "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
+            "private_24h_total": private_24h, "by_project": by_project if covered_repos > 0 else [],
+            "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
+
+
+def _strip_commit_prefix(text: str) -> str:
+    return _COMMIT_PREFIX_RE.sub("", text).strip() or text
+
+
+def _brief_prompt_surprises(ctx: Any, readers: Any, owner_waits_payload: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
+    """Surprises of the regular prompts waiting for the owner's word or never shown yet."""
+    bound, key = int(_PROMPTS_FRESH_S), readers.state_helpers.ctx_scoped_ttl_key(ctx, "prompts", "v1")
+    try:
+        waits_data = owner_waits_payload if isinstance(owner_waits_payload, Mapping) else {"availability": "unavailable"}
+        computed = readers.state_helpers.cache_get_or_compute(
+            key, readers.prompts.CACHE_S, lambda: readers.prompts.view(ctx.roots.batch_state_dir, now, waits=lambda: waits_data),
+        )
+        answer: Mapping[str, Any] | None = computed if isinstance(computed, Mapping) else None
+    except readers.prompts.calendar.CalendarError as exc:
+        return {**_brief_src("regular_prompts", None, bound, now, reason=f"prompts_{_token(exc.code) or 'unreadable'}"), "total": None, "items": [], "more_url": "/prompts"}
+    if not isinstance(answer, Mapping):
+        return {**_brief_src("regular_prompts", None, bound, now, reason="prompts_unreadable"), "total": None, "items": [], "more_url": "/prompts"}
+    meta, surprises = _brief_src("regular_prompts", answer.get("as_of"), bound, now), answer.get("surprises")
+    if surprises is None:
+        return {**meta, "total": 0 if meta["state"] != "unknown" else None, "items": [], "more_url": "/prompts"}
+    if not isinstance(surprises, Mapping) or surprises.get("readable") is False:
+        return {**_brief_src("regular_prompts", answer.get("as_of"), bound, now, reason="prompt_surprises_unreadable"), "total": None, "items": [], "more_url": "/prompts"}
+    items = []
+    for row in surprises.get("shown") or []:
+        if not isinstance(row, Mapping) or row.get("verdict") or row.get("status") == "running":
+            continue
+        priv, rep = row.get("private") is True, row.get("reported") is True
+        day_raw = row.get("day")
+        items.append({
+            "kind": "needs_verdict" if rep else "unshown",
+            "title": None if (priv or not rep) else _clean_text(row.get("title"), readers, max_len=120),  # not-a-parameter: UI text clamp (#3973)
+            "project": None if priv else _clean_text(row.get("project"), readers, max_len=80),  # not-a-parameter: UI text clamp (#3973)
+            "private": priv, "day": str(day_raw)[:10] if isinstance(day_raw, str) and len(day_raw) >= 10 else None, "url": "/prompts",
+        })
+    items.sort(key=lambda s: (0 if s["kind"] == "needs_verdict" else 1, s["day"] or ""))
+    nv = sum(1 for s in items if s["kind"] == "needs_verdict")
+    return {
+        **meta, "total": len(items) if meta["state"] != "unknown" else None,
+        "needs_verdict_total": nv if meta["state"] != "unknown" else None,
+        "unshown_total": (len(items) - nv) if meta["state"] != "unknown" else None,
+        "items": items[:_HOME_BRIEF_ITEMS_LIMIT], "more_url": "/prompts",
+    }
+
+
+def _stored_pages_snapshot(ctx: Any, readers: Any, now: datetime) -> tuple[Mapping[str, Any], float] | None:
+    if not readers.snapshot_store.is_snapshot_serve_mode(ctx):
+        stored = readers.page_life_router.stored_snapshot(ctx, schedule_refresh=False)
+        if stored is not None and isinstance(stored[0], Mapping):
+            return (stored[0], stored[1])
+    reader = readers.snapshot_store.get_snapshot_reader(ctx)
+    rec = reader.read_page_view("list") or reader.read_snapshot("state:pages:v1")
+    if rec is not None and not rec.unavailable and rec.status_code == 200:
+        try:
+            parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
+        except (ValueError, RecursionError):
+            return None
+        return (parsed, max(0.0, now.timestamp() - rec.collected_at)) if isinstance(parsed, Mapping) else None
+    return None
+
+
+def _iter_stored_pages(snapshot: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    pages_val = snapshot.get("pages")
+    if isinstance(pages_val, list):
+        raw_states = snapshot.get("row_states")
+        states: list[Any] = raw_states if isinstance(raw_states, list) else []
+        return [
+            (p, states[idx] if isinstance(idx := p.get("row_state"), int) and 0 <= idx < len(states) and isinstance(states[idx], Mapping) else p)
+            for p in pages_val if isinstance(p, Mapping)
+        ]
+    pages_map = pages_val if isinstance(pages_val, Mapping) else snapshot.get("page_index")
+    return [(p, p) for p in pages_map.values() if isinstance(p, Mapping)] if isinstance(pages_map, Mapping) else []
+
+
+def _public_content_site() -> str | None:
+    try:
+        from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo  # noqa: PLC0415
+
+        host = resolve_active_fleet_repo("public").active_github.partition("/")[2]
+        return f"https://{host}" if host.endswith(".github.io") else None
+    except (FleetRepoError, ImportError, OSError, RuntimeError):
+        return None
+
+
+def _page_unread_by_owner(page: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+    if (state.get("plan_status") or page.get("plan_status")) in ("planned_without_files", "coverage"):
+        return False
+    steps = state.get("steps")
+    if isinstance(steps, list):
+        return any(
+            isinstance(s, Mapping) and s.get("id") == "owner_read"
+            and isinstance(st := s.get("status"), str) and st in _UNREAD_OWNER_STEP_STATES
+            for s in steps
+        )
+    if any(isinstance(raw := state.get(f, page.get(f)), list) and "owner_read" in raw for f in ("missing_steps", "invalid_steps", "attention_steps")):
+        return True
+    return _map(state.get("next_action") or page.get("next_action")).get("step_id") == "owner_read"
+
+
+def _stored_journal_payload(ctx: Any, readers: Any) -> tuple[Mapping[str, Any] | None, str | None]:
+    if not readers.snapshot_store.is_snapshot_serve_mode(ctx):
+        with readers.journal._JOURNAL_HTTP_CACHE_LOCK:
+            cached = [(0 if k[3] == "24h" else 1, ts, str(k[3]), val) for k, (ts, val) in readers.journal._JOURNAL_HTTP_CACHE.items()
+                      if len(k) >= 4 and k[1] is None and k[2] is None and k[3] in {"24h", "7d", "30d", "all"}]
+        if cached:
+            _, _, since_key, best = max(cached, key=lambda row: (row[0], row[1]))
+            return (best, _token(_map(best.get("filters")).get("since")) or since_key) if isinstance(best, Mapping) else (None, None)
+    reader = readers.snapshot_store.get_snapshot_reader(ctx)
+    for snap_key in ("journal:monitor", "journal:default", "journal:monitor:24h:100"):
+        rec = reader.read_snapshot(snap_key)
+        if rec is None or rec.unavailable or rec.status_code != 200:
+            continue
+        try:
+            parsed = json_depth.loads(rec.body, max_depth=32)  # not-a-parameter: JSON nesting guard (#3973)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, Mapping):
+            since_val = _token(_map(parsed.get("filters")).get("since")) or ("24h" if snap_key == "journal:monitor:24h:100" else "7d")
+            return parsed, since_val
+    return None, None
+
+
+def _brief_page_history_and_new(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build unread_lessons and new_since_yesterday (<=25 items) from stored page history and journal."""
+    from .panel_values import timestamp  # noqa: PLC0415 - server reader only
+
+    p_bound, stored_pages = int(readers.page_life_router.STALE_AFTER_SECONDS), _stored_pages_snapshot(ctx, readers, now)
+    yesterday_day = (now.astimezone(UTC).date() - timedelta(days=1)).isoformat()  # not-a-parameter: calendar yesterday (#3973)
+    yesterday_dt = datetime(now.year, now.month, now.day, tzinfo=UTC) - timedelta(days=1)  # not-a-parameter: calendar yesterday (#3973)
+    unread_count, page_items = 0, []
+    if stored_pages is None:
+        pages_meta = _brief_src("page_history", None, p_bound, now, reason="page_life_not_ready")
+    elif stored_pages[0].get("availability") != "ok":
+        pages_meta = _brief_src("page_history", stored_pages[0].get("collected_at"), p_bound, now, reason=_token(stored_pages[0].get("reason")) or "page_life_unavailable")
+    else:
+        snap, age_s = stored_pages
+        pages_meta, content_site = _brief_src("page_history", snap.get("collected_at"), p_bound, now, age_s=age_s), _public_content_site()
+        for page, state in _iter_stored_pages(snap):
+            if _page_unread_by_owner(page, state):
+                unread_count += 1
+            if (state.get("plan_status") or page.get("plan_status")) == "coverage":
+                continue
+            sel = _map(_map(page.get("versions")).get("selected"))
+            sel_ver, sel_date = sel.get("version"), sel.get("date")
+            if not (isinstance(sel_ver, str) and sel_ver.strip() and isinstance(sel_date, str) and len(sel_date) >= 10 and sel_date[:10] >= yesterday_day):
+                continue
+            pub_at = _stamp(page.get("published_at"))
+            at_val = pub_at if (pub_at and datetime.fromisoformat(pub_at.replace("Z", "+00:00")) >= yesterday_dt) else sel_date[:10]
+            kind, slug, raw_url = str(page.get("kind") or ""), str(page.get("slug") or ""), page.get("url")
+            direct = _safe_page_url(_map(_map(state.get("places")).get("public_site")).get("url"), content_site) or _safe_page_url(raw_url, content_site)
+            if direct is None and content_site and isinstance(raw_url, str) and raw_url.startswith("/") and not raw_url.startswith("//"):
+                direct = _safe_page_url(f"{content_site}{raw_url}", content_site)
+            page_items.append({
+                "kind": "page", "page_kind": kind or None,
+                "title": _clean_text(page.get("title") or slug.replace("-", " "), readers, max_len=120) or slug or "Untitled page",  # not-a-parameter: UI text clamp (#3973)
+                "what_changed": _clean_text(sel.get("change"), readers, max_len=160), "version": sel_ver.strip(), "at": at_val,  # not-a-parameter: UI text clamp (#3973)
+                "url": direct or (f"/pages?page={quote(f'{kind}/{slug}', safe='/')}" if kind and slug else "/pages"),
+            })
+    unread_lessons = {**pages_meta, "total": unread_count if pages_meta["state"] != "unknown" else None, "url": "/pages"}
+
+    j_bound, (j_payload, j_window), journal_items = int(readers.journal.JOURNAL_FRESHNESS_BOUND_S), _stored_journal_payload(ctx, readers), []
+    confirmed_slugs = {slug.lower() for _k, slug in confirmed}
+    if j_payload is None:
+        j_meta = _brief_src("journal", None, j_bound, now, reason="journal_not_cached")
+    elif j_payload.get("availability") not in (None, "available"):
+        j_meta = _brief_src("journal", None, j_bound, now, reason=f"journal_{_token(j_payload.get('availability')) or 'unavailable'}")
+    else:
+        j_raw_meta = _brief_src("journal", j_payload.get("observed_at"), j_bound, now)
+        if j_raw_meta["state"] != "unknown":
+            raw_projects, raw_entries = j_payload.get("projects") or [], j_payload.get("entries") or []
+            if "monitor" in j_payload:
+                visible: dict[str, dict[str, Any]] = {}
+                for r in raw_projects:
+                    if not isinstance(r, Mapping) or not isinstance(pkey := r.get("key"), str) or r.get("private") is True:
+                        continue
+                    if pkey in ("fleet", "repo:fleet"):
+                        visible[pkey] = {"label": str(r.get("label") or "Fleet"), "repository": None}
+                        continue
+                    reg_key = _registry_key(pkey[5:] if pkey.startswith("repo:") else pkey, monitor)
+                    slug = monitor.active_slugs.get(reg_key)
+                    if reg_key not in monitor.hidden and slug is not None and (reg_key, slug.lower()) in confirmed:
+                        visible[pkey] = {"label": str(r.get("label") or reg_key), "repository": reg_key}
+            else:
+                proj_map = readers.journal._monitor_journal_projects(raw_projects, monitor, confirmed)
+                visible = {rk: {"label": row["label"], "repository": None if rk == "fleet" else rk} for rk, row in proj_map.items()}
+            visible_entries = [e for e in raw_entries if isinstance(e, Mapping) and e.get("project") in visible]
+            oldest, j_partial = None, (j_payload.get("coverage_partial") is True or not isinstance(j_payload.get("entries"), list)
+                                       or len(visible_entries) != len(raw_entries) or (j_payload.get("total") not in (None, 0) and len(visible) != len(raw_projects)))
+            for e in visible_entries:
+                at = timestamp(e.get("occurred_at"))
+                if not at or "T" not in at or not isinstance(e.get("type"), str):
+                    j_partial = True
+                    continue
+                occurred = datetime.fromisoformat(at)
+                oldest = min(oldest, occurred) if oldest else occurred
+                if e["type"] != "landed" or occurred < yesterday_dt:
+                    continue
+                first_link = next(
+                    ((_clean_text(lnk.get("label"), readers, max_len=60) or "Open", u)  # not-a-parameter: UI text clamp (#3973)
+                     for lnk in (e.get("links") or []) if isinstance(lnk, Mapping)
+                     and (u := _safe_url(lnk.get("url"))) and (gh_slug := _github_url_slug(u)) is not None
+                     and gh_slug in confirmed_slugs and gh_slug not in monitor.hidden_slugs),
+                    None,
+                )
+                if first_link is not None:
+                    journal_items.append({
+                        "kind": "journal", "project": visible[e["project"]]["label"], "repository": visible[e["project"]]["repository"],
+                        "title": _strip_commit_prefix(_clean_text(e.get("headline"), readers, max_len=120) or "Landed change"),  # not-a-parameter: UI text clamp (#3973)
+                        "what_changed": None, "version": None, "link_label": first_link[0], "at": at, "url": first_link[1],
+                    })
+            j_trunc = j_payload.get("next_offset") is not None and (oldest is None or oldest > yesterday_dt)
+            window_short = j_window == "24h" and (now - timedelta(hours=24)) > yesterday_dt  # not-a-parameter: 24h journal window coverage check (#3973)
+            j_incomplete = bool(j_trunc or j_partial or window_short)
+            if j_incomplete:
+                reason = "journal_partial" if j_partial else ("journal_truncated" if j_trunc else "journal_window_shorter_than_yesterday")
+                j_meta = {**j_raw_meta, "coverage_incomplete": True,
+                          **({"state": "partial", "reason": reason} if j_raw_meta["state"] == "fresh" else {})}
+            else:
+                j_meta = {**j_raw_meta, "coverage_incomplete": False}
+        else:
+            j_meta = j_raw_meta
+
+    combined_items = [*page_items, *journal_items]
+    combined_items.sort(key=lambda item: (f"{s}T23:59:59Z" if len(s := str(item.get("at") or "")) == 10 else s, str(item.get("title") or "").lower()), reverse=True)
+    sources = {"pages": pages_meta, "journal": j_meta}
+    j_complete = j_meta["state"] in ("fresh", "stale") and not j_meta.get("coverage_incomplete")
+    both_complete = pages_meta["state"] in ("fresh", "stale") and j_complete
+    return unread_lessons, {
+        **_combine_brief(sources), "sources": sources, "total": len(combined_items) if both_complete else None,
+        "pages_total": len(page_items) if pages_meta["state"] in ("fresh", "stale") else None,
+        "journal_total": len(journal_items) if j_complete else None,
+        "items": combined_items[:_HOME_BRIEF_ITEMS_LIMIT], "more_url": "/pages",
+    }
+
+
+_PAGE_KIND_ALIAS: dict[str, str] = {"bio": "life", "hist": "history"}
+_WAITING_KIND_META: dict[str, tuple[str, str, str, int]] = {
+    "a1": ("A1 lessons", "A1 lesson", "/pages", 0), "a2": ("A2 lessons", "A2 lesson", "/pages", 1),
+    "b1": ("B1 lessons", "B1 lesson", "/pages", 2), "b2": ("B2 lessons", "B2 lesson", "/pages", 3),
+    "c1": ("C1 lessons", "C1 lesson", "/pages", 4), "c2": ("C2 lessons", "C2 lesson", "/pages", 5),
+    "life": ("lives", "life", "/pages", 10), "history": ("history pages", "history page", "/pages", 11),
+    "lit": ("literature pages", "literature page", "/pages", 12),
+}
+
+
+def waiting_written_pages(
+    pages_snapshot: Mapping[str, Any], page_live_overview: Mapping[str, Any],
+    open_prs_by_number: Mapping[int, Mapping[str, Any]], *, page_live_pulls: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    """Count offline pages linked to non-source-pack open PRs in page-live's ``pulls`` map (#3973)."""
+    pages_by_key: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {
+        f"{_PAGE_KIND_ALIAS.get(k, k)}/{sl}": (p, st) for p, st in _iter_stored_pages(pages_snapshot)
+        if (k := str(p.get("kind") or "").strip().lower()) and (sl := str(p.get("slug") or "").strip())
+    }
+    pr_created = {int(n): _stamp(pr.get("created_at")) for n, pr in open_prs_by_number.items() if isinstance(pr, Mapping)}
+    pr_titles = {int(n): str(pr.get("title") or "") for n, pr in open_prs_by_number.items() if isinstance(pr, Mapping)}
+    for pull in page_live_pulls:
+        if isinstance(n := getattr(pull, "number", None), int):
+            pr_titles[n] = str(getattr(pull, "title", "") or "")
+    raw_pulls = page_live_overview.get("pulls")
+    pulls_map: Mapping[str, Any] = raw_pulls if isinstance(raw_pulls, Mapping) else {}
+    counts: dict[str, int] = {}
+    seen_pages: set[str] = set()
+    oldest_at: str | None = None
+    for raw_key, raw_nums in pulls_map.items():
+        if not isinstance(raw_key, str) or "/" not in raw_key or not isinstance(raw_nums, list):
+            continue
+        k, _, sl = raw_key.partition("/")
+        kind_l, slug_s = _PAGE_KIND_ALIAS.get(k.strip().lower(), k.strip().lower()), sl.strip()
+        if not kind_l or not slug_s:
+            continue
+        canon_key = f"{kind_l}/{slug_s}"
+        if canon_key in seen_pages:
+            continue
+        if (entry := pages_by_key.get(canon_key)) is not None:
+            ps = _map(_map(entry[1].get("places")).get("public_site"))
+            if ps.get("public") is True or ps.get("state") == "public" or entry[0].get("published") is True:
+                continue
+        qual = [n for n in raw_nums if isinstance(n, int) and "source pack" not in pr_titles.get(n, "").lower()]
+        if not qual:
+            continue
+        seen_pages.add(canon_key)
+        counts[kind_l] = counts.get(kind_l, 0) + 1
+        for n in qual:
+            if (created := pr_created.get(n)) is not None and (oldest_at is None or created < oldest_at):
+                oldest_at = created
+    by_kind = [
+        {"kind": k, "label": m[0], "singular": m[1], "count": cnt, "url": m[2]}
+        for k, cnt in sorted(counts.items(), key=lambda kv: (_WAITING_KIND_META.get(kv[0], ("", "", "", 50))[3], -kv[1], kv[0]))
+        for m in [_WAITING_KIND_META.get(k, (f"{k} pages", f"{k} page", "/pages", 50))]
+    ]
+    return {"total": sum(g["count"] for g in by_kind), "by_kind": by_kind, "oldest_at": oldest_at, "url": by_kind[0]["url"] if by_kind else "/pages"}
+
+
+def _stored_page_live(ctx: Any, readers: Any) -> tuple[Mapping[str, Any] | None, tuple[Any, ...]]:
+    live_fn = getattr(readers.page_live, "live", None)
+    if not callable(live_fn):
+        return None, ()
+    live_obj = live_fn(ctx)
+    ov = live_obj.overview() if hasattr(live_obj, "overview") else None
+    gh = getattr(live_obj, "_github", None)
+    return (ov if isinstance(ov, Mapping) else None), (tuple(getattr(gh, "pulls", ()) or ()) if gh is not None else ())
+
+
+def _brief_stands_still(
+    ctx: Any, readers: Any, coord_meta: Mapping[str, Any], areas_without_lead: list[dict[str, Any]],
+    stalled_areas: list[dict[str, Any]], project_reasons: Mapping[str, str], running: Mapping[str, Any],
+    repo_status: Mapping[str, Any], open_prs_by_number: Mapping[int, Mapping[str, Any]], monitor: Any, needs: Mapping[str, Any], now: datetime,
+) -> dict[str, Any]:
+    """Areas without a lead, stalled areas with a lead, idle projects, and written pages waiting to land."""
+    coord_ok = coord_meta.get("state") != "unknown"
+    areas = list(areas_without_lead) if coord_ok else []
+    stalled = list(stalled_areas) if coord_ok else []
+    run_st, run_bound = running.get("state"), int(running.get("bound_s") or 180)
+    if monitor.reason or run_st in {"unknown", "partial"}:
+        proj_meta = _brief_src("projects", None if monitor.reason else running.get("observed_at"), run_bound, now, reason=monitor.reason or running.get("reason") or "running_incomplete")
+        idle_projects, idle_total = [], None
+    else:
+        proj_meta = _brief_src("projects", running.get("observed_at"), run_bound, now, age_s=running.get("age_s"),
+                               state="stale" if run_st == "stale" else None, reason=running.get("reason") if run_st == "stale" else None)
+        raw_run_items = running.get("items")
+        run_items: list[Any] = raw_run_items if isinstance(raw_run_items, list) else []
+        active = {v.strip().lower() for it in run_items if isinstance(it, Mapping) and it.get("state") != "gone"
+                  for f in ("project", "repository") if isinstance(v := it.get(f), str) and v.strip()}
+        raw_repo_rows = repo_status.get("repositories")
+        repo_rows: list[Any] = raw_repo_rows if isinstance(raw_repo_rows, list) else []
+        active.update(v.strip().lower() for r in repo_rows if isinstance(r, Mapping) and (_count(r.get("live_workers")) or 0) > 0
+                      for f in ("name", "key") if isinstance(v := r.get(f), str) and v.strip())
+        raw_needs_items = needs.get("items")
+        needs_items: list[Any] = raw_needs_items if isinstance(raw_needs_items, list) else []
+        wait_repos = {_registry_key(rk, monitor).lower() for it in needs_items for ref in _map(_map(it).get("blocks")).get("public") or []
+                      if isinstance(ref, Mapping) and isinstance(rk := ref.get("repo"), str) and rk}
+        candidates, seen = [], set()
+        for rk, proj in monitor.named.items():
+            if proj.name.lower() not in seen:
+                seen.add(proj.name.lower())
+                candidates.append((rk, proj.key, proj.name))
+        for r in repo_rows:
+            if isinstance(r, Mapping) and r.get("private") is False and r.get("status") == "ok" and (rn := str(r.get("name") or "").strip()) and rn.lower() not in seen:
+                seen.add(rn.lower())
+                rk = _registry_key(str(r.get("key") or rn).strip(), monitor)
+                candidates.append((rk, monitor.named[rk].key if rk in monitor.named else None, rn))
+        idle_projects = [
+            {"name": lbl, "project_key": pkey, "reason": project_reasons.get(rk) or ("waiting for your answer" if rk.lower() in wait_repos else None),
+             "url": f"/projects#project-{quote(pkey, safe='')}" if pkey else "/projects#projects"}
+            for rk, pkey, lbl in candidates if lbl.lower() not in active and rk.lower() not in active and (not pkey or pkey.lower() not in active)
+        ]
+        idle_total = len(idle_projects)
+    p_bound, stored_pages = int(readers.page_life_router.STALE_AFTER_SECONDS), _stored_pages_snapshot(ctx, readers, now)
+    if stored_pages is not None and stored_pages[0].get("availability") == "ok":
+        live_ov, live_pulls = _stored_page_live(ctx, readers)
+        gh_src = _map(live_ov.get("github")) if isinstance(live_ov, Mapping) else {}
+        act_src = _map(live_ov.get("activity")) if isinstance(live_ov, Mapping) else {}
+        gh_state, act_state = gh_src.get("state"), act_src.get("state")
+        if isinstance(live_ov, Mapping) and gh_state in ("ok", "late") and act_state in ("ok", "late"):
+            wl_calc = waiting_written_pages(stored_pages[0], live_ov, open_prs_by_number, page_live_pulls=live_pulls)
+            is_late = gh_state == "late" or act_state == "late"
+            stamps = [st for st in (_stamp(gh_src.get("read_at")), _stamp(act_src.get("read_at")), _stamp(stored_pages[0].get("collected_at"))) if st]
+            wl_meta = _brief_src("waiting_lessons", min(stamps) if stamps else None, p_bound, now,
+                                 state="stale" if is_late else None, reason="page_live_stale" if is_late else None)
+            waiting_lessons: dict[str, Any] = {**wl_meta, **wl_calc}
+        else:
+            is_warming = (gh_state == "reading" or act_state == "reading") and gh_state != "unreachable" and act_state != "unreachable"
+            bad_state = gh_state if gh_state not in ("ok", "late") else act_state
+            wl_reason = "page_live_reading" if is_warming else ("page_live_not_ready" if live_ov is None else f"page_live_{_token(bad_state) or 'unavailable'}")
+            wl_meta = _brief_src("waiting_lessons", None, p_bound, now, reason=wl_reason)
+            waiting_lessons = {**wl_meta, "warming": is_warming, "total": None, "by_kind": [], "oldest_at": None, "url": "/pages"}
+    else:
+        wl_meta = _brief_src("waiting_lessons", None, p_bound, now, reason="page_life_not_ready")
+        waiting_lessons = {**wl_meta, "warming": False, "total": None, "by_kind": [], "oldest_at": None, "url": "/pages"}
+    sources = {"areas": dict(coord_meta), "projects": proj_meta, "waiting_lessons": wl_meta}
+    return {
+        **_combine_brief(sources), "sources": sources,
+        "areas_without_lead": areas[:_HOME_BRIEF_ITEMS_LIMIT], "areas_without_lead_total": len(areas) if coord_ok else None,
+        "stalled_areas": stalled[:_HOME_BRIEF_ITEMS_LIMIT], "stalled_areas_total": len(stalled) if coord_ok else None,
+        "idle_projects": idle_projects[:_HOME_BRIEF_ITEMS_LIMIT], "idle_projects_total": idle_total,
+        "waiting_lessons": waiting_lessons,
+    }
 
 
 def _brief_failures(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
@@ -1262,17 +1857,45 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "items": []})
     ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now, request), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
+    active_task_ids: set[str] = set()
+    active_pr_urls: set[str] = set()
+    for row in running.get("items") or []:
+        if not isinstance(row, Mapping) or row.get("state") in ("gone", "waiting_gone"):
+            continue
+        if isinstance(tid := row.get("task_id"), str) and tid:
+            active_task_ids.add(tid)
+        for res in row.get("results") or []:
+            if isinstance(res, Mapping) and res.get("kind") == "pull_request" and isinstance(u := res.get("url"), str):
+                active_pr_urls.add(u)
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
-    pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
+    coord_areas_without_lead: list[dict[str, Any]] = list(coord_meta.pop("areas_without_lead", None) or [])
+    coord_stalled_areas: list[dict[str, Any]] = list(coord_meta.pop("stalled_areas", None) or [])
+    confirmed_keys = {k for k, _slug in confirmed}
+    raw_project_reasons = coord_meta.pop("project_reasons", None)
+    coord_project_reasons: dict[str, str] = {
+        rk: v for k, v in (raw_project_reasons.items() if isinstance(raw_project_reasons, Mapping) else ())
+        if isinstance(k, str) and isinstance(v, str) and (rk := _registry_key(k, monitor)) in confirmed_keys
+    }
+    pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe(
+        "pull_requests",
+        lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs, frozenset(active_task_ids), frozenset(active_pr_urls), confirmed),
+        lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []),
+    )
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
     login_meta, login_items = safe("sign_ins", lambda: _brief_sign_ins(readers, now), lambda r: (_brief_src("sign_ins", None, 1200, now, reason=r), []))
     blk_sources = {"coordinators": {**coord_meta, "problem": coord_prob}, "pull_requests": pr_meta, "planning": plan_meta, "sign_ins": login_meta}
     raw_blk = [*login_items, *coord_items, *plan_items, *pr_items]
     raw_blk.sort(key=lambda i: (i.get("_tier", 9), i.get("_weight", 0), i.get("_direct", 0), i.get("since") or ""))
     blk_items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in raw_blk]
+    pr_groups = {(i.get("project_name") or "", i.get("detail") or "cannot merge") for i in blk_items if i.get("kind") == "pull_request"}
+    home_repair_counts = {
+        "coordinators": sum(1 for i in blk_items if i.get("kind") == "coordinator"),
+        "pull_requests": sum(1 for i in blk_items if i.get("kind") == "dependency_updates") + len(pr_groups),
+    }
     blk_priv = pr_priv + plan_priv
     blk_total = sum(int(i.get("count", 1)) for i in blk_items) + blk_priv
     blocked = {**_combine_brief(blk_sources), "sources": blk_sources, "items": blk_items[:20],
+               "home_repair_counts": home_repair_counts,
                "total": blk_total if any(s["state"] != "unknown" for s in blk_sources.values()) else None, "private_count": blk_priv, "more_url": "/projects"}
     subs_bundle: dict[str, Any] = {}
 
@@ -1298,103 +1921,71 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
         return credits_bundle
 
     limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, credit_bundle=_load_credits(), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
-                  {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
+                  {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unmeasured_weekly_accounts": [], "unforecast_primary_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
     pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), credit_pools=_brief_pace_credit_rows(ctx, readers, _load_credits()[0], _load_credits()[2]), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                 {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                  "bound_s": 900, "active_count": 0, "accounts": []})
     delivered = safe("milestones_history", lambda: _brief_delivered(ctx, readers, monitor, confirmed, now),
-                     {"bound_s": 5400, "sources": {}, "total_24h": None, "private_24h_total": 0, "unreadable_repositories": [], "items": [], "more_url": "/projects"})
+                     {"bound_s": 5400, "sources": {}, "total_24h": None, "private_24h_total": 0, "by_project": [], "unreadable_repositories": [], "items": [], "more_url": "/projects"})
+    prompt_surprises = safe("regular_prompts", lambda: _brief_prompt_surprises(ctx, readers, needs.get("owner_waits"), now),
+                            {"bound_s": int(_PROMPTS_FRESH_S), "total": None, "items": [], "more_url": "/prompts"})
+    unread_lessons, new_since_yesterday = safe("page_history", lambda: _brief_page_history_and_new(ctx, readers, monitor, confirmed, now), lambda r: (
+        {**_brief_src("page_history", None, int(readers.page_life_router.STALE_AFTER_SECONDS), now, reason=r), "total": None, "url": "/pages"},
+        {**_brief_src("new_since_yesterday", None, int(readers.page_life_router.STALE_AFTER_SECONDS), now, reason=r), "sources": {}, "total": None, "pages_total": None, "journal_total": None, "items": [], "more_url": "/pages"},
+    ))
+    open_prs_by_repo = repo_status.pop("_open_prs_by_repo", {}) if isinstance(repo_status, dict) else {}
+    content_slug = (monitor.active_slugs.get("public") or "").strip().lower()
+    content_open_prs = {num: pr for (slug, num), pr in open_prs_by_repo.items() if content_slug and slug == content_slug} if isinstance(open_prs_by_repo, Mapping) else {}
+    stands_still = safe(
+        "stands_still",
+        lambda: _brief_stands_still(ctx, readers, coord_meta, coord_areas_without_lead, coord_stalled_areas, coord_project_reasons, running, repo_status, content_open_prs, monitor, needs, now),
+        {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "sources": {}, "areas_without_lead": [], "areas_without_lead_total": None, "stalled_areas": [], "stalled_areas_total": None,
+         "idle_projects": [], "idle_projects_total": None, "waiting_lessons": {"state": "unknown", "reason": "stands_still_reader_failed", "total": None, "by_kind": [], "oldest_at": None, "url": "/pages"}},
+    )
 
     def _alerts() -> dict[str, Any]:
         raw, bound = readers.ops.stored_alerts(ctx), int(readers.ops.ALERTS_STALE_AFTER_S)
         if raw is None or raw.get("status") != "ok":
             return {**_brief_src("alerts", (raw or {}).get("observed_at"), bound, now, reason="alerts_pending" if raw is None else f"alerts_{_token(raw.get('reason_code')) or 'unknown'}"), "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"}
         raw_probs = [a for a in raw.get("alerts") or [] if isinstance(a, Mapping) and a.get("severity") != "info"]
-        present_names = {
-            name for a in raw_probs
-            if isinstance(name := a.get("alertname"), str) and name not in {"CtoCriticalIncident", "UnrecognizedAlert"}
-        }
-        present_titles = {
-            title for a in raw_probs
-            if a.get("alertname") != "CtoCriticalIncident"
-            and isinstance(title := _clean_text(a.get("title"), readers), str)
-        }
-        probs = [
-            a for a in raw_probs
-            if not (
-                a.get("alertname") == "CtoCriticalIncident"
-                and isinstance(subj := _clean_text(a.get("subject"), readers), str)
-                and (subj in present_names or subj in present_titles)
-            )
-        ]
+        present = {n for a in raw_probs if isinstance(n := a.get("alertname"), str) and n not in {"CtoCriticalIncident", "UnrecognizedAlert"}} | {t for a in raw_probs if a.get("alertname") != "CtoCriticalIncident" and isinstance(t := _clean_text(a.get("title"), readers), str)}
+        probs = [a for a in raw_probs if not (a.get("alertname") == "CtoCriticalIncident" and isinstance(subj := _clean_text(a.get("subject"), readers), str) and subj in present)]
         sev_rank = readers.ops._SEVERITY_RANK
         grouped: dict[str, dict[str, Any]] = {}
         for alert in probs:
-            raw_name = alert.get("alertname")
-            alertname = raw_name if isinstance(raw_name, str) and _ALERT.fullmatch(raw_name) else None
-            title = _clean_text(alert.get("title"), readers) or "Unknown alert"
-            key = alertname or title
-            meaning = _clean_text(alert.get("meaning"), readers)
-            owner = _clean_text(alert.get("owner"), readers)
-            next_step = _clean_text(alert.get("next_step"), readers)
-            subject = _clean_text(alert.get("subject"), readers)
-            raw_sev = alert.get("severity")
-            sev = raw_sev if isinstance(raw_sev, str) and raw_sev in sev_rank else "unknown"
-            marks = () if alertname in {None, "UnrecognizedAlert"} else tuple(
-                mark for mark in ("needs_owner", "down_for_owner", "own_check") if alert.get(mark) is True
-            )
+            alertname = raw_name if isinstance(raw_name := alert.get("alertname"), str) and _ALERT.fullmatch(raw_name) else None
+            title, meaning, subject = _clean_text(alert.get("title"), readers) or "Unknown alert", _clean_text(alert.get("meaning"), readers), _clean_text(alert.get("subject"), readers)
+            key, sev = alertname or title, (raw_sev if isinstance(raw_sev := alert.get("severity"), str) and raw_sev in sev_rank else "unknown")
+            marks = () if alertname in {None, "UnrecognizedAlert"} else tuple(m for m in ("needs_owner", "down_for_owner", "own_check") if alert.get(m) is True)
             starts_at = _stamp(alert.get("starts_at"))
-            entry = grouped.get(key)
-            if entry is None:
-                entry = {
-                    "alertname": alertname,
-                    "severity": sev,
-                    "title": title,
-                    "meaning": meaning,
-                    "owner": owner,
-                    "next_step": next_step,
-                    "subjects": [subject] if subject else [],
-                    "count": 1,
-                    "since": starts_at,
-                }
-                for mark in marks:
-                    entry[mark] = True
-                grouped[key] = entry
+            if (entry := grouped.get(key)) is None:
+                grouped[key] = {"alertname": alertname, "severity": sev, "title": title, "meaning": meaning, "owner": _clean_text(alert.get("owner"), readers),
+                                "next_step": _clean_text(alert.get("next_step"), readers), "subjects": [subject] if subject else [], "count": 1, "since": starts_at, **{m: True for m in marks}}
             else:
                 entry["count"] += 1
                 if sev_rank[sev] > sev_rank[entry["severity"]]:
                     entry["severity"] = sev
-                if meaning and not entry["meaning"]:
-                    entry["meaning"] = meaning
-                for mark in marks:
-                    entry[mark] = True
+                entry["meaning"] = entry["meaning"] or meaning
+                entry.update({m: True for m in marks})
                 if subject and subject not in entry["subjects"]:
                     entry["subjects"].append(subject)
                 if starts_at and (entry["since"] is None or starts_at < entry["since"]):
                     entry["since"] = starts_at
         alert_items = sorted(grouped.values(), key=lambda x: (0 if x["severity"] == "critical" else 1, x["since"] or "", x["title"]))
         meta, hb = _brief_src("alerts", raw.get("observed_at"), bound, now), raw.get("heartbeat") is True
-        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
+        public_site_measured = raw.get("public_site_measured") is True or any(a.get("alertname") == "PublicSiteDown" for a in probs)
+        return {**meta, "firing": len(probs), "critical": sum(a.get("severity") == "critical" for a in probs), "heartbeat": hb, "public_site_measured": public_site_measured, "problem": bool(probs) or not hb or meta["state"] != "fresh", "items": alert_items, "url": "/machinery#alerts"}
 
     alerts = safe("alerts", _alerts, {"bound_s": 60, "firing": None, "critical": 0, "heartbeat": None, "problem": True, "items": [], "url": "/machinery#alerts"})
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     history = _map(delivered.get("sources"))
     readings = [
-        ("Running agents", running, "#brief-running"),
-        ("Cloud agents", cloud, "#brief-cloud"),
-        ("Finished tasks", ended, "#brief-ended"),
-        ("Owner waits", needs, "#owner-waits"),
-        ("Owner orders", owner_orders, "#brief-owner-orders"),
-        ("Owners", coord_meta, "/fleet#owners"),
-        ("Sign-ins", login_meta, "/subscriptions"),
-        ("Pull requests", pr_meta, "/pull-requests"),
-        ("Planning", plan_meta, "/projects"),
-        ("Limits", limits, "/subscriptions"),
-        ("Delivered history", history.get("milestones_history") or delivered, "/projects"),
-        ("Journal", history.get("journal") or delivered, "/journal"),
-        ("Alerts", alerts, "/machinery#alerts"),
-        ("Telemetry", failures, "/telemetry"),
+        ("Running agents", running, "#brief-running"), ("Cloud agents", cloud, "#brief-cloud"), ("Finished tasks", ended, "#brief-ended"),
+        ("Owner waits", needs, "#owner-waits"), ("Owner orders", owner_orders, "#brief-owner-orders"), ("Owners", coord_meta, "/fleet#owners"),
+        ("Sign-ins", login_meta, "/subscriptions"), ("Pull requests", pr_meta, "/pull-requests"), ("Planning", plan_meta, "/projects"),
+        ("Limits", limits, "/subscriptions"), ("Delivered history", history.get("milestones_history") or delivered, "/projects"),
+        ("Journal", history.get("journal") or delivered, "/journal"), ("Alerts", alerts, "/machinery#alerts"), ("Telemetry", failures, "/telemetry"),
     ]
     if disk.get("reason") != "disk_not_cached":
         readings.append(("Disk", disk, "#disk"))
@@ -1412,6 +2003,8 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
             "running": running, "cloud": cloud, "ended": ended, "needs_answer": needs, "owner_orders": owner_orders, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
+            "prompt_surprises": prompt_surprises, "unread_lessons": unread_lessons,
+            "new_since_yesterday": new_since_yesterday, "stands_still": stands_still,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 

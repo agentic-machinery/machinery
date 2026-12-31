@@ -22,138 +22,351 @@
     AGY: "Gemini",
   });
 
-  function displayAgent(agent) {
-    if (typeof agent !== "string" || !agent) return agent ?? null;
-    return agent.trim().toLowerCase() === "agy" ? "Gemini" : agent;
+  const SHORT_ACCOUNT_LABELS = Object.freeze({
+    "claude:a": "Claude a", "claude:b": "Claude b", "Claude a": "Claude a", "Claude b": "Claude b", // not-a-parameter: display label map (#3973)
+    "codex:a": "Codex a", "codex:b": "Codex b", "codex:sub": "Codex a", "codex:b-sub": "Codex b", "Codex a": "Codex a", "Codex b": "Codex b", // not-a-parameter: display label map (#3973)
+    "agy:gemini": "Gemini a", "agy:gemini:b": "Gemini b", "AGY Gemini": "Gemini a", "AGY b Gemini": "Gemini b", // not-a-parameter: display label map (#3973)
+    "Gemini account a (Gemini)": "Gemini a", "Gemini account b (Gemini)": "Gemini b",
+    "agy:claude_gpt": "Gemini a (Claude/GPT)", "agy:claude_gpt:b": "Gemini b (Claude/GPT)", // not-a-parameter: display label map (#3973)
+    "AGY Claude/GPT": "Gemini a (Claude/GPT)", "AGY b Claude/GPT": "Gemini b (Claude/GPT)",
+    "Gemini account a (Claude/GPT)": "Gemini a (Claude/GPT)", "Gemini account b (Claude/GPT)": "Gemini b (Claude/GPT)",
+    "Google AI plan a": "Gemini a", "Google AI plan b": "Gemini b", "Google AI credit": "Gemini a",
+    "gemini:api_credit": "Gemini a", "gemini:api_credit:b": "Gemini b", // not-a-parameter: display label map (#3973)
+    grok: "Grok bot", "grok:bot": "Grok bot", Grok: "Grok bot", "Grok bot": "Grok bot",
+  });
+  const AREA_LABELS = Object.freeze({
+    devops: "Servers and security", infra: "Technical debt and hygiene", machinery: "Technical debt and hygiene",
+    "tech-debt": "Technical debt and hygiene", monitor: "Monitor: API and pages", core: "A1 lessons",
+    "curriculum-upgrade": "A1 lessons", seminars: "Folk stories", folk: "Folk stories", bio: "History and lives",
+    routing: "Model, account and server routing", "regular-prompts": "Regular prompts", films: "Our films",
+    "our-films": "Our films", cto: "CTO", epics: "CTO", practice: "Practice Hub", atlas: "Word Atlas",
+    "open-model-data": "Word-card data", harness: "Corpus channels", hramatka: "Hramatka",
+  });
+  const displayAgent = a => (typeof a !== "string" || !a ? a ?? null : a.trim().toLowerCase() === "agy" ? "Gemini" : a);
+  const displayWho = v => {
+    if (typeof v !== "string" || !v.trim()) return null;
+    const r = v.trim().toLowerCase();
+    if (/claude|opus|sonnet|haiku/.test(r)) return "Claude";
+    if (/codex|gpt|openai/.test(r)) return "Codex";
+    if (r === "agy" || /^agy[:/]/.test(r) || /gemini|neon|hydrogen/.test(r)) return "Gemini";
+    if (/grok|xai/.test(r)) return "Grok";
+    return v.trim();
+  };
+  const poolDisplayLabel = l => (typeof l !== "string" || !l ? l ?? null : Object.hasOwn(GEMINI_POOL_LABELS, l) ? GEMINI_POOL_LABELS[l] : l);
+  const shortAccountName = l => {
+    if (typeof l !== "string" || !l.trim()) return l ?? null;
+    const r = l.trim();
+    if (Object.hasOwn(SHORT_ACCOUNT_LABELS, r)) return SHORT_ACCOUNT_LABELS[r];
+    const m = poolDisplayLabel(r);
+    return (m && Object.hasOwn(SHORT_ACCOUNT_LABELS, m)) ? SHORT_ACCOUNT_LABELS[m] : (m || r);
+  };
+  const formatAreaName = v => (typeof v !== "string" || !v.trim() ? "" : Object.hasOwn(AREA_LABELS, v.trim().toLowerCase()) ? AREA_LABELS[v.trim().toLowerCase()] : v.trim());
+  const sameLocalDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const formatLocalHHMM = d => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const formatLocalDayMonth = d => {
+    try { return new Intl.DateTimeFormat("en-GB", {day: "numeric", month: "long"}).format(d); } catch { return `${d.getDate()} ${d.toLocaleString("en-GB", {month: "long"})}`; }
+  };
+  const relativeDayWord = (dt, now) => {
+    const ref = new Date(now), yest = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1), tom = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1);
+    return sameLocalDay(dt, ref) ? "today" : sameLocalDay(dt, yest) ? "yesterday" : sameLocalDay(dt, tom) ? "tomorrow" : "";
+  };
+  function formatReaderClock(iso, now = Date.now()) {
+    const dt = toDate(iso);
+    if (!dt) return "";
+    const w = relativeDayWord(dt, now);
+    return w ? `${w}, ${formatLocalHHMM(dt)}` : formatLocalDayMonth(dt);
+  }
+  function formatReaderDay(iso, now = Date.now()) {
+    if (typeof iso !== "string" || !iso.trim()) return "";
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+    const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : toDate(iso.trim());
+    return (!dt || Number.isNaN(dt.getTime())) ? "" : (relativeDayWord(dt, now) || formatLocalDayMonth(dt));
+  }
+  function formatOldReading(iso, now = Date.now()) {
+    const stamp = formatReaderClock(iso, now);
+    return stamp ? `Counted ${stamp}. New numbers come in about half a minute.` : "Old reading. New numbers come in about half a minute.";
   }
 
-  function poolDisplayLabel(label) {
-    if (typeof label !== "string" || !label) return label ?? null;
-    return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
-  }
-  // Shared top navigation bar definition: rendered identically across all Monitor pages.
-  // Server-rendered __MACHINERY_NAV__ remains as no-JS fallback inside #machinery-nav.
+  // Shared Monitor menu: ten agreed entries on the left on desktop, wrapping on narrow screens.
+  const _pg = (url, label, file, aliases) => Object.freeze(aliases ? {url, label, file, aliases: Object.freeze(aliases)} : {url, label, file});
+  const _grp = (key, label, pages) => Object.freeze({key, label, pages: Object.freeze(pages)});
   const TOPBAR_GROUPS = Object.freeze([
-    Object.freeze({
-      key: "brief",
-      label: "Brief",
-      pages: Object.freeze([
-        Object.freeze({url: "/machinery", label: "Brief", file: "index.html", aliases: Object.freeze(["/", "/index", "/index.html"])}),
-        Object.freeze({url: "/journal", label: "Journal", file: "journal.html"}),
-        Object.freeze({url: "/news", label: "News", file: "news.html"}),
-        Object.freeze({url: "/retros", label: "Retros", file: "retros.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "projects",
-      label: "Projects",
-      pages: Object.freeze([
-        Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
-        Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
-        Object.freeze({url: "/pages", label: "Page history", file: "pages.html"}),
-        Object.freeze({url: "/prompts", label: "Regular prompts", file: "prompts.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "budget",
-      label: "Budget",
-      pages: Object.freeze([
-        Object.freeze({url: "/subscriptions", label: "Budget", file: "subscriptions.html"}),
-        Object.freeze({url: "/ai-accounts", label: "AI Accounts", file: "ai-accounts.html"}),
-        Object.freeze({url: "/routing", label: "Routing", file: "routing.html"}),
-        Object.freeze({url: "/model-stats", label: "Model statistics", file: "model-stats.html"}),
-      ]),
-    }),
-    Object.freeze({
-      key: "health",
-      label: "Health",
-      pages: Object.freeze([
-        Object.freeze({url: "/telemetry", label: "Health", file: "telemetry.html"}),
-        Object.freeze({url: "/fleet", label: "Fleet", file: "fleet.html"}),
-        Object.freeze({url: "/comms", label: "Comms", file: "comms.html"}),
-        Object.freeze({url: "/releases", label: "Releases", file: "releases.html"}),
-      ]),
-    }),
+    _grp("home", "Home", [_pg("/machinery", "Home", "index.html", ["/", "/index", "/index.html"])]),
+    _grp("lessons", "Lessons and results", [_pg("/pages", "Lessons and results", "pages.html")]),
+    _grp("projects", "Projects", [_pg("/projects", "Projects", "projects.html"), _pg("/pull-requests", "Pull requests", "pull-requests.html")]),
+    _grp("accounts", "Accounts", [_pg("/subscriptions", "Accounts", "subscriptions.html"), _pg("/ai-accounts", "AI Accounts", "ai-accounts.html")]),
+    _grp("agents", "Agents", [_pg("/fleet", "Agents", "fleet.html"), _pg("/prompts", "Regular prompts", "prompts.html")]),
+    _grp("model-stats", "Model statistics and efficiency", [_pg("/model-stats", "Model statistics and efficiency", "model-stats.html")]),
+    _grp("servers", "Servers and problems", [_pg("/telemetry", "Servers and problems", "telemetry.html"), _pg("/routing", "Routing", "routing.html"), _pg("/comms", "Comms", "comms.html"), _pg("/releases", "Releases", "releases.html")]),
+    _grp("news", "News", [_pg("/news", "News", "news.html")]),
+    _grp("journal", "Journal", [_pg("/journal", "Journal", "journal.html")]),
+    _grp("decisions", "Decisions", [_pg("/retros", "Decisions", "retros.html")]),
   ]);
 
   function normalizeTopBarPath(pathname) {
     if (typeof pathname !== "string" || !pathname) return null;
     const raw = pathname.split(/[?#]/, 1)[0];
     const trimmed = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
-    const withoutHtml = trimmed.endsWith(".html") ? trimmed.slice(0, -5) : trimmed;
-    for (const group of TOPBAR_GROUPS) {
-      for (const page of group.pages) {
-        const aliases = Array.isArray(page.aliases) ? page.aliases : [];
-        if (
-          trimmed === page.url
-          || withoutHtml === page.url
-          || trimmed === `/${page.file}`
-          || aliases.includes(trimmed)
-          || aliases.includes(withoutHtml)
-        ) {
-          return page.url;
-        }
+    const noHtml = trimmed.endsWith(".html") ? trimmed.slice(0, -5) : trimmed;
+    for (const g of TOPBAR_GROUPS) {
+      for (const p of g.pages) {
+        const al = Array.isArray(p.aliases) ? p.aliases : [];
+        if (trimmed === p.url || noHtml === p.url || trimmed === `/${p.file}` || al.includes(trimmed) || al.includes(noHtml)) return p.url;
       }
     }
     return null;
   }
 
+  const CTO_URL = "https://claude.ai/code"; // not-a-parameter: owner-facing Talk to the CTO link
+  const NAV_RETURN_KEY = "machinery-nav-return";
+  const NAV_RESTORE_KEY = "machinery-scroll-restore";
+  const DETAIL_KINDS = Object.freeze(["project", "area", "agent", "warning", "server", "failure", "account", "list", "lesson", "page", "result", "change"]);
+  let activeDetailRouter = null;
+
+  function pageLabelForPath(pathname) {
+    const norm = normalizeTopBarPath(pathname);
+    for (const g of TOPBAR_GROUPS) for (const p of g.pages) if (p.url === norm) return p.label;
+    return "Home";
+  }
+
   function renderTopBarNav(pathname, extraProductHtml = "") {
-    const activeUrl = normalizeTopBarPath(pathname);
-    const groupsHtml = TOPBAR_GROUPS.map(group => {
-      const groupActive = activeUrl !== null && group.pages.some(page => page.url === activeUrl);
-      const links = group.pages.map((page, index) => {
-        const isCurrent = page.url === activeUrl;
-        const classes = [];
-        if (index === 0) classes.push("nav-lead");
-        if (index === 0 && groupActive && !isCurrent) classes.push("in-group");
-        const attrs = [];
-        if (classes.length) attrs.push(`class="${classes.join(" ")}"`);
-        if (isCurrent) attrs.push('aria-current="page"');
-        const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
-        const sr = isCurrent ? '<span class="visually-hidden"> (current page)</span>' : "";
-        return `<a href="${escapeHtml(page.url)}"${attrStr}>${escapeHtml(page.label)}${sr}</a>`;
-      }).join("");
-      const groupClass = groupActive ? "nav-row nav-topbar-group is-active-group" : "nav-row nav-topbar-group";
-      return `<span class="${groupClass}" data-nav-group="${escapeHtml(group.key)}">${links}</span>`;
-    }).join("");
-    return extraProductHtml ? `${groupsHtml}${extraProductHtml}` : groupsHtml;
+    const activeUrl = normalizeTopBarPath(pathname), parts = [];
+    for (const g of TOPBAR_GROUPS) {
+      const lead = g.pages[0], groupActive = activeUrl !== null && g.pages.some(p => p.url === activeUrl), isCur = lead.url === activeUrl;
+      const attrs = [...(isCur ? ['aria-current="page"'] : []), `data-nav-group="${escapeHtml(g.key)}"`, ...(groupActive && !isCur ? ['class="in-group"'] : [])];
+      parts.push(`<a href="${escapeHtml(lead.url)}" ${attrs.join(" ")}><span class="nav-label">${escapeHtml(g.label)}</span>${isCur ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`);
+      if (groupActive && g.pages.length > 1) {
+        const sub = g.pages.slice(1).map(p => {
+          const sc = p.url === activeUrl;
+          return `<a href="${escapeHtml(p.url)}"${sc ? ' aria-current="page"' : ""} data-nav-group="${escapeHtml(g.key)}" class="nav-sub-link"><span class="nav-label">${escapeHtml(p.label)}</span>${sc ? '<span class="visually-hidden"> (current page)</span>' : ""}</a>`;
+        }).join("");
+        parts.push(`<span class="nav-sub" data-nav-sub-for="${escapeHtml(g.key)}">${sub}</span>`);
+      }
+    }
+    const cto = `<a href="${escapeHtml(CTO_URL)}" class="cto-btn nav-cto" id="cto-chat-link" target="_blank" rel="noopener noreferrer">Talk to the CTO</a>`;
+    return `<span class="nav-row nav-primary">${parts.join("")}</span>${extraProductHtml || ""}${cto}`;
   }
 
   function mountTopBar(doc = typeof document === "object" ? document : null, pathname = null) {
     if (!doc || typeof doc.getElementById !== "function") return null;
-    const header = typeof doc.querySelector === "function"
-      ? (doc.querySelector("header[data-machinery-topbar]") || doc.querySelector("header"))
-      : null;
+    const header = typeof doc.querySelector === "function" ? (doc.querySelector("header[data-machinery-topbar]") || doc.querySelector("header")) : null;
     if (header) {
-      if (header.classList && typeof header.classList.add === "function") header.classList.add("machinery-topbar");
-      if (typeof header.setAttribute === "function") {
-        header.setAttribute("data-machinery-topbar", "");
-        header.setAttribute("data-topbar-mounted", "true");
-      }
+      header.classList?.add?.("machinery-topbar");
+      header.setAttribute?.("data-machinery-topbar", "");
+      header.setAttribute?.("data-topbar-mounted", "true");
     }
     const nav = doc.getElementById("machinery-nav");
     if (!nav) return header;
-    let preservedProduct = "";
-    if (typeof nav.querySelectorAll === "function") {
-      const productLinks = [...nav.querySelectorAll("a.product")];
-      if (productLinks.length) {
-        preservedProduct = `<span class="nav-row nav-topbar-group nav-product-group">${
-          productLinks.map(el => el.outerHTML || "").join("")
-        }</span>`;
-      }
+    const prod = typeof nav.querySelectorAll === "function" ? [...nav.querySelectorAll("a.product")] : [];
+    const extra = prod.length ? `<span class="nav-row nav-topbar-group nav-product-group">${prod.map(el => el.outerHTML || "").join("")}</span>` : "";
+    const curPath = typeof pathname === "string" ? pathname : (typeof location === "object" && typeof location?.pathname === "string" ? location.pathname : "");
+    nav.innerHTML = renderTopBarNav(curPath, extra);
+    if (typeof nav.addEventListener === "function" && !nav.dataset?.navOverviewBound) {
+      if (nav.dataset) nav.dataset.navOverviewBound = "1";
+      nav.addEventListener("click", ev => {
+        if (ev?.target?.closest?.('a[aria-current="page"]') && activeDetailRouter?.current()) { ev.preventDefault(); activeDetailRouter.toOverview(); }
+      });
     }
-    const currentPath = typeof pathname === "string"
-      ? pathname
-      : (typeof location === "object" && location && typeof location.pathname === "string" ? location.pathname : "");
-    nav.innerHTML = renderTopBarNav(currentPath, preservedProduct);
-    if (typeof nav.querySelector === "function") {
-      const active = nav.querySelector('a[aria-current="page"]');
-      if (active && typeof active.scrollIntoView === "function") {
-        try { active.scrollIntoView({inline: "nearest", block: "nearest"}); } catch {}
-      }
-    }
+    try { nav.querySelector?.('a[aria-current="page"]')?.scrollIntoView?.({inline: "nearest", block: "nearest"}); } catch {}
+    bindDetailLinkTracking(doc);
     return header;
+  }
+
+  // ---- Shared view/detail router (app pattern: #project/<name>, #account/<name>, #warning/..., #list/...) ----
+  const safeStorage = s => { if (s) return s; try { return typeof sessionStorage === "object" && sessionStorage ? sessionStorage : null; } catch { return null; } };
+  const readJsonStore = (s, k) => { const st = safeStorage(s); if (!st) return null; try { const r = st.getItem(k); return r ? JSON.parse(r) : null; } catch { return null; } };
+  const writeJsonStore = (s, k, v) => { const st = safeStorage(s); if (!st) return; try { if (v === null) st.removeItem(k); else st.setItem(k, JSON.stringify(v)); } catch {} };
+  const detailHref = (pageUrl, kind, ...parts) => {
+    const base = typeof pageUrl === "string" ? pageUrl.split("#", 1)[0] : "";
+    const segs = [kind, ...parts].filter(p => p != null && String(p).trim() !== "").map(p => encodeURIComponent(String(p)));
+    return segs.length ? `${base}#${segs.join("/")}` : base;
+  };
+  function parseDetailHash(hash, allowedKinds = DETAIL_KINDS) {
+    const raw = typeof hash === "string" ? hash.replace(/^#/, "") : "";
+    if (!raw) return null;
+    const [kind, ...rest] = raw.split("/");
+    const ok = Array.isArray(allowedKinds) ? allowedKinds.includes(kind) : (allowedKinds && typeof allowedKinds === "object" && Object.hasOwn(allowedKinds, kind));
+    if (!ok) return null;
+    return {kind, parts: rest.map(s => { try { return decodeURIComponent(s); } catch { return s; } }), rawHash: `#${raw}`};
+  }
+  function resolveHrefTarget(href, loc) {
+    if (typeof href !== "string" || !href.includes("#")) return null;
+    const i = href.indexOf("#"), pathPart = href.slice(0, i), parsed = parseDetailHash(href.slice(i), DETAIL_KINDS);
+    if (!parsed) return null;
+    const curPath = normalizeTopBarPath(loc?.pathname || "/") || (loc?.pathname || "/");
+    const targetPath = pathPart ? (normalizeTopBarPath(pathPart) || pathPart.split("?", 1)[0]) : curPath;
+    return {targetPath, rawHash: parsed.rawHash, samePage: targetPath === curPath, parsed};
+  }
+  function recordOutgoingDetailNav(anchor, win = typeof window === "object" ? window : null, storage = null) {
+    if (!anchor || !win?.location) return null;
+    const href = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : anchor.href;
+    const target = resolveHrefTarget(href, win.location);
+    if (!target) return null;
+    const fromPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
+    const fromUrl = `${fromPath}${win.location.search || ""}${win.location.hash || ""}`;
+    const entry = {
+      targetKey: `${target.targetPath}${target.rawHash}`, fromUrl, fromPath, fromLabel: pageLabelForPath(fromPath),
+      scrollY: typeof win.scrollY === "number" ? win.scrollY : 0,
+      triggerId: anchor.id || null, triggerKey: anchor.dataset?.detailTrigger || href || null, savedAt: Date.now(),
+    };
+    const store = readJsonStore(storage, NAV_RETURN_KEY) || {};
+    store[entry.targetKey] = entry;
+    writeJsonStore(storage, NAV_RETURN_KEY, store);
+    if (!target.samePage) writeJsonStore(storage, NAV_RESTORE_KEY, {url: fromUrl, fromPath, scrollY: entry.scrollY, triggerId: entry.triggerId, triggerKey: entry.triggerKey, savedAt: entry.savedAt});
+    return entry;
+  }
+  function bindDetailLinkTracking(doc = typeof document === "object" ? document : null, win = typeof window === "object" ? window : null, storage = null) {
+    if (!doc || typeof doc.addEventListener !== "function" || doc._machineryDetailClickBound) return;
+    doc._machineryDetailClickBound = true;
+    doc.addEventListener("click", ev => { const a = ev?.target?.closest?.("a[href]"); if (a) recordOutgoingDetailNav(a, win, storage); }, true);
+  }
+  function findTriggerElement(doc, rec) {
+    if (!doc || !rec) return null;
+    if (rec.triggerId && typeof doc.getElementById === "function") { const el = doc.getElementById(rec.triggerId); if (el) return el; }
+    if (rec.triggerKey && typeof doc.querySelectorAll === "function") {
+      for (const el of doc.querySelectorAll("a[href], button[data-detail-trigger], [data-detail-trigger]")) {
+        if (el.dataset?.detailTrigger === rec.triggerKey || el.getAttribute?.("href") === rec.triggerKey) return el;
+      }
+    }
+    return null;
+  }
+  function restoreReturnPosition(doc = typeof document === "object" ? document : null, win = typeof window === "object" ? window : null, storage = null) {
+    const p = readJsonStore(storage, NAV_RESTORE_KEY);
+    if (!p || !win?.location) return false;
+    const curPath = normalizeTopBarPath(win.location.pathname || "/") || (win.location.pathname || "/");
+    const curUrl = `${curPath}${win.location.search || ""}${win.location.hash || ""}`;
+    if (p.url !== curUrl && p.fromPath !== curPath) return false;
+    if (typeof p.savedAt === "number" && Date.now() - p.savedAt > 30 * 60 * 1000) { writeJsonStore(storage, NAV_RESTORE_KEY, null); return false; }
+    const trigger = findTriggerElement(doc, p);
+    win.scrollTo?.(0, typeof p.scrollY === "number" && p.scrollY > 0 ? p.scrollY : 0);
+    if (trigger?.focus) { try { trigger.focus({preventScroll: true}); } catch { trigger.focus(); } }
+    if (trigger || (!p.triggerId && !p.triggerKey)) { writeJsonStore(storage, NAV_RESTORE_KEY, null); return true; }
+    return false;
+  }
+  function createDetailRouter(config) {
+    const doc = config.doc || (typeof document === "object" ? document : null);
+    const win = config.win || (typeof window === "object" ? window : null);
+    const storage = safeStorage(config.storage);
+    const pageUrl = normalizeTopBarPath(config.pageUrl || win?.location?.pathname || "/") || (config.pageUrl || "/");
+    const pageLabel = config.pageLabel || pageLabelForPath(pageUrl);
+    const views = config.views && typeof config.views === "object" ? config.views : {};
+    const resolveEl = ref => (typeof ref === "string" ? doc?.getElementById?.(ref) : ref) || null;
+    let inPageReturn = null, crossPageReturn = null, lastRouteKey = null, lastRenderedDetail = null, lastData = undefined, closed = false;
+    const backLabel = () => crossPageReturn?.fromLabel || pageLabel;
+    function lookupCrossPageReturn(rawHash) {
+      const store = readJsonStore(storage, NAV_RETURN_KEY);
+      const hit = store && typeof store === "object" ? store[`${pageUrl}${rawHash}`] : null;
+      return (!hit || hit.fromPath === pageUrl || (typeof hit.savedAt === "number" && Date.now() - hit.savedAt > 30 * 60 * 1000)) ? null : hit;
+    }
+    function buildDetailHtml(spec, route) {
+      const bl = backLabel(), backHtml = `<div class="detail-bar"><button type="button" class="detail-back" data-detail-back><span aria-hidden="true">\u2039</span> ${escapeHtml(bl)}</button></div>`;
+      if (spec?.loading) return `<article class="detail-shell">${backHtml}<h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || "Loading\u2026")}</h2><p class="detail-summary muted">${escapeHtml(spec.message || "Reading the latest data.")}</p></article>`;
+      if (!spec || spec.notFound) return `<article class="detail-shell detail-not-found">${backHtml}<h2 class="detail-title" tabindex="-1">${escapeHtml(spec?.title || "Not found")}</h2><p class="detail-summary">${escapeHtml(spec?.message || "This item may have finished or been removed.")}</p><div class="detail-actions"><button type="button" class="detail-back-action" data-detail-back>Back to ${escapeHtml(bl)}</button></div></article>`;
+      const badge = spec.headingBadgeHtml ? `<span class="detail-badge">${spec.headingBadgeHtml}</span>` : "";
+      const summary = spec.summary ? `<p class="detail-summary">${escapeHtml(spec.summary)}</p>` : "";
+      const body = spec.bodyHtml ? `<div class="detail-body">${spec.bodyHtml}</div>` : (spec.factsHtml ? `<div class="detail-facts">${spec.factsHtml}</div>` : "");
+      const tech = spec.technicalHtml ? `<details class="detail-tech"><summary>${escapeHtml(spec.technicalLabel || "Technical details")}</summary><div class="detail-tech-body">${spec.technicalHtml}</div></details>` : "";
+      return `<article class="detail-shell" data-detail-route="${escapeHtml(route.rawHash)}">${backHtml}<div class="detail-head"><h2 class="detail-title" tabindex="-1">${escapeHtml(spec.title || pageLabel)}</h2>${badge}</div>${summary}${body}${tech}</article>`;
+    }
+    function restoreInPageOverview() {
+      const saved = inPageReturn; inPageReturn = null;
+      if (!saved) { restoreReturnPosition(doc, win, storage); return; }
+      win?.scrollTo?.(0, saved.scrollY || 0);
+      const target = (saved.triggerEl && (!doc?.contains || doc.contains(saved.triggerEl))) ? saved.triggerEl : findTriggerElement(doc, saved);
+      if (target?.focus) { try { target.focus({preventScroll: true}); } catch { target.focus(); } }
+    }
+    function sync(data = lastData) {
+      if (closed) return null;
+      if (arguments.length > 0) lastData = data;
+      const overviewEl = resolveEl(config.overview), detailEl = resolveEl(config.detail);
+      const route = parseDetailHash(win?.location?.hash || "", views);
+      if (!route) {
+        const wasDetail = lastRouteKey !== null;
+        lastRouteKey = null; lastRenderedDetail = null; crossPageReturn = null;
+        if (detailEl) { detailEl.hidden = true; detailEl.innerHTML = ""; }
+        if (overviewEl) overviewEl.hidden = false;
+        if (wasDetail) { restoreInPageOverview(); config.onRouteChange?.(null); }
+        else restoreReturnPosition(doc, win, storage);
+        return null;
+      }
+      const entering = route.rawHash !== lastRouteKey;
+      if (entering) { crossPageReturn = inPageReturn ? null : lookupCrossPageReturn(route.rawHash); lastRouteKey = route.rawHash; lastRenderedDetail = null; }
+      const renderer = Object.hasOwn(views, route.kind) ? views[route.kind] : null;
+      const spec = typeof renderer === "function" ? renderer(route.parts, {route, data: lastData, backLabel: backLabel(), pageUrl, pageLabel, open, back, toOverview}) : null;
+      const html = buildDetailHtml(spec, route);
+      if (overviewEl) overviewEl.hidden = true;
+      if (detailEl) {
+        detailEl.hidden = false;
+        if (entering) {
+          detailEl.innerHTML = html; lastRenderedDetail = html; win?.scrollTo?.(0, 0);
+          const h = detailEl.querySelector?.(".detail-title");
+          if (h?.focus) { try { h.focus({preventScroll: true}); } catch { h.focus(); } }
+        } else if (html !== lastRenderedDetail) {
+          const techOpen = Boolean(detailEl.querySelector?.("details.detail-tech")?.open);
+          if (typeof replaceHtmlPreservingFocus === "function" && doc && detailEl.contains?.(doc.activeElement)) replaceHtmlPreservingFocus(detailEl, html);
+          else detailEl.innerHTML = html;
+          lastRenderedDetail = html;
+          if (techOpen) { const t = detailEl.querySelector?.("details.detail-tech"); if (t) t.open = true; }
+        }
+      }
+      if (entering) config.onRouteChange?.(route);
+      return route;
+    }
+    function open(kind, parts = [], triggerEl = null) {
+      const targetHash = detailHref("", kind, ...(Array.isArray(parts) ? parts : [parts]));
+      if (!targetHash) return;
+      if (!lastRouteKey) inPageReturn = {scrollY: typeof win?.scrollY === "number" ? win.scrollY : 0, triggerEl, triggerId: triggerEl?.id || null, triggerKey: triggerEl?.dataset?.detailTrigger || triggerEl?.getAttribute?.("href") || targetHash};
+      if (win?.location) { if (win.location.hash !== targetHash) win.location.hash = targetHash; else sync(); }
+    }
+    function toOverview() {
+      crossPageReturn = null; inPageReturn = null;
+      if (win?.location?.hash) {
+        if (typeof win.history?.replaceState === "function") {
+          win.history.replaceState(null, "", `${win.location.pathname || pageUrl}${win.location.search || ""}`);
+          sync(); win.scrollTo?.(0, 0); return;
+        }
+        win.location.hash = "";
+      }
+      sync(); win?.scrollTo?.(0, 0);
+    }
+    function back() {
+      if (inPageReturn && typeof win?.history?.back === "function") { win.history.back(); return; }
+      if (crossPageReturn) {
+        const o = crossPageReturn;
+        writeJsonStore(storage, NAV_RESTORE_KEY, {url: o.fromUrl, fromPath: o.fromPath, scrollY: o.scrollY, triggerId: o.triggerId, triggerKey: o.triggerKey, savedAt: Date.now()});
+        if (typeof win?.history?.back === "function" && (win.history.length === undefined || win.history.length > 1)) { win.history.back(); return; }
+        if (win?.location) { win.location.href = o.fromUrl; return; }
+      }
+      toOverview();
+    }
+    const onHashChange = () => sync();
+    const onDetailClick = ev => { if (ev?.target?.closest?.("[data-detail-back]")) { ev.preventDefault(); back(); } };
+    const onDocClick = ev => {
+      const a = ev?.target?.closest?.("a[href]"); if (!a || !win?.location) return;
+      const href = a.getAttribute?.("href") || "", t = resolveHrefTarget(href, win.location);
+      if (t && t.samePage && Object.hasOwn(views, t.parsed.kind) && !lastRouteKey) {
+        inPageReturn = {scrollY: typeof win.scrollY === "number" ? win.scrollY : 0, triggerEl: a, triggerId: a.id || null, triggerKey: a.dataset?.detailTrigger || href};
+      }
+    };
+    const onPageShow = () => { if (!parseDetailHash(win?.location?.hash || "", views)) restoreReturnPosition(doc, win, storage); };
+    const detailElInit = resolveEl(config.detail);
+    detailElInit?.addEventListener?.("click", onDetailClick);
+    doc?.addEventListener?.("click", onDocClick, true);
+    win?.addEventListener?.("hashchange", onHashChange);
+    win?.addEventListener?.("pageshow", onPageShow);
+    const router = {
+      render: sync, open, back, toOverview, current: () => parseDetailHash(win?.location?.hash || "", views),
+      destroy: () => {
+        closed = true; if (activeDetailRouter === router) activeDetailRouter = null;
+        detailElInit?.removeEventListener?.("click", onDetailClick);
+        doc?.removeEventListener?.("click", onDocClick, true);
+        win?.removeEventListener?.("hashchange", onHashChange);
+        win?.removeEventListener?.("pageshow", onPageShow);
+      },
+    };
+    activeDetailRouter = router;
+    sync();
+    return router;
   }
 
   function escapeHtml(value) {
@@ -192,26 +405,42 @@
     else document.documentElement.dataset.theme = mode;
   }
 
+  function effectiveThemeDark(mode) {
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    return typeof window === "object" && window && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false;
+  }
+
   function mountTheme(preference) {
     const control = document.getElementById("theme-toggle");
     if (!control) return;
-    control.innerHTML = '<div class="theme-options" role="group" aria-label="Color theme">'
-      + Object.entries(THEMES).map(([mode, label]) =>
-        `<button type="button" data-mode="${mode}">${label}</button>`).join("")
-      + '</div><span class="theme-memory muted" role="status"></span>';
-    const buttons = control.querySelectorAll("button");
+    control.innerHTML = '<button type="button" class="theme-switch"></button>'
+      + '<span class="theme-memory muted" role="status"></span>';
+    const button = control.querySelector("button");
     const memory = control.querySelector(".theme-memory");
     function paint() {
-      for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.mode === preference.mode));
+      const isDark = effectiveThemeDark(preference.mode);
+      const nextLabel = isDark ? "Switch to light theme" : "Switch to dark theme";
+      button.textContent = isDark ? "\u2600" : "\u263E";
+      button.setAttribute("aria-label", nextLabel);
+      button.setAttribute("title", nextLabel);
+      button.setAttribute("aria-pressed", String(isDark));
       const notice = preference.saved ? "" : "Storage unavailable. Theme applies to this page.";
       if (memory.textContent !== notice) memory.textContent = notice;
     }
-    for (const button of buttons) button.addEventListener("click", () => {
-      preference.mode = button.dataset.mode;
+    button.addEventListener("click", () => {
+      preference.mode = effectiveThemeDark(preference.mode) ? "light" : "dark";
       preference.saved = writeStoredTheme(preference.mode);
       applyTheme(preference.mode);
       paint();
     });
+    if (typeof window === "object" && window && typeof window.matchMedia === "function") {
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+        if (preference.mode === "auto") paint();
+      });
+    }
     paint();
   }
 
@@ -664,9 +893,6 @@
     mountTopBar();
     mountTheme(preference);
     loadVersion();
-    if (typeof document === "object" && document.body?.hasAttribute?.("data-monitor-budget")) return;
-    const external = typeof document === "object" && Boolean(document.body?.hasAttribute?.("data-monitor-home"));
-    mountOwnerWaits(fetchJson, {external});
   }
 
   // ---- Fetch & formatting ----
@@ -688,7 +914,17 @@
     const requestedMono = snapshotClockStamp();
     try {
       const response = await fetch(url, {signal: controller.signal, headers: {Accept: "application/json"}});
-      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+      if (!response.ok) {
+        const err = new Error(`${url}: HTTP ${response.status}`);
+        err.status = response.status;
+        if (response.status === 403 && typeof response.text === "function") {
+          try {
+            const body = JSON.parse(await response.text());
+            if (body && typeof body.reason === "string") err.reason = body.reason;
+          } catch {}
+        }
+        throw err;
+      }
       // Stamp when the response arrives, not when the request starts, and not after the body is parsed.
       const receivedAt = Date.now();
       const receivedMono = snapshotClockStamp();
@@ -2462,6 +2698,10 @@
     normalizeTopBarPath,
     renderTopBarNav,
     mountTopBar,
+    detailHref,
+    parseDetailHash,
+    restoreReturnPosition,
+    createDetailRouter,
     renderVersion,
     loadVersion,
     ownerWaitReading,
@@ -2499,7 +2739,14 @@
     pp,
     resetsInSeconds,
     displayAgent,
+    displayWho,
     poolDisplayLabel,
+    shortAccountName,
+    AREA_LABELS,
+    formatAreaName,
+    formatReaderClock,
+    formatReaderDay,
+    formatOldReading,
     taskAccountPool,
     signInAccount,
     signInCell,

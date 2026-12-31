@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
@@ -1962,16 +1962,64 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _github_url_confirmed(url: object, public_slugs: set[str]) -> bool:
+    if not isinstance(url, str):
+        return False
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and (parsed.hostname or "").lower() == "github.com"
+        and len(parts) >= 2
+        and f"{parts[0]}/{parts[1]}".lower() in public_slugs
+    )
+
+
+def _withhold_unconfirmed_brief_rows(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+    """Drop journal/PR/issue rows in stored brief sections when their repository or GitHub link loses confirmation."""
+    public_keys, public_slugs = {k for k, _s in confirmed}, {s.lower() for _k, s in confirmed}
+    changed = False
+    for sec_name, list_key, kinds in (
+        ("new_since_yesterday", "items", {"journal"}),
+        ("blocked", "items", {"pull_request", "issue"}),
+        ("blocked", "home_repairs", {"pull_request", "issue"}),
+        ("delivered", "items", {"pr"}),
+    ):
+        sec = brief.get(sec_name)
+        if not isinstance(sec, dict) or not isinstance(rows := sec.get(list_key), list):
+            continue
+        kept = [
+            row for row in rows
+            if not isinstance(row, dict) or row.get("kind") not in kinds or (
+                (row.get("repository") is None or (isinstance(row.get("repository"), str) and row.get("repository") in public_keys))
+                and _github_url_confirmed(row.get("url"), public_slugs)
+            )
+        ]
+        removed = len(rows) - len(kept)
+        if not removed:
+            continue
+        sec[list_key] = kept
+        changed = True
+        if sec_name == "new_since_yesterday":
+            orig_j = sum(1 for r in rows if isinstance(r, dict) and r.get("kind") == "journal")
+            if isinstance(jt := sec.get("journal_total"), int) and not isinstance(jt, bool):
+                sec["journal_total"] = max(0, jt - removed) if jt <= orig_j else None
+            if isinstance(tot := sec.get("total"), int) and not isinstance(tot, bool):
+                sec["total"] = max(0, tot - removed) if tot <= len(rows) else None
+    return changed
+
+
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
-    """Drop the titles, project names, progress, results and alert repository subjects of a stored brief that
-    ``confirmed``, GitHub's latest decision, no longer covers.
+    """Drop the titles, project names, progress, results, unallowed areas, unconfirmed PRs/journal rows and alert
+    repository subjects of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
 
     True when any entry was masked.
     """
-    from lu_machinery.api import ops_router  # noqa: PLC0415  # lazy-ok: other readers stay light
+    from lu_machinery.api import ops_router, orient_steering  # noqa: PLC0415  # lazy-ok: other readers stay light
 
     sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
+    public_areas = orient_steering._public_area_names()
     dropped = False
     for item in (row for section in sections for row in section.get("items") or ()):
         repo = item.get("repository")
@@ -1983,17 +2031,15 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
         if is_private:
             updates: dict[str, Any] = {}
             if titled:
-                updates["title"] = None
-                updates["title_withheld"] = bool(item.get("title_withheld"))
+                updates.update(title=None, title_withheld=bool(item.get("title_withheld")))
             if not repo_confirmed and (titled or has_progress or has_results or repo is not None):
-                updates["title"] = None
-                updates["title_withheld"] = bool(item.get("title_withheld"))
-                updates["repository"] = None
-                updates["project"] = None
+                updates.update(title=None, title_withheld=bool(item.get("title_withheld")), repository=None, project=None)
             if has_progress and "progress" in item:
                 updates["progress"] = None
             if has_results and "results" in item:
                 updates["results"] = []
+            if "area" in item and item["area"] is not None and item["area"] not in public_areas:
+                updates["area"] = None
             if updates:
                 item.update(updates)
                 dropped = True
@@ -2001,19 +2047,14 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
         if repo_confirmed:
             continue
         if titled or has_progress or has_results or repo is not None:
-            updates = {
-                "title": None,
-                "title_withheld": titled or item.get("title_withheld"),
-                "repository": None,
-                "project": None,
-            }
+            updates = {"title": None, "title_withheld": titled or item.get("title_withheld"), "repository": None, "project": None}
             if "progress" in item:
                 updates["progress"] = None
             if "results" in item:
                 updates["results"] = []
             item.update(updates)
             dropped = True
-    return dropped | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed)
+    return dropped | ops_router.redact_unconfirmed_brief_alert_repos(brief, confirmed) | _withhold_unconfirmed_brief_rows(brief, confirmed)
 
 
 def _apply_dynamic_aging(

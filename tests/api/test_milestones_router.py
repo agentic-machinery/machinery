@@ -1234,10 +1234,22 @@ const samples = {
   projects: () => [renderProjectChips({projects: {repositories: [{status: "ok", key: "kd"}]}}),
     renderBlockedRefTable(rows, {})],
   retros: () => [renderDecisionRows(rows), renderDocuments({documents: rows.map(r => ({url: r.link, name: r.task_id}))})],
-  index: () => [renderChips({running: {total: 1, state: "fresh"}, blocked: {total: 1}}),
-    rows.map(r => Machinery.renderOwnerWait({...r, blocks: {public: r.issues}})).join(""),
-    renderBriefMachinery({failures: {reporting_faults: 1, log_complete: false}}),
-    renderBriefOwnerOrders({age_s: 0, total_unproven: 2, items: rows.map(r => ({...r, issues: {public: r.issues}}))})],
+  index: () => [
+    renderNeeds({
+      needs_answer: {state: "fresh", age_s: 5, bound_s: 60, items: rows.map((r, i) => ({
+        id: r.id, what: `Question ${i}`, lane: "devops", since: "2026-12-30T10:00:00Z",
+        links: [{label: `Open ${i}`, url: r.link}],
+      }))},
+      blocked: {sources: {sign_ins: {state: "fresh", age_s: 5, bound_s: 60}}, items: []},
+    }).html,
+    renderRuns({
+      running: {state: "fresh", age_s: 5, bound_s: 60, total: rows.length, unseen_servers: [], items: rows.map((r, i) => ({
+        task_id: r.task_id, project: "machinery", title: `Task ${i}`, private: false, state: "working",
+        results: [{kind: "pull_request", url: r.link, label: `PR #${i + 1}`}],
+      }))},
+      blocked: {sources: {coordinators: {planned_starts: []}}},
+    }).html,
+  ],
   fleet: () => [renderChips({owners: {}, workers: {}, comms: {}, seats: {}}),
     renderOwners({registry_available: true, coordinators: rows.map(r => ({id: r.task_id, name: r.task_id, milestone: r.issues[0]}))})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
