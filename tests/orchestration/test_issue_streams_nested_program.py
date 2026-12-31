@@ -67,14 +67,14 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     assert registry["docs-knowledge"] == [5535]
     assert registry["devops"] == [5703, 10844]
     assert registry["monitor"] == [7919]
-    assert registry["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882]
+    assert registry["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882, 15274]
     assert registry["ukrainian-llm-eval"] == [13277]
     audit = load_registry(REGISTRY_PATH, audit_only=True)
     assert STREAM not in audit
     assert "docs-knowledge" not in audit
     assert "devops" not in audit
     assert "monitor" not in audit
-    assert audit["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882]
+    assert audit["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882, 15274]
     assert audit["ukrainian-llm-eval"] == [13277]
     audit_roots = {epic for epics in audit.values() for epic in epics}
     assert set(CLOSED).isdisjoint(audit_roots)
@@ -90,6 +90,7 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     [
         ("seminars-bio", [4431, 4215, 14792], [4431, 14792]),
         ("curriculum-upgrade", [7994, 14793], [7994, 14793]),
+        ("open-model-data", [6321, 7423, 15272], [6321, 15272]),
     ],
 )
 def test_full_and_overflow_roots_remain_in_the_same_stream(stream, registered_roots, audit_roots):
