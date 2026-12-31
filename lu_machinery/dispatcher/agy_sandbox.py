@@ -3573,9 +3573,11 @@ class _Boundary:
         if worker_python is not None:
             # The canary runs no programs, so the same mounts and PATH start `python` once before AGY does.
             probe = ["/bin/sh", "-c", "exec python -I -c 'import sys; print(sys.prefix)'"]
-            started = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                wrap_argv_with_sandbox(probe, sandbox, bwrap_mounts=mounted), env=env, cwd=cwd,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_CANARY_TIMEOUT, check=False)
+            checked = wrap_argv_with_sandbox(probe, sandbox, bwrap_mounts=mounted)
+            # The command is constant. Its mounts and environment are those of the launch below, without a login key.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+            started = subprocess.run(checked, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                     timeout=_CANARY_TIMEOUT, check=False)
             if started.returncode != 0 or started.stdout.strip() != str(worker_python):
                 raise Refused(f"worker_python_does_not_start: exit {started.returncode}: {started.stderr.strip()[-200:]}")
         env.update(AGY_APP_DATA_DIR=str(app), **{name: os.environ[name] for name in _AGY_AUTH if name in os.environ})
