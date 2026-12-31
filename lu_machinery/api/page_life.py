@@ -5195,7 +5195,9 @@ def _add_kubedojo(
                    if p.suffix in (".md", ".mdx") and p.is_file() and not p.is_symlink())
     body = lesson_acceptance._fetch()
     report = _decode_json(body) if body and len(body) <= lesson_acceptance.settings()["max_bytes"] else None
-    rows = _by_path(report, lesson_acceptance._SCHEMA)
+    health = report.get("coverage_health") if isinstance(report, dict) else None
+    # A sibling's stale receipt makes totals unknown. Each page still has to match its own receipt.
+    rows = _by_path(report, lesson_acceptance._SCHEMA) if health in ("known", "unknown") else {}
     ledger = _resolve_under(root, "docs/content-upgrade/page-reviews.json")
     ledger_raw = _read_json_file(ledger, max_bytes=_KUBE_LEDGER_LIMIT) if ledger and ledger.is_file() else None
     records = _by_path(ledger_raw, "kubedojo.page_reviews.v1")
@@ -5205,15 +5207,13 @@ def _add_kubedojo(
         else "unreadable"
     )
     coverage_ok = bool(
-        isinstance(report, dict)
-        and report.get("coverage_health") == "known"
+        health == "known"
         and rows
         and rows.keys() == set(files)
         and records
     )
     if not coverage_ok:
         errors.append({"file": "KubeDojo", "error": "coverage or review records incomplete"})
-        rows = {}
     gh_get = _kube_github_reader(ctx)
     deployed_present, deployed_unchanged, deployed_known, deployed_exact = _kube_deployed_paths(root, repo.github, gh_get)
     lab_pilot_paths, lab_pilot_known = _kube_lab_pilot_paths(root, repo.github, gh_get)
