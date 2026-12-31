@@ -14,6 +14,9 @@ import pytest
 from lu_machinery.api import page_history
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_state
+from tests.ops.test_page_proof import PERSON, READER, SOURCES
+from tests.ops.test_page_proof import life as life
+from tests.ops.test_page_proof import site as site
 
 BASE = "1" * 40
 HEAD = "2" * 40
@@ -811,3 +814,95 @@ def test_prove_falls_back_to_full_proof_when_undeployed_link_repair_precedes_pro
     assert len(refused) == 1 and refused[0].code == 1 and refused[0].step == "link_repair"
 
 
+@pytest.fixture
+def deployed_link(life, link_env):
+    root, record, _, sources, *_ = life
+    make_case, *_ = link_env
+    teacher = f"plans/teacher-reads/{PERSON}.json"
+    receipt = f"plans/link-repairs/{PERSON}.json"
+    plan = "plans/workflow/life.json"
+    files = {teacher: json.dumps(record).encode(), SOURCES: json.dumps(sources).encode(), plan: (root / plan).read_bytes()}
+    api, _, _ = make_case(page=PERSON, new_link=NEW_LIVE, extra_base=files, extra_head=files)
+    steps = dict.fromkeys(("teacher_read", "teacher_reread", "source_check", "final_read", "version"), "proved")
+    page_history.add(root, PERSON, {}, publication=page_history.publication_result(BASE, steps.items()))
+    return root, api, steps, teacher, receipt, sources
+
+
+def _deployed(api, previous, current):
+    api[f"compare/{previous}...{current}?per_page=1"]["files"].append({"filename": READER, "status": "modified"})
+    api["commits/main"] = {"sha": current}
+    api["deployments?environment=github-pages&per_page=100"][0]["sha"] = current
+    api[f"compare/{current}...{current}?per_page=1"] = {"status": "identical", "files": []}
+
+
+def test_renewal_never_probes_another_link_after_the_build_uses_the_budget(deployed_link, link_env, monkeypatch):
+    root, api, *_ = deployed_link
+    _deployed(api, BASE, HEAD)
+    compare = proof.compare_built_pages
+    clock = [0]
+
+    def late(*args):
+        pairs = compare(*args)
+        clock[0] = proof.RENEWAL_TIMEOUT_S
+        return pairs
+
+    monkeypatch.setattr(proof, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(proof, "compare_built_pages", late)
+    assert proof.publication(None, root, {}) == (HEAD, None)
+    assert clock[0] == proof.RENEWAL_TIMEOUT_S
+    assert not link_env[1]
+    assert page_history.read(root, PERSON)["publication"]["head"] == BASE
+
+
+@pytest.mark.parametrize("already_published", [False, True])
+def test_renewal_carries_only_proved_steps_across_an_exact_link_repair(deployed_link, monkeypatch, already_published):
+    """Cover both a deployed repair missed by history and a later shared edit after that repair was proved."""
+    root, api, steps, teacher, receipt, sources = deployed_link
+    if already_published:
+        assert proof.publication(None, root, {}) == (HEAD, None)
+        previous, current = HEAD, "3" * 40
+        _setup_tree(api, current, {
+            key.removeprefix("contents/").removesuffix(f"?ref={HEAD}"): base64.b64decode(value["content"]) for key, value in api.items()
+            if key.startswith("contents/") and key.endswith(f"?ref={HEAD}")
+        })
+        api[f"compare/{previous}...{current}?per_page=1"] = {"status": "ahead", "files": []}
+    else:
+        previous, current = BASE, HEAD
+    _deployed(api, previous, current)
+    history = root / page_history.DIR_NAME / f"{PERSON}.json"
+    prior = page_history.read(root, PERSON)["publication"]
+    for without in ("teacher_read", "source_check", "final_read"):
+        partial = {k: v for k, v in prior["steps"].items() if k != without}
+        page_history.add(root, PERSON, {}, publication=page_history.publication_result(previous, partial.items()))
+        before = history.read_bytes()
+        assert proof.publication(None, root, {}) == (current, None)
+        assert history.read_bytes() == before, without
+    page_history.add(root, PERSON, {}, publication=prior)
+    before = history.read_bytes()
+    # Each fault is isolated. The only difference on the successful retry is the restored evidence.
+    link_key = f"contents/{receipt}?ref={current}"
+    broken = json.loads(base64.b64decode(api[link_key]["content"]))
+    broken["repairs"][-1]["after_sha256"] = "0" * 64
+    for path, replacement in (
+        (teacher, None), (receipt, None), (receipt, _b64(json.dumps(broken))),
+        (SOURCES, _b64(json.dumps(dict(sources, sentences={"story": "99999999"})))),
+        (SOURCES, {"encoding": "base64", "content": "!"}),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(api, f"contents/{path}?ref={current}", replacement)
+            assert proof.publication(None, root, {}) == (current, None)
+            assert history.read_bytes() == before, path
+    answer = root / "tasks/first.result"
+    original = answer.read_bytes()
+    answer.write_bytes(b"lost")
+    assert proof.publication(None, root, {}) == (current, None)
+    assert history.read_bytes() == before
+    answer.write_bytes(original)
+    with monkeypatch.context() as patch:
+        heads = iter([current, "4" * 40])
+        patch.setattr(proof, "github", lambda *_: lambda path: {"sha": next(heads)} if path == "commits/main" else api.get(path))
+        assert proof.publication(None, root, {})[0] is None
+        assert history.read_bytes() == before
+    assert proof.publication(None, root, {}) == (current, None)
+    assert page_history.read(root, PERSON)["publication"] == {
+        "head": current, "verdict": "proved", "steps": {**steps, "link_repair": "proved"}}

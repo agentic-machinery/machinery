@@ -19,9 +19,10 @@ import threading
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from html.parser import HTMLParser
 from itertools import groupby
 from pathlib import Path
@@ -112,6 +113,7 @@ HIDDEN = "hidden, not checked"
 # not-a-parameter: together far below the 100 requests that GitHub serves one account at a time
 PAGES_AT_ONCE, FILES_AT_ONCE = 8, 4
 RENEWAL_TIMEOUT_S = 60.0  # not-a-parameter: one minute of the publisher's ten for all optional proofs
+_RENEWAL_DEADLINE: ContextVar[float | None] = ContextVar("renewal_deadline", default=None)
 # Same set as WRITING_STEPS in learn-ukrainian's scripts/review/teacher_read.py: steps that one commit may hold together.
 WRITING_STEPS = frozenset({"sources", "scenes", "draft", "fact_check", "edit", "additions", "render", "hidden_page"})
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -1145,11 +1147,23 @@ def _connect_pinned_http(host: str, port: int, resolved_ip: str, *, timeout: flo
     return _PinnedHTTPConnection(host, port, timeout=timeout)
 
 
+def _remaining(limit: float) -> float:
+    """Optional renewal jobs share one deadline, including builds, redirects and fallback requests."""
+    deadline = _RENEWAL_DEADLINE.get()
+    if deadline is None:
+        return limit
+    left = deadline - monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return min(limit, left)
+
+
 def _check_link_answers(url: str, *, timeout: float = _LINK_PROBE_TIMEOUT_S) -> tuple[bool, str]:
     """Probe an external replacement URL with SSRF-safe public-IP pinning. Raises OSError when unknown."""
     current = url
     headers = {"User-Agent": "lu-machinery-page-proof/1", "Accept": "*/*"}
     for _ in range(_LINK_PROBE_MAX_REDIRECTS + 1):
+        timeout = _remaining(timeout)
         if not is_outside_url(current):
             raise page_state.Invalid("new link is not a valid outside address")
         parsed = urlsplit(current)
@@ -1165,6 +1179,7 @@ def _check_link_answers(url: str, *, timeout: float = _LINK_PROBE_TIMEOUT_S) -> 
             raise page_state.Invalid("new link resolves to non-public address")
         ip = resolved_ips[0]
         for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+            timeout = _remaining(timeout)
             conn = (
                 http_safe._connect_pinned_https(host, port, ip, timeout=timeout)
                 if scheme == "https"
@@ -1556,7 +1571,7 @@ def _extract_built_pages(
     result = github_client.run(
         [str(project_interpreter(root, env={})), "-I", "-B", "-c", _TEACHER_EXTRACT_CODE,
          page, str(public_dist), str(new_dist)],
-        cwd=root, text=True, capture_output=True, timeout=page_life._GIT_TIMEOUT_S, check=False,
+        cwd=root, text=True, capture_output=True, timeout=_remaining(page_life._GIT_TIMEOUT_S), check=False,
     )
     if result.returncode:
         raise OSError("teacher_read extraction failed")
@@ -1764,12 +1779,12 @@ def _build_page_pair(page: str, base: Reader, read: Reader, get, head: str | Non
     git_env = sanitized_git_env()
     has_base = subprocess.run(
         ["git", "cat-file", "-e", f"{base_commit}^{{commit}}"], cwd=root, env=git_env,
-        timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=False,
+        timeout=_remaining(page_life._GIT_TIMEOUT_S), capture_output=True, check=False,
     )
     if has_base.returncode != 0:
         subprocess.run(
             ["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "refs/heads/main"],
-            cwd=root, env=git_env, timeout=_LINK_BUILD_TIMEOUT_S, capture_output=True, check=True,
+            cwd=root, env=git_env, timeout=_remaining(_LINK_BUILD_TIMEOUT_S), capture_output=True, check=True,
         )
     astro = root / "site/node_modules/.bin/astro"
     if not astro.is_file():
@@ -1782,10 +1797,10 @@ def _build_page_pair(page: str, base: Reader, read: Reader, get, head: str | Non
         home.mkdir()
         subprocess.run(
             ["git", "archive", f"--output={tar}", base_commit, "--", "site", "plans/a1-course", "packages"],
-            cwd=root, env=git_env, timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=True,
+            cwd=root, env=git_env, timeout=_remaining(page_life._GIT_TIMEOUT_S), capture_output=True, check=True,
         )
         subprocess.run(["tar", "-xf", str(tar), "-C", str(pub_tree)], cwd=work, env=git_env,
-                       timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=True)
+                       timeout=_remaining(page_life._GIT_TIMEOUT_S), capture_output=True, check=True)
         shutil.copytree(pub_tree, new_tree, symlinks=True)
 
         # Overlay ONLY this page's files (and version index) from the candidate commit onto the trusted base tree.
@@ -1820,7 +1835,7 @@ def _build_page_pair(page: str, base: Reader, read: Reader, get, head: str | Non
             _prune_single_page_site(site_dir, page)
             (site_dir / "node_modules").symlink_to(root / "site/node_modules")
             res = http_safe.run_checked_command(
-                str(astro), ["build"], cwd=site_dir, env=build_env, timeout=_LINK_BUILD_TIMEOUT_S,
+                str(astro), ["build"], cwd=site_dir, env=build_env, timeout=_remaining(_LINK_BUILD_TIMEOUT_S),
             )
             if res.returncode != 0:
                 raise OSError("single-page Astro build failed")
@@ -1930,7 +1945,7 @@ def link_only_repair(page: str, read: Reader, base: Reader, get, head: str | Non
     for new_url in sorted({new for _, new in built_pairs}):
         if is_archive_copy(new_url):
             continue
-        ok, detail = _check_link_answers(new_url)
+        ok, detail = _check_link_answers(new_url, timeout=_remaining(_LINK_PROBE_TIMEOUT_S))
         if not ok:
             raise page_state.Invalid(f"replacement link did not answer ({detail})")
 
@@ -3288,48 +3303,67 @@ def _changed_inputs(get, previous, head):
         return set(integration_sweep.pr_file_paths(files))
 
 
-def _older_receipts(head, pages, kinds, compare):
-    """Compare each receipt head once, even if its changes have already been deployed."""
+def _receipt_heads(head, pages, kinds, deadline):
+    """Start complete stories before spending the renewal budget on incomplete proofs and late corrections."""
     state = batch_state_dir()
-    differences = {}
-    for kind in sorted(kinds):
+    deferred = []
+    for kind in sorted(kinds, key=lambda kind: (kind not in SWITCH, kind)):
         for path in (state / page_history.DIR_NAME / kind).glob("*.json"):
+            if deadline is not None and monotonic() >= deadline:
+                return
             page = f"{kind}/{path.stem}"
             if page in pages or not page_state.VERSIONED.fullmatch(page):
                 continue
             try:
                 saved = page_history.read(state, page).get("publication")
-                previous = saved.get("head") if isinstance(saved, dict) else None
-                if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
-                    continue
-                if previous not in differences:
-                    try:
-                        differences[previous] = compare(previous)
-                    except UNKNOWN:
-                        differences[previous] = None  # Do not retry an unreadable comparison for each page.
-                        raise
-                if changed_files := differences[previous]:
-                    yield page, saved, changed_files
+            except UNKNOWN:
+                print(f"{page}  history  unknown  cannot read earlier receipt", file=sys.stderr)
+                continue
+            previous = saved.get("head") if isinstance(saved, dict) else None
+            if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
+                continue
+            steps = saved.get("steps")
+            if (kind in SWITCH and saved.get("verdict") == "proved" and isinstance(steps, dict)
+                    and {"teacher_read", "source_check", "final_read", "version"} <= steps.keys()):
+                yield page, saved
+            else:
+                deferred.append((page, saved))
+    yield from deferred
+
+
+def _older_receipts(head, pages, kinds, compare, *, deadline=None):
+    """Compare each receipt head once, even if its changes have already been deployed."""
+    differences = {}
+    for page, saved in _receipt_heads(head, pages, kinds, deadline):
+        previous = saved["head"]
+        if previous not in differences:
+            try:
+                differences[previous] = compare(previous)
             except github_client.GitHubRateLimited:
                 raise
             except UNKNOWN:
+                differences[previous] = None  # Do not retry an unreadable comparison for each page.
                 print(f"{page}  history  unknown  cannot compare earlier receipt", file=sys.stderr)
+        if changed_files := differences[previous]:
+            yield page, saved, changed_files
 
 
 def _needs_recheck(page, read, changed_files, *, corrections=False):
     """Late corrections are separate from shared changes. Neither can stand in for proving changed text."""
     kind, slug = page.split("/")
+    changed = False
     if kind in SWITCH:
         # The story itself is also the workflow's publish proof, never a proof-only correction.
         folder = page_state.directories(page)[0] + "/"
-        if any(path.startswith(folder) for path in changed_files):
+        changed = any(path.startswith(folder) for path in changed_files)
+        if changed and (not corrections or LINK_REPAIRS.format(kind=kind, slug=slug) not in changed_files):
             return False
-    if corrections and not _proof_inputs(page, read).isdisjoint(changed_files):
+    if corrections and not changed and not _proof_inputs(page, read).isdisjoint(changed_files):
         return True
     if kind not in SWITCH:
         return False
     _, shared = _story_paths(kind, slug, read)
-    if shared.isdisjoint(changed_files):
+    if not changed and shared.isdisjoint(changed_files):
         return False
     index = read(f"site/page-versions/{page}/index.json")
     if not index or index["selected"]["version"] != "0.9":
@@ -3357,7 +3391,98 @@ def renewal_pages():
     return sorted(names)
 
 
-def _refresh_corrections(get, public, head, pages):
+def _with_link_steps(result, saved):
+    """Only a successful link-only proof can inherit steps from a proved publication."""
+    if (result["verdict"] == "proved" and "link_repair" in result["steps"] and "teacher_read" not in result["steps"]
+            and isinstance(saved, dict) and saved.get("verdict") == "proved" and isinstance(saved.get("steps"), dict)):
+        return page_history.publication_result(result["head"], {**saved["steps"], **result["steps"]}.items())
+    return result
+
+
+def _renew_link(page, saved, base, read, get, head, files):
+    """A proved link change postdates the original review. Bind that exception to exactly the repaired edition."""
+    kind, slug = page.split("/")
+    story = SWITCH[kind].format(slug)
+    link = LINK_REPAIRS.format(kind=kind, slug=slug)
+    text = TEXT_REPAIRS.format(kind=kind, slug=slug)
+    plan = _workflow_path(kind)
+    teacher = RECORD.format(kind=kind, slug=slug)
+    source = SOURCES.format(kind=kind, slug=slug)
+    steps = saved["steps"]
+    if (saved != page_history.publication_result(base.commit, steps.items()) or saved["verdict"] != "proved"
+            or not {"teacher_read", "source_check", "final_read"} <= steps.keys()):
+        raise page_state.Invalid("missing prior proof")
+    untouched = {plan, text, teacher, source, *_proof_inputs(page, read)} - {story}
+    if any(read.raw(path) != base.raw(path) for path in untouched):
+        raise page_state.Invalid("proof changed alongside link repair")
+    rec, story_data = read(teacher), read(story)
+    if story_data["published"] is not True or rec["page"] != page:
+        raise page_state.Invalid("missing public reading")
+    required = {s["id"]: s for s in read(plan)["steps"] if s["required_for_publish"]}
+    published = (story_data.get("whats_new") or {}).get("published")
+    if page_life.predates_requirement(published, required.get("teacher_reread", {}).get("required_since")):
+        del required["teacher_reread"]
+    page_state.record("teacher_read", rec, page, required["teacher_read"]["proof"])
+    runs = Runs(batch_state_dir(), page, files)
+    if failed := next((row for row in readings(page, rec, runs, required) if row.code), None):
+        return failed
+    needed = page_life.required_source_checkers(published, required.get("source_check", {}).get("proof", {}))
+    claim = rec.get("step_timestamps", {}).get("source_check")
+    if failed := next((row for row in source_check(page, read(source), claim, runs, needed, base(source)) if row.code), None):
+        return failed
+    if read.raw(link) != base.raw(link):
+        rows = link_only_repair(page, read, base, get, head)
+    else:
+        # The repair itself was already published. No new repair can be inferred from a shared edit.
+        repairs = parse_link_repairs(page, read.raw(link), read.raw(text))
+        edition = edition_at(page, read, get, head)
+        if ("link_repair" not in steps or not repairs or edition != edition_at(page, base, get, base.commit)
+                or repairs[-1]["after_sha256"] != edition["selected"]["sha256"]
+                or repairs[-1]["date"] != edition["selected"]["date"]):
+            raise page_state.Invalid("unproved repaired edition")
+        rows = [Step(page, "link_repair", 0, "same repaired edition"), Step(page, "version", 0, edition["selected"]["version"])]
+    if failed := next((row for row in rows if row.code), None):
+        return failed
+    if not any(row.step == "version" and row.reason == "0.9" for row in rows):
+        raise page_state.Invalid("expected a repaired 0.9 story")
+    result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
+    return _with_link_steps(result, saved)
+
+
+def _renewal_reader(get, commit, deadline):
+    """Use immutable local Git objects when available. Never consult worktree bytes or treat a failed read as absence."""
+    root = product_root()
+    if not SHA.fullmatch(commit):
+        raise ValueError
+
+    def git(*args):
+        left = deadline - monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", "--literal-pathspecs", *args], cwd=root,
+            env=sanitized_git_env(), timeout=min(left, page_life._GIT_TIMEOUT_S), stderr=subprocess.DEVNULL,
+        )
+
+    try:
+        git("cat-file", "-e", f"{commit}^{{commit}}")
+    except subprocess.CalledProcessError:
+        return contents(get, commit)
+
+    def fetch(path):
+        entry = git("ls-tree", "-z", commit, "--", path)
+        if not entry:
+            return None
+        info, name = entry.split(b"\t", 1)
+        mode, kind, oid = info.split()
+        if name != path.encode() + b"\0" or mode not in (b"100644", b"100755") or kind != b"blob":
+            raise page_state.Invalid("not a regular proof file")
+        return git("cat-file", "blob", oid.decode())
+
+    return Reader(fetch, commit)
+
+
+def _refresh_corrections(get, head, pages):
     """Stage full proofs for shared changes and late corrections. Only the publisher writes, after rechecking main."""
     deadline = monotonic() + RENEWAL_TIMEOUT_S
 
@@ -3366,7 +3491,11 @@ def _refresh_corrections(get, public, head, pages):
             raise TimeoutError
         return get(endpoint)
 
-    read, files = contents(bounded_get, head), TaskFiles()
+    @cache
+    def at(commit):
+        return _renewal_reader(bounded_get, commit, deadline)
+
+    read, files = at(head), TaskFiles()
 
     def check(page, saved, comparison_job):
         step = "history"
@@ -3378,11 +3507,14 @@ def _refresh_corrections(get, public, head, pages):
             if not _needs_recheck(page, read, changed_files, corrections=True):
                 return None
             # A deployed correction cannot prove itself. Compare to the last proved edition.
-            previous = saved["head"]
-            base = public if public.commit == previous else contents(bounded_get, previous)
-            if saved.get("verdict") != "proved":
-                base = Reader(lambda _: None)
+            base = at(saved["head"]) if saved.get("verdict") == "proved" else Reader(lambda _: None)
             step = "proof"
+            kind, slug = page.split("/")
+            if kind in SWITCH:
+                new_link = LINK_REPAIRS.format(kind=kind, slug=slug) in changed_files
+                same_repair = "link_repair" in saved.get("steps", {}) and _proof_inputs(page, read).isdisjoint(changed_files)
+                if new_link or same_repair:
+                    return _renew_link(page, saved, base, read, bounded_get, head, files)
             rows = list(target(bounded_get, head, [page], public=base, read=read, files=files))
             if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
                 return None
@@ -3402,12 +3534,13 @@ def _refresh_corrections(get, public, head, pages):
         return pool.submit(copy_context().run, _changed_inputs, bounded_get, previous, head)
 
     def timed_check(*args):
-        result = check(*args)
-        return result if monotonic() < deadline else None
+        with _RENEWAL_DEADLINE.set(deadline):
+            result = check(*args)
+            return result if monotonic() < deadline else None
 
     pending = {}
     try:
-        for page, saved, job in _older_receipts(head, pages, NEW_WORKFLOWS, compare):
+        for page, saved, job in _older_receipts(head, pages, NEW_WORKFLOWS, compare, deadline=deadline):
             if monotonic() >= deadline:
                 break
             pending[pool.submit(copy_context().run, timed_check, page, saved, job)] = page
@@ -3453,12 +3586,7 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                 continue
             if tracked and "link_repair" in result["steps"] and "teacher_read" not in result["steps"]:
                 saved_pub = page_history.read(batch_state_dir(), page).get("publication")
-                if (
-                    isinstance(saved_pub, dict)
-                    and saved_pub.get("verdict") == "proved"
-                    and isinstance(saved_pub.get("steps"), dict)
-                ):
-                    result = page_history.publication_result(head, {**saved_pub["steps"], **result["steps"]}.items())
+                result = _with_link_steps(result, saved_pub)
             if any(row.step == "version" and row.reason.startswith("draft of ") for row in rows):
                 refusals.append(f"{page}  version  unpromoted draft, keep the live edition")
             tasks = []
@@ -3474,7 +3602,7 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
         renewals = {}
         if not refusals:
             try:
-                renewals = _refresh_corrections(get, public, head, set(pages) - metadata)
+                renewals = _refresh_corrections(get, head, set(pages) - metadata)
             except UNKNOWN:
                 print("Late publication evidence unavailable. Keeping earlier receipts.", file=sys.stderr)
         if head != get("commits/main")["sha"]:

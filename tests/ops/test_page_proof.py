@@ -2734,3 +2734,99 @@ def test_renewal_preview_and_publisher_select_only_unchanged_finished_stories(si
     assert checked == []
     assert publish({}, [], base=HEAD) is None
     assert checked == ["hist/event"]
+
+
+def test_renewal_finishes_three_ready_stories_before_the_65_page_deadline(life, publish, monkeypatch):
+    """Slow incomplete pages used up the entire window before any finished story got a turn."""
+    root, record, api, sources, *_ = life
+    ready = {"bio/roman-mstyslavych", "bio/yaroslav", "bio/petro-doroshenko"}
+    waiting = {f"bio/early-{i}" for i in range(62)}
+    old = page_history.publication_result(BASE, [("teacher_read", "missing")])
+    complete = page_history.publication_result(BASE, [(s, "proved") for s in (
+        "teacher_read", "source_check", "version", "final_read", "obsolete")])
+    plan = "plans/workflow/life.json"
+    workflow = json.loads((root / plan).read_bytes())
+    workflow["steps"].append(dict(id="publish", required_for_publish=True, proof=dict(
+        kind="json_field", path=proof.SWITCH["bio"].format("{slug}"), field="published", equals=True)))
+    files = {plan: json.dumps(workflow)}
+    api["pulls/42"]["merged_at"] = stamp(12)
+    record.update(verdicts={}, step_timestamps={})
+    for name in record["task"]:
+        task = root / f"tasks/{name}.json"
+        write(task, dict(json.loads(task.read_text()), page=None))
+    for page in waiting | ready:
+        page_history.add(root, page, {}, publication=complete if page in ready else old)
+        story = proof.SWITCH["bio"].format(page.split("/")[1])
+        write(root / story, {"published": True})
+        files[story] = (root / story).read_text()
+        add_version(root, page, story)
+        index = f"site/page-versions/{page}/index.json"
+        edition = json.loads((root / index).read_bytes())
+        edition["selected"]["version"] = "0.9"
+        files[index] = json.dumps(edition)
+        files[f"plans/teacher-reads/{page}.json"] = json.dumps(dict(record, page=page))
+        source = f"site/src/data/source-checks/{page}.json"
+        files[source] = json.dumps(dict(sources, page=page))
+        api[f"contents/{source}?ref={BASE}"] = {"content": base64.b64encode(files[source].encode()).decode()}
+        api[f"contents/{story}?ref={BASE}"] = {"content": base64.b64encode(files[story].encode()).decode()}
+
+    # Deterministic worst listing order and a single slot. The first slow page consumes the remaining time.
+    glob = type(root).glob
+    monkeypatch.setattr(type(root), "glob", lambda path, pattern: iter(sorted(glob(path, pattern))))
+    monkeypatch.setattr(proof, "PAGES_AT_ONCE", 1)
+    monkeypatch.setattr(proof, "commit_inputs", lambda page, *_: [proof.SWITCH["bio"].format(page.split("/")[1])])
+    clock = [0]
+    monkeypatch.setattr(proof, "monotonic", lambda: clock[0])
+    judged = proof.judged
+
+    def slow(get, head, pages, **kwargs):
+        if waiting.intersection(pages):
+            clock[0] = proof.RENEWAL_TIMEOUT_S
+        yield from judged(get, head, pages, **kwargs)
+
+    monkeypatch.setattr(proof, "judged", slow)
+    assert publish(files, [READER]) is None
+    assert clock[0] == proof.RENEWAL_TIMEOUT_S
+    receipts = {page: page_history.read(root, page)["publication"] for page in waiting | ready}
+    assert {page for page, result in receipts.items() if result["head"] == HEAD} == ready
+    for page in ready:
+        assert receipts[page]["verdict"] == "proved"
+        assert {"version", *(step["id"] for step in workflow["steps"])} <= receipts[page]["steps"].keys()
+        assert "obsolete" not in receipts[page]["steps"]
+
+
+def test_renewal_uses_local_commit_objects_without_requesting_each_input(finished_life, publish, monkeypatch):
+    """Per-file requests exhausted the renewal window even with both revisions in Git."""
+    root, api, files, _ = finished_life
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Unit", "-c", "user.email=unit@example.org", *args], cwd=root, text=True, timeout=30
+        ).strip()
+
+    git("init", "-q")
+    for path, data in files.items():
+        (root / path).write_text(data)
+    git("add", *files)
+    git("commit", "-qm", "proved")
+    previous = git("rev-parse", "HEAD")
+    write(root / READER, "new reader")
+    git("add", READER)
+    git("commit", "-qm", "shared change")
+    current = git("rev-parse", "HEAD")
+    page_history.add(root, PERSON, {}, publication=page_history.publication_result(previous, [("teacher_read", "proved")]))
+    (root / LIFE).write_text("dirty draft")
+    (root / SOURCES).unlink()
+    requests = []
+
+    def get(endpoint):
+        if endpoint.startswith("contents/"):
+            requests.append(endpoint)
+            raise OSError
+        return api.get(endpoint)
+
+    monkeypatch.setattr(proof, "github", lambda *_: get)
+    assert publish({}, [], base=current, head=current) is None
+    assert not requests
+    renewed = page_history.read(root, PERSON)["publication"]
+    assert renewed["head"] == current and renewed["steps"]["source_check"] == "proved"
