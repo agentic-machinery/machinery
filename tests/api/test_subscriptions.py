@@ -251,6 +251,79 @@ for (const pool of ["claude:a", "codex:a", "codex:b"]) {
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("scenario", ["aged-envelope", "gemini", "codex", "codex-without-credits"])
+def test_budget_prepaid_figures_expire_on_the_first_tick_past_their_own_bound(scenario: str) -> None:
+    """Defect class: double-counted cache age hides valid figures or a missed redraw leaves expired totals visible."""
+    script = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]), html = fs.readFileSync(process.argv[2], "utf8");
+const inline = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
+const scenario = process.argv[3], aged = scenario === "aged-envelope";
+let now = Date.parse("2030-01-01T12:00:00Z"), calls = 0;
+Date.now = () => now;
+globalThis.performance = {now: () => now};
+const prepaid = {innerHTML: ""}, accounts = {innerHTML: ""};
+const boxes = {"prepaid-credits-content": prepaid, "brief-pace-content": accounts};
+globalThis.document = {getElementById: id => boxes[id] || null, querySelectorAll: () => []};
+const figure = (value, age_s) => ({value, age_s, source: "estimate"});
+const pools = [
+  {id: "claude:a:api_credit", account: "Claude a", unit: "USD", left: figure(42.5, aged ? 890 : 0)},
+  {id: "gemini:a:api_credit", account: "Gemini", project_usage_24h: {
+    requests: figure(713, aged ? 890 : 899), input_tokens: figure(827, 897)}},
+];
+const budget = {subscriptions: {providers: []}, diagnostics: {stale_threshold_s: 60},
+  codex_api_credit: {source: "dispatch_token_estimate", freshness: "fresh", age_s: 59,
+    usage_daily_usd: 2, usage_usd: 185, estimated_remaining_usd: 15, reference_budget_usd: 200,
+    status: "near_cap", balance_probe_state: "error"}};
+globalThis.fetch = async url => {
+  calls++;
+  const reply = (data, age = 0) => ({ok: true, text: async () => JSON.stringify(data),
+    headers: {get: name => ({"X-Snapshot-Age-S": String(age), "X-Snapshot-Stale-After-S": "900"})[name]}});
+  if (url === "/api/state/pace/v1") return reply({state: "fresh", age_s: 0, bound_s: 900,
+    accounts: [{pool: "claude:a", account: "Claude a", reading: {status: "fresh", age_s: 0}}]});
+  if (url === "/api/ai-accounts/v1") return scenario === "codex-without-credits" ? {ok: false, status: 503}
+    : reply({pool_configuration_readable: true, credit_pools: pools}, aged ? 20 : 0);
+  if (url.startsWith("/api/state/routing-budget")) return reply(budget, 20);
+  return reply({state: "ok"});
+};
+const runner = new Function("Machinery", inline.split("runner.start();")[0] + "return runner;")(Machinery);
+(async () => {
+  await runner.loadPanel(runner.panels[0]);
+  if (scenario.startsWith("codex")) {
+    now += 5000;  // Routing Budget arrives independently of AI Accounts.
+    await runner.loadPanel(runner.panels[1]);
+  }
+  const initialCalls = calls;
+  for (let second = 0; second <= (aged ? 11 : 4); second++, now += 1000) {
+    if (second) runner.tickPanels(now);
+    assert.equal(calls, initialCalls);
+    const shown = prepaid.innerHTML.replace(/<[^>]*>/g, " ");
+    const visible = (value, expected) => assert.equal(shown.includes(value), expected, value + " at +" + second);
+    if (scenario.startsWith("codex")) {
+      for (const value of ["$2 USD", "$185 USD", "$15 USD", "credit warning"]) visible(value, second <= 1);
+      visible("$200 USD grant", true);
+      visible("check failed", true);
+      if (scenario === "codex-without-credits") visible("could not be read", true);
+    } else {
+      visible("713", second <= (aged ? 10 : 1));
+      visible("827", second <= 3);
+      if (aged) {
+        visible("42.5 USD", second <= 10);
+        assert.equal(accounts.innerHTML.includes("42.5 USD"), second <= 10);
+      }
+    }
+    if (second === (aged ? 11 : 2)) assert.match(shown, /too old to show/);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
+         str(machinery_path("api/dashboards/subscriptions.html")), scenario],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_slow_computer_reports_enrich_the_already_rendered_account_table() -> None:
     """Defect class: a slow computer report delays quota rendering or fails to fill the closed Computers list."""
     script = r"""
