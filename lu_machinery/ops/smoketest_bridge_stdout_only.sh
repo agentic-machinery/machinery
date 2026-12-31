@@ -41,11 +41,15 @@ trap 'rm -f "$OUT_FILE" "$ERR_FILE"' EXIT
 # subscription path (matches how production wiki compiles call it).
 unset GEMINI_API_KEY GOOGLE_API_KEY
 project_python_command "$py"
+model="$("${PROJECT_PYTHON_COMMAND[@]}" -c '
+from lu_machinery.review.model_catalog import formal_review_wire
+print(formal_review_wire("agy", "agy"))
+')"
 
 if ! printf '%s\n' "$PROMPT" | timeout 180 \
         "${PROJECT_PYTHON_COMMAND[@]}" -m lu_machinery.ai_agent_bridge ask-agy - \
             --task-id "$TASK_ID" \
-            --to-model gemini-4-neon-high \
+            --to-model "$model" \
             --stdout-only \
             --from claude \
         > "$OUT_FILE" 2> "$ERR_FILE"; then

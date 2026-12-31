@@ -565,11 +565,14 @@ def check_orchestrator_suite_file(
 
 def check_b2_prompt_contracts(root: Path, *, project_root: Path | None = None) -> list[dict]:
     """Validate B2 legacy prompts still carry executable review/swarm gates."""
+    helper_markers = (
+        "gpt-5.4-mini",  # not-a-parameter: exact text required in archived B2 prompts
+        "gpt-5.3-codex-spark",  # not-a-parameter: exact text required in archived B2 prompts
+    )
     marker_sets = {
         root / "b2" / "preflight-readiness-audit-orchestrator.md": [
             "## Helper Swarm Policy",
-            "gpt-5.4-mini",
-            "gpt-5.3-codex-spark",
+            *helper_markers,
             "Do not let helpers read secrets",
             "## Independent-Family Review Gate",
             "Claude Opus 4.8",
@@ -582,8 +585,7 @@ def check_b2_prompt_contracts(root: Path, *, project_root: Path | None = None) -
         ],
         root / "b2" / "production-build-orchestrator.md": [
             "## Helper Swarm Policy",
-            "gpt-5.4-mini",
-            "gpt-5.3-codex-spark",
+            *helper_markers,
             "Do not let helpers read secrets",
             "## Independent-Family Review Gate",
             "Claude Opus 4.8",
@@ -595,8 +597,7 @@ def check_b2_prompt_contracts(root: Path, *, project_root: Path | None = None) -
         ],
         root / "b2" / "quality-audit-orchestrator.md": [
             "## Helper Swarm Policy",
-            "gpt-5.4-mini",
-            "gpt-5.3-codex-spark",
+            *helper_markers,
             "Do not let helpers read secrets",
             "## Independent-Family Review Gate",
             "Claude Opus 4.8",

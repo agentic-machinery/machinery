@@ -1046,6 +1046,12 @@ def active_pause_refusal(
     )
 
 
+def _takeover_effort() -> str:
+    from lu_machinery.review.model_catalog import routing_model
+
+    return routing_model("execution_routing", "release_takeover", "effort")
+
+
 def _build_pause_targets(
     root: Path,
     *,
@@ -1085,7 +1091,7 @@ def _build_pause_targets(
             "branch": branch,
             "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
             "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
-            "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
+            "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else _takeover_effort(),
             "claude_account": _recorded_account_label(rec.get("claude_account")),
             "codex_account": _recorded_account_label(rec.get("codex_account")),
             "owned_paths": owned_paths,
@@ -2192,7 +2198,7 @@ def resume_pause(
             target = pause_record["targets"][tid]
             use_agent = agent or target.get("agent")
             use_model = model or target.get("model")
-            use_effort = effort or target.get("effort") or "high"
+            use_effort = effort or target.get("effort") or _takeover_effort()
             use_repo = target.get("repo")
             repo_slug = target.get("repository") or use_repo
             if not all(isinstance(v, str) and v.strip() for v in (use_agent, use_model, use_repo, repo_slug)):

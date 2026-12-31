@@ -8157,3 +8157,39 @@ def test_publishing_commands_keep_agent_shims_on_path_when_scratch_env_strips_th
     scratch_entries = cut.scratch_env()["PATH"].split(os.pathsep)
     assert str(agent_shims) not in scratch_entries
     assert str(npm_shims) not in scratch_entries
+
+
+def test_canary_preflight_uses_candidate_wire_without_importing_candidate(tmp_path, monkeypatch):
+    """Preflight can check the installed model's allowance while the candidate dispatches a different wire ID."""
+    import yaml
+
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.review import contract_canary
+
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    config = "config/model_catalog.yaml"
+    catalog = yaml.safe_load(machinery_path(config).read_text(encoding="utf-8"))
+    model = catalog["seats"]["google_bounded"]["model_id"]
+    row = catalog["models"][model]
+    wire = "example-canary-44-high"
+    row["routing_wire_ids"]["agy"] = wire
+    row.setdefault("aliases", []).append(wire)
+    source = Path(contract_canary.__file__).read_text(encoding="utf-8")
+    accounts = "config/contract_canary_accounts.yaml"
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): rotate the canary", "0.1.22", None),
+    ], releases={"v0.1.21": False}, files={
+        "lu_machinery/review/contract_canary.py": source + '\nraise AssertionError("candidate executed")\n',
+        f"lu_machinery/{config}": yaml.safe_dump(catalog),
+        f"lu_machinery/{accounts}": machinery_path(accounts).read_text(encoding="utf-8"),
+    })
+    seed = tmp_path / "seed"
+    cut.head = _git(seed, "rev-parse", "HEAD")
+    plan = cut.candidate_canary_plan(seed)
+    assert plan["agy"][0] == wire
+    assert contract_canary._RUN_MODELS["agy"] != wire
+    (directory / "model_catalog.yaml").write_text(yaml.safe_dump({"models": {model: row}}), encoding="utf-8")
+    assert contract_canary._RUN_MODELS["agy"] == wire

@@ -60,7 +60,9 @@ GLM_ROUTE_FIELDS = (
     "coding_model_id",
     "context_profile",
 )
-VALID_CODEX_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+VALID_CODEX_EFFORTS = frozenset({
+    "low", "medium", "high", "xhigh", "max",  # not-a-parameter: closed validation vocabulary for catalog effort tokens
+})
 VALID_DISPATCH_MODES = frozenset({"read-only", "workspace-write", "danger"})
 EXECUTION_ROUTE_KEYS = frozenset(
     {"advisor", "preferred_worker", "autonomous_fallback", "review_boundary"}
@@ -117,7 +119,10 @@ CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE = "cursor_auto_outside_coding_task"
 CURSOR_MODEL_UNPINNED_CODE = "cursor_model_unpinned"
 CURSOR_MODEL_NOT_APPROVED_CODE = "cursor_model_not_approved"
 # C-5307 restores the exact pre-4ee3de75 explicit review pin.
-CURSOR_APPROVED_WIRE_PINS: frozenset[str] = frozenset({"grok-4.7-high"})
+CURSOR_APPROVED_WIRE_PINS: frozenset[str] = frozenset({
+    "grok-4.7-high",  # not-a-parameter: C-5307 approves this exact Cursor wire, independent of adapter defaults
+})
+_DEEPSEEK_CODING_PIN = "deepseek-v4.1-flash"  # not-a-parameter: P2 authorizes only this identity, even after overrides
 # Typed refusal when Cursor has no approved model pin at all.
 CURSOR_NO_APPROVED_PIN_CODE = "cursor_no_approved_model_pin"
 # Families never pinned as formal reviewers on the Cursor endpoint (#9488):
@@ -178,8 +183,8 @@ def _require_routable_model(
     model = models[model_id]
     if model["lifecycle"] == "retired":
         raise ModelCatalogError(f"{label} references retired model {model_id!r}")
-    if model["family"] == "deepseek" and model_id != "deepseek-v4.1-flash":
-        raise ModelCatalogError(f"{label}: only deepseek-v4.1-flash is admitted for DeepSeek coding by core.md P2")
+    if model["family"] == "deepseek" and model_id != _DEEPSEEK_CODING_PIN:
+        raise ModelCatalogError(f"{label}: only {_DEEPSEEK_CODING_PIN} is admitted for DeepSeek coding by core.md P2")
     if model["family"] == "deepseek" and not deepseek_execution:
         raise ModelCatalogError(f"{label}: DeepSeek is admitted only for opencode coding execution by core.md P2")
     return model_id
@@ -822,8 +827,11 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             f"schema_version must be one of {sorted(SUPPORTED_SCHEMA_VERSIONS)!r}, got {catalog.get('schema_version')!r}"
         )
 
-    from lu_machinery.review.role_resolution import expand_routing_references
+    from lu_machinery.review.role_resolution import expand_routing_references, validate_role_catalog
 
+    # A standalone launcher can reject an unknown routing version before it needs agent_defaults.
+    if catalog.get("routing_schema_version") != CATALOG_SCHEMA_VERSIONS["routing"]:
+        validate_role_catalog(catalog)
     catalog = expand_routing_references(catalog)
     reviewed_on = catalog.get("reviewed_on")
     if isinstance(reviewed_on, date):
@@ -1123,8 +1131,6 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             seen_models.update(rung_models)
     _validate_usage_pools(catalog.get("usage_pools"))
     _validate_budget_substitution_models(catalog.get("budget_substitution_models"), catalog)
-    from lu_machinery.review.role_resolution import validate_role_catalog
-
     validate_role_catalog(catalog)
     for seat_name, seat in (catalog.get("seats") or {}).items():
         offered = catalog["models"].get(seat.get("model_id"), {}).get("efforts")
@@ -1356,6 +1362,16 @@ def routing_model(section: str, lane: str, field: str = "model_id") -> str:
     if not isinstance(value, str):
         raise ModelCatalogError(f"{section}.{lane}.{field} is not a resolved model")
     return value
+
+
+def formal_review_wire(route: str, transport: str, catalog: dict[str, Any] | None = None) -> str:
+    """Return one default formal reviewer's exact wire selector for this transport."""
+    source = catalog if catalog is not None else load_model_catalog()
+    defaults = _require_mapping(source.get("formal_cf_defaults"), "formal_cf_defaults")
+    key = f"formal_cf_defaults.{route}"
+    model = _require_string(_require_mapping(defaults.get(route), key).get("model_id"), f"{key}.model_id")
+    wires = source["models"][model].get("routing_wire_ids", {})
+    return _require_string(wires.get(transport), f"models.{model}.routing_wire_ids.{transport}")
 
 
 def codex_dispatch_models(catalog: dict[str, Any] | None = None) -> frozenset[str]:
@@ -1860,7 +1876,7 @@ def _main() -> int:
         epilog=(
             "Examples:\n"
             f"  .venv/bin/python {entry} --resolve-glm-model glm --format glmcc\n"
-            f"  .venv/bin/python {entry} --check-retired-model claude-fable-5 --driver claude --effort high\n"
+            f"  .venv/bin/python {entry} --check-retired-model MODEL --driver claude --effort high\n"
             f"  .venv/bin/python {entry} --configured-seat claude --epic devops\n"
             f"  .venv/bin/python {entry} --resolve-role bounded_advisor\n"
             "Outputs: model id, tab-separated alias route fields, a seat's model and effort lines, or\n"

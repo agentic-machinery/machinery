@@ -763,3 +763,38 @@ def test_grok_review_uses_the_seat_effort_even_after_import(tmp_path: Path, monk
         grok.build(spec, {})
     argv = grok.build(replace(spec, effort="medium"), {}).argv
     assert argv[argv.index("--effort") + 1] == grok.REVIEW_EFFORT == "medium"
+
+
+def test_intake_uses_the_classification_seat_for_call_and_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An imported triage runner can call or record the previous classifier after a seat change."""
+    from lu_machinery.intake import triage
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    catalog = load_model_catalog()
+    previous = catalog["seats"]["mechanical_worker"]["model_id"]
+    model = "example-classifier-88"
+    _write_override(directory, "model_catalog.yaml", json.dumps({
+        "models": {model: {**catalog["models"][previous], "routing_wire_ids": {"native_claude": model}}},
+        "seats": {"mechanical_worker": {"model_id": model}},
+    }))
+    calls = []
+
+    def answer(provider: str, pin: str, prompt: str, timeout: float) -> str:
+        calls.append((provider, pin))
+        return json.dumps(dict(impact="LOW", affects_us="no", one_line_summary="Example.", suggested_action="Read."))
+
+    item = triage.IntakeItem("feed:event", "Example", "", "source", "topic", (), "low", "summary", "collector")
+    verdicts, _ = triage.triage_items([item], llm_runner=answer)
+    assert calls == [("claude", model)]
+    assert verdicts[item.event_key].model == model
+
+
+def test_catalog_requires_transport_probe_effort(tmp_path: Path) -> None:
+    """A missing probe effort must fail by name before a transport call can use an implicit default."""
+    catalog = yaml.safe_load(machinery_path("config/model_catalog.yaml").read_text(encoding="utf-8"))
+    catalog["execution_routing"].setdefault("codex_transport_health", {}).pop("effort", None)
+    path = tmp_path / "model_catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match=r"model_catalog.yaml.*execution_routing.codex_transport_health.effort"):
+        load_config(path.name, base_path=path, override_dir=_make_override_dir(tmp_path))

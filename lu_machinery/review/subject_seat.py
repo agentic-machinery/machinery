@@ -32,12 +32,13 @@ _MACHINERY = Path(os.path.abspath(__file__)).parents[1].name
 
 # Registry and catalog aliases that name one subject seat. Family names are
 # intentionally absent — those belong on --subject-family.
+_GROK_ALIAS_EXAMPLE = "grok-4.7"  # not-a-parameter: historical alias in frozen subject refusal receipts
 _SUBJECT_ALIASES: dict[str, str] = {
     "grok-build": "grok",
-    "grok-4.7": "grok",
-    "grok-4.6": "grok",
-    "grok-4.5": "grok",
-    "grok-4.7-native": "grok",
+    _GROK_ALIAS_EXAMPLE: "grok",
+    "grok-4.6": "grok",  # not-a-parameter: legacy subject alias must still exclude Grok
+    "grok-4.5": "grok",  # not-a-parameter: legacy subject alias must still exclude Grok
+    "grok-4.7-native": "grok",  # not-a-parameter: legacy subject alias must still exclude Grok
     "opencode": "deepseek",
     "claude-desktop": "claude",
     "claude-infra": "claude",
@@ -314,7 +315,7 @@ def normalize_subject_seat(raw: str) -> str:
         known = ", ".join(sorted(KNOWN_SUBJECT_SEATS))
         raise ValueError(
             f"unknown subject seat {raw!r}; expected one of {known} "
-            "(or a documented alias such as grok-build or grok-4.7)"
+            f"(or a documented alias such as grok-build or {_GROK_ALIAS_EXAMPLE})"
         )
     return text
 

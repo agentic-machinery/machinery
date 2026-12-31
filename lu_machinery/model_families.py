@@ -98,11 +98,11 @@ _FAMILY_TOKEN_RULES: tuple[tuple[tuple[str, ...], Family], ...] = (
     (("codex", "openai", "gpt"), Family.OPENAI),
     (("anthropic", "claude", "fable", "opus", "sonnet"), Family.ANTHROPIC),
     (("grok", "xai"), Family.XAI),
-    (("composer-2.5", "kimi"), Family.MOONSHOT),
+    (("composer-2.5", "kimi"), Family.MOONSHOT),  # not-a-parameter: fixed Moonshot lineage of recorded Composer identities
     (("glm", "zhipu"), Family.ZHIPU),
     (("poolside", "laguna", "pool"), Family.POOLSIDE),
     (("qwen",), Family.QWEN),
-    (("meta", "muse-wonder-full-1.0"), Family.META),
+    (("meta", "muse-wonder-full-1.0"), Family.META),  # not-a-parameter: fixed family of recorded Muse identities
     (("agy", "antigravity"), Family.GOOGLE),
 )
 
@@ -117,7 +117,7 @@ def _compile_family_patterns() -> tuple[tuple[re.Pattern[str], Family], ...]:
 
 _FAMILY_PATTERNS = _compile_family_patterns()
 _CURSOR_PATTERN = re.compile(r"(?:^|[^a-z0-9])(?:cursor|composer|auto)(?:$|[^a-z0-9])")
-_CONCRETE_CURSOR_MODEL_PATTERN = re.compile(r"(?:^|[^a-z0-9])composer-2\.5(?:$|[^a-z0-9])")
+_CONCRETE_CURSOR_MODEL_PATTERN = re.compile(r"(?:^|[^a-z0-9])composer-2\.5(?:$|[^a-z0-9])")  # not-a-parameter: recorded Composer identity
 
 # Cursor's runtime reports the display name of a model, not its slug (a real
 # dispatch records ``resolved_model: "Composer 2.5"``). Only the exact ASCII
@@ -129,8 +129,8 @@ _CONCRETE_CURSOR_MODEL_PATTERN = re.compile(r"(?:^|[^a-z0-9])composer-2\.5(?:$|[
 # slug ``grok-4.7-high`` (#9488); the bare slug runs the ``High Fast`` variant,
 # which stays unmapped so a verdict from it is refused.
 _CURSOR_DISPLAY_NAME_SLUGS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"[ \t]*composer[ \t]+2\.5[ \t]*", re.ASCII | re.IGNORECASE), "composer-2.5"),
-    (re.compile(r"[ \t]*grok[ \t]+4\.7[ \t]+256k[ \t]+high[ \t]*", re.ASCII | re.IGNORECASE), "grok-4.7"),
+    (re.compile(r"[ \t]*composer[ \t]+2\.5[ \t]*", re.ASCII | re.IGNORECASE), "composer-2.5"),  # not-a-parameter: Cursor display ID
+    (re.compile(r"[ \t]*grok[ \t]+4\.7[ \t]+256k[ \t]+high[ \t]*", re.ASCII | re.IGNORECASE), "grok-4.7"),  # not-a-parameter: Cursor display ID
 )
 
 

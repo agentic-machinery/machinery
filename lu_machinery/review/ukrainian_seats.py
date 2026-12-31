@@ -19,7 +19,6 @@ from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
-OPUS = "claude-opus-5-6"
 UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
 UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
@@ -27,14 +26,8 @@ NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
 
 def anthropic_ukrainian_model() -> str:
     """Return the active Anthropic Ukrainian review model ID from ``agent_defaults.yaml``."""
-    import os
+    from lu_machinery.config_layer.agent_defaults import ukrainian_anthropic_model
 
-    try:
-        from lu_machinery.config_layer.agent_defaults import ukrainian_anthropic_model
-    except ModuleNotFoundError:
-        if os.environ.get("LU_CONFIG_DIR"):
-            raise
-        return OPUS
     return ukrainian_anthropic_model()
 
 

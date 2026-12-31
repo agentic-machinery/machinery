@@ -750,9 +750,12 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
         _fail(file_path, "model_catalog", str(exc))
     routing = _require_dict(catalog.get("execution_routing"), file_path, "execution_routing")
     _check_keys(routing, file_path, "execution_routing",
-                required=frozenset({"short_rules", "agy_turn", "claude_advised", "lexical_review"}))
+                required=frozenset({"short_rules", "agy_turn", "claude_advised", "lexical_review",
+                                    "intake_triage", "codex_transport_health", "release_takeover", "planted_defects"}))
     for lane, family, transport, role in (
         ("agy_turn", "google", "agy", "orchestration"),
+        ("intake_triage", "anthropic", "native_claude", "mechanical_classification"),
+        ("codex_transport_health", "openai", "native_codex", "implementation"),
         ("claude_advised", "anthropic", "native_claude", "mechanical_only"),
     ):
         key = f"execution_routing.{lane}"
@@ -764,9 +767,14 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
                 or transport not in model_row["transports"] or role not in model_row["roles"]
                 or pin != (model_row.get("routing_wire_ids", {}).get(transport) if transport == "agy" else identity)):
             _fail(file_path, f"{key}.model_id", f"expected the active {transport} pin with role {role}")
-    lexical = _require_dict(routing["lexical_review"], file_path, "execution_routing.lexical_review")
-    if _require_str(lexical.get("effort"), file_path, "execution_routing.lexical_review.effort") not in VALID_CODEX_EFFORTS:
-        _fail(file_path, "execution_routing.lexical_review.effort", "unknown effort")
+    for lane in ("lexical_review", "codex_transport_health", "release_takeover", "planted_defects"):
+        key = f"execution_routing.{lane}"
+        route = _require_dict(routing[lane], file_path, key)
+        effort = _require_str(route.get("effort"), file_path, f"{key}.effort")
+        if effort not in VALID_CODEX_EFFORTS:
+            _fail(file_path, f"{key}.effort", "unknown effort")
+        if lane == "codex_transport_health" and effort not in models[route["model_id"]].get("efforts", ()):
+            _fail(file_path, f"{key}.effort", "unsupported by the probe model")
 
 
 def _validate_fleet_repos(data: Any, file_path: Path) -> None:

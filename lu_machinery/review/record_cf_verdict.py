@@ -213,7 +213,7 @@ SINGLE_FAMILY_HARNESSES = {"kimi": "moonshot"}
 # The ``unattested-harness`` / ``pending`` / ``unknown`` fallbacks and any other
 # value are not runtime reports, so a receipt carrying them proves no model.
 RUNTIME_REPORTED_MODEL_SOURCES = frozenset({"cursor-stream-json", "cursor-transcript", "cursor-stderr-json"})
-HISTORICAL_CURSOR_GROK_MODEL = "grok-4.7"
+HISTORICAL_CURSOR_GROK_MODEL = "grok-4.7"  # not-a-parameter: pre-native Cursor receipt identity
 # Kimi never reviews. Native Grok requires its own runtime attestation (#9769).
 NATIVE_NON_REVIEWER_FAMILIES = frozenset({"xai", "moonshot"})
 # Review rounds per PR lineage, counted on the reviewed heads of the current PR.

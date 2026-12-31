@@ -2712,7 +2712,8 @@ def resolve_reviewer(
             ),
             AMBIGUOUS_AUTHOR_FAMILY: (
                 f"author harness is multi-model and ambiguous (author_model={inputs.author_model!r}) — "
-                "supply a concrete author model (e.g. 'cursor:claude-opus-5-6') or a validated author_family override"
+                f"supply a concrete author model (e.g. 'cursor:{catalog['formal_cf_defaults']['claude']['model_id']}') "
+                "or a validated author_family override"
             ),
             CONFLICTING_AUTHOR_FAMILY: (
                 f"author identity conflict — the model embedded in author_model={inputs.author_model!r} "

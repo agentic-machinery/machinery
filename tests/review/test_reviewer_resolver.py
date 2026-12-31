@@ -175,3 +175,27 @@ def test_safety_refused_family_switches_to_another_family_and_refuses_in_one_lin
     assert exhausted.fail_closed_reason is not None
     assert "\n" not in exhausted.fail_closed_reason
     assert "openai" in exhausted.fail_closed_reason
+
+
+def test_packaged_review_selection_by_profile_risk_and_author(tmp_path, monkeypatch):
+    """Catch seat or account drift, including a Google author getting Sol on code, or a critical language approval."""
+    from itertools import product
+
+    from lu_machinery.review.model_catalog import load_model_catalog
+    from tests.claude_route_accounts import HOST_ACCOUNT
+
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    defaults = load_model_catalog()["formal_cf_defaults"]
+    # Structural outcomes at 82e309cc, in author order Codex, Claude, AGY.
+    opus = defaults["claude"]["model_id"]
+    for profile, risk in product(("code", "infra", "ukrainian"), ("low", "medium", "high", "critical")):
+        expected = (opus, "openai_frontier", opus)
+        if profile == "ukrainian":
+            expected = (None, None, None) if risk == "critical" else (opus, "openai_frontier", "openai_frontier")
+        for author, name in zip(("codex", "claude", "agy"), expected, strict=True):
+            result = reviewer_resolver.resolve_reviewer(reviewer_resolver.ResolverInputs(
+                author_model=defaults[author]["model_id"], risk=risk, review_profile=profile,
+                claude_account=HOST_ACCOUNT, structural=True,
+            ), recent_review_counts={})
+            assert result.resolved_risk == risk
+            assert (result.selected.name if result.selected else None) == name, (profile, risk, author)

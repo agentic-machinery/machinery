@@ -71,7 +71,8 @@ def credit_cycle_burn(spent: float, start: datetime, observed_at: datetime) -> f
 # Hard-wired minimal policy for a policy file that cannot be read: only these
 # lanes stay restricted, to these models. A test pins it to the shipped yaml.
 DEFAULT_ALLOWED_MODELS: dict[str, tuple[str, ...]] = dict.fromkeys(
-    ("codex", "codex:b"), ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra")
+    ("codex", "codex:b"),
+    ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra"),  # not-a-parameter: emergency ceiling for unreadable policy
 )
 
 NOT_CONFIGURED = "not_configured"

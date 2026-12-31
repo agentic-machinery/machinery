@@ -540,7 +540,6 @@
   "lu_machinery/api/model_stats_router.py": {
    "interval_timeout": 7,
    "limit": 4,
-   "model_id": 4,
    "threshold": 1
   },
   "lu_machinery/api/model_stats_rows.py": {
@@ -731,8 +730,7 @@
   },
   "lu_machinery/ci/component_shadow.py": {
    "interval_timeout": 6,
-   "limit": 9,
-   "model_id": 1
+   "limit": 9
   },
   "lu_machinery/ci/components.py": {
    "interval_timeout": 11,
@@ -1163,14 +1161,12 @@
    "host_port": 1,
    "interval_timeout": 3,
    "limit": 3,
-   "model_id": 3,
    "provider_account": 13,
    "threshold": 4
   },
   "lu_machinery/fleet/driver_breadth_report.py": {
    "interval_timeout": 1,
-   "limit": 1,
-   "model_id": 3
+   "limit": 1
   },
   "lu_machinery/fleet/hramatka_hygiene_check.py": {
    "interval_timeout": 2,
@@ -1496,7 +1492,6 @@
   "lu_machinery/intake/triage.py": {
    "interval_timeout": 1,
    "limit": 1,
-   "model_id": 1,
    "provider_account": 1
   },
   "lu_machinery/launchers/codex.sh": {
@@ -1560,8 +1555,7 @@
    "limit": 2
   },
   "lu_machinery/lint/lint_prompts.py": {
-   "interval_timeout": 1,
-   "model_id": 6
+   "interval_timeout": 1
   },
   "lu_machinery/lint/lint_test_assertions.py": {
    "interval_timeout": 1
@@ -1597,9 +1591,6 @@
   "lu_machinery/maintenance/task_log_retention.py": {
    "interval_timeout": 5,
    "limit": 1
-  },
-  "lu_machinery/model_families.py": {
-   "model_id": 5
   },
   "lu_machinery/ops/clear_stale_git_lock.py": {
    "interval_timeout": 2
@@ -1647,8 +1638,7 @@
    "path": 1
   },
   "lu_machinery/ops/smoketest_bridge_stdout_only.sh": {
-   "interval_timeout": 1,
-   "model_id": 1
+   "interval_timeout": 1
   },
   "lu_machinery/ops/tool_readiness.py": {
    "interval_timeout": 7,
@@ -1698,10 +1688,8 @@
    "limit": 2
   },
   "lu_machinery/orchestration/codex_transport_health.py": {
-   "effort": 1,
    "interval_timeout": 2,
-   "limit": 1,
-   "model_id": 1
+   "limit": 1
   },
   "lu_machinery/orchestration/coordinator_handoff.py": {
    "interval_timeout": 2,
@@ -1780,8 +1768,7 @@
   },
   "lu_machinery/orchestration/integration_sweep.py": {
    "interval_timeout": 1,
-   "limit": 2,
-   "model_id": 6
+   "limit": 2
   },
   "lu_machinery/orchestration/issue_quality_report.py": {
    "interval_timeout": 4,
@@ -1809,7 +1796,6 @@
    "limit": 3
   },
   "lu_machinery/orchestration/orchestrator_control.py": {
-   "effort": 5,
    "interval_timeout": 4,
    "limit": 3
   },
@@ -1839,8 +1825,7 @@
    "path": 1
   },
   "lu_machinery/orchestration/product_policy.py": {
-   "limit": 2,
-   "model_id": 1
+   "limit": 2
   },
   "lu_machinery/orchestration/prompt_contracts.py": {
    "limit": 1
@@ -1852,7 +1837,6 @@
    "limit": 2
   },
   "lu_machinery/orchestration/release_pause.py": {
-   "effort": 2,
    "interval_timeout": 3,
    "limit": 9,
    "recipient_channel": 1
@@ -1930,7 +1914,6 @@
    "host_port": 3,
    "interval_timeout": 9,
    "limit": 8,
-   "model_id": 1,
    "provider_account": 1,
    "recipient_channel": 3,
    "threshold": 2
@@ -2023,11 +2006,9 @@
    "recipient_channel": 1
   },
   "lu_machinery/release_cut.py": {
-   "effort": 1,
    "host_port": 2,
    "interval_timeout": 47,
    "limit": 30,
-   "model_id": 3,
    "path": 4,
    "provider_account": 7,
    "recipient_channel": 1
@@ -2064,13 +2045,11 @@
   },
   "lu_machinery/review/closeout_cli.py": {
    "interval_timeout": 4,
-   "limit": 5,
-   "model_id": 5
+   "limit": 5
   },
   "lu_machinery/review/contract_canary.py": {
    "interval_timeout": 3,
    "limit": 2,
-   "model_id": 3,
    "threshold": 1
   },
   "lu_machinery/review/evidence.py": {
@@ -2088,20 +2067,15 @@
    "host_port": 1,
    "interval_timeout": 17,
    "limit": 11,
-   "model_id": 1,
    "path": 18
   },
   "lu_machinery/review/model_catalog.py": {
-   "effort": 5,
    "interval_timeout": 1,
-   "limit": 2,
-   "model_id": 4
+   "limit": 2
   },
   "lu_machinery/review/planted_defects/runner.py": {
-   "effort": 7,
    "interval_timeout": 4,
    "limit": 1,
-   "model_id": 4,
    "threshold": 1
   },
   "lu_machinery/review/product_hooks.py": {
@@ -2109,8 +2083,7 @@
   },
   "lu_machinery/review/record_cf_verdict.py": {
    "interval_timeout": 14,
-   "limit": 6,
-   "model_id": 1
+   "limit": 6
   },
   "lu_machinery/review/render_contract.py": {
    "limit": 1
@@ -2129,7 +2102,6 @@
   "lu_machinery/review/reviewer_resolver.py": {
    "interval_timeout": 1,
    "limit": 3,
-   "model_id": 1,
    "provider_account": 8
   },
   "lu_machinery/review/reviewer_scheduler.py": {
@@ -2147,7 +2119,6 @@
    "limit": 2
   },
   "lu_machinery/review/subject_seat.py": {
-   "model_id": 5,
    "recipient_channel": 1
   },
   "lu_machinery/review/target_resolution.py": {
@@ -2157,9 +2128,6 @@
   "lu_machinery/review/tiers.py": {
    "interval_timeout": 1,
    "limit": 1
-  },
-  "lu_machinery/review/ukrainian_seats.py": {
-   "model_id": 1
   },
   "lu_machinery/review/verdict_parser.py": {
    "limit": 1
