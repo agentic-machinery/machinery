@@ -956,6 +956,7 @@ _BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024  # not-a-parameter: local manifest
 _MEDIA_RELEASE_LIST_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: local media release list read safety cap
 _MEDIA_PROBE_BYTES = 8192  # not-a-parameter: header bytes inspected for media content signature
 BACKUP_MANIFEST_MAX_AGE_SECONDS = 72 * 3600  # not-a-parameter: 72-hour backup manifest freshness limit (#3198)
+WEEKLY_SNAPSHOT_MAX_AGE_SECONDS = 8 * 86400  # not-a-parameter: one weekly interval plus a day for publication (#3198)
 BACKUP_MIN_FETCHBACK_DAYS = 28  # not-a-parameter: council-approved 28-day fetch-back guarantee (#3198)
 BACKUP_CLOCK_SKEW_SECONDS = 300  # not-a-parameter: 5-minute clock skew guard on backup timestamps
 LEAD_RESULTS_AGE_DAYS = 183  # not-a-parameter: six-month lead results retention floor (#3198)
@@ -990,7 +991,7 @@ class BackupRetentionPolicy:
 class BackupFolderEntry:
     snapshot: str
     snapshot_started: datetime
-    kept_until: date
+    kept_until: date | None
     weekly: bool
     files: int
     bytes: int
@@ -1127,7 +1128,7 @@ def load_backup_manifest(path: Path | None, *, as_of: datetime, tasks_root: Path
     snapshot, snapshot_started = data.get("snapshot"), _parse_rfc3339(data.get("snapshot_started"))
     generated_at, kept_until, policy_raw = _parse_rfc3339(data.get("generated_at")), _parse_iso_date(data.get("kept_until")), data.get("retention_policy")
     if (not isinstance(snapshot, str) or _HEX64_RE.fullmatch(snapshot) is None
-            or snapshot_started is None or generated_at is None or kept_until is None or not isinstance(policy_raw, dict)):
+            or snapshot_started is None or generated_at is None or not isinstance(policy_raw, dict)):
         return BackupManifest(error="backup_manifest_invalid")
     kd, kw, pw = policy_raw.get("keep_daily"), policy_raw.get("keep_weekly"), policy_raw.get("prune_weekday")
     if type(kd) is not int or type(kw) is not int or type(pw) is not int or kd < 0 or kw < 0 or not 0 <= pw <= 6:
@@ -1136,9 +1137,16 @@ def load_backup_manifest(path: Path | None, *, as_of: datetime, tasks_root: Path
     skew = timedelta(seconds=BACKUP_CLOCK_SKEW_SECONDS)
     if gen_utc < snap_utc or snap_utc > as_of_utc + skew or gen_utc > as_of_utc + skew:
         return BackupManifest(error="backup_manifest_invalid")
-    if (as_of_utc - snap_utc).total_seconds() > BACKUP_MANIFEST_MAX_AGE_SECONDS:
+    weekly = data.get("weekly") is True and snapshot_started.weekday() == 6
+    max_age = WEEKLY_SNAPSHOT_MAX_AGE_SECONDS if weekly else BACKUP_MANIFEST_MAX_AGE_SECONDS
+    if (as_of_utc - snap_utc).total_seconds() > max_age:
         return BackupManifest(error="backup_manifest_stale")
     policy = BackupRetentionPolicy(keep_daily=kd, keep_weekly=kw, prune_weekday=pw)
+    if kept_until is None and (not weekly or "kept_until" in data):
+        return BackupManifest(error="backup_manifest_invalid")
+    if type(data.get("excluded_entries_recorded", True)) is not bool:
+        return BackupManifest(error="backup_manifest_invalid")
+    digest_only = weekly and data.get("excluded_entries_recorded") is False
     parsed_folders: dict[str, BackupFolderEntry] = {}
     for key, row in folders_raw.items():
         if not isinstance(key, str) or not key or key.startswith("/") or key.endswith("/") or "\x00" in key or ".." in Path(key).parts:
@@ -1146,15 +1154,16 @@ def load_backup_manifest(path: Path | None, *, as_of: datetime, tasks_root: Path
         if not isinstance(row, dict):
             parsed_folders[key] = BackupFolderEntry("", snapshot_started, kept_until, False, 0, 0, "", (), "backup_entry_invalid")
             continue
-        f_snap, f_started, f_kept = row.get("snapshot"), _parse_rfc3339(row.get("snapshot_started")), _parse_iso_date(row.get("kept_until"))
-        f_weekly, f_files, f_bytes, f_sha, f_excl = row.get("weekly"), row.get("files"), row.get("bytes"), row.get("sha256"), row.get("excluded")
-        if (not isinstance(f_snap, str) or _HEX64_RE.fullmatch(f_snap) is None or f_started is None or f_kept is None
+        f_weekly, f_files, f_bytes, f_sha = row.get("weekly"), row.get("files"), row.get("bytes"), row.get("sha256")
+        f_excl = row.get("excluded", [] if digest_only else None)
+        if (not weekly or row.get("snapshot") != snapshot or row.get("snapshot_started") != data["snapshot_started"]
+                or row.get("kept_until", ...) != data.get("kept_until", ...)
                 or type(f_weekly) is not bool or type(f_files) is not int or f_files < 0
                 or type(f_bytes) is not int or f_bytes < 0 or not isinstance(f_sha, str) or _HEX64_RE.fullmatch(f_sha) is None
                 or not isinstance(f_excl, list) or any(not isinstance(item, dict) for item in f_excl)):
             parsed_folders[key] = BackupFolderEntry("", snapshot_started, kept_until, False, 0, 0, "", (), "backup_entry_invalid")
             continue
-        parsed_folders[key] = BackupFolderEntry(f_snap, f_started, f_kept, f_weekly, f_files, f_bytes, f_sha, tuple(f_excl))
+        parsed_folders[key] = BackupFolderEntry(snapshot, snapshot_started, kept_until, f_weekly, f_files, f_bytes, f_sha, tuple(f_excl))
     return BackupManifest(snapshot, snapshot_started, generated_at, kept_until, policy, parsed_folders)
 
 
@@ -1283,12 +1292,17 @@ def prove_backed_up_artifacts(
         return BackupArtifactProof(False, folder.error)
     if folder.excluded:
         return BackupArtifactProof(False, "backup_has_excluded_files")
-    if not folder.weekly or folder.snapshot_started.weekday() != 6 or manifest.retention_policy.keep_weekly < 1:
+    policy = manifest.retention_policy
+    if not folder.weekly or folder.snapshot_started.weekday() != 6:
         return BackupArtifactProof(False, "backup_not_weekly")
-    if folder.snapshot_started.astimezone(UTC) > manifest.snapshot_started.astimezone(UTC):
+    if policy.keep_weekly < 7 or policy.keep_daily - 1 > (policy.keep_weekly - 1) * 7:
+        return BackupArtifactProof(False, "backup_fetchback_too_short")
+    try:
+        guaranteed = safe_backup_kept_until(folder.snapshot_started, policy)
+    except OverflowError:
         return BackupArtifactProof(False, "backup_entry_invalid")
-    effective_until = min(folder.kept_until, safe_backup_kept_until(folder.snapshot_started, manifest.retention_policy))
-    if not backup_fetchback_sufficient(effective_until, as_of=as_of):
+    effective_until = folder.kept_until or guaranteed
+    if effective_until > guaranteed or not backup_fetchback_sufficient(effective_until, as_of=as_of):
         return BackupArtifactProof(False, "backup_fetchback_too_short")
     if folder.snapshot_started.timestamp() <= newest_finished.timestamp():
         return BackupArtifactProof(False, "backup_predates_task_end")

@@ -2585,15 +2585,11 @@ def test_backfill_does_not_repeat_pacing_or_publish_duplicate_stats(tmp_path, mo
     assert (list(tasks.rglob("allowance-pacing.v1*")), rows.read_bytes() == before) == ([], True)
 
 
-def _future_backup_clock() -> tuple[datetime, datetime, datetime]:
-    """Return (as_of_wednesday, sunday_weekly_snap, top_nightly_snap) strictly after current kernel ctime."""
-    base = max(datetime.now(UTC) + timedelta(days=30), datetime(2027, 1, 13, 10, 0, 0, tzinfo=UTC))
-    # Align to Wednesday 10:00 UTC so previous Sunday is 3 days earlier (within 72h top-level + weekly snap).
-    days_to_wed = (2 - base.weekday()) % 7
-    as_of = (base + timedelta(days=days_to_wed)).replace(hour=10, minute=0, second=0, microsecond=0)
-    sunday_snap = (as_of - timedelta(days=3)).replace(hour=3, minute=0, second=0, microsecond=0)
-    top_snap = as_of.replace(hour=3, minute=0, second=0, microsecond=0)
-    return as_of, sunday_snap, top_snap
+def _future_backup_clock() -> tuple[datetime, datetime]:
+    """Wednesday sweep and its Sunday snapshot, both after current kernel ctime."""
+    base = max(datetime.now(UTC) + timedelta(days=30), datetime(2027, 1, 13, tzinfo=UTC))
+    as_of = (base + timedelta(days=(2 - base.weekday()) % 7)).replace(hour=10, minute=0, second=0, microsecond=0)
+    return as_of, (as_of - timedelta(days=3)).replace(hour=0, minute=45)
 
 
 def _freeze_retention_now(monkeypatch: pytest.MonkeyPatch, target: datetime) -> None:
@@ -2605,15 +2601,7 @@ def _freeze_retention_now(monkeypatch: pytest.MonkeyPatch, target: datetime) -> 
     monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
 
 
-def _folder_manifest_entry(
-    folder: Path,
-    *,
-    snapshot: str,
-    snapshot_started: datetime,
-    kept_until: str,
-    weekly: bool = True,
-    excluded: list[dict[str, str]] | None = None,
-) -> dict[str, object]:
+def _folder_manifest_entry(folder: Path, **overrides: object) -> dict[str, object]:
     from lu_machinery.common.task_scratch import fd_mount_id
     from lu_machinery.fleet import regenerable_output as ro
 
@@ -2624,16 +2612,7 @@ def _folder_manifest_entry(
         digest = ro.dir_tree_digest(fd, device=os.fstat(fd).st_dev, mount_id=mount)
     finally:
         os.close(fd)
-    return {
-        "snapshot": snapshot,
-        "snapshot_started": snapshot_started.isoformat().replace("+00:00", "Z"),
-        "kept_until": kept_until,
-        "weekly": weekly,
-        "files": digest.files,
-        "bytes": digest.total_bytes,
-        "sha256": digest.sha256,
-        "excluded": excluded or [],
-    }
+    return {"files": digest.files, "bytes": digest.total_bytes, "sha256": digest.sha256, **overrides}
 
 
 def _write_backup_manifest(
@@ -2642,36 +2621,34 @@ def _write_backup_manifest(
     folders: dict[str, dict[str, object]],
     *,
     top_snap: datetime,
-    keep_daily: int = 7,
-    keep_weekly: int = 6,
-    prune_weekday: int = 6,
+    keep_weekly: int = 7,
     **overrides: object,
 ) -> Path:
-    from lu_machinery.fleet import regenerable_output as ro
-
-    policy = ro.BackupRetentionPolicy(keep_daily=keep_daily, keep_weekly=keep_weekly, prune_weekday=prune_weekday)
+    """Mirror do_task_results from infra #2699, including its single shared snapshot."""
+    citation = {
+        "snapshot": "a" * 64, "snapshot_started": top_snap.isoformat(), "weekly": True,
+        "kept_until": (top_snap.date() + timedelta(weeks=keep_weekly - 1)).isoformat(),
+    }
     payload: dict[str, object] = {
-        "schema": ro.BACKUP_MANIFEST_SCHEMA,
+        **citation,
+        "schema": "lu.offsite_backup.task_results.v1",
         "run": top_snap.strftime("%Y%m%dT%H%M%SZ"),
         "complete": True,
         "status": "COMPLETE",
-        "generated_at": (top_snap + timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
+        "generated_at": (top_snap + timedelta(days=1, hours=2)).isoformat(),
         "host": "fixture",
         "tasks_root": str(tasks_root),
-        "snapshot": "f" * 64,
-        "snapshot_started": top_snap.isoformat().replace("+00:00", "Z"),
-        "kept_until": ro.safe_backup_kept_until(top_snap, policy).isoformat(),
-        "retention_policy": {
-            "keep_daily": keep_daily,
-            "keep_weekly": keep_weekly,
-            "prune_weekday": prune_weekday,
-        },
-        "digest_format": ro.BACKUP_DIGEST_FORMAT,
+        "retention_policy": {"keep_daily": 7, "keep_weekly": keep_weekly, "prune_weekday": 6},
+        "digest_format": "lu.dir_tree_sha256.v1",
+        "excluded_entries_recorded": False,
+        "excluded_entries_note": (
+            "Backup-excluded entries are not recorded in this list; only the directory tree digest decides."
+        ),
         "folders_total": len(folders),
         "folders_listed": len(folders),
         "folders_pending": 0,
         "incomplete_reason": None,
-        "folders": folders,
+        "folders": {key: {**citation, **entry} for key, entry in folders.items()},
     }
     payload.update(overrides)
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -2702,25 +2679,109 @@ def _write_worker_family(
     return tasks / f"{task_id}.json", art_root
 
 
+def test_weekly_writer_dry_run_checks_snapshot_age_and_full_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing exclusions array must neither block a match nor excuse local differences."""
+    tasks, *_ = _setup_store(tmp_path, monkeypatch)
+    _, snap = _future_backup_clock()
+    # Writer digest for the report.md from infra #2699, independent of the local implementation.
+    row = {"files": 1, "bytes": 5, "sha256": "080b4f527858a7ef6764e15e3b965178f7bea9c4f501ea089f7a3d19bebe53ca"}
+    folders = {}
+    for name, patch in (
+        ("alpha", {}), ("changed", {}), ("extra", {}), ("count", {"files": 2}), ("size", {"bytes": 6}),
+        ("other", {"snapshot": "b" * 64}), ("other-time", {"snapshot_started": (snap - timedelta(seconds=1)).isoformat()}),
+        ("bad-exclusions", {"excluded": None}), ("excluded", {"excluded": [{"path": "report.md"}]}),
+    ):
+        files = {"report.md": b"# no\n" if name == "changed" else b"# ok\n"}
+        if name == "extra":
+            files["omitted.txt"] = b"extra"
+        _write_worker_family(tasks, name, snap - timedelta(days=40), files)
+        folders[f"{name}.artifacts"] = {**row, **patch}
+    _seed_stats(tasks)
+    manifest = _write_backup_manifest(tmp_path / "manifest.json", tasks, folders, top_snap=snap)
+    # Day zero of publication, then exact age of the snapshot, irrespective of generation time.
+    for age in (timedelta(days=1, hours=2), timedelta(days=8), timedelta(days=8, seconds=1), timedelta(days=9)):
+        _freeze_retention_now(monkeypatch, snap + age)
+        receipt = tmp_path / f"day-{age.days}-{age.seconds}.json"
+        stale = age > timedelta(days=8)
+        assert task_log_retention.main([
+            "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+            "--receipt", str(receipt), "--code-sha", "a" * 40,
+        ]) == int(stale)
+        _summary(capsys)
+        result = json.loads(receipt.read_text())["backup_artifacts"]
+        assert result["eligible_folders"] == (0 if stale else 1)
+        assert result["eligible_logical_bytes"] == (0 if stale else 5)
+        assert result["released_folders"] == 0
+        assert result["artifacts_held_by_reason"] == ({"backup_manifest_stale": 9} if stale else {
+            "backup_digest_mismatch": 4, "backup_entry_invalid": 3, "backup_has_excluded_files": 1,
+        })
+        assert all((tasks / key / "report.md").exists() for key in folders)
+
+
+def test_weekly_writer_requires_consistent_retention_and_exclusion_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A forged horizon or incomplete weekly evidence must never unlock a matching folder."""
+    tasks, *_ = _setup_store(tmp_path, monkeypatch)
+    as_of, snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    _, art = _write_worker_family(tasks, "alpha", snap - timedelta(days=40), {"report.md": b"# ok\n"})
+    _seed_stats(tasks)
+    path = _write_backup_manifest(tmp_path / "manifest.json", tasks, {art.name: _folder_manifest_entry(art)}, top_snap=snap)
+    original = path.read_text()
+
+    def eligible(each: dict, top: dict, entry: dict) -> int:
+        data = json.loads(original)
+        row = data["folders"][art.name]
+        for target, changes in ((data, top), (row, entry)):
+            for key, value in (each | changes).items():
+                if value is ...:
+                    target.pop(key)
+                else:
+                    target[key] = value
+        path.write_text(json.dumps(data))
+        task_log_retention.main(["--expire-backed-up-artifacts", "--backup-manifest", str(path)])
+        return int(_summary(capsys)["backup_eligible_folders"])
+
+    assert eligible({"kept_until": ...}, {}, {}) == 1
+    assert eligible({}, {"excluded_entries_recorded": ...}, {"excluded": []}) == 1
+    for date in (None, "bad", snap.date().isoformat(), (snap.date() + timedelta(days=43)).isoformat()):
+        assert eligible({"kept_until": date}, {}, {}) == 0
+    assert eligible({"kept_until": (as_of.date() + timedelta(days=27)).isoformat()}, {}, {}) == 0
+    assert eligible({"kept_until": (as_of.date() + timedelta(days=28)).isoformat()}, {}, {}) == 1
+    shorter = (snap.date() + timedelta(days=40)).isoformat()
+    assert eligible({"kept_until": shorter}, {}, {}) == 1
+    for value in (shorter, ...):
+        assert eligible({}, {"kept_until": value}, {}) == 0
+        assert eligible({}, {}, {"kept_until": value}) == 0
+    assert eligible({}, {"weekly": False}, {"excluded": []}) == 0
+    assert eligible({}, {"excluded_entries_recorded": True}, {}) == 0
+    for key in ("weekly", "excluded_entries_recorded"):
+        for value in (..., 0, None):
+            assert eligible({}, {key: value}, {}) == 0
+    for daily, weekly in ((7, 6), (44, 7), (7, 10**20)):
+        policy = {"keep_daily": daily, "keep_weekly": weekly, "prune_weekday": 6}
+        assert eligible({"kept_until": ...}, {"retention_policy": policy}, {}) == 0
+
+
 def test_backup_rule_switch_off_behaves_identically_to_today(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """AC-03: with the switch off, backed-up folders stay task_deliverable and existing expiry/records behave unchanged."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, logs, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old = as_of - timedelta(days=40)
     rec, art = _write_worker_family(tasks, "w-off", old, {"report.md": b"unpublished\n"})
     _write_log(logs, "w-off.stdout.log", 12, mtime=old)
     _seed_stats(tasks)
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
-        {"w-off.artifacts": _folder_manifest_entry(art, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept)},
-        top_snap=top_snap,
+        {"w-off.artifacts": _folder_manifest_entry(art)},
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "deletions.jsonl"
     monkeypatch.setenv("LU_TASK_RESULTS_BACKUP_MANIFEST", str(manifest))
@@ -2756,10 +2817,8 @@ def test_backup_rule_releases_verified_worker_and_logs_before_after_idempotently
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Conditions 1, 5, 6, 10, 11, 12, 16: verified weekly backed-up worker results leave, log before+released, and repeat cleanly."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old = as_of - timedelta(days=10)
     rec_hot, art_hot = _write_worker_family(tasks, "w-hot", old, {"out/report.md": b"worker output\n"})
@@ -2772,15 +2831,14 @@ def test_backup_rule_releases_verified_worker_and_logs_before_after_idempotently
     rec_arch.write_text(json.dumps(legacy), encoding="utf-8")
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
         {
-            "w-hot.artifacts": _folder_manifest_entry(art_hot, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "archive/w-arch.artifacts": _folder_manifest_entry(art_arch, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "w-hot.artifacts": _folder_manifest_entry(art_hot),
+            "archive/w-arch.artifacts": _folder_manifest_entry(art_arch),
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "deletions.jsonl"
     receipt = tmp_path / "dry-run-receipt.json"
@@ -2820,10 +2878,10 @@ def test_backup_rule_releases_verified_worker_and_logs_before_after_idempotently
     assert stat.S_IMODE(del_log.stat().st_mode) == 0o600
     rows = [json.loads(line) for line in del_log.read_text(encoding="utf-8").splitlines()]
     assert [(r["task"], r["event"], r["snapshot"], r["files"], r["size"]) for r in rows] == [
-        ("w-arch", "before", "2" * 64, 1, len(b"archived output\n")),
-        ("w-arch", "released", "2" * 64, 1, len(b"archived output\n")),
-        ("w-hot", "before", "1" * 64, 1, len(b"worker output\n")),
-        ("w-hot", "released", "1" * 64, 1, len(b"worker output\n")),
+        ("w-arch", "before", "a" * 64, 1, len(b"archived output\n")),
+        ("w-arch", "released", "a" * 64, 1, len(b"archived output\n")),
+        ("w-hot", "before", "a" * 64, 1, len(b"worker output\n")),
+        ("w-hot", "released", "a" * 64, 1, len(b"worker output\n")),
     ]
     assert all(r["time"] and r["sha256"] for r in rows)
 
@@ -2843,33 +2901,30 @@ def test_backup_rule_holds_every_manifest_and_snapshot_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Conditions 1, 5, 6, 7, 11, 12 & AC-01: every bad manifest or bad folder proof keeps folder + record with explicit reason."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old = as_of - timedelta(days=40)
 
-    # 1. Bad manifest cases: missing, unreadable, incomplete, stale (>72h), wrong root.
+    # 1. Bad manifest cases: missing, unreadable, incomplete, stale (>8d), wrong root.
     rec_m, art_m = _write_worker_family(tasks, "manifest-check", old, {"a.txt": b"keep me\n"})
     _seed_stats(tasks)
-    kept6 = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
-    valid_entry = _folder_manifest_entry(art_m, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept6)
+    valid_entry = _folder_manifest_entry(art_m)
 
     bad_manifests = [
         ("backup_manifest_missing", tmp_path / "does-not-exist.json"),
         ("backup_manifest_unreadable", tmp_path / "corrupt.json"),
         ("backup_manifest_incomplete", _write_backup_manifest(
             tmp_path / "incomplete.json", tasks, {"manifest-check.artifacts": valid_entry},
-            top_snap=top_snap, complete=False, status="INCOMPLETE", folders_pending=1, incomplete_reason="time-budget-exceeded",
+            top_snap=sunday_snap, complete=False, status="INCOMPLETE", folders_pending=1, incomplete_reason="time-budget-exceeded",
         )),
         ("backup_manifest_stale", _write_backup_manifest(
             tmp_path / "stale.json", tasks, {"manifest-check.artifacts": valid_entry},
-            top_snap=as_of - timedelta(hours=73),
+            top_snap=sunday_snap - timedelta(days=7),
         )),
         ("backup_manifest_wrong_root", _write_backup_manifest(
             tmp_path / "wrong-root.json", tmp_path / "other_tasks", {"manifest-check.artifacts": valid_entry},
-            top_snap=top_snap,
+            top_snap=sunday_snap,
         )),
     ]
     (tmp_path / "corrupt.json").write_text("{not-json", encoding="utf-8")
@@ -2881,13 +2936,16 @@ def test_backup_rule_holds_every_manifest_and_snapshot_failure(
         assert _held(out).get("results_folder_present") == 1
         assert art_m.is_dir() and rec_m.is_file()
 
-    # 2. Per-folder failures under a valid manifest (all 40d old so record retention is also verified).
+    # 2. An eight-day-old snapshot can predate an otherwise eligible (>7d) task.
+    as_of = sunday_snap + timedelta(days=8)
+    _freeze_retention_now(monkeypatch, as_of)
     cases: dict[str, tuple[Path, Path]] = {}
     for name in (
-        "absent", "malformed", "excluded", "not-weekly", "short-fetchback",
+        "absent", "malformed", "excluded", "not-weekly", "date-conflict",
         "predates-end", "predates-change", "same-size-diff", "symlink-inside",
     ):
-        cases[name] = _write_worker_family(tasks, name, old, {"payload.txt": b"abcdef"})
+        finished = sunday_snap + timedelta(hours=1) if name == "predates-end" else old
+        cases[name] = _write_worker_family(tasks, name, finished, {"payload.txt": b"abcdef"})
     # Make predates-change file mtime newer than sunday_snap.
     future_file = cases["predates-change"][1] / "payload.txt"
     after_snap_ts = (sunday_snap + timedelta(hours=1)).timestamp()
@@ -2896,47 +2954,29 @@ def test_backup_rule_holds_every_manifest_and_snapshot_failure(
     (cases["symlink-inside"][1] / "escape").symlink_to(tasks / "absent.json")
     _seed_stats(tasks)
 
-    monday_snap = sunday_snap + timedelta(days=1)
-    folders_map: dict[str, object] = {
+    folders_map: dict[str, dict[str, object]] = {
         "malformed.artifacts": {"snapshot": "bad"},
         "excluded.artifacts": _folder_manifest_entry(
-            cases["excluded"][1], snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept6,
+            cases["excluded"][1],
             excluded=[{"path": "secret.env", "reason": "credential-excluded"}],
         ),
-        "not-weekly.artifacts": _folder_manifest_entry(
-            cases["not-weekly"][1], snapshot="3" * 64, snapshot_started=monday_snap, kept_until=kept6, weekly=False,
-        ),
-        "short-fetchback.artifacts": _folder_manifest_entry(
-            cases["short-fetchback"][1], snapshot="4" * 64, snapshot_started=sunday_snap,
+        "not-weekly.artifacts": _folder_manifest_entry(cases["not-weekly"][1], weekly=False),
+        "date-conflict.artifacts": _folder_manifest_entry(
+            cases["date-conflict"][1],
             kept_until=(as_of + timedelta(days=27)).date().isoformat(),
         ),
-        "predates-end.artifacts": _folder_manifest_entry(
-            cases["predates-end"][1], snapshot="5" * 64, snapshot_started=sunday_snap, kept_until=kept6,
-        ),
-        "predates-change.artifacts": _folder_manifest_entry(
-            cases["predates-change"][1], snapshot="6" * 64, snapshot_started=sunday_snap, kept_until=kept6,
-        ),
-        "same-size-diff.artifacts": _folder_manifest_entry(
-            cases["same-size-diff"][1], snapshot="7" * 64, snapshot_started=sunday_snap, kept_until=kept6,
-        ),
+        "predates-end.artifacts": _folder_manifest_entry(cases["predates-end"][1]),
+        "predates-change.artifacts": _folder_manifest_entry(cases["predates-change"][1]),
+        "same-size-diff.artifacts": _folder_manifest_entry(cases["same-size-diff"][1]),
     }
     # Rewrite same-size-diff with identical byte length (6 bytes) and restored mtime AFTER hashing manifest.
     same_path = cases["same-size-diff"][1] / "payload.txt"
     orig_stat = same_path.stat()
     same_path.write_bytes(b"ABCDEF")
     os.utime(same_path, (orig_stat.st_atime, orig_stat.st_mtime))
-    # Set predates-end task finished_at to 1 hour AFTER sunday_snap (still >7d? No: push predates-end snapshot before old).
-    prev_sunday = old - timedelta(days=1)
-    while prev_sunday.weekday() != 6:
-        prev_sunday -= timedelta(days=1)
-    # Use keep_weekly=14 so prev_sunday passes the 28-day date check and specifically hits backup_predates_task_end!
-    kept14 = ro.safe_backup_kept_until(prev_sunday, ro.BackupRetentionPolicy(7, 14, 6)).isoformat()
-    folders_map["predates-end.artifacts"] = _folder_manifest_entry(
-        cases["predates-end"][1], snapshot="5" * 64, snapshot_started=prev_sunday, kept_until=kept14,
-    )
     manifest_ok = _write_backup_manifest(
-        tmp_path / "manifest-per-folder.json", tasks, folders_map,  # type: ignore[arg-type]
-        top_snap=top_snap, keep_weekly=14,
+        tmp_path / "manifest-per-folder.json", tasks, folders_map,
+        top_snap=sunday_snap,
     )
     receipt = tmp_path / "per-folder-receipt.json"
     assert task_log_retention.main([
@@ -2949,13 +2989,14 @@ def test_backup_rule_holds_every_manifest_and_snapshot_failure(
     assert rows["malformed.artifacts"] == ("held", "backup_entry_invalid")
     assert rows["excluded.artifacts"] == ("held", "backup_has_excluded_files")
     assert rows["not-weekly.artifacts"] == ("held", "backup_not_weekly")
-    assert rows["short-fetchback.artifacts"] == ("held", "backup_fetchback_too_short")
+    assert rows["date-conflict.artifacts"] == ("held", "backup_entry_invalid")
     assert rows["predates-end.artifacts"] == ("held", "backup_predates_task_end")
     assert rows["predates-change.artifacts"] == ("held", "backup_predates_file_change")
     assert rows["same-size-diff.artifacts"] == ("held", "backup_digest_mismatch")
     assert rows["symlink-inside.artifacts"] == ("held", "artifact_proof_failed")
+    assert rows["predates-end.json"] == ("held", "anchor_too_recent")
     # Every held folder keeps its 40d task record (Condition 14).
-    for name in cases:
+    for name in cases.keys() - {"predates-end"}:
         assert rows[f"{name}.json"] == ("held", "results_folder_present")
 
     # Also test keep_weekly=4 (21 days < 28) fails even if manifest falsely claims a far-future kept_until.
@@ -2965,10 +3006,10 @@ def test_backup_rule_holds_every_manifest_and_snapshot_failure(
         tmp_path / "manifest-w4.json",
         tasks,
         {"w4-policy.artifacts": _folder_manifest_entry(
-            art_w4, snapshot="9" * 64, snapshot_started=sunday_snap, kept_until="2027-06-01",
+            art_w4, kept_until=(sunday_snap.date() + timedelta(days=42)).isoformat(),
         )},
-        top_snap=top_snap,
-        keep_weekly=4,
+        top_snap=sunday_snap,
+        keep_weekly=4, kept_until=(sunday_snap.date() + timedelta(days=42)).isoformat(),
     )
     assert task_log_retention.main(["--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest_w4)]) == 0
     out_w4 = _summary(capsys)
@@ -2980,10 +3021,8 @@ def test_backup_rule_tracker_link_vs_mention_and_living_handoffs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Conditions 8, 13, 14: tracker link holds results, mere mention holds only record/order/answer/log, living task ref & unreadable handoff hold results."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, logs, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old = as_of - timedelta(days=40)
 
@@ -3027,15 +3066,14 @@ def test_backup_rule_tracker_link_vs_mention_and_living_handoffs(
     (tasks / "old-reader.prompt").write_text("Used settled-ref.artifacts/out.txt earlier.\n", encoding="utf-8")
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
         {
-            f"{tid}.artifacts": _folder_manifest_entry(art, snapshot="a" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            f"{tid}.artifacts": _folder_manifest_entry(art)
             for tid, (_, art) in fams.items()
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "del.jsonl"
 
@@ -3066,8 +3104,8 @@ def test_backup_rule_tracker_link_vs_mention_and_living_handoffs(
     manifest2 = _write_backup_manifest(
         tmp_path / "manifest2.json",
         tasks,
-        {"after-handoff.artifacts": _folder_manifest_entry(art_h, snapshot="b" * 64, snapshot_started=sunday_snap, kept_until=kept)},
-        top_snap=top_snap,
+        {"after-handoff.artifacts": _folder_manifest_entry(art_h)},
+        top_snap=sunday_snap,
     )
     assert task_log_retention.main([
         "--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest2),
@@ -3081,10 +3119,8 @@ def test_backup_rule_record_missing_reused_id_lead_six_months_and_record_stays(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Conditions 9 & 14: missing record, reused task name, lead 183-day floor by record (never name), and record staying >= results."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, archive, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old_worker = as_of - timedelta(days=10)
     lead_182 = as_of - timedelta(days=182)
@@ -3142,7 +3178,6 @@ def test_backup_rule_record_missing_reused_id_lead_six_months_and_record_stays(
     )
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     all_arts = [
         ("orphan-no-rec.artifacts", orphan_art),
         ("turn-debt-lead99.artifacts", art_named_lead),
@@ -3155,10 +3190,10 @@ def test_backup_rule_record_missing_reused_id_lead_six_months_and_record_stays(
         tmp_path / "manifest.json",
         tasks,
         {
-            key: _folder_manifest_entry(art, snapshot="c" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            key: _folder_manifest_entry(art)
             for key, art in all_arts
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "lead-del.jsonl"
     assert task_log_retention.main([
@@ -3185,7 +3220,7 @@ def test_backup_rule_pre_rule_media_hold_and_release_list(
     from lu_machinery.fleet import regenerable_output as ro
 
     tasks, _, _, hold_list, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     pre_rule = datetime(2026, 12, 30, 23, 59, 59, tzinfo=UTC)
     post_rule_old = datetime(2026, 12, 31, 0, 0, 0, tzinfo=UTC)
@@ -3211,7 +3246,6 @@ def test_backup_rule_pre_rule_media_hold_and_release_list(
         "holds": [{"path": "batch_state/tasks/pre-held.artifacts", "reason": "kept by lead"}],
     }), encoding="utf-8")
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     all_arts = {
         "pre-pdf.artifacts": art_pre_pdf,
         "pre-bin.artifacts": art_pre_bin,
@@ -3226,10 +3260,10 @@ def test_backup_rule_pre_rule_media_hold_and_release_list(
         tmp_path / "manifest.json",
         tasks,
         {
-            key: _folder_manifest_entry(art, snapshot="d" * 64, snapshot_started=sunday_snap, kept_until=kept)
+            key: _folder_manifest_entry(art)
             for key, art in all_arts.items()
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
 
     # Without a release list: pre-rule >5 MB media & unknown binary stay; pre-rule text/small & post-rule >=7d media leave; post-rule 3d media stays!
@@ -3279,10 +3313,8 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Conditions 10, 12, 14: under-lock same-size mutation refused, crash mid-delete logs before+failed and keeps record, concurrent lock holds."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old = as_of - timedelta(days=40)
 
@@ -3291,16 +3323,15 @@ def test_backup_rule_toctou_stopped_halfway_and_concurrent_lock(
     rec_busy, art_busy = _write_worker_family(tasks, "concurrent-busy", old, {"f.txt": b"zzzzzz"})
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
         {
-            "mutated-under-lock.artifacts": _folder_manifest_entry(art_mut, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "crash-mid-delete.artifacts": _folder_manifest_entry(art_mid, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "concurrent-busy.artifacts": _folder_manifest_entry(art_busy, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "mutated-under-lock.artifacts": _folder_manifest_entry(art_mut),
+            "crash-mid-delete.artifacts": _folder_manifest_entry(art_mid),
+            "concurrent-busy.artifacts": _folder_manifest_entry(art_busy),
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "toctou-del.jsonl"
 
@@ -3373,10 +3404,8 @@ def test_backup_rule_r1_findings_post_inventory_handoff_period_and_compacted_row
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Round-1 regression tests (F1, F2, F4): post-inventory store.create(), sentence-ending period, and compact_file_rows()."""
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old_10d = as_of - timedelta(days=10)
 
@@ -3401,17 +3430,16 @@ def test_backup_rule_r1_findings_post_inventory_handoff_period_and_compacted_row
     _, art_race = _write_worker_family(tasks, "race-src", old_10d, {"out.txt": b"keep-for-followup"})
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
         {
-            "period-src.artifacts": _folder_manifest_entry(art_period, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "longer-src.artifacts": _folder_manifest_entry(art_longer, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "compacted-src.artifacts": _folder_manifest_entry(art_rows, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "race-src.artifacts": _folder_manifest_entry(art_race, snapshot="4" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "period-src.artifacts": _folder_manifest_entry(art_period),
+            "longer-src.artifacts": _folder_manifest_entry(art_longer),
+            "compacted-src.artifacts": _folder_manifest_entry(art_rows),
+            "race-src.artifacts": _folder_manifest_entry(art_race),
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     del_log = tmp_path / "r1-del.jsonl"
 
@@ -3466,10 +3494,8 @@ def test_backup_rule_r2_option_b_staging_races_and_crash_recovery(
     """Round-2 Option B regression (F1): survive store.create() between scan & rename, between rename & delete, half-written prompt, and crash-leftover staging."""
     import hashlib
 
-    from lu_machinery.fleet import regenerable_output as ro
-
     tasks, _, _, _, _, _ = _setup_store(tmp_path, monkeypatch)
-    as_of, sunday_snap, top_snap = _future_backup_clock()
+    as_of, sunday_snap = _future_backup_clock()
     _freeze_retention_now(monkeypatch, as_of)
     old_40d = as_of - timedelta(days=40)
 
@@ -3479,16 +3505,15 @@ def test_backup_rule_r2_option_b_staging_races_and_crash_recovery(
     rec_co, art_co = _write_worker_family(tasks, "crash-ok", old_40d, {"out.txt": b"valid-crash-ok"})
     _seed_stats(tasks)
 
-    kept = ro.safe_backup_kept_until(sunday_snap, ro.BackupRetentionPolicy(7, 6, 6)).isoformat()
     manifest = _write_backup_manifest(
         tmp_path / "manifest.json",
         tasks,
         {
-            "race1-src.artifacts": _folder_manifest_entry(art_r1, snapshot="1" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "race2-src.artifacts": _folder_manifest_entry(art_r2, snapshot="2" * 64, snapshot_started=sunday_snap, kept_until=kept),
-            "crash-ok.artifacts": _folder_manifest_entry(art_co, snapshot="3" * 64, snapshot_started=sunday_snap, kept_until=kept),
+            "race1-src.artifacts": _folder_manifest_entry(art_r1),
+            "race2-src.artifacts": _folder_manifest_entry(art_r2),
+            "crash-ok.artifacts": _folder_manifest_entry(art_co),
         },
-        top_snap=top_snap,
+        top_snap=sunday_snap,
     )
     # Simulate a previous crash right after staging rename for both crash-held (not in manifest) and crash-ok (valid).
     os.rename(art_ch, tasks / ".backup-retire.crash-held.artifacts.0123456789ab")

@@ -1043,7 +1043,9 @@ when both `LU_TASK_RETENTION_APPLY=1` and
 **Checks.** The sweep reads only the local manifest (`lu.offsite_backup.task_results.v1`,
 no backup login, `O_NOFOLLOW`) and requires `complete: true`, `status: "COMPLETE"`,
 `folders_pending: 0`, `incomplete_reason: null`, `folders_listed == folders_total == len(folders)`,
-matching `tasks_root`, and top-level `snapshot_started` at most 72 hours old. Any
+matching `tasks_root`, and a Sunday weekly snapshot at most eight days old,
+measured from `snapshot_started`. Regenerating the list never resets this age.
+Other manifests retain their 72-hour limit and cannot prove a weekly slot. Any
 missing, unreadable, incomplete, wrong-root, invalid or stale manifest releases
 nothing, exits `1`, and reports why in `backup_manifest=` and `held_by_reason=`.
 A folder leaves as `backed_up_weekly` only when:
@@ -1066,13 +1068,19 @@ A folder leaves as `backed_up_weekly` only when:
   inventory and re-judged like new candidates, never deleted unseen. A
   retained record with compacted file rows inside `.artifacts/` also holds the
   folder (`record_evidence_in_artifacts`).
-- The folder entry has `weekly: true` (Sunday local date, `keep_weekly >= 1`),
-  `excluded: []`, `snapshot_started` strictly after the task's latest
-  `finished_at` and newest file change, and >=28 days remaining under both
-  `kept_until` and the policy-recomputed date across week changes.
+- The trusted writer checks the closed week's Restic slot and refuses ties.
+  The manifest and folder must both have `weekly: true`, the same snapshot ID
+  and identical Sunday start time (local offset), strictly after task completion
+  and the newest file change. At least seven weekly slots must cover the daily
+  policy. Both `kept_until` values must agree, fit that guarantee and leave 28
+  full days from the sweep through the inclusive UTC date (`YYYY-MM-DD`).
+  Only when both are absent does the computed policy date apply.
+- With `excluded_entries_recorded: false`, the writer omits `excluded`. Otherwise
+  an empty array is required. Malformed or nonempty arrays always hold the folder.
 - Its `lu.dir_tree_sha256.v1` digest (UTF-8 byte order of relative POSIX paths),
   file count and bytes match, and are re-verified under the task/archive locks
-  right before deletion.
+  right before deletion. A mismatch counts once per folder as
+  `backup_digest_mismatch` in `backup_artifacts.artifacts_held_by_reason`.
 - Tasks ended before `2026-12-31T00:00:00Z` with >5 MB of film, sound, pictures,
   PDF (signature first, then extension) or unknown binaries stay
   (`media_lead_approval_required`) unless named in `--media-release-list` /
