@@ -42,7 +42,7 @@ from lu_machinery.common.repo_root import (
 )
 from lu_machinery.common.task_scratch import TaskScratchError, allocate, ensure_scratch_root
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import scope, site_deps
+from lu_machinery.dispatcher import scope, shared_checkout, site_deps
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration.execution_safe_git import GIT as EXECUTION_SAFE_GIT
 from lu_machinery.orchestration.execution_safe_git import run_git as execution_safe_git
@@ -730,17 +730,11 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
         if registration:
             register_worktree(path=path, branch=branch, sha=sha, **registration)
         reserved = False
-        try:
-            with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
-                if not _worktree_config_enabled(repo):
-                    run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
-                if on_reserved is not None:
-                    if os.path.lexists(path):
-                        raise FileExistsError(f"worktree path already exists: {path}")
-                    on_reserved()
-                    path.mkdir()
-                    reserved = True
-                run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
+        def ensure_config() -> None:
+            if not _worktree_config_enabled(repo):
+                run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
+
+        def apply_sparse() -> None:
             if full_checkout and not withheld_paths:
                 run_git(path, "sparse-checkout", "disable")
             elif lesson and not full_checkout:
@@ -752,7 +746,26 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
                 optional = [] if full_checkout else excluded
                 run_git(path, "sparse-checkout", "set", "--no-cone", "--", "/*",
                         *(f"!/{name}/" for name in optional), *(f"!/{name}" for name in withheld_paths))
-            run_git(path, "reset", "--hard", sha)
+
+        try:
+            seed_root = repo / ".git" / "dispatch-checkout-seed"
+            if on_reserved is not None:
+                with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
+                    if os.path.lexists(path):
+                        raise FileExistsError(f"worktree path already exists: {path}")
+                    on_reserved()
+                    path.mkdir()
+                    reserved = True
+            if not shared_checkout.try_shared_worktree(
+                repo, path, branch, sha, seed_root=seed_root, timeout=WORKTREE_LOCK_TIMEOUT,
+                run_git=run_git, repo_lock=lambda: worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT),
+                ensure_config=ensure_config, apply_sparse=apply_sparse,
+            ):
+                with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
+                    ensure_config()
+                    run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
+                apply_sparse()
+                run_git(path, "reset", "--hard", sha)
             if deploy_agents:
                 deploy_agent_extensions(path, sha)
             from lu_machinery.orchestration.worktree_claims import new_helper_creator, publish_helper_creator
