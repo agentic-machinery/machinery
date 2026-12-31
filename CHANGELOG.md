@@ -9,6 +9,30 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.188"></a>
+## [0.1.188] - 2026-12-31
+
+### Added
+
+- Hold account verdict changes for an hour before notifying ([#4200](https://github.com/agentic-machinery/machinery/pull/4200))
+- Start Ukrainian writers without any English and refuse unchecked readers ([#4188](https://github.com/agentic-machinery/machinery/pull/4188))
+
+### Fixed
+
+- Keep safe parts of coordinator reports visible ([#4202](https://github.com/agentic-machinery/machinery/pull/4202))
+- Preserve hourly sweep totals and show both ledger timestamps ([#4201](https://github.com/agentic-machinery/machinery/pull/4201))
+- Stop warning about a missing timer on CTO startup ([#4203](https://github.com/agentic-machinery/machinery/pull/4203))
+- Accept verified weekly task results through day eight ([#4204](https://github.com/agentic-machinery/machinery/pull/4204))
+- Report invalid_input dictionary status as a failure ([#4206](https://github.com/agentic-machinery/machinery/pull/4206))
+- Count a captured lookup once after an interrupted metadata write ([#4205](https://github.com/agentic-machinery/machinery/pull/4205))
+- Count report-only replies with explicit destinations ([#4208](https://github.com/agentic-machinery/machinery/pull/4208))
+- Estimate page work only from readings approved on the recorded PR head ([#4210](https://github.com/agentic-machinery/machinery/pull/4210))
+- Preserve completed digests and rank each new kind once ([#4209](https://github.com/agentic-machinery/machinery/pull/4209))
+
+### Removed
+
+- Retire the unused signal loop and keep live notifications ([#4207](https://github.com/agentic-machinery/machinery/pull/4207))
+
 <a id="v0.1.187"></a>
 ## [0.1.187] - 2026-12-31
 
@@ -4664,7 +4688,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...HEAD
+[0.1.188]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...v0.1.188
 [0.1.187]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...v0.1.187
 [0.1.186]: https://github.com/agentic-machinery/machinery/compare/v0.1.185...v0.1.186
 [0.1.185]: https://github.com/agentic-machinery/machinery/compare/v0.1.184...v0.1.185
