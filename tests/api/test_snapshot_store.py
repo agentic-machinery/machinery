@@ -1482,7 +1482,7 @@ job = collector.SnapshotCollector(ctx)
 child = collector.CollectorSubprocess(ctx)
 child._spawn()
 writing, reading = (conn.execute("PRAGMA busy_timeout").fetchone()[0]
-                    for conn in (job.writer._ensure_open(), child._reader._connection()))
+                    for conn in (job.writer._ensure_open(), child._reader._connection().conn))
 specs = store.SNAPSHOT_SPECS_BY_KEY
 pending = job._render_cache_only_milestones(specs["milestones:default"])[1]
 retry = {key.lower(): value for key, value in pending.items()}["retry-after"]
@@ -1589,11 +1589,11 @@ def test_page_click_list_and_attention_never_read_full_body_or_expose_local_view
             reads.append(table)
         return sqlite3.SQLITE_OK
 
-    def counted() -> sqlite3.Connection | None:
-        conn = original()
-        if conn:
-            conn.set_authorizer(track_body)
-        return conn
+    def counted() -> snapshot_store._ReaderConnection | None:
+        entry = original()
+        if entry:
+            entry.conn.set_authorizer(track_body)
+        return entry
 
     monkeypatch.setattr(reader, "_connection", counted)
     with _snapshot_client(ctx) as client:

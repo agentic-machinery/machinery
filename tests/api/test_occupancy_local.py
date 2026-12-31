@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -249,6 +250,18 @@ def test_occupants_from_session_streams_preserves_distinct_epics_sharing_task_id
     ]
 
 
+def test_session_read_closes_sqlite_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "sessions.sqlite3"
+    _open_lease(path)
+    conn = SessionStreamDatabase(path).connect(read_only=True)
+    monkeypatch.setattr(SessionStreamDatabase, "connect", lambda self, *, read_only: conn)
+    monkeypatch.setenv("MONITOR_OCCUPANCY_DRIVER_HOST_ID", "sample-host")
+    result = read_session_streams(host_id="sample-host", mapping={}, selected={"sample-host": None}, db_path=path)
+    assert result.readable and result.occupants
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
 def test_read_session_streams_preserves_distinct_session_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -291,10 +304,7 @@ def test_read_session_streams_preserves_distinct_session_identity(
             return duplicate_rows
 
     class _FakeConn:
-        def __enter__(self) -> _FakeConn:
-            return self
-
-        def __exit__(self, *args: Any) -> None:
+        def close(self) -> None:
             pass
 
         def execute(self, sql: str) -> _FakeCursor:
@@ -489,14 +499,13 @@ def test_session_read_filesystem_failure_is_unknown(tmp_path, monkeypatch):
 
 
 def test_session_read_invalid_timestamp_cannot_attest(tmp_path, monkeypatch):
-    from contextlib import nullcontext
     from types import SimpleNamespace
     path = tmp_path / "sessions.sqlite3"
     _open_lease(path, session_id="session-one")
     monkeypatch.setenv("MONITOR_OCCUPANCY_DRIVER_HOST_ID", "sample-host")
     cursor = SimpleNamespace(fetchall=lambda: [{"heartbeat_at": "invalid", "expires_at": "invalid"}])
-    monkeypatch.setattr(SessionStreamDatabase, "connect", lambda *args, **kwargs: nullcontext(
-        SimpleNamespace(execute=lambda sql: cursor)))
+    monkeypatch.setattr(SessionStreamDatabase, "connect", lambda *args, **kwargs: SimpleNamespace(
+        execute=lambda sql: cursor, close=lambda: None))
     result = read_session_streams(host_id="sample-host", mapping={}, selected={"sample-host": None}, db_path=path)
     assert result.readable is False
     assert result.occupants == []
