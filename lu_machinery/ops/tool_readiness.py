@@ -71,7 +71,7 @@ _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no
 _HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
 # Only these public reason codes can be copied out of a placement diagnostic.
 _PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_high|pressure_unknown|load_above_aim"
-                        r"|load_unknown|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing|disk_full"
+                        r"|disk_busy|cpu_busy|load_unknown|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing|disk_full"
                         r"|disk_unknown)\b")
 # The dispatcher's codes for a start it refuses only for an account's pause or usage. An unreadable policy is a bad setting.
 _ACCOUNT_HELD = re.compile(r"(?<!\w)(MODEL_PAUSED|MODEL_HEADROOM(?:_USAGE_UNKNOWN|_MONITOR_UNAVAILABLE)?|credit_exhausted"

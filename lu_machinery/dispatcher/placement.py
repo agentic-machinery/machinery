@@ -413,6 +413,25 @@ def _snapshot_pressure_refusal(
     return None
 
 
+# What a waiting job shows for each reading that closes a server (``server_full.Limits``). Every reader waits on these.
+FULL_WORDS = {
+    "load_per_cpu": "load_above_aim", "cpu_avg10": "cpu_busy", "cpu_avg60": "cpu_busy", "io_full_avg60": "disk_busy",
+    "memory_avg10": "memory_pressure_high", "memory_avg60": "memory_pressure_high",
+}
+
+
+def _against_limit(key: str, value: float | None, limit: float | None) -> str:
+    return f"{value:g} of {limit:g} per processor" if key == "load_per_cpu" else f"{value:g} % of {limit:g} %"
+
+
+class ServerIneligible(PlacementError):
+    """An explicit server's refusal. ``reading`` is for people, beside the text whose last word readers parse."""
+
+    def __init__(self, server: str, reason: str, reading: str | None) -> None:
+        super().__init__("placement_server_ineligible", f"{server}: {reason}")
+        self.reading = reading
+
+
 def load_refusal(snap: Snapshot, max_load_per_cpu: float | None) -> str | None:
     """Why the peer's load holds a new start back (#2798): ``load_unknown`` or ``load_above_aim``. No aim: no check."""
     if max_load_per_cpu is None:
@@ -1273,6 +1292,7 @@ def place(
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
+    measured: dict[str, str] = {}  # by server: the reading that closed it and its limit, for people only
 
     def fit(snap: Snapshot) -> float:
         return memory_fit(snap, task_class, floor_bytes)
@@ -1304,11 +1324,13 @@ def place(
                 shared = disk_refusal(snap, max_disk_used_pct)
         local = snap.server == MAIN
         current = shared or (None if local and snap.load_per_cpu is None else load_refusal(snap, max_load_per_cpu))
+        if current == "load_above_aim":
+            measured[snap.server] = _against_limit("load_per_cpu", snap.load_per_cpu, max_load_per_cpu)
         if server_full_limits is None:
             return shared if force_load else current
+        sample = snap.readings(now if trial_now is None else trial_now)
         cause = server_full.compare(
-            snap.readings(now if trial_now is None else trial_now), server_full_limits,
-            current=current, shared=shared, server="main" if local else "peer",
+            sample, server_full_limits, current=current, shared=shared, server="main" if local else "peer",
             phase=trial_phase, kind=task_class.name.rsplit(":", 1)[-1], record=record_trial,
         )
         if force_load:  # Both answers above precede the override. Only the live gate honors it.
@@ -1317,7 +1339,11 @@ def place(
             return current
         if not cause:
             return None
-        return "pressure_unknown" if cause.startswith("unknown:") or cause == "age_s" else "load_above_aim"
+        if cause.startswith("unknown:") or cause == "age_s":
+            measured.pop(snap.server, None)
+            return "pressure_unknown"
+        measured[snap.server] = _against_limit(cause, getattr(sample, cause), getattr(server_full_limits, cause))
+        return FULL_WORDS.get(cause, "load_above_aim")
 
     main_snap = taken.get(MAIN)
     scores[MAIN] = weight(main_snap) * fit(main_snap) if main_snap is not None else 0.0
@@ -1354,7 +1380,7 @@ def place(
         if refused.get(server) == "sources_unavailable":
             raise PlacementError("placement_sources_unavailable", server)
         if server not in scores:
-            raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
+            raise ServerIneligible(server, refused.get(server, "unknown"), measured.get(server))
         return Decision(server, "--server", scores, refused)
     eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
     if eligible_peers:

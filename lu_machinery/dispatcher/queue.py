@@ -90,8 +90,8 @@ _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 # An omitted inventory can return on the next hello. An inventory that lacks a required item needs repair.
 PEER_REFUSALS = {
     "wait": frozenset((
-        "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "pressure_unknown",
-        "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
+        "does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim", "disk_busy", "cpu_busy",
+        "pressure_unknown", "load_unknown", "disk_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
         "repositories_unreported", "models_unreported", "accounts_unreported", "queue_order", "server_closed",
         "can_run_unknown", "can_run_timeout", "git_timeout", "commit_fetch_failed", "placement_unreachable",
     )),
@@ -107,6 +107,8 @@ PEER_REFUSALS = {
     )),
 }
 _PEER_WAIT = PEER_REFUSALS["wait"]
+# One wait: a server can swing between these for an hour, and that must not restart the hour before the notice.
+_BUSY = frozenset({"load_above_aim", "disk_busy", "cpu_busy"})
 _ORDER_LIMITS = _HOST_LIMITS | _PEER_WAIT
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"
@@ -157,7 +159,7 @@ class Queued(Exception):
         priority_note = ", priority: owner" if _priority(self.ticket) == OWNER_PRIORITY else ""
         shown = view(self.ticket)
         until = f" until {shown['closed_until']}" if "closed_until" in shown else ""
-        limit = ", ".join(shown["limits"]) or "rechecking"
+        limit = shown.get("limits_text") or ", ".join(shown["limits"]) or "rechecking"
         since = f" since {shown['limits_since']}" if "limits_since" in shown else ""
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {shown['position']} "
               f"(limit hit: {limit}{until}{priority_note}){since}{_line_text(self.ticket)}; {task_id} starts by itself when "
@@ -525,6 +527,9 @@ def _view(ticket: Ticket, alive: bool, position: int, closed: Mapping[str, str])
         shown["limits"] = []
     if shown["limits"] == ticket["limits"] and _PEER_WAIT.intersection(shown["limits"]):
         shown["limits_since"] = ticket.get("limits_since", ticket["queued_at"])
+        # ``limits`` stays a list of codes: other readers drop what is not one. An older ticket has no reading.
+        if reading := ticket.get("limit_reading"):
+            shown["limits_text"] = f"{shown['limits'][0]} ({reading})"
     if priority == OWNER_PRIORITY:
         shown["priority_reason"] = ticket.get("priority_reason")
         if ticket.get("priority_inherited"):
@@ -813,6 +818,10 @@ def _limits(exc: BaseException) -> list[str]:
     paced = record.get("meter_defer") == "ahead_of_line" or (
         record.get("meter_defer") in ("cap", "cadence") and record.get("meter_effective_cap") != 0)
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
+
+
+def _same_wait(limits: list[str], before: list[str]) -> bool:
+    return limits == before or (bool(limits and before) and _BUSY.issuperset([*limits, *before]))
 
 
 def _can_wait(exc: BaseException) -> bool:
@@ -1159,6 +1168,7 @@ class Submission:
             else:
                 self.confirmed(exc.decision, exc.head)
         limits = _limits(exc) or [str(reason or bucket)]
+        reading = getattr(exc, "reading", None)
         before = cast("Ticket", self.ticket or self.request)
         reset_at = exc.reset_at if isinstance(exc, placement.GitHubNetworksPending) else None
         unreachable = isinstance(exc, placement.GitHubNetworksPending) or (
@@ -1211,7 +1221,8 @@ class Submission:
         )
         if self.ticket is None:
             try:
-                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
+                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "limit_reading": reading,
+                                         "waits_for": waits_for,
                                          **({"peer_retry_until": deadline, "github_reset_at": reset_at,
                                              "never_started_reason": str(bucket)} if unreachable else {}),
                                          "holds_back": holds_back, "holds_turn": holds_turn,
@@ -1227,11 +1238,11 @@ class Submission:
             if (held := _held(self.ticket)) is not None:
                 fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
                             if "review_main_account" in self.ticket else {})
-                if limits != held["limits"] or waiting_owner_cap != bool(held.get("waiting_owner_cap")):
+                if not _same_wait(limits, held["limits"]) or waiting_owner_cap != bool(held.get("waiting_owner_cap")):
                     held.update(limits_since=store.now(), wait_notified=False)
                 _save({**held, **fallback,
                        "peer_retry_until": deadline, "github_reset_at": reset_at,
-                       "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
+                       "limits": limits, "limit_reading": reading, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "waiting_owner_cap": waiting_owner_cap,
                        "meter": meter, "line": line,
                        "keeps_line": before.get("keeps_line", True), "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
@@ -1270,7 +1281,7 @@ class Submission:
                 except ValueError as exc:
                     if _is_owner_cap_refusal(exc):
                         ticket.update(waiting_owner_cap=True, holds_back=False, holds_turn=False,
-                                      for_turn=False, waits_for=[], limits=["queue_order"])
+                                      for_turn=False, waits_for=[], limits=["queue_order"], limit_reading=None)
                     else:
                         raise
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
@@ -1765,7 +1776,8 @@ def _warn_if_due(ticket: Ticket, closed: Mapping[str, str]) -> None:
     if ticket.get("server") in closed and limits != ["server_closed"]:
         with _locked():
             if _held(ticket) == ticket:
-                _save({**ticket, "limits": ["server_closed"], "limits_since": store.now(), "wait_notified": False})
+                _save({**ticket, "limits": ["server_closed"], "limit_reading": None, "limits_since": store.now(),
+                       "wait_notified": False})
         return
     if "server_closed" in limits and (ticket.get("server") or placement.MAIN) not in closed:
         return

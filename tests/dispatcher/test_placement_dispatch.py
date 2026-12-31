@@ -5386,6 +5386,37 @@ def test_main_records_peer_silence_once_then_resumption_on_last_check(world, mon
     assert record["silence_alert"]["outcome"] == "resumed"
 
 
+def test_a_waiting_job_shows_the_reading_and_its_limit(world, queued_peer, monkeypatch, capsys):
+    """The status and the queue's line hide the disk that holds a job back, or keep showing it after the cause changed."""
+    thresholds = dispatch_admission.load_thresholds
+
+    def enforced(*args, **kwargs):
+        limits = thresholds(*args, **kwargs)
+        return replace(limits, server_full=replace(limits.server_full, enforce=True))
+
+    monkeypatch.setattr(dispatch_admission, "load_thresholds", enforced)
+    idle = {"load_per_cpu": 0.1, "cpu_avg10": 0, "cpu_avg60": 0, "io_full_avg60": 0, "sample_age_s": 0}
+    for key, value in {**idle, "io_full_avg60": 28}.items():
+        monkeypatch.setitem(world.hands.capabilities, key, value)
+    assert queued_peer("first") == 0
+    shown = queue.find("first")
+    assert (shown["limits"], shown["limits_text"]) == (["disk_busy"], "disk_busy (28 % of 7 %)")
+    [ticket] = queue.tickets()
+    capsys.readouterr()
+    queue.Queued(ticket).report()
+    assert "(limit hit: disk_busy (28 % of 7 %))" in capsys.readouterr().err
+    assert queue._still_waiting(ticket, account_pinned=False)
+
+    monkeypatch.setitem(world.hands.capabilities, "io_full_avg60", 0)
+    monkeypatch.setitem(world.hands.capabilities, "cpu_avg60", 45)
+    assert not queue._still_waiting(ticket, account_pinned=False)  # a full try renews the reason
+    assert queued_peer("first", retry=True) == os.EX_TEMPFAIL
+    assert queue.find("first")["limits_text"] == "cpu_busy (45 % of 30 %)"
+    monkeypatch.setitem(world.hands.capabilities, "available_memory_bytes", 1)
+    assert queued_peer("first", retry=True) == os.EX_TEMPFAIL
+    assert "limits_text" not in queue.find("first")
+
+
 @pytest.mark.parametrize(("reason", "closed"), [
     ("snapshot_stale", True), ("snapshot_stale", False), ("repositories_unreported", False),
     ("hello_mismatch", False), ("load_above_aim", False),

@@ -3220,6 +3220,87 @@ def test_full_trial_peer_age_old_hello_and_live_switch(settings, tmp_path, monke
         assert choose(bad, active).server == pl.MAIN
 
 
+def _full_limits():
+    from lu_machinery.orchestration import dispatch_admission
+
+    return replace(dispatch_admission.load_thresholds({}).server_full, enforce=True)
+
+
+def _full_refusal(settings, limits, **readings) -> pl.PlacementError | None:
+    """What an explicit start hears from a peer with these ``server_full.Readings``; None: it may start."""
+    values = {"load_per_cpu": 0, "cpu_avg10": 0, "cpu_avg60": 0, "io_full_avg60": 0, "memory_avg10": 0, "memory_avg60": 0,
+              "age_s": 0, **readings}
+    names = {"memory_avg10": "memory_psi_some_avg10", "memory_avg60": "memory_psi_some_avg60", "age_s": "sample_age_s"}
+    snap = replace(_snap(SERVER), **{names.get(key, key): value for key, value in values.items()})
+    try:
+        # The older memory check stands aside, so that every reading reaches the shared rule.
+        decision = pl.place(settings, task_class=pl.ClassReserve("review", 1), snapshots=lambda: {SERVER: snap}, now=100,
+                            quarantined=lambda _: False, server=SERVER, max_load_per_cpu=1, server_full_limits=limits,
+                            memory_psi_max_avg10=100, memory_psi_max_avg60=100, record_trial=False)
+    except pl.PlacementError as exc:
+        return exc
+    assert decision.server == SERVER
+    return None
+
+
+@pytest.mark.parametrize(("field", "value", "word", "reading"), [
+    ("load_per_cpu", 1.8, "load_above_aim", "1.8 of 1.5 per processor"),
+    ("cpu_avg10", 55.5, "cpu_busy", "55.5 % of 40 %"),
+    ("cpu_avg60", 31, "cpu_busy", "31 % of 30 %"),
+    ("io_full_avg60", 28, "disk_busy", "28 % of 7 %"),
+    ("memory_avg10", 21, "memory_pressure_high", "21 % of 20 %"),
+    ("memory_avg60", 16, "memory_pressure_high", "16 % of 15 %"),
+])
+def test_a_full_server_names_the_reading_that_closed_it(settings, field, value, word, reading) -> None:
+    """Defect class: a server closed by its disk, processors or memory reports a load that is not there."""
+    refusal = _full_refusal(settings, _full_limits(), **{field: value})
+    assert str(refusal) == f"placement_server_ineligible: {SERVER}: {word}"
+    assert refusal.reading == reading
+
+
+def test_an_unknown_reading_shows_no_load_beside_it(settings) -> None:
+    """Defect class: a server closed by a missing reading shows the older load gate's numbers as its cause."""
+    refusal = _full_refusal(settings, _full_limits(), load_per_cpu=1.2, io_full_avg60=None)
+    assert str(refusal) == f"placement_server_ineligible: {SERVER}: pressure_unknown"
+    assert refusal.reading is None
+
+
+def test_every_reader_waits_on_every_word_for_an_excessive_reading(settings) -> None:
+    """Defect class: a reading gets a word that one reader does not know, which then counts a waiting job as failed."""
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.ops import tool_readiness
+    from lu_machinery.orchestration import dispatch_admission, server_full
+
+    limits = _full_limits()
+    for field in server_full.Readings._fields:
+        unknown = _full_refusal(settings, limits, **{field: None})
+        assert queue._can_wait(unknown), field
+        if field == "age_s":
+            continue
+        refusal = _full_refusal(settings, limits, **{field: getattr(limits, field) + 1})
+        [word] = queue._limits(refusal)
+        assert field in pl.FULL_WORDS and queue._can_wait(refusal), field
+        assert dispatch_admission.is_transient_admission_deferral(
+            never_started_reason="admission_capacity", detail=str(refusal)), field
+        assert tool_readiness._held_cause(f"dispatcher: {refusal}") == word, field
+
+
+def test_the_words_change_no_start(settings) -> None:
+    """Defect class: naming the reading opens a closed server or closes an open one."""
+    from itertools import product
+
+    from lu_machinery.orchestration import server_full
+
+    limits = _full_limits()
+    fields = server_full.Readings._fields
+    for values in product(*((0, getattr(limits, field), getattr(limits, field) + 0.01, None) for field in fields)):
+        if None in values[4:]:
+            continue  # the older memory check answers for these
+        sample = dict(zip(fields, values, strict=True))
+        closed = server_full.closed_by(server_full.Readings(*values), limits)
+        assert (_full_refusal(settings, limits, **sample) is None) == (closed is None), sample
+
+
 @pytest.mark.parametrize("quiet", [False, True])
 @pytest.mark.parametrize("agy", [False, True])
 def test_peer_excludes_virtualenv_before_budgets_and_delivers_every_other_file(world, tmp_path, quiet, agy, monkeypatch):

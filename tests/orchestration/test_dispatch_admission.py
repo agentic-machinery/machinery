@@ -6336,6 +6336,8 @@ def test_is_transient_admission_deferral_separates_deferrals_from_hard_refusals(
          "admission": {"limits_hit": [], "pacing": {"mode": "enforce", "admit": False}}},
         {"never_started_reason": "admission_capacity", "refusal_reason": "admission_lock"},
         {"never_started_reason": "admission_capacity", "detail": "placement_server_ineligible: peer: load_above_aim"},
+        {"never_started_reason": "admission_capacity", "detail": "placement_server_ineligible: peer: disk_busy"},
+        {"never_started_reason": "admission_capacity", "detail": "placement_server_ineligible: peer: cpu_busy"},
     ):
         assert adm.is_transient_admission_deferral(**kwargs) is True, kwargs
 
