@@ -115,11 +115,13 @@ def admit(
         raise RefusalError(RefusalReason.REVIEW_MANIFEST, f"attempt_manifest_invalid: {exc}") from None
     if not isinstance(manifest, dict):
         raise RefusalError(RefusalReason.REVIEW_MANIFEST, "attempt_manifest_invalid: manifest must be a YAML mapping")
-    if manifest.get("kind") == "lexical" and (
-        args.review_profile != "ukrainian" or not args.review_author_model or args.effort != "high"
-    ):
-        raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
-                           "lexical_review_identity_required: use Ukrainian profile, author model and high effort")
+    if manifest.get("kind") == "lexical":
+        from lu_machinery.review.model_catalog import routing_model
+
+        effort = routing_model("execution_routing", "lexical_review", "effort")
+        if args.review_profile != "ukrainian" or not args.review_author_model or args.effort != effort:
+            raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
+                               f"lexical_review_identity_required: use Ukrainian profile, author model and {effort} effort")
     try:
         check_review_tool_requirements(text, access)
     except ReviewToolRequirementsRefused as exc:

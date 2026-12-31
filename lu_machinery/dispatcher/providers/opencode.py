@@ -30,20 +30,11 @@ from lu_machinery.orchestration import dispatch_isolation
 
 _LOG = logging.getLogger(__name__)
 
-# The endpoint is chosen explicitly with ``--provider`` and recorded on the task record; nothing
-# switches it. Both run V4.1 Flash only (core P2). The OpenRouter route is pinned to the V4.1 Flash
-# line and to the US provider allow-list in model-assignment.md, with no provider fallback.
-MODELS = {
-    "deepseek": "deepseek/deepseek-flash",
-    "openrouter": "openrouter/deepseek/deepseek-v4.1-flash",
-    SAVANT_PROVIDER: f"{SAVANT_PROVIDER}/{SAVANT_MODEL}",
-}
 _SAVANT_API = "https://api.subq.ai/v1"
 _SAVANT_KEY_FILE_ENV = "LU_SUBQ_API_KEY_FILE"
 _SAVANT_MANAGER_ENV_MAX_BYTES = 1024 * 1024
 _SAVANT_CONTEXT = 4_000_000
 _SAVANT_DEFAULT_MAX_TOKENS = 64_000
-SAVANT_DEFAULT_EFFORT = "high"
 # Revalidate the full request body before widening the compatible OpenCode version.
 _SAVANT_OPENCODE_VERSION = "1.19.6"
 # Public classes give Savant OpenCode's read-only file tools on the write boundary's snapshot of the published
@@ -57,33 +48,7 @@ _SAVANT_TOOL_CLASSES = frozenset({"public-code", "public-docs"})
 _SAVANT_READ_TOOLS = ("read", "grep", "glob")
 SAVANT_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 SAVANT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
-OPENROUTER_PROVIDERS = ("fireworks/us", "baseten/us", "inference-net/us")
-_OPENROUTER_MODEL_ID = MODELS["openrouter"].removeprefix("openrouter/")
-_OPENROUTER_VARIANT = "high"
-_ROUTING = {"only": list(OPENROUTER_PROVIDERS), "allow_fallbacks": False, "data_collection": "deny"}
-# OpenCode deep-merges this over the operator's and the checkout's config, and the merge keeps
-# inherited keys (https://opencode.ai/docs/config/). So it pins what decides each call: only the
-# OpenRouter provider is enabled and only the pinned model exists on it, under its own id. Routing
-# sits in the model options (title calls) and the high variant, which OpenCode applies last. The
-# title, summary and compaction agents use the same model. Whatever this cannot pin is checked on
-# the resolved config before spawn (``_config_conflict``).
-_OPENROUTER_PROVIDER = {
-    "whitelist": [_OPENROUTER_MODEL_ID],
-    "models": {_OPENROUTER_MODEL_ID: {
-        "id": _OPENROUTER_MODEL_ID, "options": {"provider": _ROUTING},
-        "variants": {_OPENROUTER_VARIANT: {"provider": _ROUTING}},
-    }},
-}
 _PINNED_AGENTS = ("build", "title", "summary", "compaction")
-_OPENROUTER_CONFIG = json.dumps(
-    {
-        "enabled_providers": ["openrouter"],
-        "small_model": MODELS["openrouter"],
-        "agent": {name: {"model": MODELS["openrouter"]} for name in _PINNED_AGENTS},
-        "provider": {"openrouter": _OPENROUTER_PROVIDER},
-    },
-    separators=(",", ":"),
-)
 # OpenCode merges a checkout's own config files and directory below the injected config.
 _PROJECT_CONFIG = ("opencode.json", "opencode.jsonc", ".opencode")
 _BUDGETS = Path(__file__).resolve().parents[2] / "config" / "agent_budgets.yaml"
@@ -96,14 +61,7 @@ _CONFIG_TIMEOUT_S = 60.0
 # variants are low, medium and high (the SDK has no xhigh). A write run is author work only; a read-only run may
 # read or advise, and its key stays with the host relay (``gemini_api_relay``). No review of record.
 GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
-GEMINI_MODEL_ID = "gemini-4-neon"
-_GEMINI_MODEL = {
-    "id": GEMINI_MODEL_ID, "name": "Gemini 4 Neon", "reasoning": True, "tool_call": True,
-    "limit": {"context": 1_048_576, "output": 65_536},  # not-a-parameter: Google's published size of this model
-}
 _GEMINI_PROVIDER = "google"
-_GEMINI_VARIANTS = ("low", "medium", "high")
-_GEMINI_DEFAULT_VARIANT = "high"
 _GEMINI_AGENT = "build"
 # The private binding names each account's key file and credit facts; never the key itself.
 GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
@@ -122,16 +80,7 @@ _GOOGLE_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_A
 # Not a review-of-record, advisory or driving seat until a measured canary (separate decision).
 OPENAI_ENDPOINTS = {"openai-a": "a", "openai-b": "b"}
 OPENAI_CREDIT_POOLS = {"openai-a": "codex:a:api_credit", "openai-b": "codex:b:api_credit"}
-OPENAI_MODEL_SPECS: dict[str, dict[str, Any]] = {
-    "gpt-6.2-sol": {
-        "name": "GPT-6.2 Sol",
-        "limit": {"context": 1_050_000, "output": 128_000},
-        "variants": ("medium", "high"),
-        "default_variant": "high",
-    },
-}
 _OPENAI_PROVIDER = "openai"
-_OPENAI_DEFAULT_MODEL_ID = "gpt-6.2-sol"
 _OPENAI_ACCOUNTS_FILE_ENV = "LU_OPENAI_API_ACCOUNTS_FILE"
 _OPENAI_ACCOUNTS_FILE = "openai_api_accounts.json"
 _OPENAI_KEY_MAX_BYTES = 4096
@@ -403,12 +352,43 @@ def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:
     return dispatch_roles({**typed, "mode": spec.mode})
 
 
-def _gemini_role_refusal(spec: TaskSpec) -> str | None:
-    """A write run is author work only; a read-only run reads, advises or reviews; no run drives or changes model."""
+def __getattr__(name: str) -> str:
+    # Each host relay imports its one allowed identity when it binds its request path.
+    if name == "GEMINI_MODEL_ID":
+        from lu_machinery.review.model_catalog import routing_model
+
+        return routing_model("seats", "google_api_credit")
+    raise AttributeError(name)
+
+
+def _api_model(selected: str, spec: TaskSpec | None) -> str:
+    """Bind the account's exact API route to an active catalog capability before reading its key."""
     from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
 
-    if canonical_model_id(spec.model, load_model_catalog()) != GEMINI_MODEL_ID:
-        return f"gemini_api_model_refused: the Gemini API endpoints serve only {GEMINI_MODEL_ID}"
+    catalog = load_model_catalog()
+    gemini = is_gemini_endpoint(selected)
+    provider = _GEMINI_PROVIDER if gemini else _OPENAI_PROVIDER
+    wire = _opencode_models()[selected]
+    model = wire.removeprefix(f"{provider}/")
+    row = catalog["models"].get(model)
+    if (wire != f"{provider}/{model}" or not row or row["family"] != provider or row["lifecycle"] != "active"
+            or "opencode" not in row["transports"] or "opencode_api" not in row
+            or (gemini and model != catalog["seats"]["google_api_credit"]["model_id"])
+            or (not gemini and row.get("routing_wire_ids", {}).get("opencode") != wire)
+            or (spec is not None and canonical_model_id(spec.model, catalog) != model)):
+        prefix = "gemini" if gemini else "openai"
+        raise ValueError(f"{prefix}_api_model_refused: {selected} requires its configured catalog model")
+    return model
+
+
+def _api_spec(model: str) -> dict[str, Any]:
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    return dict(load_model_catalog()["models"][model]["opencode_api"])
+
+
+def _gemini_role_refusal(spec: TaskSpec) -> str | None:
+    """A write run is author work only; a read-only run reads, advises or reviews; no run drives or changes model."""
     roles = _dispatch_roles_for_spec(spec)
     if "driving" in roles:
         return "gemini_api_role_refused: the Gemini API route takes no driving"
@@ -419,20 +399,8 @@ def _gemini_role_refusal(spec: TaskSpec) -> str | None:
     return None
 
 
-def _openai_model_id(model: str | None) -> str | None:
-    if not model:
-        return None
-    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
-
-    identity = canonical_model_id(model, load_model_catalog())
-    return identity if identity in OPENAI_MODEL_SPECS else None
-
-
 def _openai_role_refusal(spec: TaskSpec) -> str | None:
     """Admit only supported OpenAI models in read-only or workspace-write, never review of record, advice or driving."""
-    if _openai_model_id(spec.model) is None:
-        allowed = ", ".join(sorted(OPENAI_MODEL_SPECS))
-        return f"openai_api_model_refused: the OpenAI API endpoints serve only {allowed}"
     roles = _dispatch_roles_for_spec(spec)
     if roles & {"review", "advice", "driving"}:
         return (
@@ -500,7 +468,8 @@ def _opencode_models() -> dict[str, str]:
     return {str(k): str(v) for k, v in opencode_settings()["models"].items()}
 
 
-def _openrouter_config_dict() -> dict[str, object]:
+def _openrouter_config_dict() -> dict[str, Any]:
+    """Pin the same route, agents and US-only provider list for the probe and launch."""
     from lu_machinery.config_layer.agent_defaults import opencode_settings
 
     cfg = opencode_settings()
@@ -542,26 +511,23 @@ def endpoint(provider: str | None) -> str:
     return selected
 
 
-def _deepseek_variant(selected: str, effort: str | None, *, model: str | None = None) -> str:
+def _endpoint_variant(selected: str, effort: str | None, *, model: str | None) -> str:
     from lu_machinery.config_layer.agent_defaults import opencode_settings
 
-    or_variant = str(opencode_settings()["openrouter_variant"])
     # Direct variants come from OpenCode's deepseek-flash model metadata. Only the pinned
     # OpenRouter variant carries the provider allow-list when OpenCode applies variant options.
-    # OpenCode 1.19.6 maps gemini-4-neon's variants to the Gemini API thinking level of the same name,
-    # and maps OpenAI reasoning models' variants to reasoningEffort.
-    if is_openai_endpoint(selected):
-        model_spec = OPENAI_MODEL_SPECS[model or _OPENAI_DEFAULT_MODEL_ID]
+    if model is not None:
+        model_spec = _api_spec(model)
         allowed_variants: tuple[str, ...] = tuple(model_spec["variants"])
         default_variant = str(model_spec["default_variant"])
+    elif selected == "deepseek":
+        from lu_machinery.config_layer.agent_defaults import agent_default_effort
+
+        allowed_variants = ("low", "high", "max")
+        default_variant = agent_default_effort("deepseek")
     else:
-        allowed_variants = (
-            _GEMINI_VARIANTS if is_gemini_endpoint(selected)
-            else ("low", "high", "max") if selected == "deepseek" else (or_variant,)
-        )
-        default_variant = (
-            _GEMINI_DEFAULT_VARIANT if is_gemini_endpoint(selected) else "high" if selected == "deepseek" else or_variant
-        )
+        default_variant = str(opencode_settings()["openrouter_variant"])
+        allowed_variants = (default_variant,)
     variant = default_variant if effort is None else effort
     if variant not in allowed_variants:
         raise OpenCodeEffortRefused(
@@ -691,7 +657,7 @@ def _savant_build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     key = _savant_api_key()
     if key.encode("ascii") in prompt:
         raise ValueError("savant_prompt_refused: prompt contains the configured SubQ credential")
-    route = MODELS[SAVANT_PROVIDER]
+    route = f"{SAVANT_PROVIDER}/{SAVANT_MODEL}"
     tools = savant_tools(spec.options.get("data_class"))
     if not tools and savant_read_paths(spec.options):
         raise ValueError("savant_read_path_refused: --read-path needs a public data class; private runs read no files")
@@ -756,15 +722,13 @@ def _remaining_usd(selected: str, key: str) -> float | None:
 
 
 def _config_conflict(
-    resolved: object, provider: str = "openrouter", block: object = None, route: str | None = None,
+    resolved: object, provider: str, block: object, route: str,
 ) -> str | None:
     """Why OpenCode's resolved config could reach another model, provider route or credential, or None.
 
-    ``block`` is the exact provider block the launch sets (default: OpenRouter's); an inherited provider
+    ``block`` is the exact provider block the launch sets; an inherited provider
     option, such as another API key, base URL or header, makes the resolved block differ.
     """
-    block = _OPENROUTER_PROVIDER if block is None else block
-    route = MODELS["openrouter"] if route is None else route
     if not isinstance(resolved, dict):
         return "the resolved config could not be read"
     if resolved.get("enabled_providers") != [provider]:
@@ -788,8 +752,8 @@ def _config_conflict(
     return None
 
 
-def _resolved_config(env: dict[str, str], content: str = _OPENROUTER_CONFIG) -> object:
-    """OpenCode's resolved config under a launch environment (default: OpenRouter's), or None. Never logged."""
+def _resolved_config(env: dict[str, str], content: str) -> object:
+    """OpenCode's resolved config under a launch environment, or None. Never logged."""
     try:
         done = subprocess.run(
             ["opencode", "debug", "config"], env={**env, "OPENCODE_CONFIG_CONTENT": content},
@@ -849,21 +813,14 @@ def endpoint_refusal(
         if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
             return "savant_prompt_refused: prompt contains the configured SubQ credential"
         return None
-    if is_openai_endpoint(selected):
+    try:
+        model_id = _api_model(selected, spec) if is_openai_endpoint(selected) or is_gemini_endpoint(selected) else None
+        _endpoint_variant(selected, effort, model=model_id)
+    except ValueError as exc:
+        return str(exc)
+    if model_id is not None and is_openai_endpoint(selected):
         if spec is not None and (refusal := _openai_role_refusal(spec)):
             return refusal
-        model_id = (
-            _openai_model_id(spec.model)
-            if spec is not None
-            else _opencode_models()[selected].removeprefix(f"{_OPENAI_PROVIDER}/")
-        )
-        if model_id is None or model_id not in OPENAI_MODEL_SPECS:
-            allowed = ", ".join(sorted(OPENAI_MODEL_SPECS))
-            return f"openai_api_model_refused: the OpenAI API endpoints serve only {allowed}"
-        try:
-            _deepseek_variant(selected, effort, model=model_id)
-        except OpenCodeEffortRefused as exc:
-            return str(exc)
         try:
             binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
             key = _openai_api_key(binding)
@@ -888,11 +845,7 @@ def endpoint_refusal(
         if conflict := _config_conflict(resolved, _OPENAI_PROVIDER, _openai_provider_block(model_id), route):
             return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
         return openai_credit_refusal(selected)
-    try:
-        _deepseek_variant(selected, effort)
-    except OpenCodeEffortRefused as exc:
-        return str(exc)
-    if is_gemini_endpoint(selected):
+    if model_id is not None and is_gemini_endpoint(selected):
         if spec is not None and (refusal := _gemini_role_refusal(spec)):
             return refusal
         try:
@@ -913,7 +866,7 @@ def endpoint_refusal(
                 return f"opencode_endpoint_config_conflict: {selected}: the checkout carries OpenCode config {', '.join(project)}"
         # Resolved without the key reference: any inherited google provider option (a key, base URL or header)
         # would bill or reach another account than the selected one.
-        route = _opencode_models()[selected]
+        route = f"{_GEMINI_PROVIDER}/{model_id}"
         resolved = _resolved_config(env or {}, json.dumps(_gemini_config_dict(route), separators=(",", ":")))
         if conflict := _config_conflict(resolved, _GEMINI_PROVIDER, _gemini_provider_block(route), route):
             return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
@@ -933,7 +886,9 @@ def endpoint_refusal(
             return "opencode_endpoint_config_conflict: openrouter: the checkout's OpenCode config could not be read"
         if project:
             return f"opencode_endpoint_config_conflict: openrouter: the checkout carries OpenCode config {', '.join(project)}"
-        if conflict := _config_conflict(_resolved_config(env or {})):
+        config = _openrouter_config_dict()
+        resolved = _resolved_config(env or {}, json.dumps(config, separators=(",", ":")))
+        if conflict := _config_conflict(resolved, selected, config["provider"][selected], config["small_model"]):
             return f"opencode_endpoint_config_conflict: openrouter: {conflict}"
     floor = float(read_runtime_yaml(_BUDGETS)[selected]["dispatch_floor_usd"])
     remaining = _remaining_usd(selected, "")
@@ -1066,14 +1021,14 @@ def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
     return _subagent_refusal(env, cwd, prefix="gemini_api")
 
 
-def _gemini_access(binding: GeminiApiBinding, mode: str) -> dict[str, object]:
+def _gemini_access(binding: GeminiApiBinding, mode: str, model_id: str) -> dict[str, object]:
     """The provider block's launch part: how this run's OpenCode reaches the model."""
     if mode == "read-only":
         from lu_machinery.dispatcher.gemini_api_relay import BASE_URL, PLACEHOLDER_KEY
 
         # The view has no cached model list, and the one built into OpenCode 1.19.6 does not know Neon. Reasoning
         # makes OpenCode derive the same low, medium and high thinking variants as its published metadata.
-        return {"models": {GEMINI_MODEL_ID: dict(_GEMINI_MODEL)},
+        return {"models": {model_id: _api_definition(model_id)},
                 "options": {"apiKey": PLACEHOLDER_KEY, "baseURL": BASE_URL}}
     # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
     return {"options": {"apiKey": f"{{file:{binding.key_file}}}"}}
@@ -1094,19 +1049,15 @@ def _gemini_config_dict(route: str, access: Mapping[str, object] | None = None) 
     }
 
 
+def _api_definition(model_id: str) -> dict[str, object]:
+    spec = _api_spec(model_id)
+    return {"id": model_id, "name": spec["name"], "reasoning": True, "tool_call": True, "limit": dict(spec["limit"])}
+
+
 def _openai_provider_block(model_id: str, key_file: Path | None = None) -> dict[str, object]:
-    model_spec = OPENAI_MODEL_SPECS[model_id]
     block: dict[str, object] = {
         "whitelist": [model_id],
-        "models": {
-            model_id: {
-                "id": model_id,
-                "name": model_spec["name"],
-                "reasoning": True,
-                "tool_call": True,
-                "limit": dict(model_spec["limit"]),
-            },
-        },
+        "models": {model_id: _api_definition(model_id)},
     }
     if key_file is not None:
         # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
@@ -1170,22 +1121,22 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     if selected == SAVANT_PROVIDER:
         return _savant_build(spec, env)
     openai_route = is_openai_endpoint(selected)
-    openai_model_id: str | None = None
-    if openai_route:
-        if refusal := _openai_role_refusal(spec) or openai_credit_refusal(selected, launching_task_id=spec.task_id):
-            raise ValueError(refusal)
-        openai_model_id = _openai_model_id(spec.model)
-        assert openai_model_id is not None
-        variant = _deepseek_variant(selected, spec.effort, model=openai_model_id)
-        wire_route = f"{_OPENAI_PROVIDER}/{openai_model_id}"
+    model_id = _api_model(selected, spec) if openai_route or is_gemini_endpoint(selected) else None
+    if openai_route and (refusal := _openai_role_refusal(spec)
+                         or openai_credit_refusal(selected, launching_task_id=spec.task_id)):
+        raise ValueError(refusal)
+    variant = _endpoint_variant(selected, spec.effort, model=model_id)
+    config = _openrouter_config_dict() if selected == "openrouter" else {}
+    if model_id is not None:
+        wire_route = f"{_OPENAI_PROVIDER if openai_route else _GEMINI_PROVIDER}/{model_id}"
+    elif selected == "openrouter":
+        wire_route = config["small_model"]
     else:
-        variant = _deepseek_variant(selected, spec.effort)
         wire_route = _opencode_models()[selected]
     argv = ["opencode", "run", "--model", wire_route, "--format", "json", "--variant", variant]
     child_env = env.copy()
-    config: dict[str, object] = _openrouter_config_dict() if selected == "openrouter" else {}
     probe_config: dict[str, object] | None = None
-    if is_gemini_endpoint(selected):
+    if model_id is not None and is_gemini_endpoint(selected):
         if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
             raise ValueError(refusal)
         binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
@@ -1195,7 +1146,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # A write run's OpenCode reads only the selected account's key, as a file reference in its config; no key is
         # in the environment, which its shell tool and every command it runs inherit. A read-only run's config names
         # the write boundary's host relay instead, which adds the key outside the sandbox.
-        config = _gemini_config_dict(wire_route, _gemini_access(binding, spec.mode))
+        config = _gemini_config_dict(wire_route, _gemini_access(binding, spec.mode, model_id))
         child_env = {name: value for name, value in env.items()
                      if name != "DEEPSEEK_API_KEY" and name not in _GOOGLE_KEY_NAMES}
         # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot

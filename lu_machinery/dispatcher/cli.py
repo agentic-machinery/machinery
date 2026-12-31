@@ -107,17 +107,45 @@ class _AccountPin(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _ModelHelp(argparse.RawDescriptionHelpFormatter):
+    """Read settings only for help. Status, cancellation and usage errors need no catalog."""
+
+    @functools.cached_property
+    def _models(self):
+        from lu_machinery.config_layer.agent_defaults import (
+            agent_default_effort,
+            agent_default_model,
+            opencode_settings,
+        )
+        from lu_machinery.review.model_catalog import load_model_catalog
+
+        routes = load_model_catalog()["execution_routing"]
+        return {
+            "codex": agent_default_model("codex"), "effort": agent_default_effort("codex"),
+            "claude": agent_default_model("claude"), "muse": agent_default_model("muse"),
+            "savant": opencode_settings()["savant_default_effort"],
+            "turn": routes["agy_turn"]["model_id"], "short": routes["short_rules"]["model_id"],
+            "advised": routes["claude_advised"]["model_id"],
+        }
+
+    def _expand_help(self, action):
+        return super()._expand_help(action).format_map(self._models)
+
+    def _fill_text(self, text, width, indent):
+        return super()._fill_text(text.format_map(self._models), width, indent)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run provider CLIs in detached dispatch worktrees.\nUse for new tasks; legacy tasks retain their supervisor.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python {_CLI} dispatch --agent sol --model gpt-6.2-sol --prompt 'Explain X'\n"
+        formatter_class=_ModelHelp,
+        epilog=f"Examples:\n  .venv/bin/python {_CLI} dispatch --agent sol --model {{codex}} --prompt 'Explain X'\n"
         f"  .venv/bin/python {_DISPATCH} wait TASK --run-nonce NONCE --timeout 60\n"
         f"  .venv/bin/python {_DISPATCH} status alpha:NONCE beta gamma:OTHER_NONCE\n"
         f"  .venv/bin/python {_DISPATCH} grant-paths TASK --run-nonce NONCE --owned-path tests/fix.py "
         "--reason 'Approved fixture change' --approval-ref message-id\n"
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode orchestrator "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model {{claude}} --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
         "Outputs: task JSON, prompt, result and logs. A placed reader checks out only on its peer.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
@@ -129,12 +157,12 @@ def build_parser() -> argparse.ArgumentParser:
         "dispatch",
         help="Start a detached task; print task ID and nonce",
         description="Start a detached provider task.\nUse --dry-run to inspect its command without creating task files.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_ModelHelp,
         epilog="Examples:\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model {{muse}} "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent codex --model gpt-6.2-sol --effort high --prompt 'Explain X'\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent codex --model {{codex}} --effort {{effort}} --prompt 'Explain X'\n"
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model {{claude}} --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce, task JSON, prompt, result and logs. A placed reader has no local worktree.\n"
@@ -153,12 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for flag, default, help_text in (
         ("agent", None, "Provider or alias, e.g. sol (required)"),
-        ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
+        ("model", None, "Exact provider model, e.g. {codex} (required)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
          "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
-        ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
+        ("effort", None, "Provider effort, e.g. {effort} (default: {savant} for Savant, otherwise provider default)"),
         ("repo", None, "Fleet registry key or GitHub owner/name, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
         ("base", "origin/main", "Starting Git ref (default: origin/main)"),
         ("branch", None, "Review source or publish branch; unpinned writes require a remote tip, e.g. codex/fix (default: base)"),
@@ -171,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb "
          "(default: the account furthest behind pace, else inherited configuration)"),
         ("agy-account", None, "AGY (Gemini) account: a (your own login) or b (the second login bound in the "
-         "private agy_accounts.json; read-only, workspace-write, or explicitly pinned native gemini-4-neon-high "
+         "private agy_accounts.json; read-only, workspace-write, or explicitly pinned native {turn} "
          "orchestrator turns; reviews remain read-only) (default: for a Gemini worker "
          "the account furthest behind pace while agy_accounts.json exists, else a, recorded only then; a Claude or "
          "GPT model and an unpinned review keep a)"),
@@ -225,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--advisor",
         choices=("opus",),
-        help="Ask for the Opus 5.6 advisor on a workspace-write Claude Haiku 5.5 run; "
+        help="Ask for the Opus advisor on a workspace-write Claude {advised} run; "
         "any other run never gets it (default: omitted)",
     )
     dispatch.add_argument(
@@ -239,7 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
     dispatch.add_argument(
         "--rules", choices=("short",), default=argparse.SUPPRESS,
-        help="Opt in to the short trial for native Codex gpt-6.3-astra workspace-write only. "
+        help="Opt in to the short trial for native Codex {short} workspace-write only. "
              "Use --research-role author --research-task-family code and literal --owned-path source files. "
              "Default: role page when start-pages is enabled, otherwise core or content rules.",
     )
@@ -1321,9 +1349,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.contributor_mode is not None and agent != "muse":
         raise ValueError("--contributor-mode is only supported with --agent muse")
     if args.advisor is not None and not (
-        agent == "claude" and args.mode == "workspace-write" and providers.load("claude").model_id(args.model) == "claude-haiku-5-5"
+        agent == "claude" and providers.load("claude").advisor_eligible(args.model, args.mode)
     ):
-        raise ValueError("--advisor is supported only for a workspace-write Claude Haiku 5.5 run")
+        raise ValueError("--advisor requires the workspace-write Claude model shown by dispatch --help")
     if args.output_schema is not None and agent not in {"codex", "agy", "claude"}:
         raise ValueError("--output-schema is supported only with the effective codex, agy, or claude agent")
     # Checked before admission and before any worker starts. A path that cannot be mounted is not dropped.

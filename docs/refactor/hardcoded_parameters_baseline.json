@@ -109,7 +109,7 @@
    "interval_timeout": 11,
    "limit": 16,
    "path": 4,
-   "provider_account": 16
+   "provider_account": 15
   },
   "lu_machinery/agent_runtime/adapters/agy.py": {
    "host_port": 1,
@@ -429,7 +429,7 @@
   },
   "lu_machinery/api/dashboards/index.html": {
    "interval_timeout": 1,
-   "limit": 3
+   "limit": 2
   },
   "lu_machinery/api/dashboards/journal.html": {
    "limit": 1
@@ -461,11 +461,11 @@
    "provider_account": 2
   },
   "lu_machinery/api/dashboards/subscriptions.html": {
-   "provider_account": 7
+   "provider_account": 1
   },
   "lu_machinery/api/dashboards/telemetry.html": {
    "interval_timeout": 10,
-   "limit": 4
+   "limit": 3
   },
   "lu_machinery/api/delegate_router.py": {
    "interval_timeout": 5,
@@ -588,7 +588,7 @@
    "provider_account": 12
   },
   "lu_machinery/api/pool_burn_attribution.py": {
-   "limit": 7,
+   "limit": 5,
    "provider_account": 2
   },
   "lu_machinery/api/product_contribution.py": {
@@ -638,7 +638,7 @@
    "recipient_channel": 3
   },
   "lu_machinery/api/runtime_router.py": {
-   "host_port": 5,
+   "host_port": 4,
    "interval_timeout": 10,
    "limit": 15,
    "provider_account": 7
@@ -956,8 +956,7 @@
    "limit": 1
   },
   "lu_machinery/dispatcher/admission.py": {
-   "limit": 3,
-   "model_id": 1
+   "limit": 3
   },
   "lu_machinery/dispatcher/agy_canary.py": {
    "limit": 1
@@ -986,7 +985,6 @@
   "lu_machinery/dispatcher/cli.py": {
    "interval_timeout": 6,
    "limit": 1,
-   "model_id": 9,
    "provider_account": 1
   },
   "lu_machinery/dispatcher/environment.py": {
@@ -1025,7 +1023,6 @@
    "host_port": 3,
    "interval_timeout": 4,
    "limit": 18,
-   "model_id": 1,
    "provider_account": 1,
    "threshold": 1
   },
@@ -1045,12 +1042,11 @@
   },
   "lu_machinery/dispatcher/providers/agy.py": {
    "interval_timeout": 1,
-   "limit": 6
+   "limit": 5
   },
   "lu_machinery/dispatcher/providers/claude.py": {
    "interval_timeout": 2,
    "limit": 1,
-   "model_id": 1,
    "provider_account": 1
   },
   "lu_machinery/dispatcher/providers/codex.py": {
@@ -1061,7 +1057,6 @@
    "limit": 4
   },
   "lu_machinery/dispatcher/providers/grok.py": {
-   "effort": 1,
    "host_port": 1,
    "interval_timeout": 1,
    "limit": 1,
@@ -1071,20 +1066,17 @@
    "limit": 1
   },
   "lu_machinery/dispatcher/providers/opencode.py": {
-   "effort": 1,
    "host_port": 1,
    "interval_timeout": 3,
-   "limit": 14,
-   "model_id": 4,
+   "limit": 12,
    "path": 6,
-   "provider_account": 7,
+   "provider_account": 4,
    "threshold": 2
   },
   "lu_machinery/dispatcher/providers/stream_json.py": {
    "limit": 1
   },
   "lu_machinery/dispatcher/review_attempt.py": {
-   "effort": 1,
    "interval_timeout": 2,
    "limit": 1
   },
@@ -1101,8 +1093,7 @@
   },
   "lu_machinery/dispatcher/store.py": {
    "interval_timeout": 5,
-   "limit": 5,
-   "model_id": 1
+   "limit": 5
   },
   "lu_machinery/dispatcher/task_inputs.py": {
    "limit": 1
@@ -1457,7 +1448,7 @@
   },
   "lu_machinery/hygiene/tmp_sweep_ledger.py": {
    "interval_timeout": 1,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/hygiene/uv_cache_status.py": {
    "interval_timeout": 9,
@@ -1509,7 +1500,7 @@
    "provider_account": 1
   },
   "lu_machinery/launchers/codex.sh": {
-   "interval_timeout": 4
+   "interval_timeout": 3
   },
   "lu_machinery/launchers/muse.sh": {
    "interval_timeout": 1,
@@ -1540,7 +1531,7 @@
    "limit": 1
   },
   "lu_machinery/lib/launcher_core.sh": {
-   "interval_timeout": 12,
+   "interval_timeout": 10,
    "limit": 1,
    "provider_account": 2
   },
@@ -1605,7 +1596,7 @@
   },
   "lu_machinery/maintenance/task_log_retention.py": {
    "interval_timeout": 5,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/model_families.py": {
    "model_id": 5
@@ -1660,7 +1651,7 @@
    "model_id": 1
   },
   "lu_machinery/ops/tool_readiness.py": {
-   "interval_timeout": 8,
+   "interval_timeout": 7,
    "limit": 7,
    "recipient_channel": 1
   },
@@ -2015,7 +2006,7 @@
    "limit": 2
   },
   "lu_machinery/publish/github.py": {
-   "interval_timeout": 51,
+   "interval_timeout": 50,
    "limit": 46
   },
   "lu_machinery/publish/merge_guard.py": {
@@ -2221,10 +2212,6 @@
    "host_port": 1,
    "interval_timeout": 5,
    "limit": 5
-  },
-  "lu_machinery/session_start.sh": {
-   "host_port": 3,
-   "limit": 2
   },
   "lu_machinery/session_streams/cli.py": {
    "interval_timeout": 1,

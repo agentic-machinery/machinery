@@ -723,6 +723,16 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
     _check_keys(agy, file_path, "agy", required=keys, allowed=keys)
     for model, spec in models.items():
         row = _require_dict(spec, file_path, f"models.{model}")
+        if "opencode_api" in row:
+            key = f"models.{model}.opencode_api"
+            api = _require_dict(row["opencode_api"], file_path, key)
+            _require_str(api.get("name"), file_path, f"{key}.name")
+            limit = _require_dict(api.get("limit"), file_path, f"{key}.limit")
+            for field in ("context", "output"):
+                _require_int(limit.get(field), file_path, f"{key}.limit.{field}", min_val=1)
+            variants = _require_str_list(api.get("variants"), file_path, f"{key}.variants")
+            if api.get("default_variant") not in variants:
+                _fail(file_path, f"{key}.default_variant", "must be a supported variant")
         if "agy_selector" in row:
             _require_bool(row["agy_selector"], file_path, f"models.{model}.agy_selector")
     aliases = _require_dict(agy["legacy_aliases"], file_path, "agy.legacy_aliases")
@@ -732,12 +742,31 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
     _require_dict(root["review_ladders"], file_path, "review_ladders")
     _require_dict(root["review_scheduler"], file_path, "review_scheduler")
     # Run the canonical catalog semantic validator so malformed overrides fail loudly.
-    from lu_machinery.review.model_catalog import validate_catalog
+    from lu_machinery.review.model_catalog import VALID_CODEX_EFFORTS, canonical_model_id, validate_catalog
 
     try:
-        validate_catalog(root)
+        catalog = validate_catalog(root)
     except ValueError as exc:
         _fail(file_path, "model_catalog", str(exc))
+    routing = _require_dict(catalog.get("execution_routing"), file_path, "execution_routing")
+    _check_keys(routing, file_path, "execution_routing",
+                required=frozenset({"short_rules", "agy_turn", "claude_advised", "lexical_review"}))
+    for lane, family, transport, role in (
+        ("agy_turn", "google", "agy", "orchestration"),
+        ("claude_advised", "anthropic", "native_claude", "mechanical_only"),
+    ):
+        key = f"execution_routing.{lane}"
+        route = _require_dict(routing[lane], file_path, key)
+        pin = _require_str(route.get("model_id"), file_path, f"{key}.model_id")
+        identity = canonical_model_id(pin, catalog)
+        model_row = models.get(identity) if identity else None
+        if (not model_row or model_row["family"] != family or model_row["lifecycle"] != "active"
+                or transport not in model_row["transports"] or role not in model_row["roles"]
+                or pin != (model_row.get("routing_wire_ids", {}).get(transport) if transport == "agy" else identity)):
+            _fail(file_path, f"{key}.model_id", f"expected the active {transport} pin with role {role}")
+    lexical = _require_dict(routing["lexical_review"], file_path, "execution_routing.lexical_review")
+    if _require_str(lexical.get("effort"), file_path, "execution_routing.lexical_review.effort") not in VALID_CODEX_EFFORTS:
+        _fail(file_path, "execution_routing.lexical_review.effort", "unknown effort")
 
 
 def _validate_fleet_repos(data: Any, file_path: Path) -> None:

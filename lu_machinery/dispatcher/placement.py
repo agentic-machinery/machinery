@@ -1744,9 +1744,10 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
     if "orchestrator" in request:
         from lu_machinery.dispatcher.host_admission import TURN_TASK_PREFIX
         from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+        from lu_machinery.review.model_catalog import routing_model
 
         if (request["agent"] != "agy" or request.get("agy_account") != "b"
-                or request["model"] != "gemini-4-neon-high" or request["provider"] is not None
+                or request["model"] != routing_model("execution_routing", "agy_turn") or request["provider"] is not None
                 or request["mode"] != "workspace-write" or not task_id.startswith(TURN_TASK_PREFIX)
                 or not re.fullmatch(r"[a-f0-9]{32}", nonce) or request["hard_timeout"] <= 0
                 or request.get("owned_paths") or "output-schema" in blobs

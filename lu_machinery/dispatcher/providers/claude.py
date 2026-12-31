@@ -85,7 +85,6 @@ _ADVISOR_OFF_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
 # DISABLE_TELEMETRY is set (https://code.claude.com/docs/en/advisor). Claude Code has no call cap, so
 # the worker brief limits consultations to two.
 _ADVISOR_MODEL = "opus"
-_ADVISED_ON_REQUEST_MODEL = "claude-haiku-5-5"
 MODEL_SOURCE = "claude-stream-json"
 # The managed sources --restricted keeps (https://code.claude.com/docs/en/managed-settings, "Where each
 # mechanism stores the policy"): on Linux the files under /etc/claude-code, which env_sanitize checks
@@ -160,15 +159,19 @@ def model_id(model: str) -> str | None:
     return canonical_model_id(model)
 
 
+def advisor_eligible(model: str, mode: str) -> bool:
+    """Apply the same native worker pin to option admission and provider launch."""
+    from lu_machinery.review.model_catalog import routing_model
+
+    return mode == "workspace-write" and model_id(model) == routing_model("execution_routing", "claude_advised")
+
+
 def advisor_enabled(spec: TaskSpec) -> bool:
-    """Whether this run gets the Opus advisor: a workspace-write Haiku 5.5 that asked for it.
+    """Whether this run gets the Opus advisor: a mechanical worker that asked for it.
 
     No settings file is read: a settings remap of the model is caught after the run, by ``identity_failure``.
     """
-    if spec.mode != "workspace-write":
-        return False
-    model = model_id(spec.model)
-    return model == _ADVISED_ON_REQUEST_MODEL and spec.options.get("advisor") == _ADVISOR_MODEL
+    return spec.options.get("advisor") == _ADVISOR_MODEL and advisor_eligible(spec.model, spec.mode)
 
 
 def _advised_model_arg(model: str) -> str:
