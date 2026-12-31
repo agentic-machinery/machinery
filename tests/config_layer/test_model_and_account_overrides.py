@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -674,3 +675,91 @@ def test_no_override_lifts_the_savant_restriction(
         routing_guard.assert_model_routing_allowed(f"subq/{savant}", context="test")
     with pytest.raises(routing_guard.RoutingGuardError, match="savant_data_class_refused"):
         routing_guard.assert_model_routing_allowed(savant, context="test", transport="opencode/subq")
+
+
+def test_dispatch_turn_tracks_the_exact_agy_wire_on_both_hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the origin and peer disagree after a selector change or accept an unpinned turn."""
+    from lu_machinery.dispatcher import agy_sandbox, placement
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    monkeypatch.setattr(agy_accounts, "resolve_dispatch_agy_account", lambda explicit: ("b", "explicit"))
+    monkeypatch.setattr(agy_accounts, "default_state_projected", lambda: False)
+    monkeypatch.setattr(agy_accounts, "agy_account_env", lambda *_: {})
+    monkeypatch.setattr(agy_sandbox, "account_unavailable", lambda: None)
+    monkeypatch.setattr(admission, "_agy_pool_held", lambda *_: False)
+    catalog = load_model_catalog()
+    model = catalog["seats"]["google_bounded"]["model_id"]
+    row = catalog["models"][model]
+    previous = row["routing_wire_ids"]["agy"]
+    wire = "vendor-turn-99-high"
+    _write_override(directory, "model_catalog.yaml", json.dumps({"models": {model: {
+        "aliases": [*row.get("aliases", []), wire], "routing_wire_ids": {"agy": wire},
+    }}}))
+    task, nonce = "turn-example", "a" * 32
+
+    def on_peer(pin: str, **extra: Any) -> dict:
+        request = dict(version=1, task_id=task, run_nonce=nonce, mode="workspace-write", agent="agy", model=pin,
+                       effort=None, provider=None, claude_account=None, codex_account=None, recipient=None,
+                       agy_account="b", agy_inputs=[], options={"placement_github_networks": "[]"},
+                       orchestrator={"stream": "epic:9"}, **dict.fromkeys(placement.PLACED_DEADLINES, 300))
+        return placement.validate_request({"spec": json.dumps({**request, **extra}).encode(), "prompt": b"go"}, task, nonce)
+
+    assert admission.agy_account("agy", "b", mode="orchestrator", model=wire) == {"agy_account": "b"}
+    assert on_peer(wire)["model"] == wire
+    for pin, extra in ((previous, {}), (model, {}), (wire, {"provider": "other"})):
+        with pytest.raises(agy_accounts.AgyAccountRefused):
+            admission.agy_account("agy", "b", mode="orchestrator", model=pin, **extra)
+        with pytest.raises(placement.PlacementError):
+            on_peer(pin, **extra)
+    with pytest.raises(agy_accounts.AgyAccountRefused):
+        admission.agy_account("agy", "b", mode="orchestrator", model=wire, paced=True)
+
+
+def test_native_advisor_follows_the_mechanical_seat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: changing the mechanical worker leaves the old model eligible for the advisor."""
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    catalog = load_model_catalog()
+    previous = catalog["seats"]["mechanical_worker"]["model_id"]
+    model = "vendor-helper-77"
+    _write_override(directory, "model_catalog.yaml", json.dumps({
+        "models": {model: {**catalog["models"][previous], "routing_wire_ids": {"native_claude": model}}},
+        "seats": {"mechanical_worker": {"model_id": model}},
+    }))
+    for pin, expected in ((previous, False), (model, True)):
+        spec = TaskSpec("helper", "claude", pin, None, "workspace-write", tmp_path, tmp_path / "p", tmp_path / "f",
+                        options={"advisor": "opus"})
+        assert claude.advisor_enabled(spec) is expected
+
+
+def test_dispatch_catalog_rejects_missing_trial_pin(tmp_path: Path) -> None:
+    """Defect class: an incomplete catalog reaches the short-rules gate without an exact model."""
+    catalog = yaml.safe_load(machinery_path("config/model_catalog.yaml").read_text(encoding="utf-8"))
+    del catalog["execution_routing"]["short_rules"]
+    path = tmp_path / "model_catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match=r"model_catalog.yaml.*execution_routing.short_rules"):
+        load_config(path.name, base_path=path, override_dir=_make_override_dir(tmp_path))
+
+
+def test_grok_review_uses_the_seat_effort_even_after_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the provider or receipt canary freezes the required effort, or substitutes the agent default."""
+    from lu_machinery.dispatcher.providers import grok
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    monkeypatch.setattr(grok, "formal_review_admitted", lambda: True)
+    seat = load_model_catalog()["seats"]["xai_reviewer"]
+    prior = seat["routes"]["native"]["effort"]
+    _write_override(directory, "model_catalog.yaml", "seats:\n  xai_reviewer:\n    routes:\n      native: {effort: medium}\n")
+    spec = TaskSpec("check", "grok", seat["model_id"], prior, "read-only", tmp_path, tmp_path / "p", tmp_path / "f",
+                    options={"pr": "42", "dry_run": "True"})
+    with pytest.raises(ValueError, match="grok_review_effort_refused"):
+        grok.build(spec, {})
+    argv = grok.build(replace(spec, effort="medium"), {}).argv
+    assert argv[argv.index("--effort") + 1] == grok.REVIEW_EFFORT == "medium"

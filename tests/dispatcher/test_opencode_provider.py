@@ -48,10 +48,15 @@ def funded(monkeypatch):
         prepaid_remaining_usd=lambda provider, **kw: balances[provider],
     )
     monkeypatch.setattr(usage, "_private_usage", lambda: module)
-    monkeypatch.setattr(opencode, "_resolved_config",
-                        lambda env, content=opencode._OPENROUTER_CONFIG: json.loads(content))
+    checked = []
+
+    def resolve(env, content):
+        checked.append(json.loads(content))
+        return checked[-1]
+
+    monkeypatch.setattr(opencode, "_resolved_config", resolve)
     monkeypatch.setattr(opencode, "_project_config", lambda *a: [])
-    return SimpleNamespace(keys=keys, balances=balances)
+    return SimpleNamespace(keys=keys, balances=balances, checked=checked)
 
 
 @pytest.fixture
@@ -734,7 +739,7 @@ def gemini_bound(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(opencode, "_project_config", lambda *a: [])
     # OpenCode's resolved config is exactly what the launch injects (no inherited provider options).
     monkeypatch.setattr(opencode, "_resolved_config",
-                        lambda env, content=opencode._OPENROUTER_CONFIG: json.loads(content))
+                        lambda env, content: json.loads(content))
     # The pinned agent's effective rules are the launch's own permission, in order (no inherited agent rules).
     monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
     return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
@@ -1025,7 +1030,7 @@ def test_gemini_read_only_admission_refuses_a_key_the_view_would_show(spec, gemi
 def test_gemini_endpoint_refuses_inherited_google_provider_options(gemini_bound, monkeypatch, inherited):
     """Defect class (review F2): an operator- or console-level google provider option (another key, base URL
     or header) overrides the selected account's key, so the run bills an account the meter does not charge."""
-    def resolved(env, content=opencode._OPENROUTER_CONFIG):
+    def resolved(env, content):
         config = json.loads(content)
         config["provider"]["google"] = {**config["provider"]["google"], **inherited}
         return config
@@ -1040,7 +1045,7 @@ def test_gemini_resolved_config_check_never_carries_the_key(gemini_bound, monkey
     """Defect class: the admission config probe hands the key (or its file reference) to a subprocess."""
     seen = []
     monkeypatch.setattr(opencode, "_resolved_config",
-                        lambda env, content=opencode._OPENROUTER_CONFIG: seen.append(content) or json.loads(content))
+                        lambda env, content: seen.append(content) or json.loads(content))
     assert opencode.endpoint_refusal("gemini-a") is None
     [content] = seen
     assert "{file:" not in content and gemini_bound.keys["a"] not in content
@@ -1349,7 +1354,7 @@ def openai_bound(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(opencode, "_project_config", lambda *a: [])
     monkeypatch.setattr(
         opencode, "_resolved_config",
-        lambda env, content=opencode._OPENROUTER_CONFIG: json.loads(content),
+        lambda env, content: json.loads(content),
     )
     monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
     return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
@@ -1566,7 +1571,7 @@ def test_openai_endpoint_without_usable_binding_refuses_with_typed_code_and_no_s
 ])
 def test_openai_endpoint_refuses_inherited_provider_options(openai_bound, monkeypatch, inherited):
     """Defect class: an inherited OpenAI provider option overrides the bound key or base URL."""
-    def resolved(env, content=opencode._OPENROUTER_CONFIG):
+    def resolved(env, content):
         config = json.loads(content)
         config["provider"]["openai"] = {**config["provider"]["openai"], **inherited}
         return config
@@ -1583,7 +1588,7 @@ def test_openai_config_and_agent_probes_never_carry_key_reference(spec, openai_b
     seen_agent_env: list[str] = []
     monkeypatch.setattr(
         opencode, "_resolved_config",
-        lambda env, content=opencode._OPENROUTER_CONFIG: seen_config.append(content) or json.loads(content),
+        lambda env, content: seen_config.append(content) or json.loads(content),
     )
     monkeypatch.setattr(
         opencode, "_agent_rules",
@@ -1978,3 +1983,30 @@ def test_opencode_parse_records_step_usage_and_openai_prices_long_context_per_st
     assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
         "incomplete_estimate", 1, None,
     )
+
+
+def test_openrouter_checks_the_same_config_it_launches(spec, funded, tmp_path, monkeypatch):
+    """Defect class: the probe checks the old provider list after a live edit, so launch uses unchecked settings."""
+    directory = tmp_path / "config"
+    directory.mkdir()
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    (directory / "agent_defaults.yaml").write_text("opencode:\n  openrouter_providers: [invented/us]\n")
+    assert opencode.endpoint_refusal("openrouter") is None
+    launch = opencode.build(replace(spec, provider="openrouter"), {})
+    launched = json.loads(launch.env["OPENCODE_CONFIG_CONTENT"])
+    assert funded.checked == [{key: launched[key] for key in ("provider", "small_model", "agent", "enabled_providers")}]
+    [model] = funded.checked[0]["provider"]["openrouter"]["models"].values()
+    assert model["options"]["provider"]["only"] == ["invented/us"]
+
+
+@pytest.mark.parametrize("endpoint", ["gemini-a", "openai-b"])
+def test_api_refuses_a_mismatched_endpoint_before_reading_its_key(endpoint, spec, tmp_path, monkeypatch):
+    """Defect class: an endpoint override sends an admitted task to a different model or silently ignores the edit."""
+    directory = tmp_path / "config"
+    directory.mkdir()
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    (directory / "agent_defaults.yaml").write_text(f"opencode:\n  models:\n    {endpoint}: other/vendor-9\n")
+    for getter in ("gemini_api_binding", "openai_api_binding"):
+        monkeypatch.setattr(opencode, getter, lambda *_: pytest.fail("read an account before validating its route"))
+    run = _gemini_spec(spec) if endpoint == "gemini-a" else _openai_spec(spec, "b")
+    assert "model_refused" in opencode.endpoint_refusal(endpoint, spec=run)

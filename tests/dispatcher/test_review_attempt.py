@@ -521,6 +521,15 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch, pages
         with pytest.raises(ValueError, match=reason):
             review_attempt.admit(args, prompt.encode(), binding, inputs, sha)
         setattr(args, name, original)
+    # A configured effort must replace the old requirement, never widen it.
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    (directory / "model_catalog.yaml").write_text("execution_routing:\n  lexical_review: {effort: medium}\n")
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    with pytest.raises(ValueError, match="lexical_review_identity_required"):
+        review_attempt.admit(args, prompt.encode(), binding, inputs, sha)
+    args.effort = "medium"
+    assert review_attempt.admit(args, prompt.encode(), binding, inputs, sha) == contract
 
 
 def _ledger_hook(monkeypatch):

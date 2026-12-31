@@ -293,6 +293,13 @@ review_scheduler:
       capacity_weight: 1.0
 # Bounded execution routes implementation/investigation, never review authority.
 execution_routing:
+  # A placed AGY turn uses the exact native selector on the second account.
+  agy_turn:
+    model_id: {role: designated_authorities, seat: google_bounded, transport: agy, field: wire_id}
+  claude_advised:
+    model_id: {role: routine_mechanical, transport: native_claude}
+  lexical_review:
+    effort: high
   # The one native Codex model the short-rules trial may run (dispatch --rules short).
   short_rules:
     model_id: gpt-6.3-astra
@@ -412,6 +419,11 @@ models:
     notes: Explicit delegate worker only. Spark cannot approve or review.
     sources: [https://dev.meta.ai/docs/muse-code]
   gpt-6.2-sol:
+    opencode_api:
+      name: GPT-6.2 Sol
+      limit: {context: 1050000, output: 128000}
+      variants: [medium, high]
+      default_variant: high
     routing_wire_ids:
       native_codex: gpt-6.2-sol
       opencode: openai/gpt-6.2-sol
@@ -994,6 +1006,11 @@ models:
       - https://aistudio.google.com/docs/changelog
       - https://aistudio.google.com/docs/thinking
   gemini-4-neon:
+    opencode_api:
+      name: Gemini 4 Neon
+      limit: {context: 1048576, output: 65536}
+      variants: [low, medium, high]
+      default_variant: high
     agy_selector: true
     routing_wire_ids:
       agy: gemini-4-neon-high

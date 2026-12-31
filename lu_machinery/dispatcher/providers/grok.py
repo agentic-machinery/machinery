@@ -10,7 +10,7 @@ login the run refreshed is saved back only once ``verify_login`` accepts it, one
 previous login is kept as ``auth.json.known-good``) and records the build it starts (``cli_build``): the entry
 point, its SHA-256 and version banner, and the model and effort the run requested. The CLI reports the model it ran (``modelUsage``) but not its effort, so the effort is
 the requested one (``effort_source: requested``), never a runtime report; a review of record therefore requires
-``--effort high``.
+the native review seat's effort.
 """
 
 from __future__ import annotations
@@ -45,8 +45,6 @@ CLI = "grok"
 # user's configuration names one. The unified 2.x build runs Cursor's harness under the same name and is the Cursor
 # provider's (``providers.cursor``), never this one.
 _BANNER = re.compile(r"grok (1\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}\)(?: \[[a-z]{1,16}\])?")
-# The effort a review of record runs at; the CLI does not report effort, so it is bound as requested.
-REVIEW_EFFORT = "high"
 EFFORT_SOURCE = "requested"
 # Read-only runs deny file writes and Claude's Git and GitHub write commands (``providers.claude._READ_DENIES``),
 # whose ``Bash(cmd sub *)`` form Grok accepts unchanged; deny beats ``--always-approve``. Grok's editor tool id is
@@ -142,6 +140,19 @@ def _read_only_denies() -> list[str]:
     return [*files, *(rule for rule in _READ_DENIES.split(",") if rule.startswith("Bash("))]
 
 
+def _review_effort() -> str:
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    return str(load_model_catalog()["seats"]["xai_reviewer"]["routes"]["native"]["effort"])
+
+
+def __getattr__(name: str) -> str:
+    # The receipt canary imports this name when verifying a native review.
+    if name == "REVIEW_EFFORT":
+        return _review_effort()
+    raise AttributeError(name)
+
+
 def formal_review_admitted() -> bool:
     """Whether the catalog admits this route to formal review: its one switch is
     ``review_scheduler.endpoints.grok.formal_review_eligible``, which the review candidates carry."""
@@ -156,16 +167,18 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     allowed = grok_allowed_models()
     if spec.model not in allowed:
         raise ValueError(f"grok_model_unsupported: {spec.model!r}; allowed: {', '.join(sorted(allowed))}")
-    # validate_grok_effort returns None only for no effort, which the seat's default rules out.
-    effort = validate_grok_effort(spec.effort or GrokBuildAdapter.default_effort or REVIEW_EFFORT) or REVIEW_EFFORT
+    effort = validate_grok_effort(spec.effort if spec.effort is not None else GrokBuildAdapter.default_effort)
+    if effort is None:
+        raise ValueError("agent_defaults.yaml: missing agents.grok.default_effort")
     if cursor.formal_review(spec):
         # Refused before any model call: the verdict recorder would refuse the reply anyway.
         if not formal_review_admitted():
             raise ValueError("grok_formal_review_off: the catalog does not admit native Grok to formal review "
                              "(review_scheduler.endpoints.grok.formal_review_eligible)")
-        if effort != REVIEW_EFFORT:
+        required = _review_effort()
+        if effort != required:
             # The receipt can only bind the requested effort, so a review of record runs at the one the seat names.
-            raise ValueError(f"grok_review_effort_refused: a review of record runs at --effort {REVIEW_EFFORT}")
+            raise ValueError(f"grok_review_effort_refused: a review of record runs at --effort {required}")
     # runtime_context replaces the prompt path with the launch file it writes beside the task record.
     argv = [CLI, "--prompt-file", str(spec.prompt_file), "--output-format", "streaming-messages-json",
             "--no-alt-screen", "--cwd", str(spec.worktree), "-m", spec.model, "--effort", effort,

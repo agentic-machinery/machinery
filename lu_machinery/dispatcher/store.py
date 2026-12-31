@@ -806,7 +806,7 @@ class RefusalReason(StrEnum):
     ADMISSION_LOCK = ("admission_lock", RefusalStage.DISPATCH_CAPACITY, True, "Check the dispatch admission lock before retrying.")
     SLOT_RESERVATION = ("slot_reservation", RefusalStage.DISPATCH_CAPACITY, False, "Inspect the admission hold and its prerequisites.")
 
-    SHORT_PROVIDER = ("short_rules_provider", RefusalStage.DISPATCH_BOUNDARY, False, "Use native Codex with the exact gpt-6.3-astra model.")
+    SHORT_PROVIDER = ("short_rules_provider", RefusalStage.DISPATCH_BOUNDARY, False, "Use native Codex with the exact short-rules model shown by dispatch --help.")
     SHORT_MODE = ("short_rules_mode", RefusalStage.DISPATCH_BOUNDARY, False, "Only ordinary workspace-write workers may use short rules.")
     SHORT_REVIEW = ("short_rules_review", RefusalStage.DISPATCH_BOUNDARY, False, "Review tasks require the full rules.")
     SHORT_ADVISORY = ("short_rules_advisory", RefusalStage.DISPATCH_BOUNDARY, False, "Advisory tasks require the full rules.")

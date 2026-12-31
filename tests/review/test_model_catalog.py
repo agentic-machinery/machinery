@@ -1208,6 +1208,16 @@ def assert_frozen_surfaces(actual, *, surfaces):
         expected = deepcopy(CURRENT_BASELINE[surface])
         if surface == "catalog":
             _pop_advisory_roles(value)
+            # The pinned fixture predates these five dispatcher-only additions.
+            # Overlay just those fields and never replace a frozen value.
+            live = load_model_catalog()
+            for lane in ("agy_turn", "claude_advised", "lexical_review"):
+                assert lane not in expected["execution_routing"]
+                expected["execution_routing"][lane] = live["execution_routing"][lane]
+            for seat in ("google_api_credit", "openai_frontier"):
+                model = live["seats"][seat]["model_id"]
+                assert "opencode_api" not in expected["models"][model]
+                expected["models"][model]["opencode_api"] = live["models"][model]["opencode_api"]
         assert value == expected, f"current surface differs: {surface}"
 
 

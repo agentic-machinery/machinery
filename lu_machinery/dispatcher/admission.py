@@ -108,7 +108,7 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
 
     While the fleet has one AGY account (no agy_accounts.json) an unlabelled AGY dispatch records no
     label, so its record is unchanged. Account ``b`` runs read-only and workspace-write work on any AGY
-    model, and reviews in read-only mode only. A native Neon turn explicitly pinned to b uses the
+    model, and reviews in read-only mode only. A native turn explicitly pinned to b uses the
     same projection as a native write. A pace candidate also arrives as a label, but is never a pin.
     An account ``a`` dispatch from inside that projection is refused.
     """
@@ -141,7 +141,9 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
             # A review on b runs in the read-only sandbox, which copies b's login into its private home.
             raise AgyAccountRefused("agy_account_review_unsupported")
         if mode == "orchestrator":
-            if explicit != "b" or paced or model != "gemini-4-neon-high" or provider is not None:
+            from lu_machinery.review.model_catalog import routing_model
+
+            if explicit != "b" or paced or model != routing_model("execution_routing", "agy_turn") or provider is not None:
                 raise AgyAccountRefused("agy_account_mode_unsupported")
             if default_state_projected():
                 raise AgyAccountRefused("agy_account_projected_state")

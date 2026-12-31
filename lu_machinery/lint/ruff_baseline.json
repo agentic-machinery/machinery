@@ -3843,13 +3843,6 @@
     },
     {
       "path": "lu_machinery/dispatcher/providers/opencode.py",
-      "code": "S101",
-      "scope": "build",
-      "line_fingerprint": "ef4d1bbec64a87a91a9d81c7e992c5e70a9a6e15a389bebb9ebf397dd7be2298",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/dispatcher/providers/opencode.py",
       "code": "S108",
       "scope": "_savant_build",
       "line_fingerprint": "196d19b980037c4f66d99302fb3b75c33d5ccb5548a483b63a0608e520772e5a",

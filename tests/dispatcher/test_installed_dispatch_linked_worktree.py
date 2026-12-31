@@ -224,10 +224,18 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
     assert not [str(path) for path in sources if any(path.is_relative_to(root) for root in checkouts)]
 
 
-# What help may load: the entry, the re-exec decision with the root rule it reads (which installs the redacted environment), the command line.
+# The entry point, re-exec decision and the validated catalog/defaults readers.
+# Keep the import list exact so a provider or execution module cannot slip into help.
 _HELP_MODULES = {
     "lu_machinery", "lu_machinery.common", "lu_machinery.common.repo_root", "lu_machinery.dispatch",
     "lu_machinery.dispatcher", "lu_machinery.dispatcher.cli", "lu_machinery.dispatcher.primary", "lu_machinery.lib.redacted_environ",
+    "lu_machinery.config_layer", "lu_machinery.config_layer.agent_defaults", "lu_machinery.config_layer.loader",
+    "lu_machinery.config_layer.schemas", "lu_machinery.review", "lu_machinery.review.model_catalog",
+    "lu_machinery.review.family_exclusions", "lu_machinery.review.role_resolution", "lu_machinery.review.ukrainian_seats",
+    "lu_machinery.agent_runtime", "lu_machinery.agent_runtime.agy_accounts", "lu_machinery.agent_runtime.attempt_boundary",
+    "lu_machinery.agent_runtime.attempt_safe_read", "lu_machinery.agent_runtime.env_sanitize",
+    "lu_machinery.api", "lu_machinery.api.occupancy_sanitize", "lu_machinery.common.json_depth",
+    "lu_machinery.common.user_config", "lu_machinery.host_context", "lu_machinery.state_paths",
 }
 _HELP_PROBE = """
 import contextlib, io, json, runpy, sys
@@ -256,15 +264,16 @@ def usage_error():
     cli.main(["dispatch"])
 
 
-helps = {name: run(lambda name=name: entry(*name.split(), "--help")) for name in ["", *commands]}
 usage = run(usage_error)
+usage_loaded = sorted(name for name in sys.modules if name.startswith("lu_machinery."))
+helps = {name: run(lambda name=name: entry(*name.split(), "--help")) for name in ["", *commands]}
 loaded = sorted(name for name in sys.modules if name == "lu_machinery" or name.startswith("lu_machinery."))
-print(json.dumps({"helps": helps, "usage": usage, "loaded": loaded}))
+print(json.dumps({"helps": helps, "usage": usage, "usage_loaded": usage_loaded, "loaded": loaded}))
 """
 
 
-def test_help_and_usage_errors_load_no_execution_module():
-    """Help path pays for execution imports (#2045): help and a usage error of every command load only the entry.
+def test_help_and_usage_errors_load_no_execution_module(tmp_path, monkeypatch):
+    """Help path pays for execution imports (#2045): help and usage errors must keep dispatcher execution modules unloaded.
 
     The values the help text prints from the modules that own them are spelled out in ``cli``;
     each must equal its owner, or the help would silently differ from what the command uses.
@@ -272,6 +281,10 @@ def test_help_and_usage_errors_load_no_execution_module():
     from lu_machinery.dispatcher import cli, git, store, watchdog
     from lu_machinery.dispatcher.types import ReviewAccess
 
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    (directory / "agent_defaults.yaml").write_text("agents:\n  codex: {default_model: vendor-coder-9}\n")
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
     parser = cli.build_parser()
     commands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction)).choices
     assert {"dispatch", "grant-paths", "handoff-receipt", "wait", "status", "cancel", "list"} <= set(commands)
@@ -289,7 +302,14 @@ def test_help_and_usage_errors_load_no_execution_module():
         assert outcome["code"] == 0, (name, outcome)
         assert outcome["stdout"].startswith("usage: dispatch.py"), (name, outcome)
         assert outcome["stderr"] == "", (name, outcome)
+    for command in ("", "dispatch"):
+        examples = [shlex.split(line) for line in report["helps"][command]["stdout"].splitlines()
+                    if line.lstrip().startswith(".venv/bin/python ") and " --model " in line]
+        [example] = [words for words in examples if words[words.index("--agent") + 1] in ("sol", "codex")]
+        assert example[example.index("--model") + 1] == "vendor-coder-9"
     assert report["usage"]["code"] == 2 and "usage:" in report["usage"]["stderr"], report["usage"]
+    assert "lu_machinery.review.model_catalog" not in report["usage_loaded"]
+    assert "lu_machinery.config_layer.agent_defaults" not in report["usage_loaded"]
     assert set(report["loaded"]) <= _HELP_MODULES, sorted(set(report["loaded"]) - _HELP_MODULES)
 
     assert tuple(sorted(git.SPARSE_EXCLUDE_DEFAULT)) == cli._SPARSE_EXCLUDE_DEFAULT
@@ -297,6 +317,15 @@ def test_help_and_usage_errors_load_no_execution_module():
     assert get_args(ReviewAccess) == cli._REVIEW_ACCESS
     assert watchdog.DEFAULT_SILENCE_TIMEOUT_S == cli._SILENCE_TIMEOUT_S
     assert watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S == cli._INITIAL_RESPONSE_TIMEOUT_S
+
+
+def test_invalid_help_configuration_does_not_break_task_status(sandbox, tmp_path):
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    (directory / "model_catalog.yaml").write_text("execution_routing: {lexical_review: {effort: invalid}}\n")
+    sandbox.env["LU_CONFIG_DIR"] = str(directory)
+    result = sandbox.cli("status", "missing-one", "missing-two", expected=2)
+    assert [json.loads(line)["error"] for line in result.stdout.splitlines()] == ["task_not_found"] * 2
 
 
 def _source(code: Path) -> Path:
