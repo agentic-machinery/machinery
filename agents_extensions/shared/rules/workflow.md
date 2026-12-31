@@ -386,8 +386,13 @@ the PR, may enqueue them, after the enqueue gate in item 3. Nobody arms
 auto-merge.
 
 **Stream membership is AUTHORITATIVE + FAIL-CLOSED.** A PR is *in-stream* iff its linked issue resolves
-to the session's stream-epic in the issue→epic membership registry — `/api/issues/streams` (from
-`lu_machinery.orchestration.issue_stream_audit`). **Branch prefixes (`codex/`, `claude/`, `agy/`) are AUTHOR
+to the session's single registered stream and repository-qualified epic. Check the exact PR head
+and its issue links first. Keep the existing repository-local audit for local roots.
+For a child governed by another repository's registry, run the read-only
+[`check_issue_task_quality --foreign-owner` preflight](../../../docs/runbooks/agent-seat-onboarding.md#foreign-issue-ownership).
+Require exit 0 and a match on the child repository and issue, stream, epic repository and epic number.
+The public `/api/issues/streams` hygiene report omits the private index and covers only its own repository.
+**Branch prefixes (`codex/`, `claude/`, `agy/`) are AUTHOR
 lanes, NOT streams — never use them for membership.** If a PR does not resolve to exactly one
 stream-epic there (no link, multiple/conflicting `Closes/Refs`, or not yet indexed), it is
 **out-of-stream → hands-off** for every track session. Out-of-stream — another stream's PR, OR any PR

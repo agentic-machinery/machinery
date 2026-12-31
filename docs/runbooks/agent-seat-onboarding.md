@@ -62,7 +62,7 @@ handoff creates a competing authority.
 - **Orient:** read rules, `plane-status`, and the assigned stream's continuity.
   Run the cold-start board, lean orient and Fleet progress as described in
   [drive-epic](../../agents_extensions/shared/skills/drive-epic/references/orient.md).
-  Use the configured Monitor endpoint for stream membership (`GET /api/issues/streams`),
+  Use the configured Monitor endpoint for local stream hygiene (`GET /api/issues/streams`),
   projects (`/projects`), milestones (`GET /api/milestones`) and
   PR status (`GET /api/git/pull-requests`). Check native GitHub issue parents,
   dependencies, PR heads and checks, plus Fleet dispatch and review records.
@@ -83,6 +83,31 @@ handoff creates a competing authority.
   This covers the private Work adapter: its role and read-only contract are
   documented in `docs/monitor-api/work.md`, but its concrete host, port, and
   deployment location are operational topology and stay private.
+
+## Foreign issue ownership
+
+Before routing or landing a PR whose issue has a stream epic in another repository,
+verify the PR URL, head and **one** linked issue. Inspect the complete body and
+closing references together. Stop on missing, multiple, conflicting or unreadable
+`Closes`/`Refs` links. Qualify a local link with the PR's repository.
+
+```bash
+gh pr view 5141 --repo kube-dojo/kube-dojo.github.io --json url,headRefOid,body,closingIssuesReferences
+"$LU_PYTHON" -I -m lu_machinery.ci.check_issue_task_quality \
+  --foreign-owner --repo kube-dojo/kube-dojo.github.io --issue 4964
+```
+
+In this historical example, the body says `Refs #4964`. Substitute the current
+PR and its verified issue. The second command checks only issue ownership.
+Require exit 0, JSON `status` of `PASS`, the exact `repository` and `issue`, and
+your registered `stream` (`kube-dojo`) and direct native parent
+(`epic_repository` of `learn-ukrainian/learn-ukrainian.github.io`, `epic` of `13636`).
+Recheck the head and links before enqueueing. Repeat on any change.
+
+If the command is unavailable or evidence is missing, stale or ambiguous, stop.
+Never infer ownership from a branch, a bare number, a card-quality verdict or
+another repository's cache. The public stream report omits the private index.
+Keep the existing local membership checks and all other landing gates.
 
 ## Cleanup ownership
 
