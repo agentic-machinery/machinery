@@ -3341,7 +3341,7 @@ class _Boundary:
             projected["bin/python"] = f'#!/bin/sh\nexec {shlex.quote(str(worker_python / "bin/python"))} "$@"\n'.encode()
         # Debian's /usr/bin/identify and others lead through this root-owned directory of links. A link shows nothing
         # that is not mounted itself.
-        tool_reads.append(Path("/etc/alternatives"))
+        tool_reads.append(Path("/etc/alternatives"))  # not-a-parameter: fixed system path
         projected["json_depth.py"] = machinery_path("common/json_depth.py").read_bytes()
         # The canary imports these trusted contracts, never branch-controlled code.
         # They keep their package-relative places under the machinery package's own name.

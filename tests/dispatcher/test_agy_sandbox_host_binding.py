@@ -2639,7 +2639,8 @@ def test_reader_without_a_worker_python_starts_and_runs_commands_behind_alternat
     """Defect classes: a missing worker Python stops the reader or goes unnamed; linked commands are not found."""
     home, run = run_reader
     (home / "private.txt").write_text("private")
-    ran, receipt = run(f"awk 'BEGIN {{ print \"linked command\" }}'; command -v python; test ! -e {home} && echo hidden")
+    ran, receipt = run(f"awk 'BEGIN {{ print \"linked command\" }}'; "
+                       f"test ! -e \"${{PATH%%:*}}/python\" && test ! -e {home} && echo hidden")
     assert (ran.returncode, receipt["status"]) == (0, "ran"), (receipt.get("reason"), ran.stderr)
     assert ran.stdout.splitlines() == ["linked command", "hidden"]
     assert receipt["canary"]["passed"] is True and receipt["worker_python"].startswith("not installed")
