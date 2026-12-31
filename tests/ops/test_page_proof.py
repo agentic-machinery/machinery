@@ -2734,3 +2734,292 @@ def test_renewal_preview_and_publisher_select_only_unchanged_finished_stories(si
     assert checked == []
     assert publish({}, [], base=HEAD) is None
     assert checked == ["hist/event"]
+
+
+# --- Edition 2.0 blind comparison & separation proofs (#3170) -------------------------------------------------------
+
+_V2_OLD_TEXT = "Стара версія сторінки містить короткий переказ без деталей.\nУ ній бракує прикладів для читача.\n"
+_V2_NEW_TEXT = (
+    "Мама вже тут, а тато на роботі сьогодні.\n"
+    "Олена читає нову українську книгу щодня.\n"
+    "Ми повторюємо голосні звуки разом у класі.\n"
+    "Студенти вітаються українською мовою щоранку.\n"
+)
+_V2_OTHER_TEXT = (
+    "Карпати високі й вкриті густим смерековим лісом.\n"
+    "Річка Прут тече швидкою гірською долиною.\n"
+    "Полонина влітку повна пастухів та овець.\n"
+    "Восени в горах рано випадає перший сніг.\n"
+)
+
+
+def _set_edition(root, page, path, version, *, kept=None):
+    digest = sha(json.dumps([page, {path: hashlib.sha256((root / path).read_bytes()).hexdigest()}], separators=(",", ":")))
+    write(root / f"site/page-versions/{page}/index.json", {
+        "schema": "page-versions.v1",
+        "page": page,
+        "kept": kept if kept is not None else [
+            {"version": "1.0", "date": "2026-12-24", "sha256": OLD, "change": "First edition.", "state": "former"},
+        ],
+        "selected": {"date": "2026-12-25", "version": version, "sha256": digest, "change": "Edition two release."},
+    })
+
+
+def _setup_v2_comparison(root, page, *, writer_model, prompt_text=None, response_text=_V2_NEW_TEXT,
+                         old_text=_V2_OLD_TEXT, judges=(("judge-a", "gpt-6.3-astra", "new"), ("judge-b", "gemini-4-neon-high", "new")),
+                         writer_name="writer-v2"):
+    from tests.ops.test_page_comparison import format_blind_order, make_judge_run, make_writer_dir
+
+    uk_prompt = "Напиши повну українську сторінку за планом із живими прикладами та вправами.\n"
+    writer = make_writer_dir(root / "writers", writer_name, model=writer_model,
+                             prompt=uk_prompt if prompt_text is None else prompt_text, response=response_text)
+    tasks = root / "tasks"
+    order = format_blind_order(old_text, response_text)
+    new_sha, old_sha = sha(response_text), sha(old_text)
+    judge_ids = []
+    for idx, (tid, model, pick) in enumerate(judges):
+        chosen = new_sha if pick == "new" else old_sha
+        make_judge_run(tasks, tid, model, page=page, prompt=order, result=f"Висновок.\nWINNER: {chosen}\n", minute=20 + idx)
+        judge_ids.append(tid)
+    from lu_machinery.ops import page_comparison as cmp_mod
+
+    return cmp_mod.record_comparison(page, writer, judge_ids, state=root), writer
+
+
+@pytest.fixture
+def v2_lesson(site):
+    """AC-02 lesson fixture at edition 2.0: writer Claude, teacher Gemini, Ukrainian check GPT, two non-Claude judges."""
+    root, record, api = site
+    # Put winner sentences into the first-attack reading prompt (before_fingerprint = OLD).
+    first_prompt = f"Check {PAGE} {OLD}\n\n{_V2_NEW_TEXT}"
+    (root / "tasks/first.prompt").write_text(first_prompt)
+    first_json = root / "tasks/first.json"
+    write(first_json, dict(json.loads(first_json.read_text()), prompt_sha256=sha(first_prompt)))
+    record["step_timestamps"]["teacher_repairs"] = stamp(5)
+    # Ukrainian check from GPT (different from teacher Gemini and writer Claude) on OLD before repair.
+    _language_verdict(site, SOL, OLD, 4)
+    _set_edition(root, PAGE, PATH, "2.0")
+    _setup_v2_comparison(root, PAGE, writer_model=record["writer"])
+    return root, record, api
+
+
+@pytest.fixture
+def v2_life(life):
+    """AC-02 life fixture at edition 2.0: writer Claude, source checks Gemini + GPT (including repair), two non-Claude judges."""
+    root, record, api, sources, compare, check, prove_life = life
+    first_prompt = f"Check {PERSON} {OLD}\n\n{_V2_NEW_TEXT}"
+    (root / "tasks/first.prompt").write_text(first_prompt)
+    first_json = root / "tasks/first.json"
+    write(first_json, dict(json.loads(first_json.read_text()), prompt_sha256=sha(first_prompt)))
+    _set_edition(root, PERSON, LIFE, "2.0")
+    _setup_v2_comparison(root, PERSON, writer_model=record["writer"])
+    return root, record, api, sources, compare, check, prove_life
+
+
+@pytest.mark.parametrize("version_label", ["2.0", "draft of 2.0"])
+def test_edition_two_lesson_passes_with_verified_comparison(v2_lesson, capsys, version_label):
+    """AC-02: a lesson at edition 2.0 (and draft of 2.0) passes when every fact holds."""
+    root, _, _ = v2_lesson
+    _set_edition(root, PAGE, PATH, version_label)
+    assert proof.main(["--page", PAGE]) == 0
+    out = capsys.readouterr().out
+    assert f"{PAGE}  comparison  proved" in out and f"{PAGE}  version  proved  {version_label}" in out
+
+
+@pytest.mark.parametrize("version_label", ["2.0", "draft of 2.0"])
+def test_edition_two_life_passes_with_verified_comparison(v2_life, capsys, version_label):
+    """AC-02: a life at edition 2.0 (and draft of 2.0) passes when every fact holds."""
+    lroot, *_, prove_life = v2_life
+    _set_edition(lroot, PERSON, LIFE, version_label)
+    code, lout = prove_life(capsys)
+    assert code == 0, lout
+    assert f"{PERSON}  comparison  proved" in lout and f"{PERSON}  version  proved  {version_label}" in lout
+
+
+def test_brand_new_edition_two_page_needs_ukrainian_prompt_without_judges(site, capsys):
+    """A page that never existed before has no old text to beat: Ukrainian prompt and all steps suffice."""
+    root, record, _ = site
+    record["step_timestamps"]["teacher_repairs"] = stamp(5)
+    _language_verdict(site, SOL, OLD, 4)
+    _set_edition(root, PAGE, PATH, "2.0", kept=[])
+    assert proof.main(["--page", PAGE]) == 1
+    assert "comparison  missing  no recorded comparison" in capsys.readouterr().out
+    _setup_v2_comparison(root, PAGE, writer_model=record["writer"], judges=())
+    assert proof.main(["--page", PAGE]) == 0
+    assert f"{PAGE}  comparison  proved  ukrainian prompt" in capsys.readouterr().out
+    # If the page already existed at the deployed base, clearing kept cannot skip comparison.
+    site[2][f"contents/{PATH}?ref={BASE}"] = {"content": base64.b64encode(b"old lesson").decode()}
+    assert proof.main(["--page", PAGE]) == 1
+    assert "comparison  missing  no valid judge runs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("fault", "expected_step", "expected_reason"), [
+    ("english_order", "comparison", "writer order is English"),
+    ("order_not_found", "comparison", "writer order not found"),
+    ("another_writer", "comparison", "writer model differs from page record"),
+    ("lost_comparison", "comparison", "not every judge chose the new text"),
+    ("split_judges", "comparison", "not every judge chose the new text"),
+    ("judge_same_company", "comparison", "judge is from the writer's company"),
+    ("invented_judge", "comparison", "judge run not found"),
+    ("unfinished_judge", "comparison", "judge run did not finish"),
+    ("result_changed_after", "comparison", "judge result hash differs"),
+    ("uk_check_same_company", "ukrainian_check", "same company as teacher reading"),
+    ("no_reading_before_repair", "ukrainian_check", "no reading of unrepaired text before repair"),
+    ("winner_not_on_page", "comparison", "winner text does not match the page"),
+])
+def test_edition_two_refuses_each_missing_or_broken_fact(v2_lesson, capsys, fault, expected_step, expected_reason):
+    """AC-01: each refusal stops edition 2.0 publication and names the missing fact."""
+    root, record, api = v2_lesson
+    history_path = root / f"page-history/{PAGE}.json"
+
+    def replace_comparison(**kwargs):
+        data = json.loads(history_path.read_text())
+        data["comparisons"] = []
+        write(history_path, data)
+        _setup_v2_comparison(root, PAGE, **kwargs)
+
+    match fault:
+        case "english_order":
+            replace_comparison(writer_model=record["writer"], prompt_text="Write lesson five in English with examples.\n")
+        case "order_not_found":
+            data = json.loads(history_path.read_text())
+            del data["comparisons"][0]["prompt_sha256"]
+            write(history_path, data)
+        case "another_writer":
+            replace_comparison(writer_model="gpt-6.3-astra", judges=(("judge-x", "gemini-4-neon-high", "new"),))
+        case "lost_comparison":
+            replace_comparison(writer_model=record["writer"], judges=(("judge-a", "gpt-6.3-astra", "old"), ("judge-b", "gemini-4-neon-high", "old")))
+        case "split_judges":
+            replace_comparison(writer_model=record["writer"], judges=(("judge-a", "gpt-6.3-astra", "new"), ("judge-b", "gemini-4-neon-high", "old")))
+        case "judge_same_company":
+            replace_comparison(writer_model=record["writer"], judges=(("judge-a", "claude-opus-5-6", "new"), ("judge-b", "gemini-4-neon-high", "new")))
+        case "invented_judge":
+            (root / "tasks/judge-a.json").unlink()
+        case "unfinished_judge":
+            jpath = root / "tasks/judge-a.json"
+            write(jpath, dict(json.loads(jpath.read_text()), status="timeout"))
+        case "result_changed_after":
+            (root / "tasks/judge-a.result").write_text(f"Altered later.\nWINNER: {sha(_V2_NEW_TEXT)}\n")
+        case "uk_check_same_company":
+            _language_verdict((root, record, api), MODEL, OLD, 4)
+        case "no_reading_before_repair":
+            record["step_timestamps"]["teacher_repairs"] = stamp(5)
+            _language_verdict((root, record, api), SOL, NEW, 6)
+        case "winner_not_on_page":
+            replace_comparison(writer_model=record["writer"], response_text=_V2_OTHER_TEXT)
+
+    assert proof.main(["--page", PAGE]) == 1
+    out = capsys.readouterr().out
+    assert f"{PAGE}  {expected_step}  missing" in out and expected_reason in out
+
+
+def test_edition_two_ukrainian_check_after_repair_passes_with_earlier_pre_repair_reading(v2_lesson, capsys):
+    """If Ukrainian check approves the repaired text, an earlier finished reading of the unrepaired text by the same company suffices."""
+    root, record, api = v2_lesson
+    record["step_timestamps"]["teacher_repairs"] = stamp(5)
+    _language_verdict((root, record, api), SOL, NEW, 6)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "no reading of unrepaired text before repair" in capsys.readouterr().out
+
+    # Add an earlier finished reading of OLD by the same company (openai) before repair at stamp(5).
+    pre_prompt, pre_reply = f"Check Ukrainian of {PAGE} {OLD}", "Found one wording fault."
+    write(root / "tasks/uk-pre.json", dict(
+        task_id="uk-pre", run_nonce="nonce-uk-pre", status="done", repo="public", page=PAGE,
+        model=SOL, started_at=stamp(3), finished_at=stamp(4), prompt_sha256=sha(pre_prompt), result_sha256=sha(pre_reply),
+    ))
+    (root / "tasks/uk-pre.prompt").write_text(pre_prompt)
+    (root / "tasks/uk-pre.result").write_text(pre_reply)
+    assert proof.main(["--page", PAGE]) == 0
+
+
+def test_edition_two_source_check_refuses_changed_sentences_compared_only_by_writer_company(v2_life, capsys):
+    """AC-01: in source_check at edition 2.0+, sentences compared again after repair from the writer's company do not count."""
+    *_, sources, compare, _, prove_life = v2_life
+    assert prove_life(capsys)[0] == 0
+    # Reassign the repair comparison (00000003) to the writer's company (claude-opus-5-6, anthropic).
+    compare("source-repair", "claude-opus-5-6", ["00000003"])
+    sources["checks"][2]["checker"] = "claude-opus-5-6"
+    code, out = prove_life(capsys)
+    assert code == 1 and f"{PERSON}  source_check  missing  1 of 2 sentences have no finished comparison: 00000003" in out
+
+
+@pytest.mark.parametrize("bad_writer", ["unknown-writer-99", None])
+def test_edition_two_source_check_refuses_unknown_writer_company_alone(v2_life, capsys, bad_writer):
+    """At edition 2.0+, an unknown or missing writer company fails source_check on its own."""
+    root, record, _, sources, _, _, prove_life = v2_life
+    runs = proof.Runs(root, PERSON)
+    claim = record.get("step_timestamps", {}).get("source_check")
+    # Passes with a known writer or below edition 2.0.
+    assert all(r.code == 0 for r in proof.source_check(PERSON, sources, claim, runs, 2, None, edition_two=True, writer=record["writer"]))
+    assert all(r.code == 0 for r in proof.source_check(PERSON, sources, claim, runs, 2, None, edition_two=False, writer=bad_writer))
+    # Fails closed on its own at edition 2.0+ when writer company is unknown.
+    rows = proof.source_check(PERSON, sources, claim, runs, 2, None, edition_two=True, writer=bad_writer)
+    assert len(rows) == 1 and rows[0].step == "source_check" and rows[0].code == 1
+    assert "unknown writer company" in rows[0].reason
+    # Also fails source_check inside prove() when no earlier verdict step stops it first.
+    record["writer"] = bad_writer
+    record["verdicts"] = {}
+    record["step_timestamps"].pop("final_read", None)
+    code, out = prove_life(capsys)
+    assert code != 0 and f"{PERSON}  source_check  missing  unknown writer company" in out
+
+
+def test_edition_two_picks_second_comparison_matching_page_and_checks_clean_today_text(v2_lesson, capsys):
+    """AC-04: when two comparisons stand in history, the publisher picks the one whose winner text stands on the page."""
+    root, record, api = v2_lesson
+    # Clean reading (no before_fingerprint): Same text reads today's lesson.ts.
+    del record["before_fingerprint"]
+    record["step_timestamps"].pop("teacher_repairs", None)
+    reply = record["response"].splitlines()[-1]
+    record.update(task="last", response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    _language_verdict((root, record, api), SOL, NEW, 4)
+    write(root / RECORD, record)
+    (root / PATH).write_text(f"export const lesson = `{_V2_OTHER_TEXT}`;\n")
+    _set_edition(root, PAGE, PATH, "2.0")
+    # First comparison won for _V2_NEW_TEXT (not on today's page) -> refused.
+    assert proof.main(["--page", PAGE]) == 1
+    assert "winner text does not match the page" in capsys.readouterr().out
+    # Record a second comparison whose winner IS _V2_OTHER_TEXT (on today's page); first row stays in history.
+    _setup_v2_comparison(root, PAGE, writer_model=record["writer"], response_text=_V2_OTHER_TEXT,
+                         judges=(("judge-2a", "gpt-6.3-astra", "new"), ("judge-2b", "gemini-4-neon-high", "new")),
+                         writer_name="writer-v2-second")
+    assert len(page_history.read(root, PAGE)["comparisons"]) == 2
+    assert proof.main(["--page", PAGE]) == 0
+    assert f"{PAGE}  comparison  proved  2 judges, writer-v2-second" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("lost", ["judge_result_missing", "judge_prompt_missing", "history_damaged"])
+def test_edition_two_unreadable_evidence_is_unknown_never_pass(v2_lesson, capsys, lost):
+    """AC-06: unreadable comparison evidence returns unknown (exit 2) and stops publication."""
+    root, _, _ = v2_lesson
+    if lost == "judge_result_missing":
+        (root / "tasks/judge-a.result").unlink()
+    elif lost == "judge_prompt_missing":
+        (root / "tasks/judge-a.prompt").unlink()
+    else:
+        (root / f"page-history/{PAGE}.json").write_text("{damaged")
+    assert proof.main(["--page", PAGE]) == 2
+    out = capsys.readouterr().out
+    assert "unknown" in out and "proved  2 judges" not in out
+
+
+def test_below_edition_two_reads_no_comparison_files_or_extra_page_inputs(site, monkeypatch):
+    """AC-03: proving a page below 2.0 does not touch comparison verification or read extra files."""
+    root, _, api = site
+    from lu_machinery.ops import page_comparison as cmp_mod
+
+    monkeypatch.setattr(cmp_mod, "verify_page_comparison", lambda *a, **kw: pytest.fail("must not run below 2.0"))
+    seen = []
+
+    def local(rel):
+        seen.append(rel)
+        try:
+            return proof.store.read_regular_bytes(root / rel)
+        except FileNotFoundError:
+            return None
+
+    rows = list(proof.prove(PAGE, proof.Reader(local), api.get))
+    assert all(row.code == 0 for row in rows)
+    assert all(row.step != "comparison" for row in rows)
+    assert PATH not in seen  # Below 2.0 never reads lesson.ts via Reader for sentence matching.
+

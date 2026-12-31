@@ -571,13 +571,16 @@ def _make_base_env(
         })
         sent_ids = ["1111aaaa", "2222bbbb"]
         text_fp = _sha(" ".join(sent_ids))[:8]
-        checkers = overrides.get("source_checkers", ["gemini-4-neon", "claude-opus-5-6"])
+        sel_ver = overrides.get("selected_version", "1.0")
+        is_v2 = int(str(sel_ver).removeprefix("draft of ").split(".", 1)[0]) >= 2
+        default_checkers = ["gemini-4-neon", "gpt-6.2-sol"] if is_v2 else ["gemini-4-neon", "claude-opus-5-6"]
+        checkers = overrides.get("source_checkers", default_checkers)
         sc_checks = []
         for idx, checker in enumerate(checkers):
             sc_checks.append({
                 "date": "2026-12-25",
-                "checker": checker,
-                "wrote": ["gpt-6-3-astra"],
+                "checker": checker.replace(".", "-"),
+                "wrote": ["claude-opus-5-6"] if is_v2 else ["gpt-6-3-astra"],
                 "read": len(sent_ids),
                 "of": len(sent_ids),
                 "text": text_fp,
@@ -604,9 +607,14 @@ def _make_base_env(
             inputs = {"plan_sha256": _PLAN_SHA, "tutor_sha256": _TUTOR_SHA}
             first_ans = json.dumps({**inputs, "fingerprint": _OLD_FP, "must": [point]})
             last_ans = json.dumps({**inputs, "fingerprint": _NEW_FP, "must": []})
+            v2_winner = (
+                "У столиці збереглися стародавні літописи та грамоти княжої доби.\n"
+                "Історики порівняли свідчення різних очевидців події.\n"
+            )
+            first_prompt = f"Check {page} {_OLD_FP}\n\n{v2_winner}" if is_v2 else f"Check {page} {_OLD_FP}"
             _add_task(batch_state, "first", page=page, model=_REVIEWER_MODEL,
                       started_at=_stamp(3), finished_at=_stamp(4),
-                      prompt=f"Check {page} {_OLD_FP}", result=first_ans)
+                      prompt=first_prompt, result=first_ans)
             _add_task(batch_state, "last", page=page, model=_REVIEWER_MODEL,
                       started_at=_stamp(6), finished_at=_stamp(7),
                       prompt=f"Check {page} {_NEW_FP}", result=last_ans)
@@ -647,6 +655,22 @@ def _make_base_env(
                     "checked_by": "owner",
                     "fingerprint": _NEW_FP,
                 })
+            if is_v2 and not overrides.get("skip_v2_comparison"):
+                from lu_machinery.ops import page_comparison as cmp_mod
+                from tests.ops.test_page_comparison import format_blind_order, make_judge_run, make_writer_dir
+
+                v2_old = "Старий короткий переказ події без джерел.\nУ ньому немає деталей.\n"
+                writer_dir = make_writer_dir(
+                    tmp_path / "writers", "writer-v2", model="claude-opus-5-6", response=v2_winner,
+                )
+                order = format_blind_order(v2_old, v2_winner)
+                win_sha = _sha(v2_winner)
+                for j_idx, (tid, jmodel) in enumerate([("judge-gpt", "gpt-6.3-astra"), ("judge-gem", "gemini-4-neon-high")]):
+                    make_judge_run(
+                        batch_state / "tasks", tid, jmodel, page=page, prompt=order,
+                        result=f"Новий текст кращий.\nWINNER: {win_sha}\n", minute=20 + j_idx,
+                    )
+                cmp_mod.record_comparison(page, writer_dir, ["judge-gpt", "judge-gem"], state=batch_state)
             _write_json(repo / f"site/page-versions/{page}/index.json", {
                 "schema": "page-versions.v1",
                 "page": page,
@@ -1405,6 +1429,21 @@ def test_good_synthetic_page_truth(
     res = _evaluate_env(env, monkeypatch, record_pub=True)
     wrong = _check_machinery_case(case["id"], case["expected"], res, is_broken=False)
     assert not wrong, "\n".join(wrong)
+
+
+def test_edition_two_page_without_comparison_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same edition 2.0 history page without a recorded blind comparison must be refused by proof and page_life."""
+    case = next(c for c in _GOOD_DATA["cases"] if c["id"] == "good-hist-new-text-2-0")
+    overrides = {**(case.get("overrides") or {}), "skip_v2_comparison": True}
+    env = _make_base_env(tmp_path, "hist-2-0-no-comparison", case["base"], overrides)
+    res = _evaluate_env(env, monkeypatch, record_pub=True)
+    assert res["proof_may_publish"] is False
+    assert ("comparison", "missing", "no recorded comparison for edition 2.0") in res["proof_failures"]
+    assert res["history_release"]["ready"] is False
+    assert "comparison" in res["history_release"]["missing"]
 
 
 @pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _BROKEN_DATA["cases"]])
