@@ -483,6 +483,21 @@ On HTTP 429 it also applies the API's numeric `X-Rate-Limit-Reset` delay, capped
 
 Both traffic gauges are absent when the exporter has no current counts.
 
+Within one Monitor process, collectors with the same site and token share the in-flight
+request and its cached observation across snapshot ticks. The observation keeps the
+[`stats` entries](https://www.goatcounter.com/api.json) from that response alongside
+`total` and `total_events`. Each `day` keeps its `daily` visitor count, including zero.
+Gaps stay gaps. The collector never derives totals from the daily counts.
+
+Missing or empty `stats`, a duplicate day, or any malformed row makes the entire daily
+series unavailable. Each row needs a calendar date in `YYYY-MM-DD` form and an integer
+count from 0 through 2⁶³ − 1. Valid aggregates still appear and the error counters stay
+unchanged. At the refresh deadline or after a failed request, neither the totals nor the
+days are current. Restarting the process clears this cache.
+
+The days stay in the collector process. Neither the public nor the local metrics snapshot
+contains them. The site configuration does not identify a project.
+
 ## Fleet hygiene metrics
 
 `lu_machinery/api/git_prometheus.py` exports the counts of `GET /api/git/cleanup?repo=<key>`.

@@ -1,5 +1,6 @@
 """Synthetic GoatCounter responses exercised through the Monitor scrape."""
 
+import json
 from email.message import Message
 from io import BytesIO
 from queue import Queue
@@ -16,14 +17,19 @@ from prometheus_client.parser import text_string_to_metric_families
 from lu_machinery.api import goatcounter_prometheus
 from lu_machinery.api.main import PrometheusMetricsMiddleware
 from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.snapshot_collector import _collect_prometheus_metrics
 
 
 def _samples(client):
     response = client.get("/metrics")
     assert response.status_code == 200
+    return _goatcounter_samples(response.text)
+
+
+def _goatcounter_samples(text):
     return {
         (sample.name, tuple(sorted(sample.labels.items()))): sample.value
-        for family in text_string_to_metric_families(response.text)
+        for family in text_string_to_metric_families(text)
         for sample in family.samples
         if sample.name.startswith("lu_goatcounter_")
     }
@@ -194,3 +200,71 @@ def test_missing_data_read_as_zero_traffic(exporter):
         refresh()
         assert _samples(client) == _expected({"missing_data": len(missing), "upstream": failures}, last_error="upstream")
     assert https_open.call_count == len(missing) + 2
+
+
+def test_snapshot_tick_loses_completed_observation(exporter, tmp_path):
+    client, _, https_open, clock, refresh, _ = exporter
+    https_open.return_value = _response(
+        200,
+        b'{"total":42,"total_events":7,"stats":[{"day":"2026-01-01","daily":18},{"day":"2026-01-03","daily":0}]}',
+    )
+    refresh()
+    assert _samples(client) == _expected(counts=(42, 7), age=0)
+    clock.return_value = 45
+    for body in _collect_prometheus_metrics(fixture_context(tmp_path)):
+        assert _goatcounter_samples(body.decode()) == _expected(counts=(42, 7), age=45)
+    collector = goatcounter_prometheus.GoatCounterCollector.from_env()
+    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 18), ("2026-01-03", 0))
+    https_open.assert_called_once()
+
+
+def test_daily_counts_survive_expiry_or_cross_configurations(exporter, monkeypatch):
+    client, _, https_open, clock, refresh, _ = exporter
+    collector = goatcounter_prometheus.GoatCounterCollector.from_env()
+    https_open.side_effect = (
+        _response(200, b'{"total":42,"total_events":7,"stats":[{"day":"2026-01-01","daily":18}]}'),
+        _response(429, X_Rate_Limit_Reset="120"),
+        _response(200, b'{"total":2,"total_events":0,"stats":[{"day":"2026-01-04","daily":2}]}'),
+    )
+    refresh()
+    assert _samples(client) == _expected(counts=(42, 7), age=0)
+    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 18),)
+    for key, value in (("LU_GOATCOUNTER_SITE_URL", "https://different.example.invalid"),
+                       ("LU_GOATCOUNTER_API_TOKEN", "another-unit-test-value")):
+        with monkeypatch.context() as changed:
+            changed.setenv(key, value)
+            other = goatcounter_prometheus.GoatCounterCollector.from_env()
+            assert other._observation().current_counts(clock()) is None
+    clock.return_value = 60
+    assert collector._observation().current_counts(clock()) is None
+    https_open.assert_called_once()
+    refresh()
+    assert collector._observation().current_counts(clock()) is None
+    assert _samples(client) == _expected({"rate_limited": 1}, age=60, last_error="rate_limited")
+    clock.return_value = 180
+    refresh()
+    assert collector._observation().current_counts(clock()).daily == (("2026-01-04", 2),)
+    assert https_open.call_count == 3
+
+
+def test_bad_or_missing_stats_leave_partial_or_previous_days(exporter):
+    client, _, https_open, clock, refresh, _ = exporter
+    collector = goatcounter_prometheus.GoatCounterCollector.from_env()
+    day = {"day": "2026-01-01", "daily": 1}
+    bad = [
+        None, {}, {"day": "2026-02-29", "daily": 1}, {"day": "20260102", "daily": 1},
+        {**day, "daily": 2}, *({"day": "2026-01-02", "daily": n} for n in (True, -1, 2**63, 1.5, "1")),
+    ]
+    https_open.return_value = _response(200, b'{"total":1,"total_events":0,"stats":[{"day":"2026-01-01","daily":1}]}')
+    refresh()
+    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 1),)
+    for i, stats in enumerate((None, [], {}, *([day, row] for row in bad)), start=1):
+        clock.return_value = i * 60
+        payload = {"total": 42, "total_events": 7}
+        if stats is not None:
+            payload["stats"] = stats
+        https_open.return_value = _response(200, json.dumps(payload).encode())
+        refresh()
+        assert _samples(client) == _expected(counts=(42, 7), age=0)
+        assert collector._observation().current_counts(clock()).daily is None, stats
+        assert https_open.call_count == i + 1
