@@ -484,19 +484,23 @@ On HTTP 429 it also applies the API's numeric `X-Rate-Limit-Reset` delay, capped
 Both traffic gauges are absent when the exporter has no current counts.
 
 Within one Monitor process, collectors with the same site and token share the in-flight
-request and its cached observation across snapshot ticks. The observation keeps the
-[`stats` entries](https://www.goatcounter.com/api.json) from that response alongside
-`total` and `total_events`. Each `day` keeps its `daily` visitor count, including zero.
-Gaps stay gaps. The collector never derives totals from the daily counts.
+request and its cached observation across snapshot ticks. Only `total` and `total_events`
+supply the counts. Missing or malformed optional `stats` entries do not invalidate them.
+At the refresh deadline or after a failed request, the counts expire. Restarting clears the cache.
 
-Missing or empty `stats`, a duplicate day, or any malformed row makes the entire daily
-series unavailable. Each row needs a calendar date in `YYYY-MM-DD` form and an integer
-count from 0 through 2⁶³ − 1. Valid aggregates still appear and the error counters stay
-unchanged. At the refresh deadline or after a failed request, neither the totals nor the
-days are current. Restarting the process clears this cache.
+### Daily visitors on Projects
 
-The days stay in the collector process. Neither the public nor the local metrics snapshot
-contains them. The site configuration does not identify a project.
+The snapshot collector reads the same stored Prometheus history as the analytics dashboard.
+It asks for one point at midnight for each of the last 14 completed UTC days. The dashboard
+expression looks forward two days from each date and takes the last eligible sample in
+its 23-hour window. The scrape timestamp excludes old textfiles. A failed
+`goatcounter_source_ok` alone does not exclude a retained sample.
+
+Projects reads `visitors` from `project_status` in the Monitor milestones snapshot.
+KubeDojo and Learn Ukrainian show daily counts, including real zeros. A dash marks a
+missing day. Other projects show “not measured.” An unavailable or expired reading
+shows no counts. Page requests never query Prometheus or GoatCounter. The aggregate
+exporter and both metrics snapshots remain separate from this history.
 
 ## Fleet hygiene metrics
 

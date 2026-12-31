@@ -31,6 +31,9 @@
   .goal-status { margin: 6px 0 10px; }
   .goal-status h4 { margin: 0 0 2px; }
   .lesson-tracks { margin: 4px 0; padding: 0; list-style: none; display: grid; gap: 2px 16px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); }
+  .visitor-days { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8em), 1fr)); gap: 4px 12px; margin: 4px 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .visitor-days div { border-top: 1px solid var(--line); padding-top: 2px; }
+  .visitor-days dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
   .goal-status-text { margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   .landed-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .cell-val { min-width: 0; overflow-wrap: anywhere; }
@@ -475,6 +478,8 @@ const GOAL_STATUS_REASONS = {
   utc_day_changed: "a new UTC day started; waiting for the next read",
   worker_snapshot_not_live: "the worker list is not current",
   public_visibility_unconfirmed: "GitHub has not confirmed that this project is public",
+  visitor_history_unavailable: "no daily visitor counts were available",
+  reading_missing: "waiting for a reading",
   lesson_report_not_read: "the lesson report has not been read yet",
   lesson_report_unreachable: "KubeDojo's lesson report did not answer",
   lesson_report_incomplete: "KubeDojo could not build a complete lesson report",
@@ -530,10 +535,22 @@ function renderLessonAcceptance(reading, clock) {
   return `<section class="goal-status"><h4>Accepted lessons by track</h4><div>${body}</div></section>`;
 }
 
+function renderVisitors(key, reading, clock) {
+  if (key !== "kd" && key !== "lu") return '<p class="project-sources-note">Daily visitors · not measured</p>';
+  const valid = days => Array.isArray(days) && days.length > 0 && days.every(day =>
+    typeof day?.date === "string" && UTC_DAY_RE.test(day.date)
+    && (day.count === null || (Number.isSafeInteger(day.count) && day.count >= 0)));
+  const body = goalStatusLine(reading, clock, valid, days =>
+    '<dl class="visitor-days">' + days.map(day =>
+      `<div><dt>${escapeHtml(day.date)}</dt><dd>${day.count ?? "—"}</dd></div>`).join("") + "</dl>"
+    + (days.some(day => day.count === null) ? '<span class="muted">— No reading for this day</span>' : ""));
+  return `<section class="goal-status"><h4>Daily visitors (UTC)</h4>${body}</section>`;
+}
+
 function goalStatusTimeKey(data, fresh) {
   return (Array.isArray(data?.project_status?.projects) ? data.project_status.projects : []).map(item => [
     item?.goal, item?.done, item?.blocked, item?.pace, item?.in_progress?.open_pull_requests, item?.in_progress?.live_workers,
-    item?.lessons,
+    item?.lessons, item?.visitors,
   ].map(reading => currentReading(reading, fresh.serverNow).state));
 }
 
@@ -1502,8 +1519,10 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
     const fragment = currentHashId();
     const cards = (rows, isSelected = false) => `<div class="project-cards">${rows.map(project => {
       const status = goalStatusFor(data, project.repo.monitor_key);
+      const goal = status ? renderGoalStatus(status, fresh.serverNow) : "";
+      const lessons = status?.lessons ? renderLessonAcceptance(status.lessons, fresh.serverNow) : "";
       return renderProjectCard(project, plan, data.history, histFresh, titleMap, byKey.get(project.repo.monitor_key), isSelected,
-        status ? renderGoalStatus(status, fresh.serverNow) + (status.lessons ? renderLessonAcceptance(status.lessons, fresh.serverNow) : "") : "");
+        goal + lessons + renderVisitors(project.repo.monitor_key, status?.visitors, fresh.serverNow));
     }).join("")}</div>`;
     if (selection) {
       out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key), true));

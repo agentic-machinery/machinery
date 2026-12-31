@@ -1,17 +1,17 @@
-"""Keep GoatCounter visitor days and export only the cached aggregates."""
+"""Read stored visitor history for Projects and export cached GoatCounter aggregates."""
 
 from __future__ import annotations
 
 import logging
 import os
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 from time import monotonic
 from typing import NamedTuple, TypeGuard, cast
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
@@ -39,33 +39,86 @@ def _count(value: object) -> TypeGuard[int]:
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
-type _Daily = tuple[tuple[str, int], ...]
+# Fixed dashboard contract. A failed goatcounter_source_ok does not disqualify a
+# retained textfile sample. Its scrape timestamp decides, inside each subquery.
+VISITOR_PROJECTS = {"kube_dojo": "kd", "learn_ukrainian": "lu"}
+_HISTORY_QUERY = (
+    'last_over_time((goatcounter_visitors_daily{site=~"' + "|".join(VISITOR_PROJECTS) + '"} unless on() '
+    '(goatcounter_textfile_scraped_unixtime < time() - 1 - (time() - 1) % 86400))[23h:15m] offset -2d)'
+)
+HISTORY_DAYS = 14  # not-a-parameter: Projects shows the last 14 completed UTC days
 
 
-def _visitor_days(stats: object) -> _Daily | None:
-    """Keep only an unambiguous series, with the source's dates and gaps."""
-    if not isinstance(stats, list) or not stats:
-        return None
-    days: dict[str, int] = {}
-    for row in stats:
-        if not isinstance(row, dict):
-            return None
-        day, daily = row.get("day"), row.get("daily")
-        if not isinstance(day, str) or day in days or not _count(daily):
-            return None
-        try:
-            if date.fromisoformat(day).isoformat() != day:
-                return None
-        except ValueError:
-            return None
-        days[day] = daily
-    return tuple(days.items())
+def _series(values: object, days: dict[int, str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if not isinstance(values, list):
+        return counts
+    for point in values:
+        if not isinstance(point, list) or len(point) != 2:
+            continue
+        stamp, raw = point
+        if type(stamp) not in (int, float) or stamp not in days:
+            continue
+        day = days[stamp]
+        if day in counts:
+            return {}
+        # Prometheus encodes samples as strings. Only send exact integers to JavaScript.
+        if (isinstance(raw, str) and len(raw) <= 16 and raw.isascii() and raw.isdecimal()
+                and int(raw) < 2**53):
+            counts[day] = int(raw)
+    return counts
+
+
+def visitor_days(now: datetime) -> dict[int, str]:
+    """The same UTC midnights for the range query and the slots on Projects."""
+    midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    days = (midnight - timedelta(days=n) for n in range(HISTORY_DAYS, 0, -1))
+    return {int(day.timestamp()): day.date().isoformat() for day in days}
+
+
+def visitor_history(now: datetime) -> dict[str, dict[str, int]]:
+    """One local range read for both projects. An absent day has no count."""
+    days = visitor_days(now)
+    query = urlencode({"query": _HISTORY_QUERY, "start": min(days), "end": max(days), "step": 86400})
+    connection = HTTPConnection("127.0.0.1", 9092, timeout=_TIMEOUT_SECONDS)  # not-a-parameter: fixed loopback-only history API
+    try:
+        connection.request("GET", "/api/v1/query_range?" + query, headers={"Accept": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return {}
+        body = response.read(_MAX_RESPONSE_BYTES + 1)
+        if len(body) > _MAX_RESPONSE_BYTES:
+            return {}
+        payload = json_depth.loads(body, max_depth=_MAX_JSON_DEPTH)
+    except (HTTPException, OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        connection.close()
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        return {}
+    data = payload.get("data")
+    if not isinstance(data, dict) or data.get("resultType") != "matrix" or not isinstance(data.get("result"), list):
+        return {}
+    history: dict[str, dict[str, int]] = {}
+    seen = set()
+    for row in data["result"]:
+        if not isinstance(row, dict) or not isinstance(row.get("metric"), dict):
+            continue
+        site = row["metric"].get("site")
+        if not isinstance(site, str) or site not in VISITOR_PROJECTS:
+            continue
+        key = VISITOR_PROJECTS[site]
+        if key in seen:
+            history.pop(key, None)  # Multiple series for one site are ambiguous.
+        elif counts := _series(row.get("values"), days):
+            history[key] = counts
+        seen.add(key)
+    return history
 
 
 class _Counts(NamedTuple):
     total: int
     total_events: int
-    daily: _Daily | None
 
 
 class _Observation(NamedTuple):
@@ -158,7 +211,7 @@ class GoatCounterCollector:
         except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict) and _count(payload.get("total")) and _count(payload.get("total_events")):
-            counts = _Counts(payload["total"], payload["total_events"], _visitor_days(payload.get("stats")))
+            counts = _Counts(payload["total"], payload["total_events"])
             return _Observation(counts, next_fetch, previous.errors, started)
         return previous.failed("missing_data", next_fetch)
 

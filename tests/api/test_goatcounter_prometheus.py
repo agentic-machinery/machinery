@@ -213,12 +213,10 @@ def test_snapshot_tick_loses_completed_observation(exporter, tmp_path):
     clock.return_value = 45
     for body in _collect_prometheus_metrics(fixture_context(tmp_path)):
         assert _goatcounter_samples(body.decode()) == _expected(counts=(42, 7), age=45)
-    collector = goatcounter_prometheus.GoatCounterCollector.from_env()
-    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 18), ("2026-01-03", 0))
     https_open.assert_called_once()
 
 
-def test_daily_counts_survive_expiry_or_cross_configurations(exporter, monkeypatch):
+def test_cached_counts_survive_expiry_or_cross_configurations(exporter, monkeypatch):
     client, _, https_open, clock, refresh, _ = exporter
     collector = goatcounter_prometheus.GoatCounterCollector.from_env()
     https_open.side_effect = (
@@ -228,7 +226,6 @@ def test_daily_counts_survive_expiry_or_cross_configurations(exporter, monkeypat
     )
     refresh()
     assert _samples(client) == _expected(counts=(42, 7), age=0)
-    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 18),)
     for key, value in (("LU_GOATCOUNTER_SITE_URL", "https://different.example.invalid"),
                        ("LU_GOATCOUNTER_API_TOKEN", "another-unit-test-value")):
         with monkeypatch.context() as changed:
@@ -243,13 +240,12 @@ def test_daily_counts_survive_expiry_or_cross_configurations(exporter, monkeypat
     assert _samples(client) == _expected({"rate_limited": 1}, age=60, last_error="rate_limited")
     clock.return_value = 180
     refresh()
-    assert collector._observation().current_counts(clock()).daily == (("2026-01-04", 2),)
+    assert _samples(client) == _expected({"rate_limited": 1}, counts=(2, 0), age=0)
     assert https_open.call_count == 3
 
 
-def test_bad_or_missing_stats_leave_partial_or_previous_days(exporter):
+def test_bad_or_missing_stats_do_not_suppress_valid_aggregates(exporter):
     client, _, https_open, clock, refresh, _ = exporter
-    collector = goatcounter_prometheus.GoatCounterCollector.from_env()
     day = {"day": "2026-01-01", "daily": 1}
     bad = [
         None, {}, {"day": "2026-02-29", "daily": 1}, {"day": "20260102", "daily": 1},
@@ -257,7 +253,7 @@ def test_bad_or_missing_stats_leave_partial_or_previous_days(exporter):
     ]
     https_open.return_value = _response(200, b'{"total":1,"total_events":0,"stats":[{"day":"2026-01-01","daily":1}]}')
     refresh()
-    assert collector._observation().current_counts(clock()).daily == (("2026-01-01", 1),)
+    assert _samples(client) == _expected(counts=(1, 0), age=0)
     for i, stats in enumerate((None, [], {}, *([day, row] for row in bad)), start=1):
         clock.return_value = i * 60
         payload = {"total": 42, "total_events": 7}
@@ -266,5 +262,69 @@ def test_bad_or_missing_stats_leave_partial_or_previous_days(exporter):
         https_open.return_value = _response(200, json.dumps(payload).encode())
         refresh()
         assert _samples(client) == _expected(counts=(42, 7), age=0)
-        assert collector._observation().current_counts(clock()).daily is None, stats
         assert https_open.call_count == i + 1
+
+
+def test_visitor_history_uses_dashboard_days_and_keeps_real_zero(monkeypatch):
+    """A retained sample stays eligible until the dashboard cutoff, even after a source failure."""
+    from datetime import UTC, datetime
+    from urllib.parse import parse_qs
+
+    now = datetime(2026, 3, 3, 13, 30, tzinfo=UTC)
+    first, last = 1771286400, 1772409600  # Feb 17 through Mar 2 UTC
+    series = [
+        {"metric": {"site": "kube_dojo"}, "values": [[first, "32"], [last, "0"]]},
+        {"metric": {"site": "learn_ukrainian"}, "values": [[last, "17"]]},
+        {"metric": {"site": "other"}, "values": [[last, "98"]]},
+    ]
+    reply = {"status": "success", "data": {"resultType": "matrix", "result": series}}
+    connect = Mock()
+    monkeypatch.setattr(goatcounter_prometheus, "HTTPConnection", connect)
+    connection = connect.return_value
+    response = connection.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(reply).encode()
+    assert goatcounter_prometheus.visitor_history(now) == {
+        "kd": {"2026-02-17": 32, "2026-03-02": 0}, "lu": {"2026-03-02": 17},
+    }
+    assert connect.call_args.args == ("127.0.0.1", 9092) and 0 < connect.call_args.kwargs["timeout"] <= 2
+    method, url = connection.request.call_args.args
+    path, query = url.split("?")
+    assert (method, path) == ("GET", "/api/v1/query_range")
+    assert parse_qs(query) == {
+        "start": [str(first)], "end": [str(last)], "step": ["86400"],
+        "query": ['last_over_time((goatcounter_visitors_daily{site=~"kube_dojo|learn_ukrainian"} unless on() '
+                  '(goatcounter_textfile_scraped_unixtime < time() - 1 - (time() - 1) % 86400))[23h:15m] offset -2d)'],
+    }
+    assert 0 < response.read.call_args.args[0] <= 262145
+    connection.close.assert_called_once()
+
+
+def test_visitor_history_never_fills_stale_invalid_or_ambiguous_points(monkeypatch):
+    """Absent samples, malformed counts, non-day timestamps and duplicate series must supply no number."""
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 3, 3, tzinfo=UTC)
+    last = 1772409600
+    series = {"metric": {"site": "kube_dojo"}, "values": [[last, "9"]]}
+    connection = Mock()
+    monkeypatch.setattr(goatcounter_prometheus, "HTTPConnection", lambda *_a, **_kw: connection)
+    response = connection.getresponse.return_value
+    response.status = 200
+    for result in ([], [series, series], [{**series, "values": [[last, "9"], [last, "0"]]}],
+                   *([{**series, "values": [point]}] for point in (
+                       [last + 1, "2"], [last + 86400, "2"], [last, "-1"], [last, "1.5"], [last, "NaN"],
+                       [last, True], [last, "9007199254740993"], [last], None))):
+        response.read.return_value = json.dumps({"status": "success", "data": {"resultType": "matrix", "result": result}}).encode()
+        assert not goatcounter_prometheus.visitor_history(now), result
+    for bad in (b"{", b'{"status":"error"}', b"[" * 5000):
+        response.read.return_value = bad
+        assert not goatcounter_prometheus.visitor_history(now)
+    valid = json.dumps({"status": "success", "data": {"resultType": "matrix", "result": [series]}}).encode()
+    response.read.return_value = valid + b" " * 262145
+    assert not goatcounter_prometheus.visitor_history(now)
+    response.read.return_value = valid
+    response.status = 302
+    assert not goatcounter_prometheus.visitor_history(now)
+    connection.request.side_effect = TimeoutError
+    assert not goatcounter_prometheus.visitor_history(now)
