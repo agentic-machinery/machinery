@@ -1006,7 +1006,7 @@ def _result_is_error(result: Mapping[str, Any]) -> bool:
             return False
     if not isinstance(sc, dict):
         return False
-    if sc.get("error_code"):
+    if sc.get("error_code") or sc.get("status") == "invalid_input":
         return True
     return sc.get("disposition") != "ambiguous" and sc.get("status") == "error"
 
