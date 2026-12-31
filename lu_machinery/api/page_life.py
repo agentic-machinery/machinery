@@ -240,12 +240,13 @@ def _resolve_under(root: Path, rel_path: str) -> Path | None:
     try:
         # Resolving the complete path already walks every ancestor. A relative
         # root or a checkout reached through a link needs its canonical name too.
-        candidate = (root / clean).resolve()
-        if not candidate.is_relative_to(root) and not candidate.is_relative_to(root.resolve()):
+        # Thousands of files in each refresh: compare names as text, which costs far less than as paths.
+        base, candidate = os.fspath(root), os.path.realpath(root / clean)
+        if not f"{candidate}/".startswith(f"{base}/") and not f"{candidate}/".startswith(f"{os.path.realpath(base)}/"):
             return None
     except (OSError, ValueError):
         return None
-    return candidate
+    return Path(candidate)
 
 
 def _read_regular_bytes(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> bytes | None:
@@ -4120,6 +4121,31 @@ def _git_blob(root: Path, commit: str, rel: str) -> tuple[bytes | None, bool]:
         return None, True
 
 
+_SAME_WORDS: dict[tuple[str, str, str], bool] = {}
+_MAX_COMPARED = 4096  # not-a-parameter: answers kept in memory, some 300 bytes each
+
+
+def _unchanged_words(root: Path, rel: str, commit: str) -> bool:
+    """:func:`page_state.unchanged_words`, once for each content of a page. A file in a commit never changes."""
+    path = _resolve_under(root, rel)
+    current = _read_regular_bytes(path) if path else None
+    if current is None:
+        return False
+    key = (commit, rel, _sha256_bytes(current))
+    if (same := _SAME_WORDS.get(key)) is None:
+        prior, _ = _git_blob(root, commit, rel)
+        if prior is None:
+            return False  # Git may answer next time
+        try:
+            same = page_state.same_words(prior, current, max_depth=_MAX_JSON_DEPTH)
+        except page_state.Invalid:
+            same = False
+        if len(_SAME_WORDS) >= _MAX_COMPARED:
+            _SAME_WORDS.clear()
+        _SAME_WORDS[key] = same
+    return same
+
+
 def _edition_payload(base: dict[str, Any], rec: Mapping[str, Any], step_order: Mapping[str, int]) -> dict[str, Any]:
     ordered = sorted(enumerate(rec["steps"]), key=lambda p: (step_order.get(str(p[1]["id"]), len(step_order)), p[0]))
     return {**base, "status": "ok", **{k: rec[k] for k in ("writer", "editor", "reviewer", "recorded_at")},
@@ -4576,6 +4602,23 @@ def _kube_seed_lab_passed(
     return False
 
 
+_LAB_PASSED: dict[tuple[str, ...], bool] = {}
+_MAX_LAB_ANSWERS = 4096  # not-a-parameter: answers kept in memory, some 500 bytes each
+
+
+def _kube_seed_proves_lab(content: bytes, *, proof_bytes: bytes, required_blocks: set[str], **claim: str) -> bool:
+    """:func:`_kube_seed_lab_passed` for a seed file. The seeds hold megabytes, so equal files are judged only once."""
+    key = (_sha256_bytes(content), _sha256_bytes(proof_bytes), *sorted(required_blocks), *(claim[name] for name in sorted(claim)))
+    passed = _LAB_PASSED.get(key)
+    if passed is None:
+        passed = _kube_seed_lab_passed(
+            _decode_json(content), proof_bytes=proof_bytes, required_blocks=required_blocks, **claim)
+        if len(_LAB_PASSED) >= _MAX_LAB_ANSWERS:
+            _LAB_PASSED.clear()
+        _LAB_PASSED[key] = passed
+    return passed
+
+
 def _kube_refs_match(refs: Any, receipt: Mapping[str, Any], key: str) -> bool:
     """Compare one reference list between the public coverage row and the local ledger without projecting private text."""
     items = receipt.get(key)
@@ -4666,8 +4709,8 @@ def _kube_checks(
         proof_rel, proof_bytes, spec, required_blocks = lab_proof
         if spec.get("page_sha256") == page_sha and (
             (doc_path in lab_pilot_paths and proof_rel in lab_pilot_paths)
-            or ((content := _read_seed()) is not None and b'"lab_runs"' in content and _kube_seed_lab_passed(
-                _decode_json(content),
+            or ((content := _read_seed()) is not None and b'"lab_runs"' in content and _kube_seed_proves_lab(
+                content,
                 repo_slug=repo_slug,
                 page_path=doc_path,
                 page_sha=page_sha,
@@ -5170,6 +5213,12 @@ def _kube_missing_words(
     return needs
 
 
+@lru_cache(maxsize=1)
+def _kube_reviews(raw: bytes | None) -> Any | None:
+    """The review ledger, decoded once for its content: some 20 MB that change a few times a day. Read it only."""
+    return _decode_json(raw) if raw is not None and len(raw) <= _KUBE_LEDGER_LIMIT else None
+
+
 def _add_kubedojo(
     ctx: MonitorContext, primary: Path, pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]],
     errors: list[dict[str, str]],
@@ -5199,7 +5248,7 @@ def _add_kubedojo(
     # A sibling's stale receipt makes totals unknown. Each page still has to match its own receipt.
     rows = _by_path(report, lesson_acceptance._SCHEMA) if health in ("known", "unknown") else {}
     ledger = _resolve_under(root, "docs/content-upgrade/page-reviews.json")
-    ledger_raw = _read_json_file(ledger, max_bytes=_KUBE_LEDGER_LIMIT) if ledger and ledger.is_file() else None
+    ledger_raw = _kube_reviews(_read_regular_bytes(ledger, max_bytes=_KUBE_LEDGER_LIMIT)) if ledger and ledger.is_file() else None
     records = _by_path(ledger_raw, "kubedojo.page_reviews.v1")
     reviews_status = (
         "missing" if ledger is None or not ledger.is_file()
@@ -6111,9 +6160,7 @@ def collect_page_life_snapshot(
                     elif (page_commit is not None and _page_changed_after_proof(page_commit, proof_commit)
                           and not (proof_commit and _is_link_only_since(proof_commit.get("sha")))
                           and not (pkind == "language_check" and page_rel and proof_commit
-                                   and page_state.unchanged_words(
-                                       root, page_rel, proof_commit["sha"], _resolve_under(root, page_rel),
-                                       timeout=_GIT_TIMEOUT_S, max_depth=_MAX_JSON_DEPTH))):
+                                   and _unchanged_words(root, page_rel, proof_commit["sha"]))):
                         ev = {
                             **ev,
                             "proved": False,

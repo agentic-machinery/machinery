@@ -12,8 +12,10 @@ re-emit an absolute path that the scanner already knows how to name.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from functools import partial
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
@@ -43,41 +45,79 @@ def _raw_may_contain_root(raw: bytes) -> bool:
     return any(root in raw for root in _BOUNDED_ROOT_BYTES)
 
 
-def sanitize_text(text: str) -> str:
-    """Replace leaked absolute filesystem-root tokens in one string."""
+def _may_hold_root(text: str) -> bool:
     # A URI component can percent-encode the slash or any letter in a root.
-    if "%" not in text and not any(root in text for root in BOUNDED_FILESYSTEM_ROOTS):
-        return text
-    findings = [finding for finding in scan_text(text) if finding.kind == "filesystem-root"]
-    if not findings:
-        return text
-    # One pass over the ordered spans: k findings copy the text once, not k
-    # times.  Selected findings are disjoint; an overlap would be covered whole.
+    return "%" in text or any(root in text for root in BOUNDED_FILESYSTEM_ROOTS)
+
+
+def _root_spans(text: str) -> list[tuple[int, int]]:
+    """The ordered places of ``text`` that must go."""
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for finding in scan_text(text):
+        if finding.kind == "filesystem-root":
+            # Selected findings are disjoint; an overlap would be covered whole.
+            if finding.start >= position:
+                spans.append((finding.start, finding.end))
+            elif finding.end > position:
+                spans[-1] = (spans[-1][0], finding.end)
+            position = max(position, finding.end)
+    return spans
+
+
+def _without(text: str, spans: Iterable[tuple[int, int]]) -> str:
+    # One pass over the ordered spans: k findings copy the text once, not k times.
     parts: list[str] = []
     position = 0
-    for finding in findings:
-        if finding.start >= position:
-            parts.append(text[position : finding.start])
-            parts.append(REDACTED_ABSOLUTE_PATH)
-        position = max(position, finding.end)
-    parts.append(text[position:])
-    return "".join(parts)
+    for start, end in spans:
+        parts += (text[position:start], REDACTED_ABSOLUTE_PATH)
+        position = end
+    return "".join((*parts, text[position:]))
 
 
-def sanitize_document(value: Any) -> Any:
+def sanitize_text(text: str) -> str:
+    """Replace leaked absolute filesystem-root tokens in one string."""
+    if not _may_hold_root(text):
+        return text
+    spans = _root_spans(text)
+    return _without(text, spans) if spans else text
+
+
+KnownSpans = dict[bytes, tuple[tuple[int, int], ...]]
+_MAX_KNOWN = 65_536  # not-a-parameter: fingerprints kept in memory, some 100 bytes each
+
+
+def _sanitize_known(text: str, *, known: KnownSpans) -> str:
+    """:func:`sanitize_text`, scanning a text once. The rules are code, so its answer holds while the process lives."""
+    if not _may_hold_root(text):
+        return text
+    key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    spans = known.get(key)
+    if spans is None:
+        spans = tuple(_root_spans(text))
+        if len(known) >= _MAX_KNOWN:
+            known.clear()
+        known[key] = spans
+    return _without(text, spans) if spans else text
+
+
+def sanitize_document(value: Any, *, known: KnownSpans | None = None) -> Any:
     """Redact paths, scanning each distinct string once per response.
 
     Projection items and attention rows repeat the same metadata thousands of
     times. Keep this memo local: no public/private data or scanner result can
     survive into another request.
+
+    A collector that builds the same large document again and again can pass
+    ``known``. It keeps fingerprints of texts and the places to redact, never a text.
     """
-    return _sanitize_document(value, {})
+    return _sanitize_document(value, {}, sanitize_text if known is None else partial(_sanitize_known, known=known))
 
 
-def _sanitize_document(value: Any, scanned: dict[str, str]) -> Any:
+def _sanitize_document(value: Any, scanned: dict[str, str], sanitize: Callable[[str], str]) -> Any:
     if isinstance(value, str):
         if value not in scanned:
-            scanned[value] = sanitize_text(value)
+            scanned[value] = sanitize(value)
         sanitized = scanned[value]
         # Preserve unchanged object identity, including equal distinct strings.
         return value if sanitized == value else sanitized
@@ -85,18 +125,18 @@ def _sanitize_document(value: Any, scanned: dict[str, str]) -> Any:
         changed = False
         rewritten: dict[Any, Any] = {}
         for key, child in value.items():
-            sanitized = _sanitize_document(child, scanned)
+            sanitized = _sanitize_document(child, scanned, sanitize)
             rewritten[key] = sanitized
             if sanitized is not child:
                 changed = True
         return rewritten if changed else value
     if isinstance(value, list):
-        rewritten_list = [_sanitize_document(child, scanned) for child in value]
+        rewritten_list = [_sanitize_document(child, scanned, sanitize) for child in value]
         if any(left is not right for left, right in zip(rewritten_list, value, strict=True)):
             return rewritten_list
         return value
     if isinstance(value, tuple):
-        rewritten_tuple = tuple(_sanitize_document(child, scanned) for child in value)
+        rewritten_tuple = tuple(_sanitize_document(child, scanned, sanitize) for child in value)
         if any(left is not right for left, right in zip(rewritten_tuple, value, strict=True)):
             return rewritten_tuple
         return value

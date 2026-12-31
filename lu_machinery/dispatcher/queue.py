@@ -337,7 +337,7 @@ def active_owner_tasks(
     """
     from lu_machinery.orchestration import dispatch_admission
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
-    from lu_machinery.orchestration.task_record_store import iter_task_records, parse_task_record
+    from lu_machinery.orchestration.task_record_store import iter_indexed_task_records
 
     root = tasks or tasks_dir()
     found: set[str] = set()
@@ -346,12 +346,11 @@ def active_owner_tasks(
         if tasks is None:
             active_records.extend(store.iter_tasks(active_only=True, statuses=frozenset(store.ACTIVE)))
         else:
-            for path in iter_task_records(root, include_archive=False):
-                with contextlib.suppress(OSError, ValueError):
-                    parsed = parse_task_record(path, path.read_bytes())
-                    if (isinstance(parsed, dict) and isinstance(status := parsed.get("status"), str)
-                            and status in store.ACTIVE):
-                        active_records.append(parsed)
+            # The index skips each settled record that did not change, instead of reading the whole store for four places.
+            active = frozenset(store.ACTIVE)
+            active_records.extend(
+                record for _, record in iter_indexed_task_records(root, include_archive=False, strict=False, statuses=active)
+                if isinstance(status := record.get("status"), str) and status in active)
         for record in active_records:
             tid = record.get("task_id")
             if (not isinstance(tid, str) or not tid or tid == exclude_task_id

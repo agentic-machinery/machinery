@@ -7,8 +7,9 @@ keys or provider labels are admitted by a text-shape heuristic.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime
+from functools import cache
 from typing import Any, overload
 
 from lu_machinery.review.model_catalog import ModelCatalogError, canonical_model_id, load_model_catalog
@@ -141,12 +142,18 @@ class _LiveCatalogAccessor:
 _catalog = _LiveCatalogAccessor()
 
 
-def model(value: object) -> str | None:
+def model(value: object, read_catalog: Callable[[], dict[str, Any]] = _catalog) -> str | None:
     if not isinstance(value, str) or not 0 < len(value) <= 100:
         return None
     try:
-        catalog = _catalog()
+        catalog = read_catalog()
         resolved = canonical_model_id(value, catalog)
         return resolved if resolved in catalog["models"] else None
     except (ModelCatalogError, OSError, ValueError):
         return None
+
+
+def model_reader() -> Callable[[object], str | None]:
+    """:func:`model` for one listing. Whether the catalog changed is checked once, not again for every row."""
+    catalog = cache(_catalog)
+    return lambda value: model(value, catalog)

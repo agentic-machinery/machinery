@@ -266,3 +266,21 @@ def test_middleware_bounds_streams_and_redacts_non_json(monkeypatch, tmp_path):
     artifact = client.get("/files/partial.json")
     assert artifact.status_code == 200
     assert artifact.text == f'{{"source":"{REDACTED_ABSOLUTE_PATH}'
+
+
+def test_a_repeated_document_is_scanned_once_and_redacted_alike(monkeypatch):
+    """Defect class (#4249): each page round scans all unchanged texts again, or its memory lets a path through."""
+    from lu_machinery.api import opsec_sanitize
+
+    leaked = {"a": f"see {PLANTED_PATH} and {PLANTED_PATH}/x", "b": "100% plain", "c": ["no root"]}
+    expected = opsec_sanitize.sanitize_document(leaked)
+    assert PLANTED_PATH not in json.dumps(expected)
+    scans = []
+    scan = opsec_sanitize.scan_text
+    monkeypatch.setattr(opsec_sanitize, "scan_text", lambda text: scans.append(text) or scan(text))
+    known = {}
+    assert opsec_sanitize.sanitize_document(leaked, known=known) == expected
+    first = len(scans)
+    assert opsec_sanitize.sanitize_document(leaked, known=known) == expected
+    assert first == len(scans) == 2
+    assert opsec_sanitize.sanitize_document({"a": f"new {PLANTED_PATH}"}, known=known) == {"a": "new [redacted-path]"}
