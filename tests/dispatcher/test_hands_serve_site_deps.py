@@ -3,8 +3,11 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -166,3 +169,23 @@ def test_pruning_a_fourth_tree_keeps_both_installs_just_used(history):
         peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
     installs = site_deps.store_root(peer.primary) / "npm-cache.installs"
     assert installs.read_text().split() == ["main", "site", "site", "site"]
+
+
+def test_placed_run_provisions_site_deps_across_mounts(history):
+    """Defect class: placed checkout on another mount (/var/lib/machinery/hands vs /home) fails with EXDEV."""
+    peer, git = history
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or os.stat(shm).st_dev == os.stat(peer.primary).st_dev:
+        pytest.skip("/dev/shm is not a distinct mount")
+    with tempfile.TemporaryDirectory(prefix="hands-xdev-", dir=shm) as shm_dir:
+        run_dir = Path(shm_dir) / "run1"
+        run_dir.mkdir()
+        checkout = run_dir / "checkout"
+        git("worktree", "add", "-q", "--detach", checkout, "main")
+        try:
+            peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+            assert json.loads((checkout / "site/node_modules/kit/package.json").read_text())["version"] == "3.0.0"
+            assert (checkout / "node_modules/.package-lock.json").is_file()
+            assert list(run_dir.iterdir()) == [checkout]
+        finally:
+            git("worktree", "remove", "--force", checkout)

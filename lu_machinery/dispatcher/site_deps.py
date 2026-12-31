@@ -1091,6 +1091,82 @@ def _altered(store: Path, manifest: Path, *, manifest_data: dict | None = None) 
     return altered or None
 
 
+_FICLONE = 0x40049409  # Linux <linux/fs.h>: _IOW(0x94, 9, int)
+_FICLONE_UNSUPPORTED = frozenset({
+    errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.EXDEV, errno.ENOSYS,
+    errno.EPERM, errno.EACCES, errno.ETXTBSY,
+})
+
+
+def _fd_mount_id(fd: int) -> int | None:
+    try:
+        for line in (Path("/proc/self/fdinfo") / str(fd)).read_bytes().splitlines():
+            if line.startswith(b"mnt_id:\t"):
+                return int(line[8:])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _same_mount(first: Path, second: Path) -> bool:
+    """Whether *first* and *second* share one mount (distinguishing bind mounts of one filesystem)."""
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        try:
+            fd_a = os.open(first, flags)
+            stack.callback(os.close, fd_a)
+            fd_b = os.open(second, flags)
+            stack.callback(os.close, fd_b)
+            if os.fstat(fd_a).st_dev != os.fstat(fd_b).st_dev:
+                return False
+            mnt_a, mnt_b = _fd_mount_id(fd_a), _fd_mount_id(fd_b)
+            return mnt_a == mnt_b if (mnt_a is not None and mnt_b is not None) else True
+        except OSError:
+            return False
+
+
+def _existing_dir(path: Path) -> Path:
+    while not path.is_dir() and path.parent != path:
+        path = path.parent
+    return path
+
+
+def _materialize_staging_dir(repo: Path, site: Path) -> Path:
+    """Create a private staging dir on ``site``'s mount, outside the worktree whenever possible."""
+    repo_staging = repo / ".git" / "dispatch-dep-store" / f"v{LAYOUT}" / "staging"
+    if _same_mount(_existing_dir(repo_staging), site):
+        repo_staging.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="materialize-", dir=repo_staging))
+    outside = site.parent if (site / ".git").exists() else (site.parent.parent if (site.parent / ".git").exists() else None)
+    if outside is not None and outside != site and _same_mount(outside, site):
+        with contextlib.suppress(OSError):
+            return Path(tempfile.mkdtemp(prefix=".site-deps-materialize-", dir=outside))
+    return Path(tempfile.mkdtemp(prefix=".node_modules.tmp-", dir=site))
+
+
+def _reflink_file(source: str, target: str, mode: int) -> bool:
+    """Clone ``source`` to ``target`` via Linux ``FICLONE``; False when unsupported so caller copies."""
+    with contextlib.ExitStack() as stack:
+        src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, src_fd)
+        dst_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+        try:
+            fcntl.ioctl(dst_fd, _FICLONE, src_fd)
+            os.fchmod(dst_fd, mode)
+            return True
+        except OSError as exc:
+            os.close(dst_fd)
+            dst_fd = -1
+            with contextlib.suppress(OSError):
+                os.unlink(target)
+            if exc.errno in _FICLONE_UNSUPPORTED:
+                return False
+            raise
+        finally:
+            if dst_fd >= 0:
+                os.close(dst_fd)
+
+
 def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None = None) -> dict:
     """Give the worktree its own real node_modules of hard links; never replaces an existing install."""
     store = store_root(repo)
@@ -1103,16 +1179,17 @@ def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None 
     if destination.exists() or destination.is_symlink():
         return {"state": "present"}
     # A killed dispatcher must not leave unknown output inside its worktree.
-    # Keep staging in the repository's local store even when blobs are configured on another device.
-    # Cross-device blobs use the existing copy fallback; publication remains one local rename.
-    staging = repo / ".git" / "dispatch-dep-store" / f"v{LAYOUT}" / "staging"
-    staging.mkdir(parents=True, exist_ok=True)
-    building = Path(tempfile.mkdtemp(prefix="materialize-", dir=staging))
+    # Keep staging in the repository's local store when on the same mount, or beside the checkout on
+    # the target mount when repo and worktree live on different mounts; publication stays one atomic rename.
+    building = _materialize_staging_dir(repo, site)
     building_str = str(building)
     blobs_dir = str(store / "blobs")
     made_dirs = {building_str}
     linked = 0
     copied = 0
+    can_link = _same_mount(_existing_dir(store), building)
+    can_reflink = True
+    link_fallback_logged = False
     try:
         for kind, rel, *rest in manifest["entries"]:
             target = f"{building_str}/{rel}"
@@ -1130,15 +1207,25 @@ def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None 
                 continue
             blob_name = rest[0]
             blob = f"{blobs_dir}/{blob_name[:2]}/{blob_name}"
-            if kind == "f":
+            if kind == "f" and can_link:
                 try:
                     os.link(blob, target)
                     linked += 1
                     continue
-                except OSError:
-                    LOGGER.warning("Cannot hard-link %s into the worktree; copying it", rel)
+                except OSError as exc:
+                    if exc.errno == errno.EXDEV:
+                        can_link = False
+                    if not link_fallback_logged:
+                        LOGGER.warning("Cannot hard-link %s into the worktree; copying it", rel)
+                        link_fallback_logged = True
+            mode = 0o700 if blob_name.endswith("x") else 0o600
+            if can_reflink and (kind == "f" or not can_link):
+                if _reflink_file(blob, target, mode):
+                    copied += 1
+                    continue
+                can_reflink = False
             shutil.copy2(blob, target)
-            os.chmod(target, 0o700 if blob_name.endswith("x") else 0o600)
+            os.chmod(target, mode)
             copied += 1
         os.rename(building, destination)
     except BaseException:
