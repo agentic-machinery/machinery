@@ -2606,11 +2606,25 @@ def _node_toolchain_reads(bin_dir: Path, *, home: Path, reject_root: Path, workt
     return reads
 
 
+_SYSTEM_PYTHONS = Path("/usr/local/lib")  # not-a-parameter: fixed system path
+
+
+def _trusted_base(base: Path, home: Path) -> bool:
+    """Whether a base is the system's Python, one of uv's own, or one that only root could have put in place."""
+    if base == Path("/usr") or base.parent == home / ".local/share/uv/python":
+        return True
+    if _SYSTEM_PYTHONS not in base.parents:
+        return False
+    owned = [os.lstat(folder) for folder in (base / "bin", base / "lib", base, *base.parents)]
+    return all(folder.st_uid == 0 and not folder.st_mode & 0o022 for folder in owned)
+
+
 def _worker_python(home: Path) -> tuple[Path | None, list[Path], str]:
     """The pinned worker Python behind ``~/.local/bin/python``: its folder, its read-only mounts and what the receipt says.
 
-    The mounts are that one folder and ``bin`` and ``lib`` of the base interpreter its ``pyvenv.cfg`` names. Any other
-    layout mounts nothing: a link or a ``home`` line that leads elsewhere never opens another host directory.
+    The mounts are that one folder and ``bin`` and ``lib`` of the base interpreter its ``pyvenv.cfg`` names. The base is a
+    trusted one (``_trusted_base``) and all these folders are real. Any other layout mounts nothing: a link or a ``home``
+    line that leads elsewhere never opens another host directory.
     """
     link, store = home / ".local/bin/python", home.resolve() / ".local/lib"
     if not os.path.lexists(link):
@@ -2622,8 +2636,9 @@ def _worker_python(home: Path) -> tuple[Path | None, list[Path], str]:
         config = dict(re.findall(r"(?m)^(\w+) *= *(.+?) *$", (root / "pyvenv.cfg").read_text(encoding="utf-8")))
         base = Path(config["home"]).parent
         # The mounts keep no directory links, so both the config and bin/python must name the real folder.
-        usable = (base.resolve(strict=True) == base and base not in _FORBIDDEN_TOOLCHAIN_ROOTS - {Path("/usr")}
-                  and (not base.is_relative_to(home.resolve()) or base.parent == home.resolve() / ".local/share/uv/python")
+        usable = (_trusted_base(base, home.resolve())
+                  and all(folder.resolve(strict=True) == folder and folder.is_dir()
+                          for folder in (root / "bin", base / "bin", base / "lib"))
                   and Path(os.readlink(root / "bin/python")).parent == base / "bin" and (root / "bin/python").is_file()
                   and any(base.glob("lib/python3.*/os.py")))
     except (OSError, RuntimeError, KeyError, IndexError, ValueError) as exc:
@@ -3501,10 +3516,6 @@ class _Boundary:
             }
         self.receipt["canary"] = {"targets": sorted({probe["path"] for probe in probes}), "passed": False}
         self.receipt["bwrap"] = str(sandbox.binary)
-        report_read, report_write = os.pipe()
-        go_read, go_write = os.pipe()
-        plan = {"report_fd": report_write, "go_fd": go_read, "probes": probes}
-        _write_private(boundary / "plan.json", json.dumps(plan).encode(), 0o444)
         # The private network namespace has no route out: every connection goes through the egress proxy.
         # -I: the projected canary and forwarder are copied beside the boundary. Neither uses PYTHONPATH;
         # the canary inserts its own store_contract directory. Output is the canary report, read after the probes.
@@ -3575,11 +3586,21 @@ class _Boundary:
             probe = ["/bin/sh", "-c", "exec python -I -c 'import sys; print(sys.prefix)'"]
             checked = wrap_argv_with_sandbox(probe, sandbox, bwrap_mounts=mounted)
             # The command is constant. Its mounts and environment are those of the launch below, without a login key.
-            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
-            started = subprocess.run(checked, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                     timeout=_CANARY_TIMEOUT, check=False)
+            try:
+                # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+                started = subprocess.run(checked, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                         text=True, timeout=_CANARY_TIMEOUT, check=False)
+            except subprocess.TimeoutExpired:  # its own text holds the whole command line
+                raise Refused(f"worker_python_does_not_start: no answer in {_CANARY_TIMEOUT} seconds") from None
+            except OSError as exc:
+                raise Refused(f"worker_python_does_not_start: {exc.strerror or type(exc).__name__}") from None
             if started.returncode != 0 or started.stdout.strip() != str(worker_python):
                 raise Refused(f"worker_python_does_not_start: exit {started.returncode}: {started.stderr.strip()[-200:]}")
+        # After the Python probe: a refusal there leaves no pipe open.
+        report_read, report_write = os.pipe()
+        go_read, go_write = os.pipe()
+        plan = {"report_fd": report_write, "go_fd": go_read, "probes": probes}
+        _write_private(boundary / "plan.json", json.dumps(plan).encode(), 0o444)
         env.update(AGY_APP_DATA_DIR=str(app), **{name: os.environ[name] for name in _AGY_AUTH if name in os.environ})
         try:
             # argv comes from wrap_argv_with_sandbox and env["PATH"]'s node_bin is a canonical,
