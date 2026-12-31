@@ -230,14 +230,13 @@ def clone_tree(seed_tree: Path, target: Path, *, timeout: float) -> None:
 
 def cleanup_worktree_attempt(repo: Path, path: Path, *, timeout: float, delete_branch: str | None = None) -> None:
     """Best-effort removal of a partial worktree attempt and its newly created branch, if any."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        with suppress(OSError):
+            path.unlink()
+    else:
+        shutil.rmtree(path, ignore_errors=True)
     with suppress(SharedCheckoutError):
-        if _git_raw(["-C", str(repo), "worktree", "remove", "--force", str(path)], timeout=timeout).returncode != 0:
-            if path.is_symlink() or (path.exists() and not path.is_dir()):
-                with suppress(OSError):
-                    path.unlink()
-            else:
-                shutil.rmtree(path, ignore_errors=True)
-            _git_raw(["-C", str(repo), "worktree", "prune"], timeout=timeout)
+        _git_raw(["-C", str(repo), "worktree", "prune"], timeout=timeout)
         if delete_branch is not None:
             _git_raw(["-C", str(repo), "branch", "-D", delete_branch], timeout=timeout)
 
