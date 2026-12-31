@@ -13,7 +13,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -148,7 +148,7 @@ def read_session_streams(
     clock = now or datetime.now(UTC)
     try:
         database = SessionStreamDatabase(path)
-        with database.connect(read_only=True) as conn:
+        with closing(database.connect(read_only=True)) as conn:
             rows = conn.execute(
                 """
                 SELECT l.stream_id, l.holder_agent, l.holder_task_id,

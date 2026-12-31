@@ -521,6 +521,7 @@ class SnapshotStoreWriter:
         _ensure_real_dir(self.db_path.parent)
         if not _is_regular_or_missing(self.db_path):
             raise SnapshotStoreWriteError("snapshot_db_not_regular")
+        conn = None
         try:
             conn = sqlite3.connect(
                 str(self.db_path),
@@ -533,6 +534,9 @@ class SnapshotStoreWriter:
             conn.execute("PRAGMA wal_autocheckpoint=100")
             conn.executescript(_DDL)
         except (OSError, sqlite3.Error) as exc:
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.close()
             raise SnapshotStoreWriteError(f"snapshot_store_open_failed:{type(exc).__name__}") from exc
         self._conn = conn
         return conn
@@ -777,6 +781,19 @@ def _note_read(db_path: Path, key: str) -> None:
             os.close(fd)
 
 
+@dataclass(slots=True)
+class _ReaderConnection:
+    """Owned by one thread's cache and by any read still fetching its result."""
+
+    identity: tuple[int, int]
+    conn: sqlite3.Connection
+
+    def __del__(self) -> None:
+        # The SQLite statement cache can form cycles. Close when the owner goes away.
+        with suppress(sqlite3.Error):
+            self.conn.close()
+
+
 class SnapshotStoreReader:
     """Strictly read-only SQLite WAL reader with per-thread connection reuse.
 
@@ -787,54 +804,37 @@ class SnapshotStoreReader:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._local = threading.local()
-        self._all_conns_lock = threading.Lock()
-        self._all_conns: list[sqlite3.Connection] = []
 
-    def _connection(self) -> sqlite3.Connection | None:
+    def _connection(self) -> _ReaderConnection | None:
         try:
             info = os.stat(self.db_path)
         except OSError:
-            self._close_thread_conn()
+            self._local.entry = None
             return None
+        local = self._local
         if not stat.S_ISREG(info.st_mode):
-            self._close_thread_conn()
+            local.entry = None
             return None
         identity = (info.st_dev, info.st_ino)
-        cached: tuple[tuple[int, int], sqlite3.Connection] | None = getattr(self._local, "entry", None)
-        if cached is not None and cached[0] == identity:
-            return cached[1]
-        self._close_thread_conn()
+        cached: _ReaderConnection | None = getattr(local, "entry", None)
+        if cached is not None and cached.identity == identity:
+            return cached
+        # Release the previous inode before opening its replacement.
+        local.entry = cached = None
         try:
             uri = self.db_path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=_READ_BUSY_TIMEOUT_MS / 1000.0)
+            # Queries stay thread-local. Shutdown can release an idle connection from another thread.
+            conn = sqlite3.connect(uri, uri=True, timeout=_READ_BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False)
+            entry = _ReaderConnection(identity, conn)
             conn.execute("PRAGMA query_only=ON")
         except (OSError, sqlite3.Error):
             return None
-        self._local.entry = (identity, conn)
-        with self._all_conns_lock:
-            self._all_conns.append(conn)
-        return conn
-
-    def _close_thread_conn(self) -> None:
-        cached = getattr(self._local, "entry", None)
-        if cached is None:
-            return
-        self._local.entry = None
-        conn = cached[1]
-        with self._all_conns_lock:
-            if conn in self._all_conns:
-                self._all_conns.remove(conn)
-        with suppress(sqlite3.Error):
-            conn.close()
+        local.entry = entry
+        return entry
 
     def close(self) -> None:
-        self._close_thread_conn()
-        with self._all_conns_lock:
-            conns = list(self._all_conns)
-            self._all_conns.clear()
-        for conn in conns:
-            with suppress(sqlite3.Error):
-                conn.close()
+        # Drop all idle entries. In-flight reads hold their own entry until the fetch finishes.
+        self._local = threading.local()
 
     def read_snapshot(
         self,
@@ -844,11 +844,11 @@ class SnapshotStoreReader:
     ) -> SnapshotRecord | None:
         if key in SNAPSHOT_SPECS_BY_KEY:
             _note_read(self.db_path, key)
-        conn = self._connection()
-        if conn is None:
+        entry = self._connection()
+        if entry is None:
             return None
         try:
-            row = conn.execute(
+            row = entry.conn.execute(
                 """
                 SELECT s.key, s.schema_version, s.status_code, s.content_type, s.body,
                        s.etag, s.collected_at, s.observed_at, s.stale_after_s, s.unavailable,
@@ -861,7 +861,7 @@ class SnapshotStoreReader:
                 (_VISIBILITY_KEY, key, schema_version),
             ).fetchone()
         except sqlite3.Error:
-            self._close_thread_conn()
+            self._local.entry = None
             return None
         if row is None:
             return None
@@ -870,11 +870,11 @@ class SnapshotStoreReader:
     def read_page_view(self, name: str) -> SnapshotRecord | None:
         """Read a projection and its canonical metadata in a single WAL snapshot."""
         _note_read(self.db_path, _PAGES_KEY)
-        conn = self._connection()
-        if conn is None:
+        entry = self._connection()
+        if entry is None:
             return None
         try:
-            row = conn.execute(
+            row = entry.conn.execute(
                 """
                 SELECT s.key, s.schema_version, s.status_code, s.content_type, v.body,
                        v.etag, s.collected_at, s.observed_at, s.stale_after_s, s.unavailable,
@@ -890,6 +890,7 @@ class SnapshotStoreReader:
             row = None
         if row is not None and isinstance(row[4], bytes) and compute_etag(row[4]) == row[5]:
             return self._record(row, page_view=name)
+        del entry  # The fallback checks the inode again and may need a new connection.
         return self.read_snapshot(_PAGES_KEY)
 
     @staticmethod
@@ -948,11 +949,11 @@ class SnapshotStoreReader:
         return proof
 
     def read_heartbeat(self) -> CollectorHeartbeat | None:
-        conn = self._connection()
-        if conn is None:
+        entry = self._connection()
+        if entry is None:
             return None
         try:
-            row = conn.execute(
+            row = entry.conn.execute(
                 """
                 SELECT pid, started_at, heartbeat_at, cycle_count,
                        rss_bytes, cpu_seconds, last_write_error
@@ -961,7 +962,7 @@ class SnapshotStoreReader:
                 """
             ).fetchone()
         except sqlite3.Error:
-            self._close_thread_conn()
+            self._local.entry = None
             return None
         if row is None:
             return None
@@ -976,11 +977,11 @@ class SnapshotStoreReader:
         )
 
     def read_statuses(self) -> list[CollectorJobStatus]:
-        conn = self._connection()
-        if conn is None:
+        entry = self._connection()
+        if entry is None:
             return []
         try:
-            rows = conn.execute(
+            rows = entry.conn.execute(
                 """
                 SELECT key, last_attempt_at, last_success_at, last_error,
                        last_duration_ms, consecutive_failures, state
@@ -989,7 +990,7 @@ class SnapshotStoreReader:
                 """
             ).fetchall()
         except sqlite3.Error:
-            self._close_thread_conn()
+            self._local.entry = None
             return []
         return [
             CollectorJobStatus(

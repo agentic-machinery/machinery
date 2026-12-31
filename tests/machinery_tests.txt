@@ -353,6 +353,7 @@ tests/api/test_session_router_path_safety.py
 tests/api/test_session_streams_api.py
 tests/api/test_slow_request_logging.py
 tests/api/test_snapshot_collector.py
+tests/api/test_snapshot_reader_threads.py
 tests/api/test_snapshot_store.py
 tests/api/test_state_roots.py
 tests/api/test_subscriptions.py
