@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from collections import deque
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -294,6 +295,19 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args[:2] == ["journal", "list"]:
+    if os.environ.get("DIGEST_FAKE_JOURNAL_FAIL") == "list":
+        sys.exit(1)
+    assert args[args.index("--project") + 1] == "fleet"
+    assert args[args.index("--type") + 1] == "note" and "--json" in args
+    limit = int(args[args.index("--limit") + 1])
+    offset = int(args[args.index("--offset") + 1])
+    assert 1 <= limit <= 100
+    path = Path(os.environ["DIGEST_FIXTURE"], "journal-writes.json")
+    keys = list(reversed(json.loads(path.read_text()))) if path.exists() else []
+    entries = [{"source_key": key} for key in keys[offset:offset + limit]]
+    print(json.dumps({"schema": "journal.v1", "total": len(keys), "entries": entries}))
+    sys.exit(0)
 if args[:2] == ["journal", "add"]:
     assert args[2:6] == ["--project", "fleet", "--type", "note"]
     assert args[6] == "--headline" and args[8].startswith("--body=") and args[9] == "--source-key"
@@ -594,6 +608,72 @@ def test_one_entry_per_day_for_many_kinds_retry_and_partial(journal, destination
     assert len(partial_notes) == len(notes) + 1
     assert _publish(partial_dir, partial_day).returncode == 1
     assert destinations("journal") == partial_notes
+
+
+def test_backfill_recognizes_only_completed_legacy_days(journal, destinations, tmp_path):
+    directory = journal()
+    assert _run(directory) == 0
+    key = f"error-digest:{_DAY}:{'a' * 64}"
+    legacy = {f"{key}:part:2": "details", f"{key}:part:1": "summary"}
+    legacy.update({f"other:{i}": "later note" for i in range(100)})
+    notes = tmp_path / "journal-writes.json"
+    notes.write_text(json.dumps(legacy))
+    next_day = date(2025, 2, 2)
+    digest._publish_run(next_day, directory, "devops", backfill=True, max_new=20)
+    published = destinations("journal")
+    assert published.keys() - legacy.keys() == {f"error-digest:{next_day}"}
+    digest._publish_run(next_day, directory, "devops", backfill=True, max_new=20)
+    assert destinations("journal") == published
+
+    # Continuations alone mean the old writer did not finish.
+    del published[f"{key}:part:1"]
+    notes.write_text(json.dumps(published))
+    digest._publish_run(next_day, directory, "devops", backfill=True, max_new=20)
+    assert destinations("journal").keys() - published.keys() == {f"error-digest:{_DAY}"}
+
+
+def test_journal_skips_oversized_kind_and_fills_ten_slots_in_rank_order(journal, destinations):
+    rows = [_entry("|" * 1000, PRIORITY="3", MESSAGE="oversized")] * 12
+    for count, label in enumerate("abcdefghijk", 1):
+        rows.extend([_entry(PRIORITY="3", MESSAGE=f"failed {label}")] * count)
+    directory = journal(rows)
+    result = _publish(directory)
+    assert result.returncode == 0, result.stderr
+    body = _journal_body(destinations("journal"), _DAY)
+    assert len(body) <= 2000
+    assert [line[-1] for line in body.splitlines() if line.startswith("- ")] == list("kjihgfedcb")
+    assert "2 more new kinds" in body
+
+
+def test_unreadable_journal_history_blocks_replay_of_saved_day(journal, destinations, monkeypatch):
+    directory = journal()
+    assert _run(directory) == 0
+    monkeypatch.setenv("DIGEST_FAKE_JOURNAL_FAIL", "list")
+    assert _publish(directory).returncode == 1
+    assert f"error-digest:{_DAY}" not in destinations("journal")
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_publish_ranks_shared_signature_once_with_combined_count(journal, destinations, monkeypatch, retry):
+    common = _entry("", PRIORITY="4", SYSLOG_IDENTIFIER="writer", MESSAGE="shared warning")
+    directory = journal([common, common, {**common, "_SYSTEMD_UNIT": "daemon.service"}]
+                        + [_entry(PRIORITY="4", MESSAGE="other warning")] * 2)
+    if retry:
+        monkeypatch.setenv("DIGEST_FAKE_JOURNAL_FAIL", "1")
+        assert _publish(directory).returncode == 1
+        assert not destinations("journal")
+        assert len(destinations("fleet")) == 1
+        monkeypatch.delenv("DIGEST_FAKE_JOURNAL_FAIL")
+    result = _publish(directory)
+    assert result.returncode == 0, result.stderr
+    proposals = destinations("fleet")
+    sig = digest.signature("journal", "ident:writer", "warning", "shared warning")
+    assert len(proposals) == 1 and f"{sig} (3)" in next(iter(proposals.values()))
+    note = _journal_entry(destinations("journal"), _DAY)
+    assert "4 warnings" in note.splitlines()[0] and "(2 new)" in note.splitlines()[0]
+    rows = [line for line in note.splitlines() if line.startswith("- ")]
+    assert len(rows) == 2 and f"{sig} (3)" in rows[0] and "other warning" in rows[1]
+    assert "0 more new kinds" in note
 
 
 def _xino_warning(path):
