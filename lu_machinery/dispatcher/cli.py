@@ -2210,7 +2210,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     # Allocate the ordinary hold's nonce before its first full check, which can itself take
     # the admission lock. A retry or turn keeps the nonce it already owns.
     start_nonce = turn_run_nonce or ticket_nonce
-    if start_nonce is None and not args.dry_run:
+    if start_nonce is None and not (placed or args.dry_run):
         start_nonce = uuid.uuid4().hex
         if submission is not None:
             submission.pending_nonce = start_nonce
