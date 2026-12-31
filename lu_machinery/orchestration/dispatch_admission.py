@@ -126,7 +126,9 @@ memory pool (#2107), along with release and applicable meter holds.
 * **Raw slice use is reported, not enforced.** When ``lu-dispatch.slice`` is
   active, the admission line adds its current memory, file cache included,
   against ``MemoryMax``. An inactive or missing slice omits that clause. The
-  check above enforces the slice's non-cache use against its ``memory.high``.
+  reservation check and the worker start threshold use non-cache memory.
+  At or above ``DISPATCH_WORKER_START_PERCENT`` of the workers' ``memory.high``,
+  local starts wait. Explicit owner orders still face the reservation check.
 
 Without ``/proc`` (macOS) memory and CPU are ``unknown``. Write admission skips
 unknown host readings. Local read-only work defers until load can be measured.
@@ -268,6 +270,8 @@ ENV_TEST_SLOT_MEM_GIB = "DISPATCH_TEST_SLOT_MEM_GIB"
 ENV_POOL_BURST_MARGIN_GIB = "DISPATCH_POOL_BURST_MARGIN_GIB"
 ENV_WRITE_ADMISSION_HEADROOM_GIB = "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB"
 ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
+ENV_WORKER_START_PERCENT = "DISPATCH_WORKER_START_PERCENT"
+_DEFAULT_WORKER_START_PERCENT = 70  # not-a-parameter: fallback for the runtime setting, 30 December replay (#2960)
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
 ENV_DISK_REFUSE_USED_PERCENT = "DISPATCH_DISK_REFUSE_USED_PERCENT"
 ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
@@ -350,6 +354,7 @@ DISK_GUARD_REUSE_SKIP = "dispatch reuses an existing worktree"
 ENV_ADMISSION_FILE = "DISPATCH_ADMISSION_ENV_FILE"
 ADMISSION_ENV_FILE_NAME = "dispatch-admission.env"
 _THRESHOLD_ENV_NAMES = (
+    ENV_WORKER_START_PERCENT,
     ENV_MAX_LIVE_WRITE_WORKERS,
     ENV_WRITE_SCALER_FLOOR,
     ENV_WRITE_SCALER_CEILING,
@@ -515,6 +520,7 @@ class Thresholds:
     # lowering worker cold booking to p50 must keep write burst accounting anchored to the p95 baseline (#2960).
     burst_credit_ceilings: tuple[tuple[str, int], ...] = ()
     worker_burst_baselines: tuple[tuple[str, int], ...] = ()
+    worker_start_percent: int | None = _DEFAULT_WORKER_START_PERCENT
     server_full: server_full.Limits = _DEFAULT_SERVER_FULL
     _max_live_orchestrators_ceiling: int = field(
         default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
@@ -843,6 +849,7 @@ class AdmissionDecision:
     # Resolved per-slot reserve before any higher charge retained by existing locks.
     test_slot_mem_gib: float | None = None
     test_slot_mem_basis: str | None = None
+    start_pressure: dict[str, Any] | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -1014,6 +1021,8 @@ class AdmissionDecision:
                 f"dispatch admission deferred for a {self.mode} worker: {details}. "
                 "Retry when kernel memory pressure recovers; --force-admission cannot override the memory PSI gate."
             )
+        if self.start_pressure is not None:
+            return f"dispatch admission deferred for a {self.mode} worker: {details}. Retry when worker memory falls."
         if self.load_defer is not None:
             return f"dispatch admission deferred for a {self.mode} worker: {details}."
         return (
@@ -1059,11 +1068,13 @@ class AdmissionDecision:
                     or self.orchestrator_cap_refused
                     or self.release_pause_refused
                     or self.memory_pressure_refused
+                    or self.start_pressure is not None
                 )
             ),
             "force_reason": force_reason,
             "failures": list(self.failures),
             "limits_hit": list(self.limits_hit),
+            **({"start_pressure": self.start_pressure} if self.start_pressure is not None else {}),
             "live_write_workers": self.live_write_workers,
             "placed_write_workers": self.placed_write_workers,
             "live_workers": len(self.live_worker_ids),
@@ -1556,6 +1567,19 @@ def parse_admission_env(text: str, names: Iterable[str]) -> dict[str, str]:
     return values
 
 
+def _worker_start_percent(raw: str | None) -> int | None:
+    if raw is None:
+        return _DEFAULT_WORKER_START_PERCENT
+    value = raw.strip().lower()
+    if value == "off":
+        return None
+    if re.fullmatch(r"[0-9]{1,3}", value) and 1 <= int(value) <= 100:
+        return int(value)
+    _logger.warning("dispatch admission: invalid %s (expected 1..100 or off), using %d%%",
+                    ENV_WORKER_START_PERCENT, _DEFAULT_WORKER_START_PERCENT)
+    return _DEFAULT_WORKER_START_PERCENT
+
+
 def load_thresholds(
     environ: Mapping[str, str] | None = None,
     *,
@@ -1566,7 +1590,7 @@ def load_thresholds(
     By default the deployment env file is read only when ``environ`` is ``None`` (live
     process environment); pass ``include_env_file=True`` when evaluating a projected child
     environment that should resolve ``dispatch-admission.env`` the same way the child will.
-    Invalid values raise ``ValueError``.
+    Invalid values raise ``ValueError`` except worker start pressure, which warns and uses its default.
     """
     live = (environ is None) if include_env_file is None else include_env_file
     process_env = os.environ if environ is None else environ
@@ -1602,6 +1626,9 @@ def load_thresholds(
             f"{ENV_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN}={raw_unknown!r} must be a positive whole number"
         )
     limits = Thresholds(
+        worker_start_percent=_worker_start_percent(
+            process_env.get(ENV_WORKER_START_PERCENT, file_env.get(ENV_WORKER_START_PERCENT))
+        ),
         max_live_write_workers=int(
             _env_number(env, ENV_MAX_LIVE_WRITE_WORKERS, defaults.max_live_write_workers, integer=True)
         ),
@@ -4927,7 +4954,7 @@ def _journal_refusal_reason(decision: AdmissionDecision | None) -> str | None:
         return "worker_cap"
     if "load " in joined:
         return "load_limit"
-    return "refused"
+    return "worker_start_pressure" if decision.start_pressure is not None else "refused"
 
 
 def observe_pressure(
@@ -5070,6 +5097,17 @@ def _observe_local(
     decision: AdmissionDecision, limits: Thresholds, started: float, *, record: bool, orchestrator: bool,
     trial_phase: str | None, pressure: dict[str, Any] | None = None,
 ) -> AdmissionDecision:
+    # Use the same sample as the reservation check, even when the outer pool binds. Only a
+    # finite worker MemoryHigh defines this ratio. Missing counters keep the pool's existing verdict.
+    worker = decision.pool.dispatch if decision.pool is not None else None
+    limit = limits.worker_start_percent
+    if worker is not None and worker.high and limit is not None and worker.nonreclaimable * 100 >= worker.high * limit:
+        share = worker.nonreclaimable * 100 / worker.high
+        reason = f"{SLICE_UNIT} non-cache use {share:g}% of MemoryHigh (start limit {limit}%)"
+        decision = replace(
+            decision, admitted=False, failures=(*decision.failures, LimitFailure("worker_memory_pool", reason)),
+            start_pressure={"group": SLICE_UNIT, "share_pct": share, "limit_pct": limit, "reason": reason},
+        )
     shadow = observe_pressure(
         decision.probe, limits, phase="evaluate", decision=decision, record=record,
         pressure=pressure, mode=decision.mode, orchestrator=orchestrator, memory_psi=decision.memory_psi,

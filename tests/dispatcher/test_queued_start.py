@@ -2108,3 +2108,89 @@ def create_worktree(*args, **kwargs):
     assert len(launches.read_text().splitlines()) == 2
     assert (host.tasks / "next.prompt").read_text().strip().endswith("work for next")
     assert (host.tasks / "last.prompt").read_text().strip().endswith("work for last")
+
+
+@pytest.fixture
+def pressure_dispatch(tmp_path, monkeypatch, configured_roots):
+    """Run real CLI admission and park the waiter. Stop at publication, before worktree creation."""
+    import io
+    import sys
+
+    from lu_machinery.dispatcher import cli, git, host_admission, ownership, providers, store
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    _isolated_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "LU_AGY_REVIEW_BROKER", "SESSION_EPIC",
+                "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("DISPATCH_WORKER_START_PERCENT", "70")
+    monkeypatch.setattr(cli, "choose_account", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "plan_placement", lambda *_a, **_k: (None, (0, frozenset())))
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt", "b", "0" * 40))
+    sample = adm.pool_headroom.SliceMemory(90 << 30, 0, 150 << 30, None)
+    published = []
+
+    def stop(task, nonce):
+        published.append(store.read(task, nonce))
+        raise host_admission.Refused("test stops after admission", 0)
+
+    monkeypatch.setattr(cli, "_announce", stop)
+
+    def start(task, used, *flags):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(task.encode())))
+        inner = adm.pool_headroom.SliceMemory(used << 30, 0, 100 << 30, None)
+        monkeypatch.setattr(adm, "probe_pool", lambda gib: adm.pool_headroom.PoolCheck(
+            int(gib * 2**30), memory=sample, dispatch=inner))
+        return cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+                         "--repo", "public", "--task-id", task, "--prompt", task, *flags], initialize_process=True)
+
+    return start, published
+
+
+def test_start_pressure_queues_once_and_carries_peak_through_retry(pressure_dispatch, monkeypatch, capsys):
+    """The queue must report the sample and retain the worst retry after its ticket disappears."""
+    from lu_machinery.dispatcher import store
+
+    start, published = pressure_dispatch
+    since = datetime.now(UTC) - timedelta(minutes=6)
+    monkeypatch.setattr(store, "now", since.isoformat)
+    assert start("reader", 72) == 0
+    [ticket] = queue.tickets()
+    message = capsys.readouterr().err
+    assert "lu-dispatch.slice" in message and "72%" in message and "70%" in message
+    assert start("reader", 72) == 0 and len(queue.tickets()) == 1
+    own = f"{ticket['file']}:{ticket['run_nonce']}"
+    monkeypatch.setenv(queue.TICKET_ENV, own)
+    assert start("reader", 81) == os.EX_TEMPFAIL
+    monkeypatch.setenv(queue.TICKET_ENV, own)
+    assert start("reader", 74) == os.EX_TEMPFAIL
+    [waiting] = queue.tickets()
+    assert queue.view(waiting)["start_pressure_wait"]["share_pct"] == 74
+    assert not published
+    monkeypatch.setenv(queue.TICKET_ENV, own)
+    start("reader", 65)
+    [record] = published
+    assert record["run_nonce"] == ticket["run_nonce"]
+    wait = record["admission"]["start_pressure_wait"]
+    admitted = datetime.fromisoformat(record["started_at"])
+    assert wait["peak_pct"] == 81 and wait["duration_s"] == (admitted - since).total_seconds()
+
+
+def test_start_pressure_exempts_only_direct_owner_and_preserves_reservations(pressure_dispatch, monkeypatch):
+    """Inherited owner priority must still wait. A direct order still needs room."""
+    from lu_machinery.dispatcher import ownership
+
+    start, published = pressure_dispatch
+    flags = ("--priority", "owner", "--priority-reason", "requested")
+    start("direct", 72, *flags)
+    assert [record["task_id"] for record in published] == ["direct"]
+    assert start("full", 100, *flags, "--no-queue") == 3
+    _write_live_owner_record("parent", mode="read-only")
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "parent")
+    assert start("child", 72) == 0
+    [ticket] = queue.tickets()
+    assert ticket["priority_inherited"] and ticket["start_pressure_wait"]["share_pct"] == 72

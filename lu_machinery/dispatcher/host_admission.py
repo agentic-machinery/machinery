@@ -183,6 +183,7 @@ def evaluate(
     record_shadow=True,
     update_write_limit=False,
     trial_phase=None,
+    check_start_pressure=True,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
@@ -190,6 +191,10 @@ def evaluate(
     removes its own worktree at settlement (worker._reap_settled), so no reaper runs here.
     """
     root = tasks_dir()
+    if not check_start_pressure:
+        # Planning and queue hints grant no start. For direct orders the locked check
+        # reuses this same threshold snapshot, including the single exemption.
+        thresholds = replace(thresholds or legacy.load_thresholds(), worker_start_percent=None)
     if update_write_limit and mode in legacy.WRITE_CAPABLE_MODES and not (placed or orchestrator):
         thresholds = thresholds or legacy.load_thresholds()
         update_write_limit = thresholds.write_scaler is not None
@@ -214,7 +219,7 @@ def evaluate(
 
 
 def allows(decision, force_reason):
-    """Force may override host checks, except disk, subscription meter, fleet orchestrator cap, release pause, and memory PSI."""
+    """Force may override host checks, except disk, subscription meter, fleet orchestrator cap, release pause, PSI and start pressure."""
     return decision.admitted or (
         force_reason is not None and not (
             decision.disk_refused
@@ -222,6 +227,7 @@ def allows(decision, force_reason):
             or decision.orchestrator_cap_refused
             or decision.release_pause_refused
             or decision.memory_pressure_refused
+            or decision.start_pressure is not None
         )
     )
 
@@ -267,7 +273,7 @@ def _capacity_refusal_reason(decision: legacy.AdmissionDecision) -> RefusalReaso
         return RefusalReason.TURN_CAP
     if decision.meter_refused:
         return RefusalReason.SUBSCRIPTION_CAPACITY
-    if decision.memory_pressure_refused:
+    if decision.memory_pressure_refused or decision.start_pressure is not None:
         return RefusalReason.HOST_CAPACITY
     return None
 
@@ -318,7 +324,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False, recor
 
 
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False,
-          keeps_line=False):
+          keeps_line=False, direct_owner=False):
     """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
 
     Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
@@ -332,6 +338,8 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
         )
         gates = {"disk_guard": disk_guard, "orchestrator": orchestrator is not None, "agent": resolved_agent,
                  "model": resolved_model, "placed": placed, "keeps_line": keeps_line}
+        if direct_owner:
+            gates["check_start_pressure"] = False
         decision = evaluate(
             mode, sweep=not dry_run, meter=meter, budget=budget, budget_error=budget_error,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
@@ -551,7 +559,7 @@ def plan_placement(
                 sweep=False,
                 thresholds=limits,
                 disk_guard=(mode in legacy.WRITE_CAPABLE_MODES),
-                record_shadow=False, trial_phase=None if dry_run else "placement",
+                check_start_pressure=False, record_shadow=False, trial_phase=None if dry_run else "placement",
             )
             if not allows(local, "forced" if forced else None):
                 main_refusal = next(iter(local.limits_hit), "local_capacity")
@@ -1401,7 +1409,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate=None, on_published=None, write_scope=None, keeps_line=False, priority_fields=None):
+            gate=None, on_published=None, write_scope=None, keeps_line=False, priority_fields=None, pressure_wait=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1516,6 +1524,10 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         if getattr(spec, "agy_account", None) is not None:
                             hold["agy_account"] = spec.agy_account
                     hold["admission"] = current.to_record(force_reason=force_reason)
+                    if pressure_wait:
+                        from lu_machinery.dispatcher import queue
+
+                        hold["admission"].update(queue.pressure_fields(pressure_wait, None, owner["admitted_at"]))
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()
                         if placement_decision.overridden is not None:  # main admitted it; the reason passed the peer's load

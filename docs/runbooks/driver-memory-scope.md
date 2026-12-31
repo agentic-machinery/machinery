@@ -588,6 +588,9 @@ check of both groups is skipped and the reason appears in the admitted line and 
 warning (admission) or on stderr (data tier). When `lu-dispatch.slice` has no limit
 or no memory files, because no worker runs, `lu.slice` alone decides. When its files
 exist but cannot be read, the start is refused as an unknown host reading.
+New local workers also [wait at the worker start threshold](admission-psi-shadow.md#worker-starts-at-the-soft-limit-2960)
+based on observed non-cache use of the inner group alone. That check changes
+neither group limit and does not apply to test-slot claims or the nightly data tier.
 Persistent charges therefore remain visible after a writer exits. Samples are
 observations, not reservations or guarantees against concurrent growth.
 
