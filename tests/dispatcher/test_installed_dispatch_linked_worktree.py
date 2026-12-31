@@ -264,10 +264,11 @@ def usage_error():
     cli.main(["dispatch"])
 
 
-helps = {name: run(lambda name=name: entry(*name.split(), "--help")) for name in ["", *commands]}
 usage = run(usage_error)
+usage_loaded = sorted(name for name in sys.modules if name.startswith("lu_machinery."))
+helps = {name: run(lambda name=name: entry(*name.split(), "--help")) for name in ["", *commands]}
 loaded = sorted(name for name in sys.modules if name == "lu_machinery" or name.startswith("lu_machinery."))
-print(json.dumps({"helps": helps, "usage": usage, "loaded": loaded}))
+print(json.dumps({"helps": helps, "usage": usage, "usage_loaded": usage_loaded, "loaded": loaded}))
 """
 
 
@@ -307,6 +308,8 @@ def test_help_and_usage_errors_load_no_execution_module(tmp_path, monkeypatch):
         [example] = [words for words in examples if words[words.index("--agent") + 1] in ("sol", "codex")]
         assert example[example.index("--model") + 1] == "vendor-coder-9"
     assert report["usage"]["code"] == 2 and "usage:" in report["usage"]["stderr"], report["usage"]
+    assert "lu_machinery.review.model_catalog" not in report["usage_loaded"]
+    assert "lu_machinery.config_layer.agent_defaults" not in report["usage_loaded"]
     assert set(report["loaded"]) <= _HELP_MODULES, sorted(set(report["loaded"]) - _HELP_MODULES)
 
     assert tuple(sorted(git.SPARSE_EXCLUDE_DEFAULT)) == cli._SPARSE_EXCLUDE_DEFAULT
@@ -314,6 +317,15 @@ def test_help_and_usage_errors_load_no_execution_module(tmp_path, monkeypatch):
     assert get_args(ReviewAccess) == cli._REVIEW_ACCESS
     assert watchdog.DEFAULT_SILENCE_TIMEOUT_S == cli._SILENCE_TIMEOUT_S
     assert watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S == cli._INITIAL_RESPONSE_TIMEOUT_S
+
+
+def test_invalid_help_configuration_does_not_break_task_status(sandbox, tmp_path):
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    (directory / "model_catalog.yaml").write_text("execution_routing: {lexical_review: {effort: invalid}}\n")
+    sandbox.env["LU_CONFIG_DIR"] = str(directory)
+    result = sandbox.cli("status", "missing-one", "missing-two", expected=2)
+    assert [json.loads(line)["error"] for line in result.stdout.splitlines()] == ["task_not_found"] * 2
 
 
 def _source(code: Path) -> Path:

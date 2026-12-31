@@ -128,8 +128,9 @@ class _ModelHelp(argparse.RawDescriptionHelpFormatter):
             "advised": routes["claude_advised"]["model_id"],
         }
 
-    def _expand_help(self, action):
-        return super()._expand_help(action).format_map(self._models)
+    def _split_lines(self, text, width):
+        # argparse also calls _expand_help while adding arguments. Only rendering needs settings.
+        return super()._split_lines(text.format_map(self._models), width)
 
     def _fill_text(self, text, width, indent):
         return super()._fill_text(text.format_map(self._models), width, indent)
