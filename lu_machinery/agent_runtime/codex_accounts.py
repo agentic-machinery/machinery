@@ -39,20 +39,16 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     _read_private_json,
 )
 from lu_machinery.common import json_depth, user_config
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+from lu_machinery.config_layer.loader import load_packaged_config
 
-DEFAULT_CODEX_ACCOUNT = "sub"
-# Routes are account {a, b} x kind {sub, api}. Account a keeps its original labels, "sub"
-# (the default home) and "api"; every other route is bound by its own entry, under its
-# recorded label, in the private codex_accounts.json.
-CODEX_BOUND_ACCOUNTS = ("api", "b-sub", "b-api")
+DEFAULT_CODEX_ACCOUNT = "sub"  # not-a-parameter: stored identity of the user's own home
+# Compatibility snapshots for readers with fixed pool keys. Selection reads the live configuration.
+_PACKAGED = load_packaged_config("agent_defaults.yaml").data["accounts"]["codex"]
+CODEX_BOUND_ACCOUNTS = tuple(_PACKAGED["bound_accounts"])
 CODEX_ACCOUNT_LABELS = (DEFAULT_CODEX_ACCOUNT, *CODEX_BOUND_ACCOUNTS)
-# Routes logged in with a ChatGPT subscription, so each has its own plan usage window.
-# The "api" routes are billed per token and have none.
-CODEX_SUBSCRIPTION_ACCOUNTS = (DEFAULT_CODEX_ACCOUNT, "b-sub")
-# Accepted spellings, resolved to the recorded label before anything else reads them.
-CODEX_ACCOUNT_ALIASES = {"a-sub": "sub", "a-api": "api", "b": "b-sub"}
-# Account a's routes keep their original behaviour; account b's must show a login at admission.
-_LOGIN_PROBED_ACCOUNTS = ("b-sub", "b-api")
+CODEX_SUBSCRIPTION_ACCOUNTS = tuple(_PACKAGED["subscription_accounts"])
+CODEX_ACCOUNT_ALIASES = dict(_PACKAGED["aliases"])
 _LOGIN_STATUS_TIMEOUT_S = 30
 _AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 # The address Codex sends a renewal to. This one is no web address: Codex refuses it before it opens a connection, so
@@ -96,13 +92,19 @@ class CodexAccountBinding:
     budget_usd: Decimal
 
 
-def resolve_codex_account_label(raw: object) -> str:
+def _accounts(environ: Mapping[str, str] | None) -> dict[str, Any]:
+    row: dict[str, Any] = load_agent_defaults(env=environ)["accounts"]["codex"]
+    return row
+
+
+def resolve_codex_account_label(raw: object, environ: Mapping[str, str] | None = None) -> str:
     if raw is None:
         return DEFAULT_CODEX_ACCOUNT
-    if isinstance(raw, str) and raw in CODEX_ACCOUNT_LABELS:
-        return raw
-    if isinstance(raw, str) and raw in CODEX_ACCOUNT_ALIASES:
-        return CODEX_ACCOUNT_ALIASES[raw]
+    if isinstance(raw, str):
+        row = _accounts(environ)
+        label = row["aliases"].get(raw, raw)
+        if label == DEFAULT_CODEX_ACCOUNT or label in row["bound_accounts"]:
+            return str(label)
     raise CodexAccountRefused("codex_account_unknown")
 
 
@@ -113,12 +115,12 @@ def resolve_dispatch_codex_account(
 ) -> tuple[str, str]:
     """A codex dispatch's label and source: explicit flag, runtime config override, else built-in default."""
     if explicit is not None:
-        return resolve_codex_account_label(explicit), "explicit"
+        return resolve_codex_account_label(explicit, environ), "explicit"
     from lu_machinery.config_layer.agent_defaults import default_account_setting
 
     cfg_label, overridden = default_account_setting("codex", env=environ)
-    resolved = resolve_codex_account_label(cfg_label)
-    if resolved not in CODEX_SUBSCRIPTION_ACCOUNTS:
+    resolved = resolve_codex_account_label(cfg_label, environ)
+    if resolved not in _accounts(environ)["subscription_accounts"]:
         raise CodexAccountRefused("codex_account_default_not_subscription")
     return resolved, ("config-override" if overridden else "builtin")
 
@@ -128,7 +130,7 @@ def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountB
 
     Format: {"schema_version": 1, "accounts": {"<label>":
     {"codex_home": "<absolute private directory>", "budget_usd": 200}, ...}}, with one entry
-    per bound route label (CODEX_BOUND_ACCOUNTS); a route without one refuses as unbound.
+    per configured bound route label; a route without one refuses as unbound.
     budget_usd is the meter's reference budget.
     LU_CODEX_ACCOUNTS_FILE overrides the machinery user config location.
     """
@@ -144,7 +146,7 @@ def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountB
         if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
                 or type(data["schema_version"]) is not int or data["schema_version"] != 1
                 or not isinstance(data["accounts"], dict) or not data["accounts"]
-                or not set(data["accounts"]) <= set(CODEX_BOUND_ACCOUNTS)):
+                or not set(data["accounts"]) <= set(_accounts(environ)["bound_accounts"])):
             raise ValueError
         for label, entry in data["accounts"].items():
             if not isinstance(entry, dict) or set(entry) != {"codex_home", "budget_usd"}:
@@ -164,7 +166,7 @@ def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountB
 
 def load_codex_account_binding(environ: Mapping[str, str] | None = None, label: str = "api") -> CodexAccountBinding:
     """The binding of one route; a route the file does not bind refuses, never substitutes."""
-    binding = _load_bindings(environ).get(resolve_codex_account_label(label))
+    binding = _load_bindings(environ).get(resolve_codex_account_label(label, environ))
     if binding is None:
         raise CodexAccountRefused("codex_account_unbound")
     return binding
@@ -221,7 +223,7 @@ def codex_account_home(label: object, environ: Mapping[str, str] | None = None) 
     Every other label is its validated binding. Runs no subprocess.
     """
     env = os.environ if environ is None else environ
-    label = resolve_codex_account_label(label)
+    label = resolve_codex_account_label(label, environ)
     if label == DEFAULT_CODEX_ACCOUNT:
         return default_codex_home(env)
     return _validated_bound_home(label, _load_bindings(env), env)
@@ -254,9 +256,9 @@ def codex_account_env(label: object, environ: Mapping[str, str]) -> dict[str, st
 
     Called at admission with the ambient environment and again at launch. No auth
     file is opened: Codex itself uses the login already stored in the selected home.
-    An account-b route must also report a login there (`codex login status`).
+    All bound routes except the original API route must report a login there.
     """
-    label = resolve_codex_account_label(label)
+    label = resolve_codex_account_label(label, environ)
     if label == DEFAULT_CODEX_ACCOUNT:
         return dict(environ)
     if any(environ.get(name) for name in _AUTH_ENV):
@@ -269,7 +271,7 @@ def codex_account_env(label: object, environ: Mapping[str, str]) -> dict[str, st
         raise CodexAccountRefused("codex_account_home_unavailable") from None
     env = {name: value for name, value in environ.items() if name not in _AUTH_ENV}
     env["CODEX_HOME"] = str(directory)
-    if label in _LOGIN_PROBED_ACCOUNTS:
+    if label != "api":  # The original API binding predates the login probe.
         _require_login(env, directory)
     return env
 

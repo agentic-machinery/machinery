@@ -76,6 +76,63 @@ def test_label_selection_and_ambient_conflict(tmp_path, monkeypatch):
         admission.codex_account("claude", "api")
 
 
+def test_configured_codex_alias_requires_its_own_bound_and_verified_home(tmp_path, monkeypatch):
+    """An added subscription must never borrow another login or bypass the login probe."""
+    override = tmp_path / "agent_defaults.yaml"
+    override.write_text("""accounts:
+  codex:
+    bound_accounts: [api, b-sub, b-api, account-x]
+    subscription_accounts: [sub, b-sub, account-x]
+    aliases: {extra: account-x}
+    default: extra
+""")
+    binding = tmp_path / "bindings.json"
+    for key in (*codex_accounts._AUTH_ENV, "CODEX_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(binding))
+    with pytest.raises(CodexAccountRefused, match="codex_account_binding_missing"):
+        admission.codex_account("codex", "account-x")
+    binding.write_text("{}")
+    binding.chmod(0o600)
+    with pytest.raises(CodexAccountRefused, match="codex_account_binding_invalid"):
+        admission.codex_account("codex", "extra")
+    home = tmp_path / "extra"
+    home.mkdir(mode=0o700)
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "account-x": {"codex_home": str(home), "budget_usd": 1}}}))
+    (tmp_path / "codex").write_text('#!/bin/sh\n[ "$1 $2" = "login status" ] && [ -f "$CODEX_HOME/fixture-login" ]\n')
+    (tmp_path / "codex").chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(CodexAccountRefused, match="codex_account_not_logged_in"):
+        admission.codex_account("codex", None)
+    (home / "fixture-login").touch()
+    assert admission.codex_account("codex", None) == {"codex_account": "account-x"}
+    assert admission.codex_account("codex", "extra") == {"codex_account": "account-x"}
+    env = {key: os.environ[key] for key in ("LU_CONFIG_DIR", "LU_CODEX_ACCOUNTS_FILE", "PATH")}
+    monkeypatch.delenv("LU_CONFIG_DIR")
+    assert codex_accounts.load_codex_account_binding(env, "extra").codex_home == home
+    assert codex_accounts.codex_account_of_environment(codex_accounts.codex_account_env("extra", env)) == "account-x"
+    override.unlink()
+    with pytest.raises(CodexAccountRefused, match="codex_account_unknown"):
+        codex_accounts.codex_account_home("account-x", env)
+
+
+def test_extra_subscription_does_not_break_import_or_reassign_stored_usage(tmp_path):
+    """The two historical Monitor keys must still pair with the same accounts at cold start."""
+    (tmp_path / "agent_defaults.yaml").write_text("""accounts:
+  codex:
+    bound_accounts: [api, b-sub, b-api, account-x]
+    subscription_accounts: [account-x, b-sub, sub]
+""")
+    subprocess.run([sys.executable, "-c", """
+from lu_machinery.api.subscription_usage import CODEX_ACCOUNT_USAGE_KEYS
+from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
+assert CODEX_ACCOUNT_USAGE_KEYS == {"sub": "codex:a", "b-sub": "codex:b"}
+assert resolve_codex_account_label("account-x") == "account-x"
+"""], env={**os.environ, "LU_CONFIG_DIR": str(tmp_path)}, check=True, timeout=60)
+
+
 def test_dispatched_codex_worker_cannot_spend_the_login_renewal(tmp_path, monkeypatch):
     """Defect class: a worker renews the login where the result is lost, and the account is signed out (#2942).
 
