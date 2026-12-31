@@ -108,21 +108,18 @@
    "host_port": 1,
    "interval_timeout": 11,
    "limit": 16,
-   "path": 4,
-   "provider_account": 15
+   "path": 4
   },
   "lu_machinery/agent_runtime/adapters/agy.py": {
    "host_port": 1,
    "interval_timeout": 2,
    "limit": 7,
-   "path": 6,
-   "provider_account": 2
+   "path": 6
   },
   "lu_machinery/agent_runtime/adapters/claude.py": {
    "host_port": 1,
    "interval_timeout": 3,
-   "limit": 1,
-   "provider_account": 1
+   "limit": 1
   },
   "lu_machinery/agent_runtime/adapters/codex.py": {
    "interval_timeout": 1,
@@ -135,25 +132,21 @@
    "host_port": 4,
    "interval_timeout": 5,
    "limit": 6,
-   "provider_account": 3,
    "threshold": 3
   },
   "lu_machinery/agent_runtime/adapters/deepseek.py": {
-   "limit": 3,
-   "provider_account": 1
+   "limit": 3
   },
   "lu_machinery/agent_runtime/adapters/glm.py": {
    "limit": 2
   },
   "lu_machinery/agent_runtime/adapters/grok_build.py": {
    "interval_timeout": 1,
-   "limit": 6,
-   "provider_account": 2
+   "limit": 6
   },
   "lu_machinery/agent_runtime/adapters/muse.py": {
    "interval_timeout": 1,
-   "limit": 3,
-   "provider_account": 2
+   "limit": 3
   },
   "lu_machinery/agent_runtime/agent_github_identity.py": {
    "interval_timeout": 5,
@@ -170,7 +163,6 @@
    "interval_timeout": 8,
    "limit": 9,
    "path": 2,
-   "provider_account": 4,
    "threshold": 1
   },
   "lu_machinery/agent_runtime/attempt_forwarder.py": {
@@ -209,8 +201,7 @@
   "lu_machinery/agent_runtime/env_sanitize.py": {
    "interval_timeout": 1,
    "limit": 4,
-   "path": 1,
-   "provider_account": 23
+   "path": 1
   },
   "lu_machinery/agent_runtime/failover.py": {
    "interval_timeout": 2
@@ -250,8 +241,7 @@
   },
   "lu_machinery/agent_runtime/review_mcp.py": {
    "interval_timeout": 2,
-   "limit": 7,
-   "provider_account": 1
+   "limit": 7
   },
   "lu_machinery/agent_runtime/routes.py": {
    "provider_account": 2
@@ -960,8 +950,7 @@
    "host_port": 5,
    "interval_timeout": 12,
    "limit": 18,
-   "path": 29,
-   "provider_account": 2
+   "path": 29
   },
   "lu_machinery/dispatcher/allowance_pacing.py": {
    "interval_timeout": 2
@@ -984,8 +973,7 @@
   },
   "lu_machinery/dispatcher/environment.py": {
    "limit": 1,
-   "path": 1,
-   "provider_account": 3
+   "path": 1
   },
   "lu_machinery/dispatcher/git.py": {
    "interval_timeout": 18,
@@ -1032,8 +1020,7 @@
   },
   "lu_machinery/dispatcher/providers/__init__.py": {
    "limit": 2,
-   "path": 1,
-   "provider_account": 7
+   "path": 1
   },
   "lu_machinery/dispatcher/providers/agy.py": {
    "interval_timeout": 1,
@@ -1041,8 +1028,7 @@
   },
   "lu_machinery/dispatcher/providers/claude.py": {
    "interval_timeout": 2,
-   "limit": 1,
-   "provider_account": 1
+   "limit": 1
   },
   "lu_machinery/dispatcher/providers/codex.py": {
    "limit": 2
@@ -1065,7 +1051,6 @@
    "interval_timeout": 3,
    "limit": 12,
    "path": 6,
-   "provider_account": 4,
    "threshold": 2
   },
   "lu_machinery/dispatcher/providers/stream_json.py": {
@@ -1099,14 +1084,13 @@
   "lu_machinery/dispatcher/worker.py": {
    "interval_timeout": 12,
    "limit": 8,
-   "provider_account": 7
+   "provider_account": 5
   },
   "lu_machinery/dispatcher/write_boundary.py": {
    "host_port": 4,
    "interval_timeout": 13,
    "limit": 30,
-   "path": 18,
-   "provider_account": 1
+   "path": 18
   },
   "lu_machinery/docs/catalogue.py": {
    "interval_timeout": 2,

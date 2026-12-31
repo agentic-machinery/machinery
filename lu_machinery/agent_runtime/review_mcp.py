@@ -1575,7 +1575,7 @@ def verify_agy_review_launch(
         tool_config=dict(tool_config),
         effort=effort,
     )
-    env = build_agent_env(provider="agy", overrides=plan.env_overrides)
+    env = build_agent_env(provider="agy", overrides=plan.env_overrides)  # not-a-parameter: provider environment policy
     try:
         for key in plan.env_unsets:
             env.pop(key, None)

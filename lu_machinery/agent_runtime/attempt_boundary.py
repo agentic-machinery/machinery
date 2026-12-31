@@ -37,6 +37,8 @@ from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import configured_primary_root, machinery_path, machinery_root, main_checkout_root
 from lu_machinery.common.user_config import config_file as _user_config_file
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+from lu_machinery.config_layer.loader import load_packaged_config
 
 from .attempt_safe_read import (
     MAX_ATTEMPT_READ_BYTES as MAX_ATTEMPT_READ_BYTES,
@@ -71,13 +73,12 @@ CLAUDE_ACCOUNT_KEY = "claude_account"
 CODEX_ACCOUNT_KEY = "codex_account"
 # The AGY account label of a bound attempt (``agy_accounts``); omitted means account a.
 AGY_ACCOUNT_KEY = "agy_account"
-DEFAULT_CLAUDE_ACCOUNT = "a"
-# Subscription logins: the host's own (``a``) and a second consumer login.
-SECOND_CLAUDE_ACCOUNT = "b"
-CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = (DEFAULT_CLAUDE_ACCOUNT, SECOND_CLAUDE_ACCOUNT)
-# Anthropic API keys (C-2643): the bound directory's ``settings.json`` names
-# only an ``apiKeyHelper``, the run's one credential, billed to that key.
-CLAUDE_API_KEY_ACCOUNT_LABELS = ("kk", "szb")
+DEFAULT_CLAUDE_ACCOUNT = "a"  # not-a-parameter: an absent stored label means the original home
+SECOND_CLAUDE_ACCOUNT = "b"  # not-a-parameter: historical replay identity and preflight directory
+# Fixed readers (meters, peers and renewal) still use the packaged identities.
+_PACKAGED_CLAUDE = load_packaged_config("agent_defaults.yaml").data["accounts"]["claude"]
+CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = tuple(_PACKAGED_CLAUDE["subscription_labels"])
+CLAUDE_API_KEY_ACCOUNT_LABELS = tuple(_PACKAGED_CLAUDE["api_key_labels"])
 CLAUDE_ACCOUNT_LABELS = (*CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, *CLAUDE_API_KEY_ACCOUNT_LABELS)
 # Legacy API-key bindings without a per-label override keep their original cap.
 _DEFAULT_CLAUDE_API_KEY_BUDGET_USD = 20.0
@@ -277,11 +278,21 @@ class ClaudeAccountBinding:
         return self.label in CLAUDE_API_KEY_ACCOUNT_LABELS
 
 
-def resolve_claude_account_label(raw: object) -> str:
+def claude_subscription_labels(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    return tuple(load_agent_defaults(env=environ)["accounts"]["claude"]["subscription_labels"])
+
+
+def _claude_labels(environ: Mapping[str, str] | None = None) -> set[str]:
+    row = load_agent_defaults(env=environ)["accounts"]["claude"]
+    # Only packaged key routes have credit checks. Never promote a subscription to a paid route.
+    return set(row["subscription_labels"]) | set(CLAUDE_API_KEY_ACCOUNT_LABELS).intersection(row["api_key_labels"])
+
+
+def resolve_claude_account_label(raw: object, environ: Mapping[str, str] | None = None) -> str:
     """The run's account label: omitted means the default; anything unknown is refused."""
     if raw is None:
         return DEFAULT_CLAUDE_ACCOUNT
-    if isinstance(raw, str) and raw in CLAUDE_ACCOUNT_LABELS:
+    if isinstance(raw, str) and raw in _claude_labels(environ):
         return raw
     raise ClaudeAccountRefused("claude_account_unknown")
 
@@ -399,7 +410,7 @@ def read_claude_default_account(environ: Mapping[str, str] | None = None) -> str
     if not token:
         return None
     # An API-key label is never a fleet-wide default: each paid run names it explicitly.
-    if token not in {label.encode() for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS}:
+    if token not in {label.encode() for label in claude_subscription_labels(environ)}:
         raise ClaudeAccountRefused("claude_account_default_file_invalid")
     return token.decode()
 
@@ -407,19 +418,19 @@ def read_claude_default_account(environ: Mapping[str, str] | None = None) -> str
 def resolve_dispatch_claude_account(explicit: object, *, environ: Mapping[str, str] | None = None) -> tuple[str, str]:
     """A claude dispatch's label and source: the flag, runtime config override, default file, else built-in default.
 
-    An explicit label always wins, and no config or file is read. A runtime
+    An explicit label skips the default file. A runtime
     ``agent_defaults.yaml`` override wins over the legacy per-user default file;
     when packaged defaults apply, the legacy default file still takes precedence
     over the built-in default. Every source goes through the same admission
     (``verify_claude_account``) next.
     """
     if explicit is not None:
-        return resolve_claude_account_label(explicit), "explicit"
+        return resolve_claude_account_label(explicit, environ), "explicit"
     from lu_machinery.config_layer.agent_defaults import default_account_setting
 
     cfg_label, overridden = default_account_setting("claude", env=environ)
     if overridden:
-        if cfg_label not in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
+        if cfg_label not in claude_subscription_labels(environ):
             raise ClaudeAccountRefused("claude_account_default_file_invalid")
         return cfg_label, "config-override"
     label = read_claude_default_account(environ)
@@ -519,7 +530,7 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
     to a positive JSON number in whole cents. Omitting that key keeps the
     $20 cap. The default subscription label has no binding.
     """
-    if resolve_claude_account_label(label) == DEFAULT_CLAUDE_ACCOUNT:
+    if resolve_claude_account_label(label, environ) == DEFAULT_CLAUDE_ACCOUNT:
         raise ClaudeAccountRefused("claude_account_default_has_no_binding")
     path = claude_accounts_file(environ)
     data = (
@@ -534,7 +545,7 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
     version, accounts = data["schema_version"], data["accounts"]
     if type(version) is not int or version != CLAUDE_ACCOUNTS_SCHEMA_VERSION or not isinstance(accounts, dict):
         raise ClaudeAccountRefused("claude_account_binding_invalid")
-    non_default = set(CLAUDE_ACCOUNT_LABELS) - {DEFAULT_CLAUDE_ACCOUNT}
+    non_default = _claude_labels(environ) - {DEFAULT_CLAUDE_ACCOUNT}
     if not set(accounts) <= non_default:
         raise ClaudeAccountRefused("claude_account_binding_invalid")
     entry = accounts.get(label)
@@ -922,7 +933,7 @@ def verify_claude_account(label: str, *, environ: Mapping[str, str] | None = Non
 
     The default label returns ``None`` and keeps legacy selection unchanged.
     """
-    if resolve_claude_account_label(label) == DEFAULT_CLAUDE_ACCOUNT:
+    if resolve_claude_account_label(label, environ) == DEFAULT_CLAUDE_ACCOUNT:
         return None
     binding, _ = _validated_claude_selection(label, environ=environ)
     return binding
@@ -1048,6 +1059,14 @@ def _agy_attempt_login(label: object) -> bytes:
     return _real_agy_token().read_bytes()
 
 
+def codex_review_subscriptions() -> frozenset[str]:
+    """Configuration can narrow the existing review and Monitor grants, never expand them."""
+    from .codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+    configured = load_agent_defaults()["accounts"]["codex"]["subscription_accounts"]
+    return frozenset(CODEX_SUBSCRIPTION_ACCOUNTS).intersection(configured)
+
+
 def stage_codex_account_auth(label: object, write_home: Path) -> dict[str, str]:
     """Stage exactly ``label``'s Codex login into ``write_home``; never another account's.
 
@@ -1068,6 +1087,8 @@ def stage_codex_account_auth(label: object, write_home: Path) -> dict[str, str]:
 
     try:
         label = resolve_codex_account_label(label)
+        if label not in codex_review_subscriptions():
+            raise ReviewIsolationError("attempt_codex_account_unsupported")
         source = codex_account_env(label, os.environ)
     except CodexAccountRefused as exc:
         raise ReviewIsolationError(f"attempt_{exc.code}") from None

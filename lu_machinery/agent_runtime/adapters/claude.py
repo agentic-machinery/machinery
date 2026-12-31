@@ -1475,7 +1475,7 @@ def _verified_labelled_launch(
         refuse_claude_machine_policy,
     )
     login_dir = str(account.config_dir)
-    env = build_agent_env(provider="claude", model=model, overrides=env_overrides)
+    env = build_agent_env(provider="claude", model=model, overrides=env_overrides)  # not-a-parameter: provider environment policy
 
     def digest() -> str:
         return claude_labelled_inputs_digest(

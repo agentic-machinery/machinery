@@ -18,6 +18,7 @@ from lu_machinery.common.git_credentials import SELECTOR_ENV
 from lu_machinery.dispatcher import agy_sandbox, environment, git, scope, site_deps, store, worker, write_boundary
 from lu_machinery.dispatcher.providers import opencode
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.dispatcher.conftest import await_file as await_file
 from tests.dispatcher.conftest import prior_worktree as prior_worktree
 from tests.dispatcher.conftest import run_git as run_git
@@ -954,3 +955,53 @@ def test_child_env_names_only_the_tasks_own_page_and_survives_a_damaged_record(t
     assert launched(json.dumps({"task_id": "page-writer"})) is None
     assert launched(json.dumps({"task_id": "another-task", "page": "bio/oleksa-dovbush"})) is None
     assert launched("{damaged") is None
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_configured_claude_subscription_keeps_its_guard_and_private_login(accounts, tmp_path, monkeypatch):
+    from lu_machinery.agent_runtime import attempt_boundary as boundary
+    from lu_machinery.agent_runtime.env_sanitize import CLAUDE_LAUNCH_GUARD_EXIT
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.review.isolation import ReviewIsolationError
+    from tests.dispatcher.test_admission_ports import _labelled
+
+    monkeypatch.setattr(boundary, "_verified_claude_auth", {})
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "agent_defaults.yaml").write_text("accounts:\n  claude:\n    default: b\n")
+    assert boundary.resolve_dispatch_claude_account(None) == ("b", "config-override")
+    assert boundary.resolve_claude_account_label(None) == "a"
+    assert boundary.linux_claude_auth("b") == {"CLAUDE_CODE_OAUTH_TOKEN": accounts.bound_token}
+    spec, invocation = _labelled(accounts, monkeypatch)
+    assert invocation.env["CLAUDE_CONFIG_DIR"] == str(accounts.config_dir)
+    admitted = worker._admit_invocation(spec, invocation, {})
+    view = Path(admitted.env["CLAUDE_CONFIG_DIR"])
+    assert view.is_relative_to(accounts.workdir)
+    access = json.loads((view / ".credentials.json").read_text())["claudeAiOauth"]
+    assert access["accessToken"] == accounts.bound_token and "refreshToken" not in access
+    failure = "CLAUDE_ACCOUNT_REFUSED: claude_account_settings_changed"
+    for label in ("b", "a", None, "unknown", "kk"):
+        assert worker._claude_retry(replace(spec, claude_account=label), None, CLAUDE_LAUNCH_GUARD_EXIT,
+                                    "", failure) is (label == "b")
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    with pytest.raises(ReviewIsolationError, match="claude_account_binding_missing"):
+        boundary.linux_claude_auth("b")
+    with pytest.raises(ValueError, match="claude_account_binding_missing"):
+        admission.claude_launch(spec, invocation)
+
+
+def test_disabled_claude_labels_cannot_reach_a_bound_login(accounts, tmp_path, monkeypatch):
+    from lu_machinery.agent_runtime import attempt_boundary as boundary
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    (tmp_path / "agent_defaults.yaml").write_text(
+        "accounts:\n  claude:\n    subscription_labels: [a]\n    api_key_labels: [kk, metered]\n")
+    env = {**os.environ, "LU_CONFIG_DIR": str(tmp_path)}
+    with pytest.raises(boundary.ClaudeAccountRefused, match="claude_account_unknown"):
+        boundary.load_claude_account_binding("b", environ=env)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    for label in ("b", "szb", "metered"):
+        with pytest.raises(ReviewIsolationError, match="claude_account_unknown"):
+            boundary.linux_claude_auth(label)
+        assert environment.claude_config_dir(label) is None
+    with pytest.raises(ReviewIsolationError, match="claude_account_api_key_route_unsupported"):
+        boundary.linux_claude_auth("kk")

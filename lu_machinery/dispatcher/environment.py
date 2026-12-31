@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
 from lu_machinery.agent_runtime.env_sanitize import sanitize_dispatcher_env
 from lu_machinery.agent_runtime.read_only_tmp import dispatch_lease
 from lu_machinery.common.git_credentials import SELECTOR_ENV
@@ -218,22 +219,25 @@ def npm_shim_dir() -> Path | None:
 def claude_config_dir(account: str, home: str | None = None) -> str | None:
     """The login directory a Claude account runs in until ``admission.claude_launch`` binds the verified one.
 
-    An API-key label's directory exists only in its private binding (C-2643), so the read-only policy
-    check before launch examines that directory; an unbound one is ``None``, and admission refuses it.
+    Probe a private binding at its actual location. Retain the historical second directory
+    for preflight without a binding. Admission still requires a verified binding to launch.
     """
     from lu_machinery.agent_runtime.attempt_boundary import (
-        CLAUDE_API_KEY_ACCOUNT_LABELS,
+        DEFAULT_CLAUDE_ACCOUNT,
+        SECOND_CLAUDE_ACCOUNT,
         ClaudeAccountRefused,
         load_claude_account_binding,
     )
 
-    if account in CLAUDE_API_KEY_ACCOUNT_LABELS:
-        try:
-            return str(load_claude_account_binding(account).config_dir)
-        except ClaudeAccountRefused:
-            return None
-    suffix = "" if account == "a" else "-b"
-    return str(Path(home or os.environ.get("HOME") or str(Path.home())) / f".claude{suffix}")
+    root = Path(home or os.environ.get("HOME") or str(Path.home()))
+    if account == DEFAULT_CLAUDE_ACCOUNT:
+        return str(root / ".claude")
+    try:
+        return str(load_claude_account_binding(account).config_dir)
+    except ClaudeAccountRefused as exc:
+        if account == SECOND_CLAUDE_ACCOUNT and exc.code == "claude_account_binding_missing":
+            return str(root / ".claude-b")
+        return None
 
 
 def probe_env(spec: TaskSpec) -> dict[str, str]:
@@ -308,10 +312,10 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
 
         source = codex_account_env(spec.codex_account, canonical)
     names = _CONTEXT + _AUTH[spec.agent]
-    if spec.provider == "openrouter" and spec.agent == "opencode":
+    if spec.provider == "openrouter" and spec.agent == "opencode":  # not-a-parameter: OpenRouter key policy
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
     env = {name: source[name] for name in names if name in source}
-    if spec.agent == "agy" and spec.agy_account not in (None, "a"):
+    if spec.agent == "agy" and spec.agy_account not in (None, DEFAULT_AGY_ACCOUNT):
         # The read-only sandbox and the write projection read the same binding file admission checked
         # (agy_accounts.py); the write projection drops it from AGY's own environment.
         from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV
