@@ -117,6 +117,7 @@ def hook(box: Path, command: object, *args: str, **env: str) -> subprocess.Compl
         capture_output=True,
         text=True,
         umask=0o022,
+        timeout=20,
         check=False,
     )
 
@@ -150,15 +151,26 @@ def test_without_the_switch_the_strict_rule_stays(box: Path, command: str) -> No
 
 
 def test_the_log_counts_without_the_command(box: Path) -> None:
-    """Defect class: `--log` missing unread counts, leaking command text, or using loose file permissions."""
+    """Defect class: `--log` missing unread counts, leaking directory/command text, or using loose file permissions."""
     log = box / "unread.jsonl"
     hook(box, "git status", "--known-only", "--log", str(log))
     assert not log.exists()
+    # An ordinary non-repo directory must map to `other` rather than leaking its name into the log.
     hook(box, "bash $SECRET_PLACE/x.sh", "--known-only", "--log", str(log))
     [row] = [json.loads(line) for line in log.read_text().splitlines()]
     assert row.pop("time") > 0
-    assert row == {"program": "codex", "repository": box.name, "reason": "shell command not readable"}
+    assert row == {"program": "codex", "repository": "other", "reason": "shell command not readable"}
+    assert box.name not in log.read_text()
     assert log.stat().st_mode & 0o777 == 0o600
+    # A trusted fleet repository checkout is attributed by its fleet_repos.yaml local_name; unknown remotes stay `other`.
+    (box / ".git").mkdir()
+    (box / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/agentic-machinery/machinery.git\n')
+    hook(box, "bash $SECRET_PLACE/x.sh", "--known-only", "--log", str(log))
+    (box / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/other-org/private-name.git\n')
+    hook(box, "bash $SECRET_PLACE/x.sh", "--known-only", "--log", str(log))
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["repository"] for r in rows] == ["other", "machinery", "other"]
+    assert "private-name" not in log.read_text()
 
 
 def test_a_log_that_cannot_be_written_stops_nothing(box: Path) -> None:
@@ -230,6 +242,7 @@ def test_secret_settings_never_leaks_value_and_catches_pat(box: Path) -> None:
     "command",
     [
         "env | grep -E '([A-Z_]+)+=!'",
+        "env | grep -E '((A|A_))+!'",
         "env | grep -E '(a+)+b'",
         "env | grep -E '(.*a){25}Z'",
         "env | grep -E '([A-Z]|[A-Z_])+!'",
@@ -262,14 +275,22 @@ def test_grep_redos_pattern_fails_closed_quickly(box: Path, command: str) -> Non
         ("env | grep --ignore-case key", 2),
         ("env | grep --invert-match PATH", 2),
         ("env | grep -eKEY", 2),
+        ("env | grep -eCLOUD_TOKEN", 2),
+        ("grep -e'L\\|KEY' .env", 2),
+        ("grep -eCLAUDE <(env)", 2),
         ("env | grep --regexp=TOKEN", 2),
         ("env | grep -m 5 KEY", 2),
+        ("env | grep -E '^GH_TOKEN=ghp_'", 2),
+        ("env | grep -E '^GH_TOKEN.*ghp_'", 2),
+        ("env | grep -v '^GH_TOKEN=x'", 2),
+        ("env | grep -oE 'ghp_[A-Za-z0-9]+'", 2),
+        ("env | grep -oE '^.{20}'", 2),
         ("env | grep -A 0 PATH", 0),
         ("env | grep --count KEY", 0),
     ],
 )
 def test_grep_long_flags_context_and_glued_e_handled(box: Path, command: str, expected: int) -> None:
-    """Defect class: grep long flags, context lines (`-A`/`-B`/`-C`), or glued `-e` bypassing env filtering."""
+    """Defect class: grep long flags, context lines, value-testing patterns, or glued `-e` bypassing env filtering."""
     assert hook(box, command, "--known-only").returncode == expected
 
 
@@ -278,21 +299,30 @@ def test_grep_long_flags_context_and_glued_e_handled(box: Path, command: str, ex
     [
         ("env | sed -n 's/=/: /p'", 2),
         ("env | sed -n '/TOKEN/p'", 2),
+        ("env | sed -n '/^GH_TOKEN=ghp_/p'", 2),
+        ("env | sed -n 's/^GH_TOKEN=ghp_//p'", 2),
         ("env | sed 's/TOKEN/REDACTED/'", 2),
         ("env | sed 's/=.*/=&/'", 2),
         ("env | sed -E 's/(.*)=(.*)/\\1=\\2/'", 2),
         ("env | sed 'p; s/=.*//'", 2),
+        ("env | sed -e 's/=/:/' -e 's/=.*//'", 2),
+        ("env | sed -e 's/TOKEN/T/' -e '/TOKEN/d'", 2),
         ("env | sed -n 's/^GH_TOKEN=//p'", 2),
         ("cat .env | sed -n 's/=/: /p'", 2),
         ("env | awk -F= '{print $1, $2}'", 2),
         ("env | awk -F= '{print $0}'", 2),
         ("env | awk -F= '{print}'", 2),
+        ("env | awk -F= 'BEGIN{FS=\":\"}{print $1}'", 2),
+        ("env | awk -F= '{FS=\":\"; print $1}'", 2),
         ("env | awk '/TOKEN/'", 2),
+        ("env | awk '/^GH_TOKEN=ghp_/'", 2),
         ("env | awk '{print $1}'", 2),
         ("env | sed 's/=.*//'", 0),
         ("env | sed -E 's/^([^=]+)=.*/\\1=<redacted>/'", 0),
         ("env | sed -n 's/^LU_PYTHON=//p'", 0),
+        ("env | sed -n 's/^LU_PYTHON=//p; s/^CLAUDE_CONFIG_DIR=//p'", 0),
         ("env | awk -F= '{print $1}'", 0),
+        ("env | awk 'BEGIN{FS=\"=\"}{print $1}'", 0),
         ("env | awk 'END{print NR}'", 0),
     ],
 )
@@ -317,6 +347,11 @@ def test_sed_partial_redaction_refuses_unmatched_secret(box: Path) -> None:
         ("python3 -m pytest -k 'print(os.environ)'", 0),
         ('node -e \'const s = "console.log(process.env)"; console.log(s.length)\'', 0),
         ('node -e \'const s = "process.env.GH_TOKEN"; console.log(s.length)\'', 0),
+        ('node -p \'"process.env"\'', 0),
+        ("node -p 'process.env.PATH'", 0),
+        ("node -p 'process.env'", 2),
+        ("node --print 'JSON.stringify(process.env)'", 2),
+        ("node -p 'process.env.GH_TOKEN'", 2),
         ("python3 -c 'import os; print(f\"{os.environ}\")'", 2),
         ("python3 -c 'import os; d = dict(os.environ); print(d)'", 2),
         ("python3 -c 'import os; print(*os.environ.items())'", 2),
@@ -326,7 +361,7 @@ def test_sed_partial_redaction_refuses_unmatched_secret(box: Path) -> None:
     ],
 )
 def test_program_literal_text_passes_while_real_env_print_stops(box: Path, command: str, expected: int) -> None:
-    """Defect class: inline program check confusing string literals/comments with real env printing."""
+    """Defect class: inline program check confusing string literals/comments with real env printing or missing Node `-p`."""
     done = hook(box, command, "--known-only")
     assert done.returncode == expected
     if expected == 0:
@@ -339,20 +374,34 @@ def test_python_invalid_escape_literal_emits_no_stderr_warning(box: Path) -> Non
     assert (done.returncode, done.stderr) == (0, "")
 
 
+def test_standalone_hook_syntax_compatible_with_python_312() -> None:
+    """Defect class: Python 3.14-only syntax (such as unparenthesized `except A, B:`) breaking standalone hook startup on Python 3.12."""
+    import ast
+
+    ast.parse(HOOK_PATH.read_text(encoding="utf-8"), filename=str(HOOK_PATH), feature_version=(3, 12))
+
+
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
         ("ssh h env", 2),
+        ("ssh h -t env", 2),
+        ("ssh h -o BatchMode=yes env", 2),
+        ("ssh -P mytag h env", 2),
         ("ssh h cat .env", 2),
         ("ssh -o StrictHostKeyChecking=no h 'cat .env'", 2),
         ('ssh -o "BatchMode yes" h echo ok', 0),
+        ("ssh h -o BatchMode=yes echo ok", 0),
         ("env | cat 1>&2", 2),
+        ("env 1>&2 | grep '^LU_'", 2),
+        ("env > /dev/tty | wc -l", 2),
+        ("cat .env 1>&2 | grep '^PORT='", 2),
         ("env | cat > /dev/tty", 2),
         ("env | cat > /dev/null", 0),
     ],
 )
 def test_ssh_unquoted_remote_and_visible_redirect_handled(box: Path, command: str, expected: int) -> None:
-    """Defect class: unquoted `ssh` remote commands or visible `1>&2`/`/dev/tty` redirects bypassing `--known-only`."""
+    """Defect class: `ssh` options/remote boundaries or visible `1>&2`/`/dev/tty` redirects bypassing `--known-only`."""
     assert hook(box, command, "--known-only").returncode == expected
 
 

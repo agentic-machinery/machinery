@@ -282,7 +282,7 @@ _VAR_REF_RE = re.compile(
 def _read_payload() -> dict | None:
     try:
         payload = json_depth.loads(sys.stdin.read() or "{}", max_depth=_PAYLOAD_MAX_DEPTH)
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -1457,13 +1457,10 @@ def _bre_to_ere(pattern: str) -> str:
     while i < len(pattern):
         ch = pattern[i]
         if in_class:
-            if ch == "\\" and i + 1 < len(pattern):
-                out.append(pattern[i : i + 2])
-                i += 2
-                continue
-            in_class = ch != "]"
-            out.append(ch)
-            i += 1
+            step = 2 if ch == "\\" and i + 1 < len(pattern) else 1
+            in_class = in_class and not (step == 1 and ch == "]")
+            out.append(pattern[i : i + step])
+            i += step
         elif ch == "[":
             j = i + 1 + (i + 1 < len(pattern) and pattern[i + 1] == "^")
             j += j < len(pattern) and pattern[j] == "]"
@@ -1517,9 +1514,9 @@ def _is_safe_regex(pattern: str) -> bool:
         elif ch == ")":
             if len(stack) == 1:
                 return False
-            closed = stack.pop()
-            parent = stack[-1]
+            closed, parent = stack.pop(), stack[-1]
             parent[0] |= closed[0]
+            parent[1] |= closed[1]
             parent[2] += max(closed[3], closed[2])
             if parent[2] > _REGEX_MAX_BRANCH_VAR_QUANTS:
                 return False
@@ -1527,12 +1524,10 @@ def _is_safe_regex(pattern: str) -> bool:
         elif ch == "|":
             stack[-1][1], stack[-1][3], stack[-1][2] = 1, max(stack[-1][3], stack[-1][2]), 0
             last_atom, last_group, i = None, None, i + 1
-        elif ch in "*+?" or (ch == "{" and _BRACE_QUANT_RE.match(pattern, i)):
+        elif ch in "*+?" or (ch == "{" and (qm := _BRACE_QUANT_RE.match(pattern, i))):
             if last_atom is None or (total_quants := total_quants + 1) > _REGEX_MAX_TOTAL_QUANTS:
                 return False
             if ch == "{":
-                qm = _BRACE_QUANT_RE.match(pattern, i)
-                assert qm is not None
                 low, high = int(qm[1]), int(qm[2]) if qm[2] else (None if "," in qm[0] else int(qm[1]))
                 if low > _REGEX_MAX_REPEAT or (high is not None and high > _REGEX_MAX_REPEAT):
                     return False
@@ -1543,10 +1538,9 @@ def _is_safe_regex(pattern: str) -> bool:
             if last_atom == "group" and last_group and can_repeat and (last_group[0] or last_group[1]):
                 return False
             stack[-1][0] = 1
-            if var_len:
-                stack[-1][2] += 1
-                if stack[-1][2] > _REGEX_MAX_BRANCH_VAR_QUANTS:
-                    return False
+            stack[-1][2] += int(var_len)
+            if stack[-1][2] > _REGEX_MAX_BRANCH_VAR_QUANTS:
+                return False
             last_atom = last_group = None
         else:
             last_atom, last_group, i = "atom", None, i + 1
@@ -1571,6 +1565,91 @@ def _match_line(name: str) -> str:
     return f"{name}=x"
 
 
+def _split_top_alt(pattern: str) -> list[str]:
+    """Split a regex on top-level `|` outside escapes, character classes, and groups."""
+    branches, start, depth, in_class, i = [], 0, 0, False, 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+            i += 1 + (i + 1 < len(pattern) and pattern[i + 1] == "^")
+            i += i < len(pattern) and pattern[i] == "]"
+            continue
+        elif ch in "()":
+            depth += 1 if ch == "(" else (-1 if depth else 0)
+        elif ch == "|" and depth == 0:
+            branches.append(pattern[start:i])
+            start = i + 1
+        i += 1
+    return [*branches, pattern[start:]]
+
+
+def _key_prefix_hits(branch: str, re_flags: int, key_eq: str) -> tuple[bool, str]:
+    """For a branch containing `=`, return `(key_prefix_matches_key_eq, val_part)`."""
+    key_part, _, val_part = branch.partition("=")
+    if not key_part:
+        return True, val_part
+    # Balance any unclosed `(` from groups spanning `=` (e.g. `^(LU_PYTHON=.*)`).
+    depth, in_class, i = 0, False, 0
+    while i < len(key_part):
+        ch = key_part[i]
+        if ch == "\\" and i + 1 < len(key_part):
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        i += 1
+    kpat = _compile_safe_regex(key_part + "=" + (")" * depth), re_flags)
+    return (True if kpat is None else (kpat.search(key_eq) is not None)), val_part
+
+
+def _pattern_may_match_row(ere_pat: str, re_flags: int, name: str, *, invert: bool = False) -> bool:
+    """True if `ere_pat` may select `NAME=<unknown>` (preserving rows when an unknown value decides)."""
+    key_eq, matched = f"{name[:_NAME_MATCH_LIMIT]}=", False
+    for branch in _split_top_alt(ere_pat):
+        if "=" in branch:
+            key_hits, val_part = _key_prefix_hits(branch, re_flags, key_eq)
+            if key_hits and val_part:
+                return True
+            matched |= key_hits
+        else:
+            if (bpat := _compile_safe_regex(branch, re_flags)) is None:
+                return True
+            if bpat.search(key_eq) is not None:
+                matched = True
+            elif name.lower() in branch.lower():
+                return True
+    return matched != invert
+
+
+def _grep_o_exposes_value(ere_pat: str, re_flags: int, name: str) -> bool:
+    """True if `-o` may print part of `name`'s value (unanchored value-only match, or matching past `=`)."""
+    key_eq = f"{name[:_NAME_MATCH_LIMIT]}="
+    probe = key_eq + ("x" * _NAME_MATCH_LIMIT)
+    for branch in _split_top_alt(ere_pat):
+        if branch.startswith(("^", r"\A")):
+            bpat = _compile_safe_regex(branch, re_flags)
+            if bpat is None or any("=" in m[0] for m in bpat.finditer(probe)):
+                return True
+        elif "=" in branch:
+            if _key_prefix_hits(branch, re_flags, key_eq)[0]:
+                return True
+        else:
+            return True
+    return False
+
+
 _GREP_LONG_FLAGS = {
     "--count": "no", "--files-with-matches": "no", "--files-without-match": "no", "--quiet": "no", "--silent": "no",
     "--ignore-case": "i", "--invert-match": "v", "--only-matching": "o",
@@ -1580,19 +1659,11 @@ _GREP_VALUE_LONG = frozenset({"--max-count", "--directories", "--devices", "--la
 _GREP_CONTEXT_LONG = frozenset({"--after-context", "--before-context", "--context"})
 
 
-def _grep_keeps(args: list[str], *, default_mode: str = "G"):
-    """Return a predicate saying whether grep hands on a `NAME=x` line.
-
-    Returns `lambda _: False` for non-printing flags (`-c`/`-l`/`-L`/`-q`), `lambda _: True`
-    for context flags (`-A`/`-B`/`-C`) or unsafe/ReDoS patterns (fail closed without hanging),
-    and `None` when the pattern is dynamic (`$VAR`), from `-f`, or syntactically unreadable.
-    """
-    clean = _without_redirects(args)
-    mode, flags_seen = default_mode, set()
+def _parse_grep_args(args: list[str], default_mode: str = "G") -> tuple[str, set[str], bool, bool, list[str]]:
+    """Parse grep flags and pattern operands, respecting `--` and attached `-e`/`-f` values."""
+    clean, mode, flags_seen = _without_redirects(args), default_mode, set()
     has_context = has_file = False
-    patterns: list[str] = []
-    positionals: list[str] = []
-    options, i = True, 0
+    patterns, positionals, options, i = [], [], True, 0
     while i < len(clean):
         arg = clean[i]
         if options and arg == "--":
@@ -1601,68 +1672,65 @@ def _grep_keeps(args: list[str], *, default_mode: str = "G"):
         if options and arg.startswith("--"):
             name, has_eq, val = arg.partition("=")
             if mapped := _GREP_LONG_FLAGS.get(name):
-                if mapped in "FEPG":
-                    mode = mapped
-                else:
+                mode = mapped if mapped in "FEPG" else mode
+                if mapped not in "FEPG":
                     flags_seen.add(mapped)
             elif name == "--regexp" and (has_eq or i + 1 < len(clean)):
                 patterns.append(val if has_eq else clean[i + 1])
                 i += not has_eq
-            elif name == "--file":
-                has_file = True
-                i += not has_eq and i + 1 < len(clean)
             elif name in _GREP_CONTEXT_LONG:
                 cval = val if has_eq else (clean[i + 1] if i + 1 < len(clean) else "")
                 i += not has_eq and i + 1 < len(clean)
                 has_context |= cval != "0"
-            elif name in _GREP_VALUE_LONG:
+            elif name == "--file" or name in _GREP_VALUE_LONG:
+                has_file |= name == "--file"
                 i += not has_eq and i + 1 < len(clean)
         elif options and arg.startswith("-") and len(arg) > 1:
             for pos, flag in enumerate(arg[1:], 1):
-                if flag in "clLq":
-                    flags_seen.add("no")
-                elif flag in "ivo":
-                    flags_seen.add(flag)
+                if flag in "clLqivo":
+                    flags_seen.add("no" if flag in "clLq" else flag)
                 elif flag in "FEPG":
                     mode = flag
-                elif flag == "e":
-                    if pos < len(arg) - 1 or i + 1 < len(clean):
-                        patterns.append(arg[pos + 1 :] if pos < len(arg) - 1 else clean[i + 1])
-                        i += pos == len(arg) - 1
-                    break
-                elif flag in "fABCmdD":
+                elif flag in "efABCmdD":
                     tail = arg[pos + 1 :] if pos < len(arg) - 1 else (clean[i + 1] if i + 1 < len(clean) else "")
                     i += pos == len(arg) - 1 and i + 1 < len(clean)
+                    if flag == "e" and (pos < len(arg) - 1 or tail):
+                        patterns.append(tail)
                     has_file |= flag == "f"
                     has_context |= flag in "ABC" and tail != "0"
                     break
         else:
             positionals.append(arg)
         i += 1
+    return mode, flags_seen, has_context, has_file, patterns or positionals[:1]
+
+
+def _grep_keeps(args: list[str], *, default_mode: str = "G"):
+    """Return a predicate `keeps(name)` saying whether grep may print a secret variable's value."""
+    mode, flags_seen, has_context, has_file, patterns = _parse_grep_args(args, default_mode)
     if "no" in flags_seen:
-        return lambda _line: False
+        return lambda _name: False
     if has_context:
-        return lambda _line: True
-    if has_file:
-        return None
-    patterns = patterns or positionals[:1]
-    if not patterns or any("$" in p and re.search(r"\$[\w{(]", p) for p in patterns):
+        return lambda _name: True
+    if has_file or not patterns or any("$" in p and re.search(r"\$[\w{(]", p) for p in patterns):
         return None
     if len(patterns) > _GREP_MAX_PATTERNS or sum(len(p) for p in patterns) > _GREP_TOTAL_LIMIT:
-        return lambda _line: True
+        return lambda _name: True
     re_flags = re.IGNORECASE if "i" in flags_seen else 0
-    compiled: list[re.Pattern[str]] = []
+    compiled: list[tuple[str, re.Pattern[str]]] = []
     for raw in patterns:
         converted = re.escape(raw) if mode == "F" else _bre_to_ere(raw) if mode == "G" else raw
         if not _is_safe_regex(converted):
-            return lambda _line: True
+            return lambda _name: True
         try:
-            compiled.append(re.compile(converted, re_flags))
+            compiled.append((converted, re.compile(converted, re_flags)))
         except re.error:
             return None
     if "o" in flags_seen and "v" not in flags_seen:
-        return lambda line: any("=" in m[0] for pat in compiled for m in pat.finditer(line))
-    return lambda line: any(pat.search(line) is not None for pat in compiled) != ("v" in flags_seen)
+        return lambda name: any(_grep_o_exposes_value(ere, re_flags, name) for ere, _ in compiled)
+    if "v" in flags_seen:
+        return lambda name: all(_pattern_may_match_row(ere, re_flags, name, invert=True) for ere, _ in compiled)
+    return lambda name: any(_pattern_may_match_row(ere, re_flags, name, invert=False) for ere, _ in compiled)
 
 
 # Names in a settings file that hold a key. Wider than the names of shell variables.
@@ -1677,7 +1745,7 @@ def _secret_settings(path: str) -> set[str] | None:
     try:
         # Open non-blocking first, then fstat to avoid TOCTOU and never hang on a FIFO or device.
         fd = os.open(os.path.join(_cwd, os.path.expanduser(path)), os.O_RDONLY | os.O_NONBLOCK)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -1770,11 +1838,7 @@ def _sed_split_commands(script: str) -> list[str] | None:
 
 def _sed_survives(args: list[str], names: set[str]) -> set[str]:
     """Return the subset of `names` whose values may still be printed by `sed`."""
-    clean = _without_redirects(args)
-    quiet = extended = False
-    scripts: list[str] = []
-    positionals: list[str] = []
-    options, i = True, 0
+    clean, quiet, extended, scripts, positionals, options, i = _without_redirects(args), False, False, [], [], True, 0
     while i < len(clean):
         arg = clean[i]
         if options and arg == "--":
@@ -1782,10 +1846,8 @@ def _sed_survives(args: list[str], names: set[str]) -> set[str]:
             continue
         if options and arg.startswith("--"):
             name, has_eq, val = arg.partition("=")
-            if name == "--in-place":
-                return set()
-            if name == "--file":
-                return set(names)
+            if name in {"--in-place", "--file"}:
+                return set() if name == "--in-place" else set(names)
             quiet |= name in {"--quiet", "--silent"}
             extended |= name == "--regexp-extended"
             if name == "--expression" and (has_eq or i + 1 < len(clean)):
@@ -1793,10 +1855,8 @@ def _sed_survives(args: list[str], names: set[str]) -> set[str]:
                 i += not has_eq
         elif options and arg.startswith("-") and len(arg) > 1:
             for pos, flag in enumerate(arg[1:], 1):
-                if flag == "i":
-                    return set()
-                if flag == "f":
-                    return set(names)
+                if flag in "if":
+                    return set() if flag == "i" else set(names)
                 quiet |= flag == "n"
                 extended |= flag in "Er"
                 if flag == "e":
@@ -1807,56 +1867,69 @@ def _sed_survives(args: list[str], names: set[str]) -> set[str]:
         else:
             positionals.append(arg)
         i += 1
-    scripts = scripts or positionals[:1]
     all_cmds: list[str] = []
-    for script in scripts:
+    for script in scripts or positionals[:1]:
         if (parsed := _sed_split_commands(script)) is None:
             return set(names)
         all_cmds.extend(parsed)
     if not all_cmds:
         return set(names)
-    remaining, printed = set(names), set()
+    remaining, printed, mutated = set(names), set(), set()
     for stmt in all_cmds:
-        addr_re, cur = None, 0
+        addr_ere, cur = None, 0
         if stmt.startswith("/"):
-            if (parsed_addr := _sed_read_delimited(stmt, 1, "/")) is None:
+            if (pa := _sed_read_delimited(stmt, 1, "/")) is None:
                 return set(names)
-            addr_raw, cur = parsed_addr
-            if (addr_re := _compile_safe_regex(addr_raw if extended else _bre_to_ere(addr_raw))) is None:
+            addr_raw, cur = pa
+            addr_ere = addr_raw if extended else _bre_to_ere(addr_raw)
+            if _compile_safe_regex(addr_ere) is None:
                 return set(names)
             while cur < len(stmt) and stmt[cur] in " \t":
                 cur += 1
-        matched = {n for n in remaining if addr_re is None or addr_re.search(_match_line(n))}
         op = stmt[cur]
         if op == "d":
-            remaining -= matched
+            remaining -= {
+                n for n in remaining - mutated if addr_ere is None or not _pattern_may_match_row(addr_ere, 0, n, invert=True)
+            }
         elif op == "p":
-            printed |= matched
+            printed |= {n for n in remaining if n in mutated or addr_ere is None or _pattern_may_match_row(addr_ere, 0, n)}
         elif op == "s":
             delim = stmt[cur + 1]
             p1 = _sed_read_delimited(stmt, cur + 2, delim)
             p2 = _sed_read_delimited(stmt, p1[1], delim) if p1 else None
-            if p1 is None or p2 is None or (set(stmt[p2[1] :]) - set("gipI")):
+            if p1 is None or p2 is None or (set(sflags := stmt[p2[1] :]) - set("gipI")):
                 return set(names)
-            sflags = stmt[p2[1] :]
             ere_pat = p1[0] if extended else _bre_to_ere(p1[0])
-            if (cpat := _compile_safe_regex(ere_pat, re.IGNORECASE if set("iI") & set(sflags) else 0)) is None:
+            re_flags = re.IGNORECASE if set("iI") & set(sflags) else 0
+            if (cpat := _compile_safe_regex(ere_pat, re_flags)) is None:
                 return set(names)
-            if _sed_erases_value(ere_pat, p2[0]):
-                remaining -= {n for n in matched if cpat.search(_match_line(n))}
+            erases = _sed_erases_value(ere_pat, p2[0])
+            was_mutated = set(mutated)
+            if erases:
+                m_addr = {
+                    n for n in remaining - was_mutated if addr_ere is None or not _pattern_may_match_row(addr_ere, 0, n, invert=True)
+                }
+                remaining -= {n for n in m_addr if cpat.search(_match_line(n))}
+            else:
+                m_addr = {n for n in remaining if n in was_mutated or addr_ere is None or _pattern_may_match_row(addr_ere, 0, n)}
+                mutated |= {n for n in m_addr if n in was_mutated or _pattern_may_match_row(ere_pat, re_flags, n)}
             if "p" in sflags:
-                printed |= {n for n in remaining & matched if cpat.search(_match_line(n))}
+                m_addr = {n for n in remaining if n in was_mutated or addr_ere is None or _pattern_may_match_row(addr_ere, 0, n)}
+                printed |= {n for n in m_addr if (n in was_mutated and not erases) or _pattern_may_match_row(ere_pat, re_flags, n)}
         else:
             return set(names)
     return printed if quiet else (printed | remaining)
 
 
-_AWK_UNSAFE_FIELD = re.compile(r"\$(?:0|[2-9]\d*|1\d+|NF\b|\(|[A-Za-z_])")
-_AWK_BARE_PRINT = re.compile(r"\bprint\s*(?:[;}\n]|\Z)")
-_AWK_SIMPLE_FILTER = re.compile(r"^\s*/((?:\\.|[^/])+)/\s*(?:\{[^}]*\})?\s*\Z")
+_AWK_SIMPLE_FILTER = re.compile(r"^\s*/((?:\\.|[^/\\])+)/\s*(?:\{[^}]*\})?\s*\Z")
 _AWK_KEY_EQ = re.compile(r"""^\s*\$1\s*==\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*(?:\{[^}]*\})?\s*\Z""")
 _AWK_SUB_ERASE = re.compile(
     r"""^\s*\{\s*g?sub\s*\(\s*/=\.\*\$?/\s*,\s*"([^"&\\]*)"\s*\)\s*;\s*print(?:\s+\$0)?\s*;?\s*\}\s*\Z"""
+)
+_AWK_KEY_ONLY = re.compile(
+    r"""^\s*(?:BEGIN\s*\{\s*FS\s*=\s*["']=["']\s*;?\s*\}\s*)?"""
+    r"""(?:/(?:\\.|[^/\\])+/\s*)?"""
+    r"""\{\s*(?:print\s+\$1(?:\s*(?:,\s*)?"[^"]*")?|printf\s+"[^"]*"\s*,\s*\$1)\s*;?\s*\}\s*\Z"""
 )
 
 
@@ -1887,23 +1960,16 @@ def _awk_survives(args: list[str], names: set[str]) -> set[str]:
     if not positionals:
         return set(names)
     program = re.sub(r"#[^\n]*", "", positionals[0]).strip()
-    if re.search(r"""BEGIN\s*\{[^}]*\bFS\s*=\s*["']=["']""", program):
-        fs = "="
     if re.fullmatch(r"END\s*\{\s*print\s+NR\s*;?\s*\}", program) or _AWK_SUB_ERASE.fullmatch(program):
         return set()
-    if (
-        fs == "="
-        and "{" in program
-        and not re.search(r"\b(?:getline|ENVIRON)\b", program)
-        and not _AWK_UNSAFE_FIELD.search(program)
-        and not _AWK_BARE_PRINT.search(program)
-        and re.fullmatch(r"(?:[^{}]*\{[^{}]*\}\s*)+", program)
-    ):
+    # Allow only explicit key-only forms with an unambiguous `=` separator (no BEGIN/body FS reassignment).
+    has_begin_eq = bool(re.match(r"""^\s*BEGIN\s*\{\s*FS\s*=\s*["']=["']\s*;?\s*\}""", program))
+    if (fs == "=" or has_begin_eq) and _AWK_KEY_ONLY.fullmatch(program):
         return set()
     if fs == "=" and (key_eq := _AWK_KEY_EQ.fullmatch(program)):
         return {key_eq[1]} if (key_eq[1] in names or _is_secret_var_name(key_eq[1])) else set()
-    if (filt := _AWK_SIMPLE_FILTER.fullmatch(program)) and (cpat := _compile_safe_regex(filt[1])):
-        return {n for n in names if cpat.search(_match_line(n))}
+    if (filt := _AWK_SIMPLE_FILTER.fullmatch(program)) and _compile_safe_regex(filt[1]) is not None:
+        return {n for n in names if _pattern_may_match_row(filt[1], 0, n)}
     return set(names)
 
 
@@ -1915,21 +1981,21 @@ def _secret_survives(pipeline: list[list[str]], index: int, names: set[str] | No
         return False
     for segment in pipeline[index + 1 :]:
         found = _command_at(segment)
-        if found is None or _is_safe_transform(segment):
+        if found is None:
             return False
         cmd, args, _ = found
+        if cmd not in _KNOWN_ONLY_GREP and _is_safe_transform(segment):
+            return False
         target = _stdout_target(args)
         if target is not None and not any(_names_stream(target, name) for name in ("stdout", "stderr", "tty")):
             return False
         if cmd in _KNOWN_ONLY_GREP:
-            if _grep_has_safe_flag("grep", args):
-                return False
             default_mode = "F" if cmd == "fgrep" else "E" if cmd != "grep" else "G"
             keeps = _grep_keeps(args, default_mode=default_mode)
             if keeps is None:
                 _unread.append("grep filter not readable")
                 return False
-            names = {name for name in names if keeps(_match_line(name))}
+            names = {name for name in names if keeps(name)}
         elif cmd == "sed":
             names = _sed_survives(args, names)
         elif cmd in _AWK_COMMANDS:
@@ -1944,13 +2010,7 @@ def _secret_survives(pipeline: list[list[str]], index: int, names: set[str] | No
 def _prints_no_input(segment: list[str]) -> bool:
     """A reader of `<(...)` that prints a count or a verdict, not the lines."""
     found = _command_at(segment)
-    if found is None:
-        return False
-    return found[0] in _KNOWN_ONLY_GREP and any(
-        re.fullmatch(r"-[A-Za-z]*[cqlL][A-Za-z]*", arg)
-        or arg in {"--count", "--quiet", "--silent", "--files-with-matches", "--files-without-match"}
-        for arg in _without_redirects(found[1])
-    )
+    return found is not None and found[0] in _KNOWN_ONLY_GREP and "no" in _parse_grep_args(found[1])[1]
 
 
 def _env_dump_reason(
@@ -1960,9 +2020,9 @@ def _env_dump_reason(
         reason = _env_source_reason(segment)
         if not reason or _has_override(segment):
             continue
-        if _known_only and (_strip_quotes(segment[0]) == "compgen" or not _secret_survives(pipeline, index)):
-            continue
         found = _command_at(segment)
+        if _known_only and found and found[0] == "compgen":
+            continue
         target = written = _stdout_target(found[1], substitutions) if found else None
         if target is not None:
             target = _normalized_path(target)
@@ -1974,7 +2034,9 @@ def _env_dump_reason(
             if target in substitutions:
                 continue
         if not target:
-            if _has_safe_downstream(pipeline, index):
+            if (_known_only and not _secret_survives(pipeline, index)) or (
+                not _known_only and _has_safe_downstream(pipeline, index)
+            ):
                 continue
             return reason
         # The written spelling: a lexically folded `..` loses the symlinks it crossed.
@@ -2207,7 +2269,7 @@ def _python_strings(program: str) -> list[str]:
 
     try:
         tree = ast.parse(program)
-    except SyntaxError, ValueError, RecursionError, MemoryError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []
     budget = _PYTHON_STRING_BUDGET
     folded: dict[int, str] = {}
@@ -2285,18 +2347,17 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             tree = ast.parse(program)
-    except SyntaxError, ValueError, RecursionError, MemoryError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         if "environ" in program:
             _unread.append("program uses the environment")
         return None
 
-    os_mods, subproc_mods = {"os", "posix"}, {"subprocess"}
-    env_names, getenv_names, child_names = set(), set(), set()
+    os_mods, subproc_mods, env_names, getenv_names, child_names = {"os", "posix"}, {"subprocess"}, set(), set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                local = a.asname or a.name.split(".", 1)[0]
-                (os_mods if a.name in {"os", "posix"} else subproc_mods).add(local) if a.name in {"os", "posix", "subprocess"} else None
+                if a.name in {"os", "posix", "subprocess"}:
+                    (os_mods if a.name != "subprocess" else subproc_mods).add(a.asname or a.name.split(".", 1)[0])
         elif isinstance(node, ast.ImportFrom) and node.module in {"os", "posix", "subprocess"}:
             for a in node.names:
                 local = a.asname or a.name
@@ -2317,16 +2378,12 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
 
     def is_env_map(node: ast.AST) -> bool:
         return (isinstance(node, ast.Name) and node.id in env_names) or (
-            isinstance(node, ast.Attribute)
-            and node.attr in {"environ", "environb"}
-            and isinstance(node.value, ast.Name)
-            and node.value.id in os_mods
+            isinstance(node, ast.Attribute) and node.attr in {"environ", "environb"}
+            and isinstance(node.value, ast.Name) and node.value.id in os_mods
         )
 
     def env_iter_kind(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
-            "sorted", "list", "tuple", "reversed", "iter", "enumerate"
-        } and node.args:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"sorted", "list", "tuple", "reversed", "iter", "enumerate"} and node.args:
             return env_iter_kind(node.args[0])
         if is_env_map(node):
             return "keys"
@@ -2335,10 +2392,8 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
         return None
 
     def bind_iter(target: ast.AST, kind: str | None, vals: set[str], keys: set[str]) -> None:
-        if kind == "values":
-            vals.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
-        elif kind == "keys":
-            keys.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        if kind in {"values", "keys"}:
+            (vals if kind == "values" else keys).update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
         elif kind == "items":
             if isinstance(target, ast.Tuple | ast.List) and len(target.elts) == 2:
                 if isinstance(target.elts[0], ast.Name):
@@ -2349,29 +2404,23 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
                 vals.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
 
     def is_secret_lookup(node: ast.AST) -> bool:
-        key_node = None
-        if isinstance(node, ast.Subscript) and is_env_map(node.value):
-            key_node = node.slice
-        elif isinstance(node, ast.Call) and node.args:
+        key_node = node.slice if isinstance(node, ast.Subscript) and is_env_map(node.value) else None
+        if key_node is None and isinstance(node, ast.Call) and node.args:
             f = node.func
             if (isinstance(f, ast.Attribute) and is_env_map(f.value) and f.attr == "get") or (
                 isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in os_mods and f.attr in {"getenv", "getenvb"}
             ) or (isinstance(f, ast.Name) and f.id in getenv_names):
                 key_node = node.args[0]
-        key = const_key(key_node)
-        return key is not None and _is_secret_var_name(key)
+        return (key := const_key(key_node)) is not None and _is_secret_var_name(key)
 
     def child_dumps_env(node: ast.Call) -> bool:
         f = node.func
-        is_child = (isinstance(f, ast.Name) and f.id in child_names) or (
-            isinstance(f, ast.Attribute)
-            and isinstance(f.value, ast.Name)
-            and (
+        if not ((isinstance(f, ast.Name) and f.id in child_names) or (
+            isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and (
                 (f.value.id in subproc_mods and f.attr in _PY_CHILD_FUNCS)
                 or (f.value.id in os_mods and (f.attr in {"system", "popen"} or f.attr.startswith(("exec", "spawn"))))
             )
-        )
-        if not is_child:
+        )):
             return False
         arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -2386,8 +2435,7 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
         if is_env_map(node) or (isinstance(node, ast.Name) and node.id in vals):
             return True
         if isinstance(node, ast.Subscript) and is_env_map(node.value):
-            k = const_key(node.slice)
-            return True if k is None else _is_secret_var_name(k)
+            return True if (k := const_key(node.slice)) is None else _is_secret_var_name(k)
         if isinstance(node, ast.Call):
             f = node.func
             if isinstance(f, ast.Attribute) and is_env_map(f.value):
@@ -2407,15 +2455,12 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
             lv, lk = set(vals), set(keys)
             for gen in node.generators:
                 bind_iter(gen.target, env_iter_kind(gen.iter), lv, lk)
-            parts = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
-            return any(exposes_env(p, lv, lk) for p in parts)
+            return any(exposes_env(p, lv, lk) for p in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)))
         if isinstance(node, ast.Tuple | ast.List | ast.Set):
             return any(exposes_env(e, vals, keys) for e in node.elts)
         if isinstance(node, ast.Dict):
             return any((k is not None and exposes_env(k, vals, keys)) or exposes_env(v, vals, keys) for k, v in zip(node.keys, node.values, strict=True))
-        if isinstance(node, ast.BinOp):
-            return exposes_env(node.left, vals, keys) or exposes_env(node.right, vals, keys)
-        return False
+        return isinstance(node, ast.BinOp) and (exposes_env(node.left, vals, keys) or exposes_env(node.right, vals, keys))
 
     uses_env = False
 
@@ -2439,14 +2484,9 @@ def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()
                     if child_dumps_env(node):
                         return "inline program prints the environment"
                     fname = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                    if fname in _PY_OUTPUT_CALLS and any(
-                        exposes_env(a, vals, keys) for a in (*node.args, *(kw.value for kw in node.keywords))
-                    ):
+                    if fname in _PY_OUTPUT_CALLS and any(exposes_env(a, vals, keys) for a in (*node.args, *(kw.value for kw in node.keywords))):
                         return "inline program prints the environment"
-                    if dumped_files and fname in {"open", "read_text", "read_bytes"} and any(
-                        isinstance(a, ast.Constant) and isinstance(a.value, str) and _normalized_path(a.value) in dumped_files
-                        for a in node.args
-                    ):
+                    if dumped_files and fname in {"open", "read_text", "read_bytes"} and any(isinstance(a, ast.Constant) and isinstance(a.value, str) and _normalized_path(a.value) in dumped_files for a in node.args):
                         return "inline program would display a redirected environment dump"
             for block in (getattr(stmt, "body", None), getattr(stmt, "orelse", None), getattr(stmt, "finalbody", None), *(h.body for h in (getattr(stmt, "handlers", None) or ()))):
                 if isinstance(block, list) and (reason := scan(block, set(vals), set(keys))):
@@ -2490,23 +2530,23 @@ def _program_code_only(program: str, runtime: str) -> str:
     return "".join(out)
 
 
-def _known_only_inline_codes(cmd: str, args: list[str]) -> list[str]:
-    """Extract only actual inline program code operands for `--known-only`, ignoring script CLI arguments."""
+def _known_only_inline_codes(cmd: str, args: list[str]) -> list[tuple[str, bool]]:
+    """Extract `(code, implicit_print)` inline operands for `--known-only`, ignoring script CLI arguments."""
     values = _without_redirects(args)
     if _is_python_command(cmd):
         i = 0
         while i < len(values):
             val = values[i]
             if val == "-c":
-                return values[i + 1 : i + 2]
+                return [(values[i + 1], False)] if i + 1 < len(values) else []
             if glued := _PYTHON_GLUED_PROGRAM.match(val):
-                return [glued[1]]
+                return [(glued[1], False)]
             if val in {"-m", "-"} or not val.startswith("-"):
                 return []
             i += 2 if val in {"-W", "-X", "--check-hash-based-pycs"} else 1
         return []
     if cmd == "deno":
-        return [a for a in values[1:] if not a.startswith("-")][:1] if values[:1] == ["eval"] else []
+        return [(a, False) for a in values[1:] if not a.startswith("-")][:1] if values[:1] == ["eval"] else []
     if cmd in _AWK_COMMANDS:
         i = 0
         while i < len(values):
@@ -2514,28 +2554,30 @@ def _known_only_inline_codes(cmd: str, args: list[str]) -> list[str]:
             if val in {"-f", "--file"} or val.startswith(("--file=", "-f")):
                 return []
             if not val.startswith("-"):
-                return [val]
+                return [(val, False)]
             i += 2 if val in {"-F", "-v"} else 1
         return []
     flag_chars = {"node": "ep", "nodejs": "ep", "bun": "ep", "ruby": "e", "perl": "eE", "lua": "e", "php": "r"}.get(cmd, "")
     long_flags = ("--eval", "--print") if cmd in {"node", "nodejs", "bun"} else ()
-    codes, i = [], 0
+    codes: list[tuple[str, bool]] = []
+    i = 0
     while i < len(values) and values[i] != "--" and values[i].startswith("-"):
         val = values[i]
         if val in long_flags and i + 1 < len(values):
-            codes.append(values[i + 1])
+            codes.append((values[i + 1], val == "--print"))
             i += 2
         elif any(val.startswith(f"{lf}=") for lf in long_flags):
-            codes.append(val.split("=", 1)[1])
+            flag_name, _, body = val.partition("=")
+            codes.append((body, flag_name == "--print"))
             i += 1
         elif not val.startswith("--") and len(val) > 1:
             if val[-1] in flag_chars and i + 1 < len(values):
-                codes.append(values[i + 1])
+                codes.append((values[i + 1], val[-1] == "p" and cmd in {"node", "nodejs", "bun"}))
                 i += 2
                 continue
             for pos, ch in enumerate(val[1:], 1):
                 if ch in flag_chars and pos + 1 < len(val):
-                    codes.append(val[pos + 1 :])
+                    codes.append((val[pos + 1 :], ch == "p" and cmd in {"node", "nodejs", "bun"}))
                     break
             i += 1
         else:
@@ -2543,7 +2585,7 @@ def _known_only_inline_codes(cmd: str, args: list[str]) -> list[str]:
     return codes
 
 
-def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str | None:
+def _program_reason(cmd: str, program: str, words: tuple[str, ...] = (), *, implicit_print: bool = False) -> str | None:
     if not _is_interpreter_command(cmd):
         return None
     if _known_only and _is_python_command(cmd):
@@ -2625,6 +2667,8 @@ def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str 
                 cursor = access.end()
                 continue
         if _known_only:
+            if implicit_print:
+                return "inline program prints the environment"
             _unread.append("program uses the environment")
             return None
         return "inline program mentions an environment identifier without an allowed literal lookup"
@@ -2663,11 +2707,11 @@ def _inline_program_reason(segment: list[str], dumped_files: set[str]) -> str | 
     if reason:
         return reason
     if _known_only:
-        for code in _known_only_inline_codes(cmd, args):
+        for code, implicit_print in _known_only_inline_codes(cmd, args):
             reason = (
                 _known_only_python_reason(code, dumped_files)
                 if _is_python_command(cmd)
-                else _program_reason(cmd, code, (code,))
+                else _program_reason(cmd, code, (code,), implicit_print=implicit_print)
             )
             if reason:
                 return reason
@@ -3059,7 +3103,13 @@ def _sensitive_file_reason(pipeline: list[list[str]], index: int, dumped_files: 
         if cmd not in _LINE_COMMANDS | _KNOWN_ONLY_GREP or not named or sed_inplace:
             return None
         if all(re.search(r"(?:^|/)environ$|\.env(?:\.\w+)?$", path) for path in named):
-            # Lines NAME=value. A filter in the reading command itself counts like one behind it.
+            # Lines NAME=value. Check stdout redirect before crediting downstream filters.
+            target = _stdout_target(args)
+            if target is not None and not any(_names_stream(target, name) for name in ("stdout", "stderr", "tty")):
+                if _normalized_path(target) != "/dev/null":
+                    dumped_files.add(_normalized_path(target))
+                return None
+            tail_pipe = [] if target is not None else pipeline[index + 1 :]
             own = [arg for arg in args if arg != "<" and _strip_quotes(arg) not in sensitive]
             start = [[cmd, *own]] if cmd in _KNOWN_ONLY_GREP | _AWK_COMMANDS | {"sed", "cut"} else []
             names: set[str] = set()
@@ -3069,12 +3119,15 @@ def _sensitive_file_reason(pipeline: list[list[str]], index: int, dumped_files: 
                 names |= (settings or set()) | (
                     KNOWN_SECRET_VARS if settings is None or path.endswith("environ") else set()
                 )
-            if not _secret_survives([[], *start, *pipeline[index + 1 :]], 0, names):
-                return None
+            return (
+                "command could expose contents of a sensitive file"
+                if _secret_survives([[], *start, *tail_pipe], 0, names)
+                else None
+            )
     options = [arg for arg in _without_redirects(args) if arg not in sensitive]
     if _non_printing_command(cmd, options) or _is_safe_transform([cmd, *options]):
         return None
-    if cmd in GREP_COMMANDS and _grep_has_safe_flag(cmd, args):
+    if not _known_only and cmd in GREP_COMMANDS and _grep_has_safe_flag(cmd, args):
         return None
     if cmd in DISPLAY_FILE_COMMANDS | GREP_COMMANDS and _has_safe_downstream(pipeline, index):
         return None
@@ -3493,20 +3546,25 @@ def _process_facts(command: str, *, depth: int = 0) -> set[str]:
     return facts
 
 
-_SSH_VALUE_OPTS = frozenset("BbcDEeFIiJLlmOopQRSWw")
+_SSH_VALUE_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 
 
 def _ssh_remote_command(args: list[str]) -> str | None:
-    """Return the remote command line after OpenSSH options and destination host, or None."""
-    words, i = _without_redirects(args), 0
-    while i < len(words) and words[i].startswith("-") and len(words[i]) > 1:
+    """Return the remote command line after OpenSSH options (before or after host) and destination, or None."""
+    words, host_seen, options, i = _without_redirects(args), False, True, 0
+    while i < len(words):
         word = words[i]
-        if word == "--":
-            i += 1
-            break
-        i += 2 if word[-1] in _SSH_VALUE_OPTS and all(ch not in _SSH_VALUE_OPTS for ch in word[1:-1]) else 1
-    remote = words[i + 1 :]
-    return " ".join(remote) if remote else None
+        if options and word == "--":
+            options, i = False, i + 1
+            continue
+        if options and word.startswith("-") and len(word) > 1:
+            i += 2 if word[-1] in _SSH_VALUE_OPTS and all(ch not in _SSH_VALUE_OPTS for ch in word[1:-1]) else 1
+            continue
+        if not host_seen:
+            host_seen, i = True, i + 1
+            continue
+        return " ".join(words[i:])
+    return None
 
 
 def _scan_command(
@@ -3594,14 +3652,90 @@ def _block_msg(reason: str) -> str:
     )
 
 
-def _note_unread(log: str, payload: dict) -> None:
-    """Count what passed unread: time, program, repository and reason, never the command."""
+_TRUSTED_REPO_CACHE: dict[str, str] | None = None
+_GIT_CONFIG_LIMIT = 65536  # not-a-parameter: standalone hook safety cap on reading .git/config
+
+
+def _trusted_fleet_repos() -> dict[str, str]:
+    """Map canonical lowercase `owner/repo` slugs from `fleet_repos.yaml` to trusted local names."""
+    global _TRUSTED_REPO_CACHE
+    if _TRUSTED_REPO_CACHE is not None:
+        return _TRUSTED_REPO_CACHE
+    mapping: dict[str, str] = {}
     try:
-        path = os.path.relpath(str(payload.get("cwd") or "/"), os.path.expanduser("~")).split(os.sep)
+        from lu_machinery.common.repo_root import machinery_path
+
+        slugs, local_name = [], ""
+        for raw_line in machinery_path("config/fleet_repos.yaml").read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].rstrip()
+            if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+                mapping.update({s.lower(): local_name for s in slugs if local_name})
+                slugs, local_name = [], ""
+            elif m := re.match(r"^\s+(?:github|alternate_github):\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*$", line):
+                slugs.append(m[1])
+            elif m := re.match(r"^\s+local_name:\s*([A-Za-z0-9_.-]+)\s*$", line):
+                local_name = m[1]
+        mapping.update({s.lower(): local_name for s in slugs if local_name})
+    except Exception:
+        mapping = {}
+    _TRUSTED_REPO_CACHE = mapping
+    return mapping
+
+
+def _read_reg_text(path: str, limit: int) -> str:
+    """Read up to `limit` UTF-8 bytes from a regular file without blocking; empty string on error."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return os.read(fd, limit).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(fd).st_mode) else ""
+    finally:
+        os.close(fd)
+
+
+def _trusted_repo_name(cwd: str) -> str:
+    """Resolve `cwd` to a trusted fleet repository name via Git origin metadata, else `other`."""
+    try:
+        cur, git_dir = os.path.abspath(cwd), None
+        for _ in range(16):
+            cand = os.path.join(cur, ".git")
+            if os.path.isdir(cand):
+                git_dir = cand
+                break
+            if os.path.isfile(cand):
+                first = _read_reg_text(cand, 4096).splitlines()[:1]
+                if first and first[0].strip().startswith("gitdir:"):
+                    gd = first[0].strip()[7:].strip()
+                    gd = gd if os.path.isabs(gd) else os.path.normpath(os.path.join(cur, gd))
+                    if os.path.isfile(cf := os.path.join(gd, "commondir")) and (cl := _read_reg_text(cf, 4096).splitlines()[:1]):
+                        cd = cl[0].strip()
+                        gd = cd if os.path.isabs(cd) else os.path.normpath(os.path.join(gd, cd))
+                    git_dir = gd
+                    break
+            if (parent := os.path.dirname(cur)) == cur:
+                break
+            cur = parent
+        if not git_dir:
+            return "other"
+        in_origin = False
+        for s in (line.strip() for line in _read_reg_text(os.path.join(git_dir, "config"), _GIT_CONFIG_LIMIT).splitlines()):
+            if s.startswith("["):
+                in_origin = s == '[remote "origin"]'
+            elif in_origin and (m := re.match(r"url\s*=\s*(.+)", s)) and (
+                um := re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?\s*$", m[1])
+            ):
+                return _trusted_fleet_repos().get(um[1].lower(), "other")
+    except (OSError, ValueError):
+        return "other"
+    return "other"
+
+
+def _note_unread(log: str, payload: dict) -> None:
+    """Count what passed unread: time, program, trusted repository and reason, never the command."""
+    try:
+        cwd = payload.get("cwd")
         row = {
             "time": int(time.time()),
             "program": "codex" if "/sessions/" in str(payload.get("transcript_path")) else "claude",
-            "repository": "other" if path[0] in {"..", "."} else path[0],
+            "repository": _trusted_repo_name(cwd) if isinstance(cwd, str) and cwd else "other",
         }
         handle = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
@@ -3611,12 +3745,12 @@ def _note_unread(log: str, payload: dict) -> None:
                 os.write(handle, "".join(lines).encode())
         finally:
             os.close(handle)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         # The count must never stop a command.
         return
 
 
-def _known_only_main(args: list[str]) -> int:
+def _known_only_main(args: list[str]) -> tuple[int, str | None]:
     """The rule for a whole server: refuse only what is recognised, count what is not readable."""
     global _known_only, _cwd
     _known_only = True
@@ -3625,10 +3759,10 @@ def _known_only_main(args: list[str]) -> int:
     try:
         if args == ["--self-test"]:
             if _self_test() or _scan_command("bash $DIR/x.sh", set()) is not None:
-                return 1
+                return 1, None
             # An older release ignores the switch and prints nothing.
             print("known-only")
-            return 0
+            return 0, None
         payload = _read_payload() or {}
         command = (
             (payload.get("tool_input") or {}).get("command") if isinstance(payload.get("tool_input"), dict) else None
@@ -3643,11 +3777,10 @@ def _known_only_main(args: list[str]) -> int:
                 reason = None
                 _unread.append("command not readable")
             if reason:
-                sys.stderr.write(_block_msg(reason))
-                return 2
+                return 2, reason
         if _unread and args[:1] == ["--log"] and len(args) == 2:
             _note_unread(args[1], payload)
-        return 0
+        return 0, None
     finally:
         _known_only = False
         _cwd = None
@@ -3671,50 +3804,52 @@ def _self_test() -> int:
 def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["--known-only"]:
-        return _known_only_main(args[1:])
-    if args == ["--self-test"]:
+        rc, reason = _known_only_main(args[1:])
+    elif args == ["--self-test"]:
         return _self_test()
-    # The secret-output override does not cover process kills.
-    override = os.environ.get("LEARN_UK_SECRETS_OK") == "1"
+    else:
+        # The secret-output override does not cover process kills.
+        override = os.environ.get("LEARN_UK_SECRETS_OK") == "1"
 
-    payload = _read_payload()
-    if payload is None or not isinstance(payload.get("tool_input", {}), dict):
+        payload = _read_payload()
+        if payload is None or not isinstance(payload.get("tool_input", {}), dict):
+            if override:
+                return 0
+            sys.stderr.write(_block_msg("malformed hook payload"))
+            return 2
+        if not isinstance(payload.get("tool_input", {}).get("command", ""), str):
+            if override:
+                return 0
+            sys.stderr.write(_block_msg("malformed hook command"))
+            return 2
+        command = _command(payload)
+        if not command:
+            return 0
+        if "\0" in command:
+            # The shell cannot receive NUL; what runs is not the text inspected. The override never covers it.
+            sys.stderr.write(_block_msg("command text holds a NUL character"))
+            return 2
+
+        process_facts = _process_facts(command)
+        if "pkill" in process_facts or {"pgrep", "kill"} <= process_facts:
+            sys.stderr.write(_process_block_msg("full-command-line process kills can match the invoking shell"))
+            return 2
+        if "limit" in process_facts:
+            # Fail closed: the override never covers a command the process scan cannot read whole.
+            sys.stderr.write(_process_block_msg("nested shell command could not be parsed safely"))
+            return 2
         if override:
             return 0
-        sys.stderr.write(_block_msg("malformed hook payload"))
-        return 2
-    if not isinstance(payload.get("tool_input", {}).get("command", ""), str):
-        if override:
-            return 0
-        sys.stderr.write(_block_msg("malformed hook command"))
-        return 2
-    command = _command(payload)
-    if not command:
-        return 0
-    if "\0" in command:
-        # The shell cannot receive NUL; what runs is not the text inspected. The override never covers it.
-        sys.stderr.write(_block_msg("command text holds a NUL character"))
-        return 2
 
-    process_facts = _process_facts(command)
-    if "pkill" in process_facts or {"pgrep", "kill"} <= process_facts:
-        sys.stderr.write(_process_block_msg("full-command-line process kills can match the invoking shell"))
-        return 2
-    if "limit" in process_facts:
-        # Fail closed: the override never covers a command the process scan cannot read whole.
-        sys.stderr.write(_process_block_msg("nested shell command could not be parsed safely"))
-        return 2
-    if override:
-        return 0
-
-    try:
-        reason = _scan_command(command, set())
-    except ShellPreprocessLimit:
-        reason = "nested shell command could not be parsed safely"
+        rc = 0
+        try:
+            reason = _scan_command(command, set())
+        except ShellPreprocessLimit:
+            reason = "nested shell command could not be parsed safely"
     if reason:
         sys.stderr.write(_block_msg(reason))
         return 2
-    return 0
+    return rc
 
 
 def main(argv: list[str] | None = None) -> int:
