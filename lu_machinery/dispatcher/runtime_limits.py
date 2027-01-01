@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -50,8 +49,8 @@ def _entry_denied(entry: str) -> bool:
         return True
 
 
-def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, probe_temp: bool = True, probe_tools: bool = True, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> str:
-    """Build a 6-line live limits block; never raises."""
+def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, probe_tools: bool = True, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> str:
+    """Build a 5-line live limits block; never raises."""
     mem, cpus, tools = "unknown scope limit, unknown free now", "unknown", "unknown"
     try:
         cg = own_cgroup_path(cgroup_mount=cgroup_mount, proc_cgroup=proc_cgroup)
@@ -94,11 +93,6 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                     tools = ", ".join(name for name in TOOLS if shutil.which(name, path=abs_path) is not None) or "none"
             except (OSError, ValueError, TypeError):
                 tools = "unknown"
-        temp_disk = "unknown"
-        if probe_temp:
-            src = env or {}
-            tmp = tmp_dir or src.get("TMPDIR") or src.get("LU_TASK_SCRATCH") or os.environ.get("TMPDIR") or os.environ.get("LU_TASK_SCRATCH") or tempfile.gettempdir()
-            temp_disk = _disk(tmp)
-        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree)}", f"- Temp disk: {temp_disk}", f"- Tools: {tools}"))
+        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree)}", f"- Tools: {tools}"))
     except (OSError, ValueError, TypeError, RuntimeError, LookupError, ArithmeticError):
-        return "\n".join((HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Temp disk: unknown", "- Tools: unknown"))
+        return "\n".join((HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Tools: unknown"))
