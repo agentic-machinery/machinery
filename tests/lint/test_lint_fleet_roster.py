@@ -117,8 +117,8 @@ def test_committed_projections_match_machine_authorities():
     assert issues == [], [i.as_dict() for i in issues]
     seats = load_orchestrator_seats()
     assert "codex" in seats
-    # Grok is retired and Cursor has no approved pin (GROK-CANCEL-1110): neither holds a seat.
-    assert set(seats) == {"claude", "codex", "agy"}
+    # Cursor has no approved pin (GROK-CANCEL-1110) and holds no seat. Grok's is a trial in one area (#3980).
+    assert set(seats) == {"claude", "codex", "agy", "grok"}
     eligible = load_formal_review_eligible()
     assert eligible["codex"] is True
     assert eligible["claude"] is True

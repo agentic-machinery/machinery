@@ -72,7 +72,7 @@ lint: #5642 / `lu_machinery/lint/lint_fleet_roster.py`.
 | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** | yes (`ask-codex --type review`) |
 | **agy** | `gemini-3.8-flash-high` @ high | **`gemini-3.8-flash-high` @ high** | no until #5555 — still *requests* CF |
 
-Grok is closed for the fleet. Use `cursor-agent` only on the designated primary host.
+[Grok 5](grok-5.md) is on trial as coordinator of KubeDojo, once it is open. Use `cursor-agent` only on the designated primary host.
 
 <!-- fleet-roster-projection:begin orchestrator_seats -->
 | seat | model_id | effort | escalate_model_id | escalate_effort |
@@ -80,6 +80,7 @@ Grok is closed for the fleet. Use `cursor-agent` only on the designated primary 
 | agy | gemini-4-hydrogen | medium | gemini-4-hydrogen | medium |
 | claude | claude-opus-5-6 | high | gpt-6.2-sol | high |
 | codex | gpt-6.2-sol | high | gpt-6.2-sol | high |
+| grok | xai-grok5 | low | gpt-6.2-sol | high |
 <!-- fleet-roster-projection:end orchestrator_seats -->
 
 Escalate when: architecture, hard multi-file judgment, high-stakes synthesis — not routine queue.

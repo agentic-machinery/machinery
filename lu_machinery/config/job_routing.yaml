@@ -17,7 +17,7 @@ routes:
   xai-grok5:
     agent: grok
     effort: medium
-    efforts: {advice: high, council: high, code_review: high, kubedojo_review: high}
+    efforts: {advice: high, council: high, code_review: high, kubedojo_review: high, coordinator: low, kubedojo_coordinator: low}
 credit_preference: {models: [gpt-6.2-sol, gpt-6.3-astra], pool: "codex:a"}
 pool_limits: []
 jobs:

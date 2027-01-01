@@ -114,6 +114,7 @@ streams:
       - claude-kube-dojo   # slot
       - codex-kube-dojo    # slot
       - gemini-kube-dojo   # slot
+      - grok-kube-dojo     # slot
   # videos: generic selector -> issue_streams 14937.
   "epic:14937":
     initiators:

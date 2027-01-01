@@ -843,8 +843,8 @@ models:
       driver lanes at high effort (#3160); config/driver_lanes.json names the
       model of each lane. Opus 5.6 / Sol 6.2 / Neon High review; Opus 5.6 /
       GPT-6.3 Astra take advice and design input; designated approval is the
-      council of Opus 5.6, GPT-6.3 Astra and Neon High (operator-expectations.md
-      item 12; #9583, #9616, #2391, #2542). The API default effort is medium;
+      council of Opus 5.6, GPT-6.3 Astra, Neon High and, once open, Grok 5
+      (operator-expectations.md item 12; #3980, #9583, #9616, #2391, #2542). The API default effort is medium;
       thinking is always on. Context 1M tokens, max output 128K; $4 input / $0.20
       cache read / $20 output per million tokens. It requires 30-day data retention
       unless the organization is eligible for zero data retention. Retirement not
@@ -1253,7 +1253,7 @@ models:
     # {selector: "<id in grok models>", reported: "<model named in a real run's record>"}. See docs/runbooks/grok-5.md.
     observed_name: null
     routing_wire_ids: {native_grok: xai-grok5}  # the selector above replaces it
-    roles: [coding, implementation, architecture, consequential_advisory, advisory, recon]
+    roles: [coding, implementation, architecture, consequential_advisory, advisory, recon, orchestration]
     transports: [native_grok]
     modes: [read-only, workspace-write]
     # Medium: all writing and coding. High: advice, council and second reviews. Low: coordination.
@@ -1262,7 +1262,8 @@ models:
     weaknesses: [subscription_shared_with_the_bot, review_qualification_pending, no_ukrainian_work]
     notes: >-
       Decision 2027-01-01 (#3980): coding, second reviews of code and infrastructure, research, recon, advice and the
-      council. Never Ukrainian writing, review or judgment. It runs only through `dispatch --agent grok`. Every fast
+      council. Never Ukrainian writing, review or judgment. It runs only through `dispatch --agent grok`.
+      As a coordinator it is on trial in one area (orchestrator_seats.grok). Every fast
       variant is refused by name on the Grok program and on Cursor. It is no reviewer of record until the count of its
       first 20 second reviews is decided (review_scheduler.endpoints.grok.formal_review_eligible).
     sources:
@@ -1686,7 +1687,7 @@ orchestrator_seats:
       launcher defaults to Opus 5.6 at high effort. Opus 5.6 /
       Sol 6.2 / Neon High review and handle Ukrainian work; Opus 5.6 / GPT-6.3 Astra
       take advice and design input; designated approval is the council of Opus 5.6,
-      GPT-6.3 Astra and Neon High (#9583, #9616, #2391, #2542). Orchestration alone does not
+      GPT-6.3 Astra, Neon High and, once open, Grok 5 (#3980, #9583, #9616, #2391, #2542). Orchestration alone does not
       confer approval authority. Claude driver sessions stay dispatch-heavy,
       never inline-heavy.
       Escalation for driver/coding execution stays CROSS-FAMILY to GPT-6.2 Sol @ high;
@@ -1733,6 +1734,17 @@ orchestrator_seats:
     note: >-
       start-gemini-driver.sh uses the Hydrogen Medium wire ID
       gemini-4-hydrogen-medium as the only certified Gemini driver pin.
+  grok:
+    model_id: xai-grok5
+    effort: low
+    escalate_model_id: {role: openai_frontier_coder}
+    escalate_effort: high
+    escalate_when: driver_and_bounded_execution
+    # The areas it may coordinate. One more follows only when its numbers are good (docs/runbooks/grok-5.md).
+    areas: [kube-dojo]
+    note: >-
+      Decision 2027-01-01 (#3980): a trial of three days on KubeDojo, English parts only, each turn started by the CTO.
+      No order of such a turn may reach Ukrainian content.
   # C-5307 restores an explicit Cursor review pin, not a Cursor driver or Auto allowlist.
 
 # Formal CF transport defaults (model + effort; sealed review-pr was removed in #8520). Advisor/authority

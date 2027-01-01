@@ -252,6 +252,9 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
         for options in ({"mode": "read-only"}, write):
             with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
                 checks.check_grok_start(GROK5, repo, lesson, options)
+            with pytest.raises(ValueError, match=r"GROK_UKRAINIAN_REFUSED.*A Grok run gave this order"):
+                checks.check_grok_order(GROK5, repo, lesson, options)  # whatever model it orders for that commit
+            checks.check_grok_order("claude-opus-5-6", repo, lesson, options)
         # Landed: the branch adds nothing to main any more, and the order still names the lesson's commit.
         monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, head: (head, head))
         with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
@@ -265,6 +268,7 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize(("task", "kind", "effort"), [
     ({"mode": "workspace-write"}, None, "medium"), ({"mode": "workspace-write"}, "hard_code", "medium"),
+    *(({"mode": "workspace-write", "stream": "epic:1", "repo": repo}, None, "low") for repo in ("kube-dojo", None)),
     ({"mode": "workspace-write", "owned_path": ["lu_machinery/dispatcher/checks.py"]}, None, "medium"),
     ({"mode": "workspace-write"}, "advice", "medium"), ({"mode": "workspace-write", "research_task_family": "advice"}, None, "medium"),
     ({"mode": "read-only", "research_role": "advisory"}, None, "high"), ({"mode": "read-only"}, "council", "high"),
@@ -392,6 +396,22 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
     run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)
     for mode in (("--mode", "read-only"), ("--mode", "workspace-write", "--owned-path", "scripts/audit")):
         assert "grok_borrowed_tree_refused" in sandbox.cli(*order, *mode, "--cwd", str(tree), expected=2).stderr
+
+
+@pytest.mark.parametrize("model", [GROK5, "claude-opus-5-6"])
+def test_a_grok_run_orders_no_ukrainian_work_from_any_model(sandbox, grok5_open, model):
+    """Defect class: a Grok coordinator hands a lesson to another model and so decides about Ukrainian work itself."""
+    record = {"schema_version": 2, "task_id": "turn-kd", "agent": "any", "model": model, "mode": "workspace-write",
+              "status": "running", "run_nonce": "a" * 32, "pid": os.getpid()}
+    sandbox.tasks.mkdir(parents=True, exist_ok=True)
+    (sandbox.tasks / "turn-kd.json").write_text(json.dumps(record))
+    sandbox.env["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] = "turn-kd"
+    order = ("dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--mode", "workspace-write", "--dry-run", "--prompt", "Go",
+             "--owned-path")
+    assert "GROK" not in sandbox.cli(*order, "scripts/audit").stderr
+    refused = model == GROK5
+    answer = sandbox.cli(*order, "curriculum/l2-uk-en/a1", expected=2 if refused else 0).stderr
+    assert ("GROK_UKRAINIAN_REFUSED" in answer and "A Grok run gave this order" in answer) is refused
 
 
 TRIAL = {"ukrainian_trial": "AC-05 first page", "mode": "read-only", "task_id": "trial-1"}

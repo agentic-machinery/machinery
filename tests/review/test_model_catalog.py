@@ -1228,6 +1228,14 @@ def assert_frozen_surfaces(actual, *, surfaces):
             expected["models"]["xai-grok5"] = {
                 key: field for key, field in live["models"]["xai-grok5"].items()
                 if key not in {"observed_name", "routing_wire_ids"}}
+            # Its trial seat as coordinator, and the two notes that name the members of the council.
+            assert "grok" not in expected["orchestrator_seats"]
+            expected["orchestrator_seats"]["grok"] = live["orchestrator_seats"]["grok"]
+            opus = live["seats"]["anthropic_authority"]["model_id"]
+            for old, new, key in ((expected["models"][opus], live["models"][opus], "notes"),
+                                  (expected["orchestrator_seats"]["claude"], live["orchestrator_seats"]["claude"], "note")):
+                assert "Neon High and, once open, Grok 5" in new[key] and "Grok 5" not in old[key]
+                old[key] = new[key]
             for seat in ("google_api_credit", "openai_frontier"):
                 model = live["seats"][seat]["model_id"]
                 assert "opencode_api" not in expected["models"][model]

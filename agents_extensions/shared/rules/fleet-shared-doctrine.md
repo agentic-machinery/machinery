@@ -90,7 +90,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 |---|---|
 | GPT-6.3 Astra (OpenAI advisor and designated-approval council member, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
 | GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, everyday coding, adversarial review and Luna bounded envelopes |
-| Grok 5 (coding, second reviews, advice and council, once open) | **`medium`** for all writing and coding, **`high`** for reviews, advice and council; dispatch sets it from the kind of job |
+| Grok 5 (coding, second reviews, advice and council, once open) | **`medium`** for all writing and coding, **`high`** for reviews, advice and council, **`low`** for coordinator turns (KubeDojo trial); dispatch sets it from the kind of job |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
 | **Opus 5.6** (default Claude model + driver seat, #3160) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default). See subsection below. |
 | Opus 5.6 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |

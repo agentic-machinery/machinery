@@ -653,7 +653,35 @@ def test_kube_dojo_coordinator_slot_maps_to_its_stream_for_terminal_abandon_succ
     assert ignored_task_output.succession_streams()[0].get(slot) == KUBE_DOJO_STREAM
 
 
-@pytest.mark.parametrize(("agent", "model"), [("grok", "grok-4.7"), ("cursor", "auto"), ("muse", "muse-wonder-full-1.0"),
+def test_an_open_grok_coordinates_kube_dojo_at_low_and_no_other_area(
+    sandbox, monitor, cto_seat, grok5_open, dispatch_slice_probe, monkeypatch, capsys,
+):
+    """Defect class (#3980): the trial seat starts at the coding effort, drives an area nobody gave it, or the lock
+    for writing orders refuses a turn, which names no path because it writes none."""
+    from lu_machinery.dispatcher import admission, cli, environment
+    from lu_machinery.fleet import ignored_task_output
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    dispatch_slice_probe["ready"] = True
+    monkeypatch.setattr(admission, "spawn_supervisor", lambda *_a, **_k: pytest.fail("a dry or refused run spawned"))
+    args = ["dispatch", "--agent", "grok", "--model", "xai-grok5", "--mode", "orchestrator", "--prompt", "drive",
+            "--hard-timeout", "600", "--initiator", "claude-cto", "--task-id", "turn-kd-grok", "--dry-run", "--stream"]
+    monitor.client.release(_legacy_claim(monitor.client, KUBE_DOJO_STREAM)[0])
+    assert cli.main([*args, KUBE_DOJO_STREAM]) == 0, capsys.readouterr().err
+    assert json.loads(capsys.readouterr().out)["orchestrator"] == {"stream": KUBE_DOJO_STREAM}
+    assert cli.main([*args, KUBE_DOJO_STREAM, "--effort", "medium"]) == 2
+    assert "grok_effort_refused: coordinator turns run at --effort low" in capsys.readouterr().err
+    infra = f"epic:{_STREAMS['infra-harness'][0]}"  # a Grok slot is registered there since an earlier plan
+    assert cli.main([*args, infra]) == 2
+    assert "orchestrator_area_refused: grok coordinates only kube-dojo" in capsys.readouterr().err
+    slot = environment.orchestrator_identity(KUBE_DOJO_STREAM, agent="grok", model="xai-grok5").slot
+    assert ignored_task_output.succession_streams()[0].get(slot) == KUBE_DOJO_STREAM
+    with pytest.raises(ValueError, match=r"orchestrator_model_refused: 'grok-4.7'"):
+        environment.orchestrator_identity(KUBE_DOJO_STREAM, agent="grok", model="grok-4.7")
+
+
+@pytest.mark.parametrize(("agent", "model"), [("cursor", "auto"), ("muse", "muse-wonder-full-1.0"),
                                               ("opencode", "deepseek-v4.1-flash")])
 def test_kube_dojo_refuses_a_coordinator_provider_without_a_registered_slot(agent, model):
     """Defect class (#3110): registering the routed providers' KubeDojo slots also admits a provider that has no

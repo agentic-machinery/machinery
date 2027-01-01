@@ -232,4 +232,4 @@ def test_opencode_cannot_run_a_coordinator_seat() -> None:
 
     for model_id in ("", *sorted(catalog["models"])):
         with pytest.raises(ValueError, match="orchestrator_model_refused"):
-            check_coordinator_model("opencode", model_id)
+            check_coordinator_model("opencode", model_id, "infra")

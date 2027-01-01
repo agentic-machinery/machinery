@@ -1393,8 +1393,8 @@ def test_sol_defaults_and_escalations_use_high_across_catalog():
     probe = routing.pop("codex_transport_health")
     assert (probe["model_id"], probe["effort"]) == (CURRENT_SOL, "medium")
     visit({**catalog, "execution_routing": routing}, "catalog")
-    # Seven bindings since the Cursor seat (escalation to Sol) retired with Grok (GROK-CANCEL-1110).
-    assert len(bindings) == 7
+    # Eight bindings: the coordinator seat of Grok 5 escalates to Sol (#3980).
+    assert len(bindings) == 8
 
 
 def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
