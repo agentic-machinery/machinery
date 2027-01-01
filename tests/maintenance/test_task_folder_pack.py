@@ -734,7 +734,7 @@ def test_non_utf8_filenames_skipped_without_aborting_sweep(
     for raw_path, data in ((bad_comp, comp_bytes), (bad_incomp, incomp_bytes)):
         with open(raw_path, "wb") as fh:
             fh.write(data)
-        os.chmod(raw_path, 0o640)
+        os.chmod(raw_path, 0o600)
         os.utime(raw_path, (ts, ts))
     p_later = _write_artifact(tasks, "job-bytes", "z-later.log", later_bytes, mtime=old)
 
