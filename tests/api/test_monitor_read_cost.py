@@ -7,10 +7,15 @@ that makes a page read scan again fails deterministically on every machine.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import pkgutil
 import subprocess
+import threading
 import time
+import traceback
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import state_helpers, state_router, subscriptions
+from lu_machinery.api import page_live, state_helpers, state_router, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
@@ -138,6 +143,15 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
         "iter_task_record_stats": 0,
         "read_cached_task_record": 0,
     }
+    first_callers: dict[str, str] = {}
+
+    def record_work(name: str, detail: str = "") -> None:
+        if not work_counts[name]:
+            thread = threading.current_thread().name
+            stack = "".join(traceback.format_stack()[:-2])
+            suffix = f" detail={detail}" if detail else ""
+            first_callers[name] = f"thread={thread!r}{suffix}\n{stack}"
+        work_counts[name] += 1
 
     orig_scandir = os.scandir
     orig_walk = os.walk
@@ -149,35 +163,35 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     orig_read_task = task_store_paths.read_cached_task_record
 
     def count_scandir(*args: Any, **kwargs: Any) -> Any:
-        work_counts["os.scandir"] += 1
+        record_work("os.scandir")
         return orig_scandir(*args, **kwargs)
 
     def count_walk(*args: Any, **kwargs: Any) -> Any:
-        work_counts["os.walk"] += 1
+        record_work("os.walk")
         return orig_walk(*args, **kwargs)
 
     def count_glob(self: Path, *args: Any, **kwargs: Any) -> Any:
-        work_counts["Path.glob"] += 1
+        record_work("Path.glob")
         return orig_glob(self, *args, **kwargs)
 
     def count_rglob(self: Path, *args: Any, **kwargs: Any) -> Any:
-        work_counts["Path.rglob"] += 1
+        record_work("Path.rglob")
         return orig_rglob(self, *args, **kwargs)
 
     def count_popen(*args: Any, **kwargs: Any) -> Any:
-        work_counts["subprocess.Popen"] += 1
+        record_work("subprocess.Popen", repr(args[0]) if args else repr(kwargs.get("args")))
         return orig_popen(*args, **kwargs)
 
     def count_run(*args: Any, **kwargs: Any) -> Any:
-        work_counts["subprocess.run"] += 1
+        record_work("subprocess.run", repr(args[0]) if args else repr(kwargs.get("args")))
         return orig_run(*args, **kwargs)
 
     def count_iter_stats(*args: Any, **kwargs: Any) -> Any:
-        work_counts["iter_task_record_stats"] += 1
+        record_work("iter_task_record_stats")
         return orig_iter_stats(*args, **kwargs)
 
     def count_read_task(*args: Any, **kwargs: Any) -> Any:
-        work_counts["read_cached_task_record"] += 1
+        record_work("read_cached_task_record")
         return orig_read_task(*args, **kwargs)
 
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
@@ -198,7 +212,10 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
             assert resp.status_code == 200, f"{url} returned {resp.status_code}"
             assert resp.headers.get("X-Snapshot-Source") == "store", f"{url} missed snapshot store"
 
-    assert work_counts == dict.fromkeys(work_counts, 0), f"Page reads performed scanning work: {work_counts}"
+    caller_details = "\n".join(f"{name}:\n{trace}" for name, trace in first_callers.items())
+    assert work_counts == dict.fromkeys(work_counts, 0), (
+        f"Page reads performed scanning work: {work_counts}\n{caller_details}"
+    )
 
 
 @pytest.mark.usefixtures("public_registry")
@@ -670,3 +687,371 @@ def test_a_listing_checks_the_model_catalog_once(monkeypatch) -> None:
     shown = delegate_router._panel_tasks({"total": 5, "tasks": rows})
     assert [row["model"] for row in shown["tasks"]] == ["claude-opus-5-6"] * 5
     assert checks == 1
+
+
+def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
+    """Defect class (#3170): detached status-cache-refresh / SWR threads outlive a test and run subprocesses inside the next test."""
+
+    def _assert_drain_waits_for_worker(
+        label: str,
+        start_worker: Callable[[Callable[[], str]], None],
+        observe_wait: Callable[[Callable[[], bool]], None],
+        expected_worker_name: str,
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        waited_again = threading.Event()
+        drain_done = threading.Event()
+        drain_ok = threading.Event()
+        cond = threading.Condition()
+        waits: list[str] = []
+        finished: list[str] = []
+
+        def _work() -> str:
+            started.set()
+            release.wait()
+            finished.append(label)
+            return label
+
+        def _first_wait_expires() -> bool:
+            """True for the first wait, which must return at once as if its time were up; later waits are real."""
+            with cond:
+                waits.append(label)
+                if len(waits) == 1:
+                    return True
+                waited_again.set()
+                cond.notify_all()
+                return False
+
+        def _drain() -> None:
+            try:
+                state_helpers.drain_background_refreshes_for_tests(timeout_s=60.0)
+                drain_ok.set()
+            finally:
+                with cond:
+                    drain_done.set()
+                    cond.notify_all()
+
+        start_worker(_work)
+        drainer: threading.Thread | None = None
+        try:
+            assert started.wait(timeout=5.0)
+            with pytest.raises(RuntimeError, match=expected_worker_name):
+                state_helpers.drain_background_refreshes_for_tests(timeout_s=0.0)
+            observe_wait(_first_wait_expires)
+            drainer = threading.Thread(target=_drain, daemon=True)
+            drainer.start()
+            with cond:
+                assert cond.wait_for(lambda: waited_again.is_set() or drain_done.is_set(), timeout=5.0)
+            assert waits, f"drain returned without entering its wait for {label}"
+            assert not drain_done.is_set(), f"drain returned after one wait while the {label} worker was still held"
+            assert not finished
+        finally:
+            release.set()
+            if drainer is not None:
+                drainer.join(timeout=5.0)
+
+        assert drain_ok.is_set()
+        assert drain_done.is_set()
+        assert finished == [label]
+
+    def _observe_ttl_join(wait_expires: Callable[[], bool]) -> None:
+        with state_helpers._refresh_keys_lock:
+            ttl_threads = [t for t in state_helpers._refresh_threads if t.is_alive()]
+        assert len(ttl_threads) == 1
+        worker = ttl_threads[0]
+        orig_join = worker.join
+
+        def _observed_join(timeout: float | None = None) -> None:
+            if not wait_expires():
+                orig_join(timeout=timeout)
+
+        monkeypatch.setattr(worker, "join", _observed_join)
+
+    _assert_drain_waits_for_worker(
+        "ttl",
+        lambda work: state_helpers.schedule_cache_refresh("drain-test:ttl", 60.0, work),
+        _observe_ttl_join,
+        "status-cache-refresh",
+    )
+
+    orig_wait = state_helpers.concurrent.futures.wait
+
+    def _observe_swr_wait(wait_expires: Callable[[], bool]) -> None:
+        def _observed_wait(
+            fs: Any,
+            timeout: float | None = None,
+            return_when: str = concurrent.futures.ALL_COMPLETED,
+        ) -> Any:
+            if wait_expires():
+                return set(), set(fs)
+            return orig_wait(fs, timeout=timeout, return_when=return_when)
+
+        monkeypatch.setattr(state_helpers.concurrent.futures, "wait", _observed_wait)
+
+    _assert_drain_waits_for_worker(
+        "swr",
+        lambda work: state_helpers._queue_swr_refresh("drain-test:swr", 60.0, work),
+        _observe_swr_wait,
+        "swr-cache-refresh",
+    )
+
+
+def test_api_drain_waits_for_project_state_refresh_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    drain_api_background_threads: Callable[[], None],
+) -> None:
+    """Defect class (#3170): stale project-state refreshes started during lifespan outlive API test drain."""
+    from lu_machinery.api import project_state_router
+
+    host_id = "host-drain-test"
+    started = threading.Event()
+    release = threading.Event()
+    wait_entered = threading.Event()
+    drain_done = threading.Event()
+    drain_ok = threading.Event()
+    cond = threading.Condition()
+    finished: list[str] = []
+
+    def _collect(target_host: str) -> dict[str, Any]:
+        started.set()
+        release.wait()
+        finished.append(target_host)
+        return {"host_id": target_host}
+
+    monkeypatch.setattr(project_state_router, "collect_local_document", _collect)
+    with project_state_router._LOCAL_DOCUMENT_LOCK:
+        project_state_router._LOCAL_DOCUMENT_CACHE[host_id] = project_state_router._LocalDocumentCacheEntry(
+            {"host_id": host_id},
+            time.monotonic() - project_state_router.LOCAL_DOCUMENT_FRESH_S - 1.0,
+        )
+
+    drainer: threading.Thread | None = None
+    try:
+        snapshot = project_state_router.get_cached_local_document(host_id)
+        assert snapshot.freshness == "stale"
+        assert started.wait(timeout=5.0)
+        with project_state_router._LOCAL_DOCUMENT_LOCK:
+            worker = project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS[host_id]
+        orig_join = worker.join
+
+        # Simulate a drain timeout without sleeping: live worker stays tracked and drain fails naming it.
+        monkeypatch.setattr(worker, "join", lambda timeout=None: None)
+        with pytest.raises(RuntimeError, match=f"project-state-refresh-{host_id}"):
+            project_state_router.reset_local_document_cache()
+        with project_state_router._LOCAL_DOCUMENT_LOCK:
+            assert project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS.get(host_id) is worker
+
+        def _observed_join(timeout: float | None = None) -> None:
+            with cond:
+                wait_entered.set()
+                cond.notify_all()
+            orig_join(timeout=timeout)
+
+        monkeypatch.setattr(worker, "join", _observed_join)
+
+        def _drain() -> None:
+            try:
+                drain_api_background_threads()
+                drain_ok.set()
+            finally:
+                with cond:
+                    drain_done.set()
+                    cond.notify_all()
+
+        drainer = threading.Thread(target=_drain, daemon=True)
+        drainer.start()
+        with cond:
+            assert cond.wait_for(lambda: wait_entered.is_set() or drain_done.is_set(), timeout=5.0)
+        assert wait_entered.is_set(), "API drain returned without waiting on project-state refresh worker"
+        assert not drain_done.is_set(), "API drain returned while project-state refresh worker was held"
+        assert not finished
+    finally:
+        release.set()
+        if drainer is not None:
+            drainer.join(timeout=5.0)
+
+    monkeypatch.setattr(worker, "join", orig_join)
+    worker.join(timeout=5.0)
+    assert drain_ok.is_set()
+    assert drain_done.is_set()
+    assert finished == [host_id]
+    with project_state_router._LOCAL_DOCUMENT_LOCK:
+        assert host_id not in project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS
+
+
+def _assert_api_drain_reports_then_waits(
+    monkeypatch: pytest.MonkeyPatch, drain: Callable[[], None], start: Callable[[], object], name: str,
+    started: threading.Event, release: threading.Event,
+) -> None:
+    """The API drain names the held worker ``start`` leaves behind, and succeeds once that worker ended."""
+    before = set(threading.enumerate())
+    worker: threading.Thread | None = None
+    try:
+        start()
+        assert started.wait(timeout=5.0)
+        (worker,) = [thread for thread in threading.enumerate() if thread not in before and thread.name == name]
+        with monkeypatch.context() as patch:
+            # The join limit passes without sleeping.
+            patch.setattr(worker, "join", lambda timeout=None: None)
+            with pytest.raises(RuntimeError, match=name):
+                drain()
+    finally:
+        release.set()
+    drain()
+    assert not worker.is_alive()
+
+
+def test_api_drain_waits_for_orient_worker_of_a_fixture_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drain_api_background_threads: Callable[[], None],
+) -> None:
+    """Defect class (#3170): a section worker of an app with its own context outlives the API test drain."""
+    started, release = threading.Event(), threading.Event()
+
+    def _collect(_ctx: Any) -> dict[str, Any]:
+        started.set()
+        release.wait()
+        return {}
+
+    monkeypatch.setattr(api_main, "_collect_git_orient_data", _collect)
+    monkeypatch.setattr(api_main, "ORIENT_SECTION_HARD_TIMEOUT_S", 0.0)
+    client = TestClient(create_app(fixture_context(tmp_path)))
+    _assert_api_drain_reports_then_waits(
+        monkeypatch, drain_api_background_threads, lambda: client.get("/api/orient?sections=git"),
+        "orient-git-refresh", started, release,
+    )
+
+
+@pytest.mark.parametrize(("target", "starter", "name"), [
+    ("page_live.Live._refresh", "page_live.Live._wake", "page-live-github"),
+    ("page_live.Live._refresh_local", "page_live.Live._wake_local", "page-live-local"),
+    ("subscription_usage._refresh_cursor_usage_live", "subscription_usage.trigger_cursor_background_refresh",
+     "cursor-usage-refresh"),
+    ("subscription_usage._refresh_api_accounts_live", "subscription_usage.trigger_api_account_background_refresh",
+     "api-account-refresh"),
+])
+def test_api_drain_waits_for_route_workers_without_their_own_drain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drain_api_background_threads: Callable[[], None],
+    target: str, starter: str, name: str,
+) -> None:
+    """Defect class (#3170): a page-live or usage worker started by a route outlives the API test drain."""
+    started, release = threading.Event(), threading.Event()
+
+    def _held(*_args: Any) -> None:
+        started.set()
+        release.wait()
+
+    monkeypatch.setattr(f"lu_machinery.api.{target}", _held)
+    start: Any = pkgutil.resolve_name(f"lu_machinery.api.{starter.replace('.', ':', 1)}")
+    args = (page_live.Live(fixture_context(tmp_path)),) if starter.startswith("page_live") else ()
+    _assert_api_drain_reports_then_waits(
+        monkeypatch, drain_api_background_threads, lambda: start(*args), name, started, release,
+    )
+
+
+def test_orient_reset_keeps_tracking_and_reports_live_idle_pr_worker(monkeypatch) -> None:
+    """Defect class (#3170): orient test reset clears the idle-PR registry while a slow worker is still alive."""
+    scope = "drain-test-idle-pr-scope"
+    started = threading.Event()
+    release = threading.Event()
+
+    def _collect() -> dict[str, Any]:
+        started.set()
+        release.wait()
+        return {"idle_prs": []}
+
+    api_main._idle_pr_next_retry_at.pop(scope, None)
+    try:
+        api_main._schedule_idle_pr_refresh(_collect, scope)
+        assert started.wait(timeout=5.0)
+        with api_main._idle_pr_refresh_lock:
+            worker = api_main._idle_pr_refresh_threads[scope]
+
+        # Simulate a join timeout without sleeping: live worker must remain tracked and reset must fail naming it.
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "join", lambda timeout=None: None)
+            with pytest.raises(RuntimeError, match="orient-idle-pr-refresh"):
+                api_main.reset_detached_orient_state_for_tests()
+        with api_main._idle_pr_refresh_lock:
+            assert api_main._idle_pr_refresh_threads.get(scope) is worker
+        release.set()
+        worker.join(timeout=5.0)
+    finally:
+        release.set()
+        api_main._idle_pr_last_good.pop(scope, None)
+        api_main._idle_pr_last_error.pop(scope, None)
+        api_main._idle_pr_next_retry_at.pop(scope, None)
+
+    api_main.reset_detached_orient_state_for_tests()
+    with api_main._idle_pr_refresh_lock:
+        assert scope not in api_main._idle_pr_refresh_threads
+
+
+def test_cache_get_or_refresh_recovers_after_thread_start_error(monkeypatch) -> None:
+    """Defect class (#3170): a failed refresh thread start wedges cache_get_or_refresh on an unsettled flight future."""
+    orig_start = state_helpers._start_refresh_thread
+
+    # Cold cache path: start failure propagates, settles & removes the flight, and the next call retries.
+    cold_key = "start-error-test:cold"
+    cold_calls = 0
+    cold_claimed: list[concurrent.futures.Future[Any] | None] = []
+    fail_once = True
+
+    def _fail_first_cold(target: Callable[[], None]) -> threading.Thread:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            with state_helpers._inflight_lock:
+                cold_claimed.append(state_helpers._inflight_futures.get(cold_key))
+            raise RuntimeError("can't start new thread")
+        return orig_start(target)
+
+    def _compute_cold() -> str:
+        nonlocal cold_calls
+        cold_calls += 1
+        return "fresh-cold"
+
+    monkeypatch.setattr(state_helpers, "_start_refresh_thread", _fail_first_cold)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        state_helpers.cache_get_or_refresh(cold_key, 60.0, _compute_cold, wait_s=1.0)
+    assert len(cold_claimed) == 1 and cold_claimed[0] is not None
+    assert cold_claimed[0].done()
+    assert isinstance(cold_claimed[0].exception(), RuntimeError)
+    with state_helpers._inflight_lock:
+        assert cold_key not in state_helpers._inflight_futures
+
+    assert state_helpers.cache_get_or_refresh(cold_key, 60.0, _compute_cold, wait_s=5.0) == ("fresh-cold", 0.0)
+    assert cold_calls == 1
+
+    # Stale cache path: start failure settles & removes the flight, serves stale, and the next call retries.
+    stale_key = "start-error-test:stale"
+    state_helpers.cache_set(stale_key, "stale-value")
+    stale_calls = 0
+    stale_claimed: list[concurrent.futures.Future[Any] | None] = []
+    fail_stale_once = True
+
+    def _fail_first_stale(target: Callable[[], None]) -> threading.Thread:
+        nonlocal fail_stale_once
+        if fail_stale_once:
+            fail_stale_once = False
+            with state_helpers._inflight_lock:
+                stale_claimed.append(state_helpers._inflight_futures.get(stale_key))
+            raise RuntimeError("can't start new thread")
+        return orig_start(target)
+
+    def _compute_stale() -> str:
+        nonlocal stale_calls
+        stale_calls += 1
+        return "fresh-stale"
+
+    monkeypatch.setattr(state_helpers, "_start_refresh_thread", _fail_first_stale)
+    stale_result = state_helpers.cache_get_or_refresh(stale_key, 0.0, _compute_stale, wait_s=1.0)
+    assert stale_result is not None and stale_result[0] == "stale-value"
+    assert len(stale_claimed) == 1 and stale_claimed[0] is not None
+    assert stale_claimed[0].done()
+    assert isinstance(stale_claimed[0].exception(), RuntimeError)
+    with state_helpers._inflight_lock:
+        assert stale_key not in state_helpers._inflight_futures
+
+    assert state_helpers.cache_get_or_refresh(stale_key, 0.0, _compute_stale, wait_s=5.0) == ("fresh-stale", 0.0)
+    assert stale_calls == 1

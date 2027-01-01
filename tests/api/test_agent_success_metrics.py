@@ -320,7 +320,7 @@ def test_metrics_api_uses_context_ledger_even_when_comms_store_is_missing(tmp_pa
             "body": "PRIVATE_SENTINEL",
         },
     )
-    with TestClient(create_app(fixture_context(tmp_path))) as client:
+    with TestClient(create_app(fixture_context(tmp_path), disable_background_loops=True)) as client:
         for route in ("/api/comms/v1/metrics",):
             assert "agent_success" not in client.get(route).json()
             response = client.get(route, params={"include_agent_success": "true"})

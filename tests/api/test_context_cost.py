@@ -50,9 +50,6 @@ def test_ttl_key_uses_project_root_canonicalized_at_context_setup(tmp_path: Path
 def test_lifespan_closes_context_resources_for_repeated_apps(monkeypatch, tmp_path: Path) -> None:
     for name in ("preload_all", "install_signal_logging", "seed_manifest_inventory"):
         monkeypatch.setattr(api_main, name, Mock())
-    monkeypatch.setattr(api_main.isa, "schedule_refresh", Mock())
-    monkeypatch.setattr(api_main, "start_periodic_refresh", Mock())
-    monkeypatch.setattr(api_main, "stop_periodic_refresh", Mock())
 
     resources: list[AsyncMock] = []
     for index in range(2):
@@ -60,7 +57,7 @@ def test_lifespan_closes_context_resources_for_repeated_apps(monkeypatch, tmp_pa
         resource = AsyncMock()
         context.runtime.register_resource(resource)
         resources.append(resource)
-        app = api_main.create_app(context)
+        app = api_main.create_app(context, disable_background_loops=True)
         with TestClient(app):
             pass
 

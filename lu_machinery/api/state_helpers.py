@@ -350,6 +350,8 @@ def cache_retain(prefix: str, key: str) -> int:
 
 _lead_tasks: set[asyncio.Task] = set()
 _refresh_keys: set[str] = set()
+_refresh_threads: set[threading.Thread] = set()
+_swr_refresh_futures: dict[concurrent.futures.Future[object], str] = {}
 _refresh_keys_lock = threading.Lock()
 _cache_log = logging.getLogger("state_helpers")
 
@@ -442,6 +444,28 @@ async def cache_get_or_compute_async(  # noqa: UP047 — ruff pyflakes lacks PEP
     return await asyncio.shield(asyncio.wrap_future(fut))
 
 
+def _start_refresh_thread(target: Callable[[], None]) -> threading.Thread:
+    """Start a tracked daemon refresh thread so test teardown can join it."""
+
+    def _tracked() -> None:
+        try:
+            target()
+        finally:
+            with _refresh_keys_lock:
+                _refresh_threads.discard(threading.current_thread())
+
+    thread = threading.Thread(target=bind_collector_batch(_tracked), name="status-cache-refresh", daemon=True)
+    with _refresh_keys_lock:
+        _refresh_threads.add(thread)
+    try:
+        thread.start()
+    except BaseException:
+        with _refresh_keys_lock:
+            _refresh_threads.discard(thread)
+        raise
+    return thread
+
+
 def schedule_cache_refresh(
     key: str, ttl: float, compute: Callable[[], object], *, should_refresh: Callable[[], bool] | None = None,
 ) -> None:
@@ -461,7 +485,12 @@ def schedule_cache_refresh(
         if key in _refresh_keys:
             return
         _refresh_keys.add(key)
-    threading.Thread(target=bind_collector_batch(_run), name="status-cache-refresh", daemon=True).start()
+    try:
+        _start_refresh_thread(_run)
+    except BaseException:
+        with _refresh_keys_lock:
+            _refresh_keys.discard(key)
+        raise
 
 
 # Stale-while-revalidate refreshes wait their turn on two shared threads. A page
@@ -491,7 +520,52 @@ def _queue_swr_refresh(key: str, ttl: float, compute: Callable[[], object]) -> N
         if key in _swr_refresh_keys:
             return
         _swr_refresh_keys.add(key)
-    _swr_refresh_executor.submit(bind_collector_batch(_run))
+    try:
+        fut: concurrent.futures.Future[object] = _swr_refresh_executor.submit(bind_collector_batch(_run))
+    except BaseException:
+        with _refresh_keys_lock:
+            _swr_refresh_keys.discard(key)
+        raise
+
+    def _done(completed: concurrent.futures.Future[object]) -> None:
+        with _refresh_keys_lock:
+            _swr_refresh_futures.pop(completed, None)
+
+    with _refresh_keys_lock:
+        _swr_refresh_futures[fut] = f"swr-cache-refresh({key})"
+    fut.add_done_callback(_done)
+
+
+def drain_background_refreshes_for_tests(timeout_s: float = 10.0) -> None:  # not-a-parameter: test-only thread join bound
+    """Wait for detached TTL/SWR refresh workers before cache invalidation or the next test."""
+    deadline = time.monotonic() + timeout_s
+    current = threading.current_thread()
+    while True:
+        with _refresh_keys_lock:
+            threads = [thread for thread in _refresh_threads if thread is not current and thread.is_alive()]
+            futures = [(fut, label) for fut, label in _swr_refresh_futures.items() if not fut.done()]
+        if not threads and not futures:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+        if futures:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            concurrent.futures.wait([fut for fut, _ in futures], timeout=remaining)
+    with _refresh_keys_lock:
+        alive = [
+            *(thread.name for thread in _refresh_threads if thread is not current and thread.is_alive()),
+            *(label for fut, label in _swr_refresh_futures.items() if not fut.done()),
+        ]
+    if alive:
+        raise RuntimeError(f"background cache refresh worker(s) still alive after drain: {', '.join(alive)}")
 
 
 class _Unstorable(Exception):
@@ -644,7 +718,18 @@ def cache_get_or_refresh(key: str, ttl: float, compute: Callable[[], object], *,
             with suppress(Exception):
                 _finish_flight(key, fut, compute)
 
-        threading.Thread(target=bind_collector_batch(_lead), name="status-cache-refresh", daemon=True).start()
+        try:
+            _start_refresh_thread(_lead)
+        except BaseException as exc:
+            with _inflight_lock:
+                if _inflight_futures.get(key) is fut:
+                    _inflight_futures.pop(key, None)
+            if not fut.done():
+                fut.set_exception(exc)
+            if not isinstance(exc, Exception) or stored is None:
+                raise
+            _cache_log.debug("cache refresh failed; serving the previous value", exc_info=True)
+            return cache_get_stored(key)
     try:
         with planned_wait():
             return fut.result(timeout=wait_s), 0.0

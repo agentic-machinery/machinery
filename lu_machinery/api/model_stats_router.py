@@ -3385,6 +3385,24 @@ def _ensure_flight(
     return flight, None, None
 
 
+def drain_flights_for_tests(timeout_s: float = 10.0) -> None:  # not-a-parameter: test-only thread join bound
+    """Wait for in-flight model-stats refresh threads before test teardown finishes."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        with _refreshing_lock:
+            pending = [flight.future for flight in _flights.values() if not flight.future.done()]
+        if not pending:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        concurrent.futures.wait(pending, timeout=remaining)
+    with _refreshing_lock:
+        alive = [f"model-stats-refresh({key})" for key, flight in _flights.items() if not flight.future.done()]
+    if alive:
+        raise RuntimeError(f"model-stats refresh worker(s) still alive after drain: {', '.join(alive)}")
+
+
 def _wait_future(flight: _Flight) -> asyncio.Future[dict[str, Any]]:
     """Create a per-request asyncio.Future fed by ``flight.future`` without propagating cancellation."""
     loop = asyncio.get_running_loop()

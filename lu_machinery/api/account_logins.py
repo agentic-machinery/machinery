@@ -829,17 +829,40 @@ def cached_snapshot(now: datetime) -> dict[str, Any] | None:
             "servers": _aged(snapshot.get("servers", []), snapshot.get("servers_read_at"), now)}
 
 
+_refresh_thread: threading.Thread | None = None
+
+
+def drain_refresh_for_tests(timeout_s: float = 10.0) -> None:  # not-a-parameter: test-only thread join bound
+    """Wait for an in-flight sign-in refresh before test teardown finishes."""
+    with _lock:
+        thread = _refresh_thread
+    if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+        thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            raise RuntimeError(f"account-logins refresh worker still alive after drain: {thread.name}")
+
+
 def logins_snapshot() -> dict[str, Any]:
     """The last sign-in snapshot; starts one background refresh when it is missing or older than TTL_S."""
-    global _refreshing
+    global _refreshing, _refresh_thread
+    thread: threading.Thread | None = None
     with _lock:
         snapshot = _snapshot
         due = snapshot is None or time.monotonic() - _snapshot_at > TTL_S
         start = due and not _refreshing
         if start:
             _refreshing = True
-    if start:
-        threading.Thread(target=_refresh, name="account-logins-refresh", daemon=True).start()
+            thread = threading.Thread(target=_refresh, name="account-logins-refresh", daemon=True)
+            _refresh_thread = thread
+    if thread is not None:
+        try:
+            thread.start()
+        except BaseException:
+            with _lock:
+                _refreshing = False
+                if _refresh_thread is thread:
+                    _refresh_thread = None
+            raise
     shown = cached_snapshot(datetime.now(UTC))
     return {"state": "pending", "accounts": [], "servers": [], "read_at": None} if shown is None else {"state": "ok", **shown}
 

@@ -41,6 +41,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,23 +195,90 @@ def _no_provider(directory: int, account: str) -> None:
     raise ClaudeAccountRefused("claude_account_identity_unavailable")
 
 
+# Detached workers whose module keeps no drain of its own; each can start a process.
+_NAMED_WORKERS = frozenset({
+    "page-live-github", "page-live-local",
+    "codexbar-refresh", "codexbar-scheduler", "cursor-usage-refresh", "api-account-refresh",
+    "claude-account-refresh", "claude-account-scheduler",
+})
+
+
+def _join_named_workers(timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    workers = [thread for thread in threading.enumerate() if thread.name in _NAMED_WORKERS]
+    for thread in workers:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if alive := [thread.name for thread in workers if thread.is_alive()]:
+        raise RuntimeError(f"detached API worker(s) still alive after drain: {', '.join(alive)}")
+
+
+def _join_state_scan_warmup() -> None:
+    state_router = sys.modules.get("lu_machinery.api.state_router")
+    warm = getattr(state_router, "_state_scan_warm_thread", None)
+    if warm is not None and warm is not threading.current_thread() and warm.is_alive():
+        warm.join(timeout=10.0)
+        if warm.is_alive():
+            raise RuntimeError(f"state-scan warmup worker still alive after drain: {warm.name}")
+
+
+def _drain_api_background_threads() -> None:
+    """Wait for detached Monitor refresh threads before cache invalidation or the next test.
+
+    Workers that can start a cache refresh are drained before the cache refreshes,
+    and those before the workers a refresh can start.
+    """
+    failures: list[str] = []
+
+    def _run(drain: Callable[[], None]) -> None:
+        try:
+            drain()
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    def _run_loaded(module: str, drain: str) -> None:
+        loaded = sys.modules.get(f"lu_machinery.api.{module}")
+        if loaded is not None:
+            _run(getattr(loaded, drain))
+
+    _run(_join_state_scan_warmup)
+    _run_loaded("main", "reset_detached_orient_state_for_tests")
+    _run_loaded("project_state_router", "reset_local_document_cache")
+    _run(_join_named_workers)
+    _run_loaded("state_helpers", "drain_background_refreshes_for_tests")
+    _run_loaded("git_hygiene_router", "drain_pr_index_fills_for_tests")
+    _run_loaded("account_logins", "drain_refresh_for_tests")
+    _run_loaded("model_stats_router", "drain_flights_for_tests")
+    _run_loaded("state_helpers", "drain_background_refreshes_for_tests")
+    # A cache refresh can start a usage worker; a usage worker starts no cache refresh.
+    _run(_join_named_workers)
+    if failures:
+        raise RuntimeError("; ".join(failures))
+
+
+@pytest.fixture
+def drain_api_background_threads() -> Callable[[], None]:
+    """Return the API test background-thread drain helper."""
+    return _drain_api_background_threads
+
+
 @pytest.fixture(autouse=True)
 def _isolate_status_ttl_cache(monkeypatch):
     from lu_machinery.api import claude_account_usage
     from lu_machinery.api.state_helpers import cache_invalidate
 
     # Drain detached refreshes before invalidating the TTL cache they can refill.
-    main = sys.modules.get("lu_machinery.api.main")
-    if main is not None:
-        main.reset_detached_orient_state_for_tests()
+    _drain_api_background_threads()
     cache_invalidate()
     claude_account_usage._reset_for_tests()
     monkeypatch.setattr(
         claude_account_usage, "_private_usage", lambda: SimpleNamespace(prove_claude_owner=_no_provider)
     )
     yield
-    cache_invalidate()
-    claude_account_usage._reset_for_tests()
+    try:
+        _drain_api_background_threads()
+    finally:
+        cache_invalidate()
+        claude_account_usage._reset_for_tests()
 
 
 @pytest.fixture
