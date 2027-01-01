@@ -50,7 +50,7 @@ def _entry_denied(entry: str) -> bool:
         return True
 
 
-def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> str:
+def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, probe_temp: bool = True, probe_tools: bool = True, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> str:
     """Build a 6-line live limits block; never raises."""
     mem, cpus, tools = "unknown scope limit, unknown free now", "unknown", "unknown"
     try:
@@ -83,18 +83,22 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                         cpus = str(int(eff)) if eff.is_integer() else (f"{eff:.2f}".rstrip("0").rstrip(".") if eff >= 0.01 else f"{eff:.6f}".rstrip("0").rstrip(".") or f"{eff:g}")
                 except OSError:
                     cpus = "unknown"
-        path_str = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
-        try:
-            abs_entries = [e for e in path_str.split(os.pathsep) if os.path.isabs(e)]
-            if not abs_entries:
-                tools = "none"
-            elif not any(_entry_denied(e) for e in abs_entries):
-                abs_path = os.pathsep.join(abs_entries)
-                tools = ", ".join(name for name in TOOLS if shutil.which(name, path=abs_path) is not None) or "none"
-        except (OSError, ValueError, TypeError):
-            tools = "unknown"
-        src = env or {}
-        tmp = tmp_dir or src.get("TMPDIR") or src.get("LU_TASK_SCRATCH") or os.environ.get("TMPDIR") or os.environ.get("LU_TASK_SCRATCH") or tempfile.gettempdir()
-        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree)}", f"- Temp disk: {_disk(tmp)}", f"- Tools: {tools}"))
+        if probe_tools:
+            path_str = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
+            try:
+                abs_entries = [e for e in path_str.split(os.pathsep) if os.path.isabs(e)]
+                if not abs_entries:
+                    tools = "none"
+                elif not any(_entry_denied(e) for e in abs_entries):
+                    abs_path = os.pathsep.join(abs_entries)
+                    tools = ", ".join(name for name in TOOLS if shutil.which(name, path=abs_path) is not None) or "none"
+            except (OSError, ValueError, TypeError):
+                tools = "unknown"
+        temp_disk = "unknown"
+        if probe_temp:
+            src = env or {}
+            tmp = tmp_dir or src.get("TMPDIR") or src.get("LU_TASK_SCRATCH") or os.environ.get("TMPDIR") or os.environ.get("LU_TASK_SCRATCH") or tempfile.gettempdir()
+            temp_disk = _disk(tmp)
+        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree)}", f"- Temp disk: {temp_disk}", f"- Tools: {tools}"))
     except (OSError, ValueError, TypeError, RuntimeError, LookupError, ArithmeticError):
         return "\n".join((HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Temp disk: unknown", "- Tools: unknown"))

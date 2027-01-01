@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import replace
@@ -82,20 +83,30 @@ def report_instruction(spec: TaskSpec) -> str:
 
 def _limits_block(spec: TaskSpec, env: Mapping[str, str] | None = None) -> str:
     tmp_dir: Path | None = None
+    probe_temp = True
     read_only = getattr(spec, "mode", None) == "read-only"
     if read_only:
         from lu_machinery.common.scratch import SCRATCH_ROOT_ENV_VAR, resolve_scratch_root
         try:
             override = ((env.get(SCRATCH_ROOT_ENV_VAR, "") if env else "") or os.environ.get(SCRATCH_ROOT_ENV_VAR, "")).strip()
-            root = Path(override) if override else resolve_scratch_root()
-            probe = root
-            while not probe.exists() and probe != probe.parent:
-                probe = probe.parent
-            tmp_dir = probe if probe.is_dir() else root
-        except OSError:
-            tmp_dir = None
-    block = runtime_limits.format_limits(getattr(spec, "worktree", None), env, tmp_dir=tmp_dir)
-    return re.sub(r"(?m)^- Tools: .*$", "- Tools: unknown", block) if read_only else block
+            probe = Path(override) if override else resolve_scratch_root()
+            while True:
+                try:
+                    st = os.stat(probe)
+                    break
+                except FileNotFoundError:
+                    if probe.is_symlink() or probe == probe.parent:
+                        raise
+                    probe = probe.parent
+            if stat.S_ISDIR(st.st_mode):
+                tmp_dir = probe
+            else:
+                probe_temp = False
+        except (OSError, ValueError):
+            probe_temp = False
+    return runtime_limits.format_limits(
+        getattr(spec, "worktree", None), env, tmp_dir=tmp_dir, probe_temp=probe_temp, probe_tools=not read_only,
+    )
 
 
 def prompt(spec: TaskSpec, launch_prompt: bytes | None = None, *, placed_tasks: Path | None = None, env: Mapping[str, str] | None = None) -> bytes:

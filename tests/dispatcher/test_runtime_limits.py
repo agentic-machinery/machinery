@@ -143,11 +143,14 @@ def test_relative_and_empty_path_entries_ignored(tmp_path: Path, monkeypatch: py
 
 
 def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: read-only launch probes uncreated temp/default scratch path or pre-boundary PATH tools, or alters sealed Savant / SimpleNamespace reads."""
+    """Defect class: read-only launch probes uncreated/inaccessible scratch path or pre-boundary PATH tools, or alters sealed Savant / SimpleNamespace reads."""
+    import shutil
+
     from lu_machinery.common import scratch
 
-    cold_default, cold_override, key, host_bin = tmp_path / "cold-default", tmp_path / "cold-override/nested", tmp_path / "savant.key", tmp_path / "host-bin"
+    cold_default, cold_override, denied_parent, key, host_bin = tmp_path / "cold-default", tmp_path / "cold-override/nested", tmp_path / "denied-scratch", tmp_path / "savant.key", tmp_path / "host-bin"
     host_bin.mkdir()
+    denied_parent.mkdir()
     for tool in ("pytest", "ruff"):
         (host_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
         (host_bin / tool).chmod(0o700)
@@ -157,15 +160,22 @@ def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, mon
     monkeypatch.setattr(scratch, "DEFAULT_SCRATCH_ROOT", cold_default)
     monkeypatch.setenv("LU_SUBQ_API_KEY_FILE", str(key))
     monkeypatch.setattr(opencode, "_savant_runtime_refusal", lambda _env: None)
-    for agent, model, extra_env, uncreated in (
-        ("codex", "gpt-6.3-astra", {"PATH": ""}, cold_default),
-        ("claude", "claude-opus-5-6", {"PATH": str(host_bin), "LU_SCRATCH_ROOT": str(cold_override)}, cold_override),
-        ("agy", "gemini-4-neon-high", {"PATH": str(host_bin)}, tmp_path / "absent"),
-    ):
-        ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), **extra_env}), agent)
-        lines = _block(ro)
-        assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and "- Tools: unknown" in lines and not uncreated.exists()
-    assert not (tmp_path / "absent").exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(shutil, "which", lambda *_a, **_kw: pytest.fail("read-only launch must not probe PATH tools"))
+        for agent, model, extra_env, uncreated in (
+            ("codex", "gpt-6.3-astra", {"PATH": ""}, cold_default),
+            ("claude", "claude-opus-5-6", {"PATH": str(host_bin), "LU_SCRATCH_ROOT": str(cold_override)}, cold_override),
+            ("agy", "gemini-4-neon-high", {"PATH": str(host_bin)}, tmp_path / "absent"),
+        ):
+            ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), **extra_env}), agent)
+            lines = _block(ro)
+            assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and "- Tools: unknown" in lines and not uncreated.exists()
+        denied_parent.chmod(0o000)
+        try:
+            denied_ro = _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra", mode="read-only"), {"TMPDIR": str(tmp_path), "PATH": str(host_bin), "LU_SCRATCH_ROOT": str(denied_parent / "sub")}), "codex"))
+        finally:
+            denied_parent.chmod(stat.S_IRWXU)
+        assert {"- Temp disk: unknown", "- Tools: unknown"} <= set(denied_ro) and not (tmp_path / "absent").exists()
     raw = runtime_context.prompt(SimpleNamespace(), b"")
     assert runtime_limits.HEADER.encode() in raw and isinstance(json.loads(raw.split(b"<dispatch-context>\n", 1)[1].split(b"\n</dispatch-context>", 1)[0])["skills"], list)
     savant = replace(_spec(tmp_path, "opencode", SAVANT_MODEL, mode="read-only", options={"data_class": "private-code", "research_role": "advisory"}), provider=SAVANT_PROVIDER)
