@@ -17,15 +17,19 @@ words in a title or body (rules core P8).
 2. **The change**, briefly. No file-by-file inventory.
 3. **Proof**: the check or reproduction and its run ID. If a temporary test proved the fix, write
    `Tests kept: none` (or name those kept), what the temporary test showed, and that it was removed.
-4. The [public-safe subset](delivery.md#hand-off-record) of the hand-off record. A successor names each
+4. `After the merge:` — either `nothing` or what is restarted, installed or applied, by whom, and the
+   one command or page that shows that it works (for example, `After the merge: restart the Monitor API
+   (driver); check /api/health returns HTTP 200.`). Keep it public-safe (P8); a missing line is a P3
+   note, not a blocker.
+5. The [public-safe subset](delivery.md#hand-off-record) of the hand-off record. A successor names each
    superseded PR and its head, and lists every inherited blocker by source PR and finding ID with owner,
    disposition and evidence from this head, or the public work item where it stays open. Keep its rounds
    apart from yours, and cite a CTO round extension.
-5. `Size justification: <reason>` above the size limit, only for one self-contained change
+6. `Size justification: <reason>` above the size limit, only for one self-contained change
    (`workflow.md` § Merge policy, Small PRs).
-6. `Fixes #N` only when every acceptance criterion is delivered; it closes the issue. Otherwise
+7. `Fixes #N` only when every acceptance criterion is delivered; it closes the issue. Otherwise
    `Refs #N`.
-7. **Credit**: the original contributors, then the model and harness that wrote the change, as the
+8. **Credit**: the original contributors, then the model and harness that wrote the change, as the
    harness reports them.
 
 ## Agent-facing capabilities
