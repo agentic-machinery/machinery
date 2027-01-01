@@ -73,7 +73,7 @@ def test_claude_codex_gemini_launches_include_exact_cgroup_limits(tmp_path: Path
     text = _decoded(runtime_context.build(_spec(tmp_path, agent, model, options=opts), {"PATH": str(fake_bin), "TMPDIR": str(tmp_path)}), agent)
     lines = _block(text)
     assert len(lines) <= 8 and _mem_bytes(text) == cap and "- Processors: 4" in lines and "- Tools: pytest, ruff" in lines
-    assert any(ln.startswith("- Worktree disk:") and "free (" in ln for ln in lines) and text.endswith("Do the assigned task.\n")
+    assert any(ln.startswith("- Worktree disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and text.endswith("Do the assigned task.\n")
     if use_start_page:
         rules = text.split("</rules-core>", 1)[0] + "</rules-core>"
         assert store.digest(rules.encode()) == opts["start_page_sha256"] and runtime_limits.HEADER not in rules
@@ -92,26 +92,42 @@ def test_live_cgroup_memory_matches_own_cgroup(tmp_path: Path) -> None:
         assert _mem_bytes(_decoded(runtime_context.build(_spec(tmp_path, agent, model), {"TMPDIR": str(tmp_path), "PATH": ""}), agent)) == int(raw)
 
 
-def test_unreadable_sources_and_truncated_mountinfo_degrade_to_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class (AC-02): unreadable cgroup/disk/mountinfo/PATH or unexpected errors stop launch or fake values."""
-    denied_dir, denied_file, truncated = tmp_path / "denied-bin", tmp_path / "denied-cg", tmp_path / "mountinfo"
+def test_unreadable_sources_degrade_to_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (AC-02): unreadable cgroup/disk/PATH or unexpected errors stop launch, fake values, or read mountinfo."""
+    denied_dir, denied_file = tmp_path / "denied-bin", tmp_path / "denied-cg"
     denied_dir.mkdir()
     denied_file.write_text("0::/blocked\n", encoding="utf-8")
-    truncated.write_text("42 1 8:1 / / rw - ext4\n", encoding="utf-8")
     denied_dir.chmod(0o000)
     denied_file.chmod(0o000)
     try:
         monkeypatch.setattr(runtime_limits, "DEFAULT_PROC_CGROUP", denied_file)
-        monkeypatch.setattr(runtime_limits, "DEFAULT_MOUNTINFO", truncated)
         text = _decoded(runtime_context.build(replace(_spec(tmp_path, "claude", "claude-opus-5-6"), worktree=tmp_path / "missing"), {"TMPDIR": str(tmp_path), "PATH": str(denied_dir)}), "claude")
     finally:
         denied_dir.chmod(stat.S_IRWXU)
         denied_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
     lines = _block(text)
     assert {"- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Tools: unknown"} <= set(lines)
-    assert any(ln.startswith("- Temp disk:") and "free (unknown)" in ln for ln in lines) and text.endswith("Do the assigned task.\n")
+    assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and not hasattr(runtime_limits, "DEFAULT_MOUNTINFO") and text.endswith("Do the assigned task.\n")
     monkeypatch.setattr(runtime_limits, "own_cgroup_path", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     assert "- Memory: unknown scope limit, unknown free now" in _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {}), "codex"))
+
+
+def test_relative_and_empty_path_entries_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: empty or relative PATH entries resolve tools from supervisor cwd instead of being ignored."""
+    rel_dir, abs_bin, denied_rel = tmp_path / "tools", tmp_path / "abs-bin", tmp_path / "denied-rel"
+    for d in (rel_dir, abs_bin, denied_rel):
+        d.mkdir()
+    for exe in (tmp_path / "python", rel_dir / "ruff", abs_bin / "pytest"):
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        exe.chmod(0o700)
+    monkeypatch.chdir(tmp_path)
+    denied_rel.chmod(0o000)
+    try:
+        only_rel = _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {"PATH": ":tools", "TMPDIR": str(tmp_path)}), "codex"))
+        mixed = _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {"PATH": f":tools:denied-rel:{abs_bin}", "TMPDIR": str(tmp_path)}), "codex"))
+    finally:
+        denied_rel.chmod(stat.S_IRWXU)
+    assert "- Tools: none" in only_rel and "- Tools: pytest" in mixed
 
 
 def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -130,7 +146,7 @@ def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, mon
     for agent, model, path_val in (("codex", "gpt-6.3-astra", ""), ("agy", "gemini-4-neon-high", str(host_bin)), ("claude", "claude-opus-5-6", str(host_bin))):
         ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), "PATH": path_val}), agent)
         lines = _block(ro)
-        assert any(ln.startswith("- Temp disk:") and "free (" in ln for ln in lines) and "- Tools: unknown" in lines
+        assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and "- Tools: unknown" in lines
     assert not (tmp_path / "absent").exists()
     raw = runtime_context.prompt(SimpleNamespace(), b"")
     assert runtime_limits.HEADER.encode() in raw and isinstance(json.loads(raw.split(b"<dispatch-context>\n", 1)[1].split(b"\n</dispatch-context>", 1)[0])["skills"], list)

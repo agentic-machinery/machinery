@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -12,9 +11,8 @@ from pathlib import Path
 
 HEADER = "Runtime limits (live at start):"
 TOOLS = ("python", "pytest", "ruff", "node", "npm", "docker", "podman", "kubectl", "gh")
-DEFAULT_CGROUP_MOUNT, DEFAULT_PROC_CGROUP, DEFAULT_MOUNTINFO = Path("/sys/fs/cgroup"), Path("/proc/self/cgroup"), Path("/proc/self/mountinfo")
+DEFAULT_CGROUP_MOUNT, DEFAULT_PROC_CGROUP = Path("/sys/fs/cgroup"), Path("/proc/self/cgroup")
 _KIB, _MIB, _GIB = 1024, 1024 * 1024, 1024 * 1024 * 1024  # not-a-parameter: binary units
-_OCTAL = re.compile(r"\\([0-7]{3})")
 
 
 def _fmt_exact(n: int) -> str:
@@ -32,7 +30,7 @@ def own_cgroup_path(*, cgroup_mount: Path | None = None, proc_cgroup: Path | Non
     return mount / paths[0].lstrip("/") if paths[0] != "/" else mount
 
 
-def _disk(path: Path | str | None, mountinfo: Path) -> str:
+def _disk(path: Path | str | None) -> str:
     if not path:
         return "unknown"
     try:
@@ -40,19 +38,7 @@ def _disk(path: Path | str | None, mountinfo: Path) -> str:
         avail = st.f_bavail * st.f_frsize
     except (OSError, ValueError, TypeError):
         return "unknown"
-    fs, best = "unknown", -1
-    try:
-        target = os.path.realpath(path)
-        for line in mountinfo.read_text(encoding="utf-8").splitlines():
-            head, sep, tail = line.partition(" - ")
-            hp, tp = head.split(), tail.split()
-            if sep and len(hp) >= 6 and len(tp) >= 3:
-                mp = _OCTAL.sub(lambda m: chr(int(m.group(1), 8)), hp[4]).rstrip("/") or "/"
-                if (mp == "/" or target == mp or target.startswith(mp + "/")) and len(mp) >= best:
-                    best, fs = len(mp), tp[0]
-    except (OSError, UnicodeError):
-        fs = "unknown"
-    return f"{avail / _GIB:.1f} GiB free ({fs})" if avail >= _GIB else f"{_fmt_exact(avail)} free ({fs})"
+    return f"{avail / _GIB:.1f} GiB free" if avail >= _GIB else f"{_fmt_exact(avail)} free"
 
 
 def _entry_denied(entry: str) -> bool:
@@ -64,7 +50,7 @@ def _entry_denied(entry: str) -> bool:
         return True
 
 
-def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None, mountinfo: Path | None = None) -> str:
+def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> str:
     """Build a 6-line live limits block; never raises."""
     mem, cpus, tools = "unknown scope limit, unknown free now", "unknown", "unknown"
     try:
@@ -101,12 +87,16 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                     cpus = "unknown"
         path_str = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
         try:
-            if not any(_entry_denied(e) for e in path_str.split(os.pathsep) if e):
-                tools = ", ".join(name for name in TOOLS if shutil.which(name, path=path_str) is not None) or "none"
+            abs_entries = [e for e in path_str.split(os.pathsep) if os.path.isabs(e)]
+            if not abs_entries:
+                tools = "none"
+            elif not any(_entry_denied(e) for e in abs_entries):
+                abs_path = os.pathsep.join(abs_entries)
+                tools = ", ".join(name for name in TOOLS if shutil.which(name, path=abs_path) is not None) or "none"
         except (OSError, ValueError, TypeError):
             tools = "unknown"
-        mi, src = mountinfo or DEFAULT_MOUNTINFO, env or {}
+        src = env or {}
         tmp = tmp_dir or src.get("TMPDIR") or src.get("LU_TASK_SCRATCH") or os.environ.get("TMPDIR") or os.environ.get("LU_TASK_SCRATCH") or tempfile.gettempdir()
-        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree, mi)}", f"- Temp disk: {_disk(tmp, mi)}", f"- Tools: {tools}"))
+        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree)}", f"- Temp disk: {_disk(tmp)}", f"- Tools: {tools}"))
     except (OSError, ValueError, TypeError, RuntimeError, LookupError, ArithmeticError):
         return "\n".join((HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Temp disk: unknown", "- Tools: unknown"))
