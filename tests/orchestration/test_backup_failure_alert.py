@@ -580,12 +580,15 @@ def test_real_authority_idempotency_conflict_raises_subclass_and_handle_still_fa
     """Defect class (#3170): real Fleet key-reuse conflict must raise IdempotencyConflictError while callers still fail."""
     from lu_machinery.fleet_comms.authority import AuthorityService
 
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.chmod(0o700)
     root = tmp_path / "authority"
     with AuthorityService(root=root) as service:
         service.create_channel("cto")
     sandbox_ctx = tmp_path / "sandbox-state.v1.json"
     sandbox_ctx.write_text(
-        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(tmp_path.resolve())}),
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_dir.resolve())}),
         encoding="utf-8",
     )
     sandbox_ctx.chmod(0o600)

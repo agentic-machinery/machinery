@@ -1316,6 +1316,7 @@ def test_kept_runs_report_recovers_after_settlement_updates_reason_or_size(refus
 
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.chmod(0o700)
     authority_root = tmp_path / "authority"
     with AuthorityService(root=authority_root) as service:
         service.create_channel("cto")

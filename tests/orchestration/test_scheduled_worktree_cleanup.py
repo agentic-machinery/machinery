@@ -3117,6 +3117,8 @@ def _install_isolated_kept_fleet(
     """Redirect Fleet Comms CLI calls from both publishers to an isolated AuthorityService under ``tmp_path``."""
     from lu_machinery.fleet_comms.authority import AuthorityService
 
+    state_root_dir.mkdir(parents=True, exist_ok=True)
+    state_root_dir.chmod(0o700)
     authority_root = tmp_path / "authority"
     with AuthorityService(root=authority_root) as service:
         service.create_channel("cto")
