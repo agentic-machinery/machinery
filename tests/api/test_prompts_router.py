@@ -209,7 +209,11 @@ def _shown(tmp_path: Path, page: str) -> str:
     """What the one file draws by itself: its only script runs with nothing but a document."""
     script = page.split("<script>", 1)[1].split("</script>", 1)[0]
     program = tmp_path / "page.cjs"
-    prelude = "Date.now = () => Date.parse('2026-12-28T00:00:00Z'); const box = {}; const document = {getElementById: () => box};\n"
+    # The whole clock, not only Date.now: the page leaves out the current year, which it asks new Date() for.
+    prelude = ("const NOW = Date.parse('2026-12-28T00:00:00Z');\n"
+               "globalThis.Date = class extends Date {constructor(...given) {super(...(given.length ? given : [NOW]));}\n"
+               "  static now() {return NOW;}};\n"
+               "const box = {}; const document = {getElementById: () => box};\n")
     program.write_text(prelude + script + "\nprocess.stdout.write(box.innerHTML);", encoding="utf-8")
     result = subprocess.run(["node", str(program)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
