@@ -400,6 +400,13 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--output-schema", schema_path]
     if spec.effort is not None:
         argv += ["-c", f"model_reasoning_effort={spec.effort}"]
+    if spec.options.get("orchestrator_stream"):
+        from lu_machinery.lib.context_profiles import resolve_coordinator_profile
+
+        profile = resolve_coordinator_profile(spec.agent, spec.model)
+        compact_limit = profile.get("coordinator_auto_compact_tokens") if profile else None
+        if type(compact_limit) is int and compact_limit > 0:
+            argv += ["-c", f"model_auto_compact_token_limit={compact_limit}"]
     # The worker's shell commands (push gate, nested dispatch, Fleet) read the task binding from the environment
     # the dispatcher, or the read-only boundary inside its sandbox, gave Codex. A project's .codex/config.toml can
     # narrow what Codex passes its shell (inherit = "core" keeps only HOME, PATH, TMPDIR and the like; #2109), so

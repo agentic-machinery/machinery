@@ -16,7 +16,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,21 +59,52 @@ _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _EVIDENCE = ("result_sha256", "head_sha", "delivery_pr", "delivery_merge_sha", "finished_at")
 
 
-def _codex_thread(stdout: Path) -> str | None:
-    """The one thread a ``codex exec --json`` stream started, or None."""
+def _codex_thread(stdout: Path) -> tuple[str | None, str | None]:
+    """Return ``(thread_id, error_reason)`` for a ``codex exec --json`` stream."""
     threads: set[object] = set()
     try:
-        with stdout.open("rb") as handle:
+        with task_log_io.open_task_log(stdout) as handle:
             for line in handle:
                 if b'"thread.started"' not in line or not line.endswith(b"\n"):
                     continue
-                event = json_depth.loads(line, max_depth=512)
+                event = json_depth.loads(line, max_depth=json_depth.MAX_DEPTH_CEILING)
                 if isinstance(event, dict) and event.get("type") == "thread.started":
                     threads.add(event.get("thread_id"))
-    except (OSError, ValueError, RecursionError):
-        return None
+    except OSError:
+        return None, "transcript_unavailable"
+    except (ValueError, RecursionError):
+        return None, "unreadable_record"
     thread = next(iter(threads)) if len(threads) == 1 else None
-    return thread if isinstance(thread, str) else None
+    if isinstance(thread, str) and validate_session_id(thread):
+        return thread, None
+    return None, "ambiguous_session"
+
+
+def _codex_rollout(record: Mapping[str, Any]) -> tuple[Path | None, str | None, str | None]:
+    """Return ``(rollout_path, thread_id, error_reason)`` for one Codex turn's own rollout."""
+    logs = record.get("log_paths")
+    stdout = logs.get("stdout") if isinstance(logs, dict) else None
+    if not isinstance(stdout, str):
+        return None, None, "transcript_unavailable"
+    thread, thread_error = _codex_thread(Path(stdout))
+    if thread is None:
+        return None, None, thread_error or "ambiguous_session"
+    try:
+        codex_home = codex_account_home(record.get("codex_account") or "sub")
+        paths = codex_rollout_paths(thread, [codex_home])
+    except (CodexAccountRefused, OSError):
+        return None, None, "transcript_unavailable"
+    if len(paths) != 1:
+        return None, None, "ambiguous_session" if paths else "transcript_unavailable"
+    raw_matches = list((codex_home / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))
+    if len(raw_matches) != 1:
+        return None, None, "ambiguous_session" if raw_matches else "transcript_unavailable"
+    candidate = raw_matches[0]
+    if candidate.is_symlink() or any(
+        parent.is_symlink() for parent in candidate.parents if parent != codex_home and parent.is_relative_to(codex_home)
+    ):
+        return None, None, "transcript_unavailable"
+    return candidate, thread, None
 
 
 def _agy_conversation_id(record: Mapping[str, Any], stdout: Path) -> tuple[str | None, str | None]:
@@ -165,15 +196,10 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
     if agent != "codex":
         return read_context_occupancy(Path(stdout), agent, now=now, max_age_s=math.inf)
     # ``codex exec --json`` reports usage only when the turn ends; the live reading is in the rollout.
-    if (thread := _codex_thread(Path(stdout))) is None:
-        return ContextOccupancy(None, "ambiguous_session")
-    try:
-        paths = codex_rollout_paths(thread, [codex_account_home(record.get("codex_account") or "sub")])
-    except (CodexAccountRefused, OSError):
-        paths = []
-    if len(paths) != 1:
-        return ContextOccupancy(None, "ambiguous_session" if paths else "transcript_unavailable")
-    return read_context_occupancy(paths[0], "codex", session_id=thread, now=now, max_age_s=math.inf)
+    rollout, thread, error = _codex_rollout(record)
+    if rollout is None or thread is None:
+        return ContextOccupancy(None, error or "transcript_unavailable")
+    return read_context_occupancy(rollout, "codex", session_id=thread, now=now, max_age_s=math.inf)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,13 +210,11 @@ class CompactionCount:
     reason: str | None = None
 
 
-def turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
-    """Count main-thread compactions from a Claude turn's native stream, or return a named unknown.
+_CompactionCounter = Callable[[Mapping[str, Any]], CompactionCount]
 
-    Never collapses a missing, unreadable, empty, corrupt, or multi-session stream to zero.
-    """
-    if str(record.get("agent")) != "claude":
-        return CompactionCount(None, "unsupported_harness")
+
+def _claude_turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
+    """Count main-thread compactions from a Claude turn's native stream, or return a named unknown."""
     logs = record.get("log_paths")
     stdout = logs.get("stdout") if isinstance(logs, dict) else None
     if not isinstance(stdout, str):
@@ -233,6 +257,67 @@ def turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
     return CompactionCount(count, None)
 
 
+def _codex_turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
+    """Count top-level compactions from a Codex turn's own rollout, or return a named unknown."""
+    rollout, thread, error = _codex_rollout(record)
+    if rollout is None or thread is None:
+        return CompactionCount(None, error or "transcript_unavailable")
+    count = 0
+    events = 0
+    sessions: set[str] = set()
+    try:
+        with task_log_io.open_task_log(rollout) as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break  # still being written
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json_depth.loads(raw, max_depth=json_depth.MAX_DEPTH_CEILING)
+                except (ValueError, RecursionError):
+                    return CompactionCount(None, "unreadable_record")
+                if not isinstance(event, dict):
+                    return CompactionCount(None, "unreadable_record")
+                events += 1
+                event_type = event.get("type")
+                if event_type == "session_meta":
+                    payload = event.get("payload")
+                    raw_session = payload.get("id") if isinstance(payload, dict) else None
+                    if isinstance(raw_session, str) and raw_session:
+                        sessions.add(raw_session)
+                    else:
+                        return CompactionCount(None, "ambiguous_session")
+                elif event_type == "compacted":
+                    count += 1
+    except OSError:
+        return CompactionCount(None, "transcript_unavailable")
+    if events == 0:
+        return CompactionCount(None, "no_sample")
+    if sessions != {thread}:
+        return CompactionCount(None, "ambiguous_session")
+    return CompactionCount(count, None)
+
+
+# Per-harness compaction counters. Add new harnesses (e.g. Grok) in one place here (#4272).
+_COMPACTION_COUNTERS: dict[str, _CompactionCounter] = {
+    "claude": _claude_turn_compactions,
+    "codex": _codex_turn_compactions,
+}
+
+
+def turn_compactions(record: Mapping[str, Any]) -> CompactionCount:
+    """Count main-thread compactions from a turn's native session, or return a named unknown.
+
+    Never collapses a missing, unreadable, empty, corrupt, or multi-session stream to zero.
+    """
+    agent = record.get("agent")
+    counter = _COMPACTION_COUNTERS.get(agent) if isinstance(agent, str) else None
+    if counter is None:
+        return CompactionCount(None, "unsupported_harness")
+    return counter(record)
+
+
 def _turn_model(record: Mapping[str, Any]) -> object:
     """The model the turn runs: the attested one, else the requested one.
 
@@ -269,6 +354,18 @@ def _handoff_compaction_limit(profile: Mapping[str, Any] | None) -> int | None:
     """Return the configured compaction-count handoff limit, or None when the profile has none."""
     limit = profile.get("coordinator_handoff_compactions") if isinstance(profile, Mapping) else None
     return limit if type(limit) is int and limit > 0 else None
+
+
+def _post_compact_limits(profile: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
+    """Return ``(boundary_tokens, hard_tokens)`` for the stretch after ``coordinator_handoff_compactions``."""
+    if not isinstance(profile, Mapping):
+        return None, None
+    boundary = profile.get("coordinator_post_compact_handoff_tokens")
+    hard = profile.get("coordinator_post_compact_hard_tokens")
+    if type(boundary) is not int or boundary <= 0:
+        return None, None
+    hard_tokens = hard if type(hard) is int and hard > boundary else None
+    return boundary, hard_tokens
 
 
 def turn_context_percent(record: Mapping[str, Any], *, now: float | None = None) -> float | None:
@@ -529,19 +626,15 @@ def check(
     boundary = profile["coordinator_handoff_tokens"]
     grace_s, hard_tokens = handoff_limits(profile)
     compaction_limit = _handoff_compaction_limit(profile)
-    result.update(profile_id=profile["profile_id"], boundary_tokens=boundary)
+    post_compact_boundary, post_compact_hard = _post_compact_limits(profile)
 
     measured = turn_occupancy(record, now=now) if occupancy is None else occupancy
     measured_tokens = measured.tokens if measured.observed_at is not None else None
-    if measured_tokens is not None:
-        result["context_tokens"] = measured_tokens
-        result["context"] = "at_boundary" if measured_tokens >= boundary else "below_boundary"
-    else:
-        result["context"] = "unknown"
-        result["reason"] = measured.reason
 
     compaction_crossed = False
     compaction_count: int | None = None
+    effective_boundary = boundary
+    effective_hard_tokens = hard_tokens
     if compaction_limit is not None:
         result["boundary_compactions"] = compaction_limit
         counted = turn_compactions(record) if compactions is None else compactions
@@ -550,12 +643,29 @@ def check(
             result["compaction_count"] = compaction_count
             if compaction_count >= compaction_limit:
                 result["compactions"] = "at_boundary"
-                compaction_crossed = True
+                if post_compact_boundary is None:
+                    compaction_crossed = True
+                else:
+                    effective_boundary = post_compact_boundary
+                    if post_compact_hard is not None:
+                        effective_hard_tokens = post_compact_hard
+                    compaction_crossed = (
+                        compaction_count > compaction_limit
+                        or (measured_tokens is not None and measured_tokens >= post_compact_boundary)
+                    )
             else:
                 result["compactions"] = "below_boundary"
         else:
             result["compactions"] = "unknown"
             result["compaction_reason"] = counted.reason
+
+    result.update(profile_id=profile["profile_id"], boundary_tokens=effective_boundary)
+    if measured_tokens is not None:
+        result["context_tokens"] = measured_tokens
+        result["context"] = "at_boundary" if measured_tokens >= effective_boundary else "below_boundary"
+    else:
+        result["context"] = "unknown"
+        result["reason"] = measured.reason
 
     token_crossed = measured_tokens is not None and measured_tokens >= boundary
     if not compaction_crossed and not token_crossed:
@@ -566,7 +676,7 @@ def check(
     slot = _handoff_slot(record)
     request: dict[str, Any] = {
         "schema": REQUEST_SCHEMA, "task_id": task_id, "run_nonce": run_nonce, "stream": stream,
-        "profile_id": profile["profile_id"], "boundary_tokens": boundary, "context_tokens": measured.tokens,
+        "profile_id": profile["profile_id"], "boundary_tokens": effective_boundary, "context_tokens": measured.tokens,
         "grace_seconds": grace_s,
         "observed_at": measured.observed_at, "requested_at": time.time() if now is None else now,
         "active_children": active, "settled_children": settled, "unproven_children": unproven,
@@ -576,8 +686,8 @@ def check(
         request["trigger"] = trigger
         if compaction_count is not None:
             request["compaction_count"] = compaction_count
-    if hard_tokens is not None:
-        request["hard_tokens"] = hard_tokens
+    if effective_hard_tokens is not None:
+        request["hard_tokens"] = effective_hard_tokens
     if slot is not None:
         request["handoff_recipient"] = slot
     if not publish:

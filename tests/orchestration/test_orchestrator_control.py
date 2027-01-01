@@ -388,7 +388,7 @@ def test_v2_gaps_are_forwarded_for_explicit_refusal(tmp_path: Path, option):
 TURN, NONCE = "turn-fixture", "a" * 32
 THREAD = "019b2f00-1111-7222-8333-444455556666"
 COORDINATORS = [
-    ("codex", "gpt-6.2-sol", 200_000, 260_000),
+    ("codex", "gpt-6.2-sol", 460_000, 470_000),
     ("claude", "claude-opus-5-5", 600_000, 660_000),
     ("agy", "gemini-4-neon-high", 400_000, 460_000),
 ]
@@ -493,7 +493,7 @@ def test_concurrent_crossings_publish_one_request(turn):
 
 def test_the_request_keeps_active_wait_handles_and_settled_evidence(turn, capsys, monkeypatch):
     """Defect class: a handoff drops a running child's wait handle or a settled child's verification evidence."""
-    turn("codex", "gpt-6.2-sol", 425_043)
+    turn("codex", "gpt-6.2-sol", 465_043)
     _child("child-1", "running")
     _child("child-2", "done", result_sha256="b" * 64, finished_at="2026-12-18T00:00:00Z", launch_mode="scope",
            launch_unit="lu-worker-child-2", pid=2**22 + 1, process_start="boot:1")
@@ -508,7 +508,7 @@ def test_the_request_keeps_active_wait_handles_and_settled_evidence(turn, capsys
 @pytest.mark.parametrize("retry", ["running", "done"])
 def test_a_relaunched_child_keeps_each_run_apart(turn, capsys, monkeypatch, retry):
     """Defect class: a child's superseded run is handed on as active, or its old nonce refuses the request."""
-    turn("codex", "gpt-6.2-sol", 425_043)
+    turn("codex", "gpt-6.2-sol", 465_043)
     _child("child-1", "crashed", returncode_reason=ORPHANED_HOLD_REASON, pid=None)
     store.archive_superseded(store.record_path("child-1"))
     settled = {"launch_mode": "scope", "launch_unit": "lu-worker-child-1", "pid": 2**22 + 1, "process_start": "boot:1"}
@@ -617,7 +617,7 @@ def test_unavailable_telemetry_is_unknown_and_requests_nothing(turn, capsys, age
 ])
 def test_a_finished_receipted_or_unbound_turn_requests_nothing(turn, capsys, fields, action, reason):
     """Defect class: a turn that already ended, or a model with its own context policy, is handed off again."""
-    turn("codex", "gpt-6.2-sol", 425_043, **fields)
+    turn("codex", "gpt-6.2-sol", 465_043, **fields)
     decision = _check(capsys)
     assert (decision["action"], decision["reason"], _requests()) == (action, reason, [])
 
@@ -628,7 +628,9 @@ def test_a_turn_whose_model_is_not_attested_yet_keeps_its_boundary_and_percentag
     profile, no percentage and no handoff boundary (turn-kd-opus3 reached 638K tokens)."""
     pending = {"resolved_model": "unknown", "resolved_model_known": False, "resolved_model_source": "pending"}
     record = turn(agent, model, boundary, **pending)
-    assert coordinator_handoff.turn_context_percent(record) == (60.0 if agent == "claude" else 40.0)
+    assert coordinator_handoff.turn_context_percent(record) == (
+        60.0 if agent == "claude" else 92.0 if agent == "codex" else 40.0
+    )
     assert _check(capsys)["action"] == "handoff"
 
 
@@ -959,11 +961,11 @@ def test_enforce_running_turn_grace_window_hard_ceiling_and_receipt_exemption(
     assert (first["request"]["boundary_tokens"], first["request"]["hard_tokens"]) == (boundary, hard_ceiling)
 
     # Repeat check inside grace window and below hard ceiling: continues waiting, no second notification.
-    turn(agent, model, boundary + 30_000)
+    turn(agent, model, boundary + (hard_ceiling - boundary) // 2)
     mid = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 120.0, plane_root=plane_root)
     assert mid["action"] == "handoff" and mid["duplicate"] is True and "notification" not in mid
 
-    # Hard ceiling (660K for Claude, 460K for AGY, 260K for Codex) reached after prior handoff request -> terminates cleanly.
+    # Hard ceiling (660K for Claude, 460K for AGY, 470K for Codex) reached after prior handoff request -> terminates cleanly.
     turn(agent, model, hard_ceiling)
     ceiling = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 130.0, plane_root=plane_root)
     assert ceiling["action"] == "terminate"
@@ -971,7 +973,7 @@ def test_enforce_running_turn_grace_window_hard_ceiling_and_receipt_exemption(
     assert str(hard_ceiling) in ceiling["diagnostic"]
 
     # Grace window elapsed (600s) even if occupancy dropped below ceiling -> terminates cleanly.
-    turn(agent, model, boundary + 10_000)
+    turn(agent, model, hard_ceiling - 1_000)
     grace = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 601.0, plane_root=plane_root)
     assert grace["action"] == "terminate"
     assert grace["terminate_reason"] == "coordinator_handoff_grace_timeout"
@@ -1196,18 +1198,313 @@ def test_claude_unreadable_compaction_count_reports_unknown_and_never_counts_as_
     assert "compaction_count" not in missing
 
 
-def test_codex_and_agy_keep_token_only_handoff_rules(turn):
-    """Defect class: Claude's compaction-count rule leaks onto Codex or AGY coordinator turns (#3977)."""
-    turn("codex", "gpt-6.2-sol", 199_999)
-    codex_below = coordinator_handoff.check(TURN, NONCE)
-    assert (codex_below["action"], codex_below["context"], codex_below["boundary_tokens"]) == (
-        "continue", "below_boundary", 200_000,
-    )
-    assert "boundary_compactions" not in codex_below and "compaction_count" not in codex_below
+def _codex_rollout_rows(
+    compactions: int,
+    *,
+    tokens: int | None,
+    at: str,
+    thread_id: str = THREAD,
+    extra_meta_ids: tuple[str, ...] = (),
+    include_nested_compacted_text: bool = False,
+) -> list[dict]:
+    rows: list[dict] = [{"type": "session_meta", "payload": {"id": thread_id}}]
+    for idx in range(compactions):
+        rows.append({
+            "type": "event_msg", "timestamp": at,
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 449_000}, "model_context_window": 475_000,
+                "total_token_usage": {"input_tokens": 10_000_000 * (idx + 1)},
+            }},
+        })
+        rows.append({"type": "compacted", "payload": {"message": ""}})
+        if idx == 0 and extra_meta_ids:
+            for meta_id in extra_meta_ids:
+                rows.append({"type": "session_meta", "payload": {"id": meta_id}})
+    if include_nested_compacted_text:
+        rows.append({
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "content": '{"type":"compacted"}'},
+        })
+    if tokens is not None:
+        rows.append({
+            "type": "event_msg", "timestamp": at,
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": tokens}, "model_context_window": 475_000,
+                "total_token_usage": {"input_tokens": 310_000_000},
+            }},
+        })
+    return rows
 
+
+def test_codex_lead_hands_over_once_after_fourth_compaction_with_grace_receipt_and_refusal(
+    turn, tmp_path: Path
+):
+    """Defect class: Sol lead hands over before 4 compactions, ignores the 4th compaction, counts nested text or sibling rollouts, or loses grace/receipt/refusal behavior (#4272)."""
+    from lu_machinery.fleet_comms.authority import AuthorityService, pending_delivery_snapshot
+
+    plane_root = tmp_path / "plane-codex-compact4"
+    plane_root.mkdir()
+    now = datetime.now(UTC).timestamp()
+    at = datetime.fromtimestamp(now, UTC).isoformat()
+    turn("codex", "gpt-6.2-sol", 150_000)
+    sessions_dir = tmp_path / "home/.codex/sessions/2026/12/18"
+    rollout = sessions_dir / f"rollout-2026-12-18T00-00-00-{THREAD}.jsonl"
+    # A sibling/subagent rollout with 5 compactions in the same sessions dir must never affect this turn.
+    sibling_id = "019b2f00-1111-7222-8333-999999999999"
+    sibling = sessions_dir / f"rollout-2026-12-18T00-05-00-{sibling_id}.jsonl"
+    sibling.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(5, tokens=100_000, at=at, thread_id=sibling_id)),
+        encoding="utf-8",
+    )
+
+    # 3 compactions (right after 3rd compaction and at 455K tokens) + nested '"type":"compacted"' text: no handoff.
+    for post_tokens in (None, 455_000):
+        rollout.write_text(
+            "".join(
+                json.dumps(row) + "\n"
+                for row in _codex_rollout_rows(3, tokens=post_tokens, at=at, include_nested_compacted_text=True)
+            ),
+            encoding="utf-8",
+        )
+        decision = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+        assert (decision["action"], decision["compaction_count"], decision["compactions"]) == (
+            "continue", 3, "below_boundary",
+        )
+        assert _requests() == []
+        assert coordinator_handoff.child_dispatch_refusal(TURN, NONCE, now=now, plane_root=plane_root) is None
+
+    # 4th compaction below 425K (right after compaction and at 424,999): keeps working, no handoff request yet.
+    for below_tokens in (None, 424_999):
+        rollout.write_text(
+            "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(4, tokens=below_tokens, at=at)),
+            encoding="utf-8",
+        )
+        below = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+        assert (below["action"], below["compaction_count"], below["compactions"], below["boundary_tokens"]) == (
+            "continue", 4, "at_boundary", 425_000,
+        )
+        assert _requests() == []
+        assert coordinator_handoff.child_dispatch_refusal(TURN, NONCE, now=now, plane_root=plane_root) is None
+
+    # 4th compaction at 425K triggers exactly one handoff request with 445K hard limit in this last stretch.
+    rollout.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(4, tokens=425_000, at=at)),
+        encoding="utf-8",
+    )
+    first = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+    assert (first["action"], first["duplicate"], first["compaction_count"], first["compactions"]) == (
+        "handoff", False, 4, "at_boundary",
+    )
+    assert first["request"]["trigger"] == "compactions"
+    assert (first["request"]["boundary_compactions"], first["request"]["compaction_count"]) == (4, 4)
+    assert (first["request"]["boundary_tokens"], first["request"]["hard_tokens"]) == (425_000, 445_000)
+    assert first["notification"]["delivered"] is True
+    snap = pending_delivery_snapshot(TURN, root=plane_root, limit=10)
+    assert snap["count"] == 1
+    with AuthorityService(root=plane_root) as service:
+        body = json.loads(service.read_message_body(snap["ids"][0]))
+    assert (body["trigger"], body["boundary_compactions"], body["compaction_count"]) == ("compactions", 4, 4)
+
+    # Repeat check returns the exact same request with no second notice.
+    rollout.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(4, tokens=435_000, at=at)),
+        encoding="utf-8",
+    )
+    again = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 30.0, plane_root=plane_root)
+    assert (again["action"], again["duplicate"], again["request"]) == ("handoff", True, first["request"])
+    assert "notification" not in again
+    assert len(_requests()) == 1
+
+    # Child dispatches are refused with coordinator_handoff_required.
+    refusal = coordinator_handoff.child_dispatch_refusal(TURN, NONCE, now=now + 40.0, plane_root=plane_root)
+    assert refusal is not None and "coordinator_handoff_required" in refusal and "4-compaction" in refusal
+
+    # Grace timeout at +601s terminates cleanly; hard ceiling at 445K inside grace stops before a 5th compaction.
+    grace = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 601.0, plane_root=plane_root)
+    assert grace["action"] == "terminate" and grace["terminate_reason"] == "coordinator_handoff_grace_timeout"
+    assert "4 compactions" in grace["diagnostic"]
+
+    rollout.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(4, tokens=445_000, at=at)),
+        encoding="utf-8",
+    )
+    ceiling = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 120.0, plane_root=plane_root)
+    assert ceiling["action"] == "terminate" and ceiling["terminate_reason"] == "coordinator_handoff_hard_ceiling"
+    assert "445000" in ceiling["diagnostic"]
+
+    # If a 5th compaction happens anyway (with no prior request), the request comes at once even before the next token_count.
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+    rollout.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(5, tokens=None, at=at)),
+        encoding="utf-8",
+    )
+    fifth = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (fifth["action"], fifth["compaction_count"], fifth["request"]["trigger"]) == ("handoff", 5, "compactions")
+    assert (fifth["request"]["boundary_tokens"], fifth["request"]["hard_tokens"]) == (425_000, 445_000)
+
+    # Recording handoff_receipt exempts the closing turn from termination.
+    store.replace({**store.read(TURN), store.HANDOFF_RECEIPT_KEY: {"outcome": "handoff"}})
+    receipted = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 900.0, plane_root=plane_root)
+    assert (receipted["action"], receipted["reason"]) == ("none", "handoff_receipt_recorded")
+
+
+def test_codex_resumed_session_counts_only_this_turns_session_across_dates_and_repeated_meta(
+    turn, tmp_path: Path
+):
+    """Defect class: a resumed Codex turn misses an earlier-day rollout, fails on repeated session_meta/thread.started, or mixes another session's compactions (#4272)."""
+    now = datetime.now(UTC).timestamp()
+    at = datetime.fromtimestamp(now, UTC).isoformat()
+    record = turn("codex", "gpt-6.2-sol", 150_000)
+    # Remove the default same-day rollout and place the resumed rollout under an earlier date directory.
+    (tmp_path / "home/.codex/sessions/2026/12/18" / f"rollout-2026-12-18T00-00-00-{THREAD}.jsonl").unlink()
+    older_dir = tmp_path / "home/.codex/sessions/2026/12/10"
+    older_dir.mkdir(parents=True, exist_ok=True)
+    resumed_rollout = older_dir / f"rollout-2026-12-10T00-00-00-{THREAD}.jsonl"
+    # Newer rollout for a different session has 6 compactions and must never be counted.
+    other_id = "019b2f00-1111-7222-8333-888888888888"
+    newer_rollout = tmp_path / "home/.codex/sessions/2026/12/18" / f"rollout-2026-12-18T12-00-00-{other_id}.jsonl"
+    newer_rollout.write_text(
+        "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(6, tokens=100_000, at=at, thread_id=other_id)),
+        encoding="utf-8",
+    )
+    # stdout.log carries repeated thread.started for the same resumed thread.
+    Path(record["log_paths"]["stdout"]).write_text(
+        json.dumps({"type": "thread.started", "thread_id": THREAD}) + "\n"
+        + json.dumps({"type": "thread.started", "thread_id": THREAD}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 3 compactions across original + resumed session_meta (same thread id): stays below boundary.
+    resumed_rollout.write_text(
+        "".join(
+            json.dumps(row) + "\n"
+            for row in _codex_rollout_rows(3, tokens=200_000, at=at, extra_meta_ids=(THREAD,))
+        ),
+        encoding="utf-8",
+    )
+    below = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (below["action"], below["compaction_count"], below["compactions"]) == ("continue", 3, "below_boundary")
+
+    # 4th compaction in the resumed session below 425K keeps working; at 425K triggers handoff once.
+    resumed_rollout.write_text(
+        "".join(
+            json.dumps(row) + "\n"
+            for row in _codex_rollout_rows(4, tokens=200_000, at=at, extra_meta_ids=(THREAD,))
+        ),
+        encoding="utf-8",
+    )
+    below4 = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (below4["action"], below4["compaction_count"], below4["compactions"]) == ("continue", 4, "at_boundary")
+
+    resumed_rollout.write_text(
+        "".join(
+            json.dumps(row) + "\n"
+            for row in _codex_rollout_rows(4, tokens=425_000, at=at, extra_meta_ids=(THREAD,))
+        ),
+        encoding="utf-8",
+    )
+    crossed = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (crossed["action"], crossed["compaction_count"], crossed["request"]["trigger"]) == ("handoff", 4, "compactions")
+
+
+def test_codex_unreadable_compaction_count_reports_unknown_and_never_counts_as_zero(
+    turn, tmp_path: Path, monkeypatch
+):
+    """Defect class: missing, empty, corrupt, symlinked, or foreign/mixed Codex rollout silently counts compactions as zero (#4272)."""
+    plane_root = tmp_path / "plane-codex-unknown-compactions"
+    plane_root.mkdir()
+    monkeypatch.setattr(coordinator_handoff, "_unknown_since", {})
+    now = datetime.now(UTC).timestamp()
+    at = datetime.fromtimestamp(now, UTC).isoformat()
+    record = turn("codex", "gpt-6.2-sol", 200_000)
+    stdout = Path(record["log_paths"]["stdout"])
+    sessions_dir = tmp_path / "home/.codex/sessions/2026/12/18"
+    rollout = sessions_dir / f"rollout-2026-12-18T00-00-00-{THREAD}.jsonl"
+
+    # Corrupt line before a valid 200K token_count: context is known, compaction count MUST be unknown (not 0).
+    valid_200k = "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(0, tokens=200_000, at=at))
+    rollout.write_text("{corrupt\n" + valid_200k, encoding="utf-8")
+    corrupt = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, plane_root=plane_root)
+    assert (corrupt["action"], corrupt["context"], corrupt["context_tokens"]) == ("continue", "below_boundary", 200_000)
+    assert (corrupt["compactions"], corrupt["compaction_reason"]) == ("unknown", "unreadable_record")
+    assert "compaction_count" not in corrupt
+    assert _requests() == []
+    later = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 315.0, plane_root=plane_root)
+    assert later["alert"]["reason"] == "unreadable_record"
+
+    # Even with an unreadable compaction count, crossing the 460K token safety net STILL hands off without fabricating 0.
+    valid_460k = "".join(json.dumps(row) + "\n" for row in _codex_rollout_rows(0, tokens=460_000, at=at))
+    rollout.write_text("{corrupt\n" + valid_460k, encoding="utf-8")
+    safety_net = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (safety_net["action"], safety_net["compactions"], safety_net["compaction_reason"]) == (
+        "handoff", "unknown", "unreadable_record",
+    )
+    assert "compaction_count" not in safety_net and "compaction_count" not in safety_net["request"]
+    assert safety_net["request"]["trigger"] == "tokens"
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+
+    # Empty rollout -> no_sample (never 0).
+    rollout.write_text("", encoding="utf-8")
+    empty = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (empty["action"], empty["compactions"], empty["compaction_reason"]) == ("continue", "unknown", "no_sample")
+    assert "compaction_count" not in empty
+
+    # Foreign or mixed session_meta (e.g. forked rollout containing another thread's meta) -> ambiguous_session.
+    other_id = "019b2f00-1111-7222-8333-777777777777"
+    for bad_rows in (
+        [{"type": "compacted"}],  # missing session_meta
+        _codex_rollout_rows(1, tokens=200_000, at=at, thread_id=other_id),  # foreign session_meta
+        _codex_rollout_rows(1, tokens=200_000, at=at, extra_meta_ids=(other_id,)),  # mixed session_meta
+    ):
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in bad_rows), encoding="utf-8")
+        ambig = coordinator_handoff.check(TURN, NONCE, now=now)
+        assert (ambig["action"], ambig["compactions"], ambig["compaction_reason"]) == (
+            "continue", "unknown", "ambiguous_session",
+        )
+        assert "compaction_count" not in ambig
+
+    # Symlinked rollout -> transcript_unavailable (never followed).
+    outside = tmp_path / "outside-rollout.jsonl"
+    outside.write_text(valid_200k, encoding="utf-8")
+    rollout.unlink()
+    rollout.symlink_to(outside)
+    symlinked = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (symlinked["action"], symlinked["compactions"], symlinked["compaction_reason"]) == (
+        "continue", "unknown", "transcript_unavailable",
+    )
+    assert "compaction_count" not in symlinked
+
+    # Missing rollout -> transcript_unavailable.
+    rollout.unlink()
+    missing = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (missing["action"], missing["compactions"], missing["compaction_reason"]) == (
+        "continue", "unknown", "transcript_unavailable",
+    )
+    assert "compaction_count" not in missing
+
+    # Multi-thread stdout -> ambiguous_session.
+    rollout.write_text(valid_200k, encoding="utf-8")
+    stdout.write_text(
+        json.dumps({"type": "thread.started", "thread_id": THREAD}) + "\n"
+        + json.dumps({"type": "thread.started", "thread_id": other_id}) + "\n",
+        encoding="utf-8",
+    )
+    multi_thread = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (multi_thread["action"], multi_thread["compactions"], multi_thread["compaction_reason"]) == (
+        "continue", "unknown", "ambiguous_session",
+    )
+    assert "compaction_count" not in multi_thread
+
+
+def test_agy_keeps_token_only_handoff_rule_and_unregistered_harness_reports_unsupported(turn):
+    """Defect class: compaction-count rules leak onto AGY, or an unregistered harness (e.g. Grok) fails to report unsupported_harness (#3977, #4272)."""
     turn("agy", "gemini-4-neon-high", 399_999)
     agy_below = coordinator_handoff.check(TURN, NONCE)
     assert (agy_below["action"], agy_below["context"], agy_below["boundary_tokens"]) == (
         "continue", "below_boundary", 400_000,
     )
     assert "boundary_compactions" not in agy_below and "compaction_count" not in agy_below
+
+    assert coordinator_handoff.turn_compactions({"agent": "grok"}) == coordinator_handoff.CompactionCount(
+        None, "unsupported_harness",
+    )
