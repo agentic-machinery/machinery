@@ -550,6 +550,7 @@ def test_scheduled_hook_cli_and_withheld_keep_source(
             return now if tz is None else now.astimezone(tz)
 
     monkeypatch.setattr(retention, "datetime", _FrozenDateTime)
+    monkeypatch.setattr(pack, "datetime", _FrozenDateTime)
 
     # Off-hour scheduled run skips both cleaner and packer (once-a-day schedule).
     monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
