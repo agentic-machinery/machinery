@@ -74,22 +74,26 @@ def _identity(agent: str, model: str, catalog: dict) -> str | None:
 
 
 def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | None:
-    """The effort of a Grok run: the one its kind of job has in the table, when the caller names none (#3980).
+    """The one effort of a Grok run that writes, advises, votes or reviews; for other reading the default (#3980).
 
-    Writing and coding have one effort, so another one is refused there and never mapped. A model without a row
-    keeps what the caller gave: admission refuses it by name later.
+    Writing has the route's own effort under every label. A reading job with an effort of its own in the table keeps
+    it, by its label or by its facts. Another effort is refused there, never mapped. A model without a row keeps what
+    the caller gave: admission refuses it by name later.
     """
     table = load_table()
     route = table["routes"].get(canonical_model_id(model) or "")
-    given = task.get("effort")
+    given = str(task["effort"]) if task.get("effort") else None
     if route is None:
-        return str(given) if given else None
-    kind = kind if kind in table["jobs"] else infer_kind(task, table["jobs"])
-    wanted = str(route.get("efforts", {}).get(kind, route["effort"]))
-    if given is not None and given != wanted and task.get("mode") == "workspace-write":
-        raise ValueError(f"grok_effort_refused: writing and coding run at --effort {wanted} on this model, not {given} "
-                         "(config/job_routing.yaml, #3980)")
-    return str(given) if given else wanted
+        return given
+    writes = task.get("mode") == "workspace-write"
+    special = route.get("efforts", {})
+    own = None if writes else next(
+        (special[name] for name in (kind, infer_kind(task, table["jobs"])) if name in special), None)
+    wanted = str(own or route["effort"])
+    if given not in (None, wanted) and (writes or own):
+        raise ValueError(f"grok_effort_refused: {'writing and coding' if writes else 'reviews, advice and council'} run "
+                         f"at --effort {wanted} on this model, not {given} (config/job_routing.yaml, #3980)")
+    return given or wanted
 
 
 def _pool(agent: str, model: str, label: str | None) -> str | None:

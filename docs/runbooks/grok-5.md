@@ -49,9 +49,10 @@ To close it again, set `observed_name: null`. Everything above goes back to the 
 | Refusal | When |
 | --- | --- |
 | `FAST_MODEL_REFUSED` | The model name has `fast` in it, on the Grok program or on Cursor. Dispatch, the older runner and the provider each check it. The catalog, the agent defaults and a Cursor pin cannot name one. |
-| `fast_model_reported` | The run's own record names a fast variant. The run has failed, whatever it replied. |
-| `GROK_UKRAINIAN_REFUSED` | The job kind, the review profile, the language lane, the research family or track, or a path is Ukrainian, or the commit to be read changes Ukrainian content. |
-| `grok_effort_refused` | A writing job asks for an effort other than medium. |
+| `fast_model_reported` | The run's own record names a fast variant. The run has failed, whatever it replied, and a merged pull request does not change that. |
+| `GROK_UKRAINIAN_REFUSED` | The job kind, the review profile, the language lane, the research family or track, a page or a path is Ukrainian, or the commit it starts from changes Ukrainian content. In the product repository a folder or a glob that reaches such content counts too. |
+| `grok_borrowed_tree_refused` | A reader is sent into an existing tree with `--cwd`. Name the commit with `--pinned-head` or `--branch`. |
+| `grok_effort_refused` | A writing job asks for an effort other than medium, or a review, advice or council vote for one other than high. |
 | `GROK_DISPATCH_ONLY` | Something other than `dispatch --agent grok` starts it. |
 | a closed model | Grok 4.7 and older, and Grok 5 while it has no observed name. |
 

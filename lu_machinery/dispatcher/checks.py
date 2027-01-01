@@ -26,6 +26,7 @@ from lu_machinery.common import git_credentials, json_depth, profile
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import git, store
+from lu_machinery.dispatcher.scope import _literal_root
 from lu_machinery.dispatcher.store import RefusalError, RefusalReason
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review.model_catalog import (
@@ -216,6 +217,10 @@ def check_coordinator_model(agent: str, model: str) -> None:
 
 # Path parts that hold Ukrainian lessons, articles and word data in any fleet repository.
 _UKRAINIAN_PATH_PARTS = frozenset({"curriculum", "wiki", "lexicon"})
+# The product's own trees of lessons, drafts, sound and language records.
+_PRODUCT_CONTENT_TREES = ("site/src/content", "site/src/data", "site/src/pages/a1", "site/src/pages/bio",
+                          "site/src/pages/hist", "site/src/pages/readings", "site/page-versions", "site/public/audio",
+                          "plans", "registry", "data")
 
 
 def _is_product_repo(repo: object) -> bool:
@@ -224,8 +229,8 @@ def _is_product_repo(repo: object) -> bool:
     return not repo or any(row.get("default") and repo in (key, row.get("github")) for key, row in rows.items())
 
 
-def _ukrainian_path(path: str, *, product: bool) -> bool:
-    """Whether ``path`` is Ukrainian content, or in the product repository a folder that holds some."""
+def _ukrainian_path(path: str, *, product: bool, folders: bool = True) -> bool:
+    """Whether ``path`` is Ukrainian content, or in the product repository a folder or glob that reaches some."""
     from lu_machinery.agent_runtime.mechanical_admission import CYRILLIC
     from lu_machinery.fleet.claude_account_lane import no_claude_account
     from lu_machinery.review.reviewer_resolver import (
@@ -234,13 +239,19 @@ def _ukrainian_path(path: str, *, product: bool) -> bool:
         is_ukrainian_content_change,
     )
 
-    parts = PurePosixPath(path).parts
-    if set(parts) & _UKRAINIAN_PATH_PARTS or CYRILLIC.search(path):
+    literal = (_literal_root(path) or "") if folders else path
+    parts = PurePosixPath(literal).parts
+    if set(PurePosixPath(path).parts) & _UKRAINIAN_PATH_PARTS or CYRILLIC.search(path):
         return True
-    if product and any(PurePosixPath(pattern).parts[:len(parts)] == parts for pattern in UKRAINIAN_CONTENT_PATHS):
-        return True
+    if product:
+        if any(parts[:len(tree)] == tree for tree in (PurePosixPath(name).parts for name in _PRODUCT_CONTENT_TREES)):
+            return True
+        # A file is judged as it is, a folder by what it may hold. No literal part means the whole repository.
+        if folders and any(PurePosixPath(name).parts[:len(parts)] == parts
+                           for name in (*UKRAINIAN_CONTENT_PATHS, *_PRODUCT_CONTENT_TREES)):
+            return True
     return is_ukrainian_content_change(ResolverInputs(
-        author_model="", claude_account=no_claude_account(), owned_paths=(PurePosixPath(path).as_posix(),)))
+        author_model="", claude_account=no_claude_account(), owned_paths=(PurePosixPath(path).as_posix(), literal)))
 
 
 def _is_grok(model: str | None) -> bool:
@@ -248,23 +259,25 @@ def _is_grok(model: str | None) -> bool:
     return bool(catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai")
 
 
-def check_grok_language(model: str | None, options: dict, *, kind: object = None, paths: Iterable[str] = ()) -> None:
+def check_grok_language(model: str | None, options: dict, *, kind: object = None, changed: Iterable[str] = ()) -> None:
     """Refuse every Ukrainian task for a Grok model, in every mode (#3980).
 
-    The task's profile, lane, family and track, its job kind and every path it names decide. ``paths`` adds the
-    files of a change it only reads. A brief's own words are not judged here: the rules cover those.
+    The task's profile, lane, family, track and page, its job kind and every path it names decide. ``changed`` adds
+    the files of the commit it starts from. A brief's own words are not judged here: the rules cover those.
     """
     if not _is_grok(model):
         return
     from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 
-    named = [*paths]
-    for field in ("owned_path", "research_owned_path", "read_path", "input"):
+    named = []
+    for field in ("owned_path", "research_owned_path", "read_path", "input", "sparse_include"):
         value = options.get(field)
         # A provider's or a peer's second check has the lists as text; main has judged them already.
-        named += [item for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
+        named += [item.strip() for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
     product = _is_product_repo(options.get("repo"))
-    found = next((path for path in named if _ukrainian_path(path, product=product)), None)
+    found = next((path for path in named if _ukrainian_path(path, product=product)), None) or next(
+        (path for path in changed if _ukrainian_path(path, product=product, folders=False)), None)
+    found = found or (f"--page {options['page']}" if options.get("page") else None)
     if found is None and not is_ukrainian_content_task(options) and not str(kind or "").startswith("ukrainian"):
         return
     where = f" ({found})" if found is not None else ""
@@ -272,16 +285,21 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
                      "Use a seat of the Ukrainian route (agents_extensions/shared/rules/model-assignment.md, #3980)")
 
 
-def check_grok_read(model: str | None, repo: Path, head: str, options: dict) -> None:
-    """Refuse a Grok reading of a commit whose change against the default branch has Ukrainian content."""
+def check_grok_start(model: str | None, repo: Path, head: str, options: dict) -> None:
+    """Refuse a Grok run on a commit whose change against the default branch has Ukrainian content.
+
+    A reader in a borrowed tree is refused: the tree can hold, or get, files that no check of a commit sees.
+    """
     if not _is_grok(model):
         return
+    if options.get("cwd") and options.get("mode") == "read-only":
+        raise ValueError("grok_borrowed_tree_refused: name the commit with --pinned-head or --branch instead of --cwd. "
+                         "A borrowed tree can change after its language check (#3980)")
     from lu_machinery.review.record_cf_verdict import default_branch_review_base
 
     _tip, base = default_branch_review_base(repo, head)
     names = git._git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, raw=True)
-    # The files themselves decide here, never a folder above them.
-    check_grok_language(model, {**options, "repo": "change"}, paths=[name for name in names.split("\0") if name])
+    check_grok_language(model, options, changed=[name for name in names.split("\0") if name])
 
 
 _REPEATABLE_SELECTORS = frozenset({"subject_seat", "subject_family", "review_subject_seats", "review_subject_families"})

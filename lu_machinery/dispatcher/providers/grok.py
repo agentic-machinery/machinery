@@ -257,8 +257,9 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     if text is not None and (final := _final_turn(stdout)) is not None:
         text = final.strip() or None
     error = None
-    if isinstance(usage, dict) and any("fast" in str(name).casefold() for name in usage):
-        # Any share of the run on a fast variant fails it, whatever the reply says (#3980).
+    fast = isinstance(usage, dict) and any("fast" in str(name).casefold() for name in usage)
+    if fast:
+        # Any share of the run on a fast variant fails it, whatever it replied or merged (#3980).
         error = "grok: fast_model_reported: the run used a fast variant, which the fleet never accepts"
     elif not result.ok:
         error = (f"grok: {result.failure_code}" if result.failure_code
@@ -271,4 +272,5 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
         error,
         model if isinstance(model, str) and model else None,
         rate_limited=result.rate_limited,
+        incomplete=fast,
     )

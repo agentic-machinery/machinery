@@ -3952,6 +3952,14 @@ def _closed(model: str) -> str | None:
     return refusals[0] if all(refusals) else None
 
 
+def _runs_grok(agent: str, model: str) -> bool:
+    """Whether the seat, or the model on any other seat, is a Grok one."""
+    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
+
+    catalog = load_model_catalog()
+    return "grok" in agent or catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai"
+
+
 def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config: dict | None) -> None:
     """Refuse the model public ``invoke`` would run, before ``_invoke_impl``.
 
@@ -3978,7 +3986,8 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         if entry is not None and not default_model and entry.get("direct_only") is True:
             # The registry names no default for an ACP seat; its adapter does.
             default_model = _load_adapter(canonical_agent, allow_direct_only=True).default_model
-        if not default_model or not (is_kimi_seat(canonical_agent, model=default_model) or _closed(default_model)):
+        if not default_model or not (is_kimi_seat(canonical_agent, model=default_model) or _closed(default_model)
+                                     or _runs_grok(canonical_agent, default_model)):
             return
         effective_model = default_model
     from lu_machinery.review.model_catalog import fast_variant_refusal, retired_model_refusal
@@ -3995,7 +4004,7 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         check_model = resolved
     refusal = (fast_variant_refusal(canonical_agent, check_model) or retired_model_refusal(check_model)
                or _closed(check_model))
-    if refusal is None and canonical_agent == "grok":
+    if refusal is None and _runs_grok(canonical_agent, check_model):
         # This path knows neither the task's language nor its job kind, so it cannot hold the Ukrainian lock (#3980).
         refusal = "GROK_DISPATCH_ONLY: an open Grok model runs only through `dispatch --agent grok`"
     if refusal:

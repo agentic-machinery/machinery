@@ -97,7 +97,8 @@ class ParsedResult:
     resolved_model: str | None = None  # runtime observation only; None includes conflicting reports
     rate_limited: bool = False  # the provider's own terminal event says it is out of capacity; error holds its message
     sources_mcp_call_count: int | None = None  # completed Sources MCP calls; None when the provider cannot tell
-    incomplete: bool = False  # the run ended with its work still open, whatever error the message reports
+    # Merged work is not this run's result: its work was still open at the end, or a model ran that never may.
+    incomplete: bool = False
     start_refusal: StartRefusal | None = None
     step_usage: tuple[dict, ...] | None = None  # per-request token counts when a provider emits step events
     provider_terminal_error_code: ClaudeProviderRefusal | None = None

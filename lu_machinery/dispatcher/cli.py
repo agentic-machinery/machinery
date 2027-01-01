@@ -2009,8 +2009,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 )
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
-        if agent == "grok" and args.mode == "read-only" and not args.cwd:
-            checks.check_grok_read(args.model, repo, sha, vars(args))
+        if agent == "grok":
+            checks.check_grok_start(args.model, repo, sha, {**vars(args), "page": page_label})
     push_gate = None
     if args.mode == "workspace-write" and placement_config.push_gates is not None:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):

@@ -22,6 +22,7 @@ from lu_machinery.review import model_catalog as mc
 from lu_machinery.review.role_resolution import resolve_role
 from tests.dispatcher.conftest import run_git
 from tests.dispatcher.test_providers_c import NATIVE_GROK_BANNER, _cursor_cli
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 GROK5 = "xai-grok5"
 NOW = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
@@ -43,8 +44,9 @@ def test_without_its_observed_name_no_path_starts_it_and_the_council_has_three_m
     for mode in ("read-only", "workspace-write"):
         with pytest.raises(ValueError, match="not open yet"):
             admit("grok", GROK5, mode)
-    with pytest.raises(ValueError, match="not open yet"):
-        runner._refuse_retired_launch_model("grok", None, None)
+    for seat in ("grok", "grok-build"):
+        with pytest.raises(ValueError, match="not open yet"):
+            runner.invoke(seat, "work")
     rows = resolve_role("designated_authorities", purpose="inspect").candidates
     assert {row.family for row in rows if not row.exclusion_reasons} == {"openai", "anthropic", "google"}
     assert choose("hard_code")["candidates"][GROK5] == {"excluded": "model_not_open"}
@@ -77,8 +79,9 @@ def test_the_one_line_opens_every_path_under_the_observed_name(tmp_path):
 @pytest.mark.usefixtures("grok5_open")
 def test_it_runs_only_through_dispatch_and_reviews_nothing_of_record():
     """Defect class: a second launch path skips the language lock, or a second reading becomes the review of record."""
-    with pytest.raises(ValueError, match="GROK_DISPATCH_ONLY"):
-        runner._refuse_retired_launch_model("grok", GROK5, None)
+    for seat, model in (("grok", GROK5), ("grok", None), ("grok-build", GROK5), ("grok-build", None), ("cursor", GROK5)):
+        with pytest.raises(ValueError, match="GROK_DISPATCH_ONLY"):
+            runner.invoke(seat, "work", model=model)
     with pytest.raises(ValueError, match="holds no review"):
         admit("grok", GROK5, "read-only", review_profile="code", risk="low", pr="12", branch="claude/x")
     admit("grok", GROK5, "read-only", research_role="advisory", pinned_head="a" * 40)  # the second reading
@@ -119,8 +122,8 @@ def test_no_configuration_can_lead_to_a_fast_variant(tmp_path, selector, reporte
             load_config(path.name, base_path=path)
 
 
-def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied():
-    """Defect class: the provider swaps in a fast model for part of the run and the task still counts as done."""
+def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied_or_merged():
+    """Defect class: a fast model did part of the run, and its reply or its merged pull request makes the task done."""
     def stream(usage):
         frames = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}},
                   {"type": "result", "subtype": "success", "result": "Done.", "stop_reason": "end_turn",
@@ -129,7 +132,9 @@ def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied():
 
     assert grok.parse(stream(["made-up-report"]), "", 0, None).error is None
     for usage in (["made-up-fast"], ["made-up-report", "made-up-fast"]):
-        assert "fast_model_reported" in (grok.parse(stream(usage), "", 0, None).error or "")
+        parsed = grok.parse(stream(usage), "", 0, None)
+        # Settlement lets merged work answer a provider failure only when the run was not marked incomplete.
+        assert "fast_model_reported" in (parsed.error or "") and parsed.incomplete
 
 
 @pytest.mark.usefixtures("grok5_open")
@@ -137,7 +142,10 @@ def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied():
     {"review_profile": "ukrainian"}, {"language_lane": "uk"}, {"research_task_family": "ukrainian-authoring"},
     {"research_track": "l2-uk-en"}, {"owned_path": ["curriculum/l2-uk-en/a1/x.md"]}, {"owned_path": ["wiki/x.md"]},
     {"owned_path": ["scripts"]}, {"owned_path": ["."]}, {"repo": "machinery", "owned_path": ["docs/слово.md"]},
-    {"read_path": ["site/src/lib/lexicon/a.ts"]},
+    {"read_path": ["site/src/lib/lexicon/a.ts"]}, {"owned_path": ["site/src/data/a1/lessons"]}, {"owned_path": ["site/src"]},
+    {"owned_path": ["site/src/content/docs/a1/lesson.mdx"]}, {"owned_path": ["scripts/**"]}, {"owned_path": ["**/*.json"]},
+    {"read_path": [" ./site/page-versions/a1"]}, {"sparse_include": ["curriculum/"]}, {"sparse_include": ["site/src/data"]},
+    {"page": "bio/oleksa-dovbush"},
 ])
 def test_no_ukrainian_task_reaches_it_in_any_mode(options):
     """Defect class: only review-typed runs are checked, so Ukrainian writing or advice starts on it."""
@@ -148,7 +156,8 @@ def test_no_ukrainian_task_reaches_it_in_any_mode(options):
 
 @pytest.mark.usefixtures("grok5_open")
 def test_the_language_lock_leaves_code_english_lessons_and_other_models_alone():
-    admit("grok", GROK5, repo="machinery", owned_path=["docs", "lu_machinery/api"])
+    admit("grok", GROK5, repo="machinery", owned_path=["docs", "lu_machinery/api", "tests/**", "data"])
+    admit("grok", GROK5, owned_path=["site/src/components/Card.tsx", "scripts/audit/*.py"])
     admit("grok", GROK5, repo="kube-dojo", owned_path=["src/content/docs/k8s/intro.md"])
     checks.check_grok_language("gemini-4-neon", {"owned_path": ["curriculum/l2-uk-en/a1/x.md"]})
     with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
@@ -156,8 +165,8 @@ def test_the_language_lock_leaves_code_english_lessons_and_other_models_alone():
 
 
 @pytest.mark.usefixtures("grok5_open")
-def test_a_second_reading_is_refused_when_the_change_itself_is_ukrainian(tmp_path, monkeypatch):
-    """Defect class: the brief names only a commit, and the change behind it holds Ukrainian lessons."""
+def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch):
+    """Defect class: the order names only a commit, a branch or a tree, and the change behind it holds lessons."""
     from lu_machinery.review import record_cf_verdict
 
     repo = tmp_path / "repo"
@@ -173,17 +182,24 @@ def test_a_second_reading_is_refused_when_the_change_itself_is_ukrainian(tmp_pat
         return run_git(repo, "rev-parse", "HEAD").strip()
 
     base = commit("README.md")
-    code = commit("scripts/tool.py")
-    lesson = commit("curriculum/l2-uk-en/a1/x.md")
     monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, _head: (base, base))
-    checks.check_grok_read(GROK5, repo, code, {})
-    with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
-        checks.check_grok_read(GROK5, repo, lesson, {})
+    code = commit("site/src/pages/[...slug].astro")  # a file, not a glob that reaches the lesson pages beside it
+    for mode in ("read-only", "workspace-write"):
+        checks.check_grok_start(GROK5, repo, code, {"mode": mode})
+    with pytest.raises(ValueError, match="grok_borrowed_tree_refused"):
+        checks.check_grok_start(GROK5, repo, code, {"mode": "read-only", "cwd": str(repo)})
+    for name in ("site/src/data/a1/lessons/lesson-01/lesson.ts", "curriculum/l2-uk-en/a1/x.md"):
+        run_git(repo, "checkout", "-q", "--detach", code)
+        lesson = commit(name)
+        for options in ({"mode": "read-only"}, {"mode": "workspace-write"}, {"mode": "workspace-write", "cwd": str(repo)}):
+            with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+                checks.check_grok_start(GROK5, repo, lesson, options)
 
 
 @pytest.mark.parametrize(("task", "kind", "effort"), [
     ({"mode": "workspace-write"}, None, "medium"), ({"mode": "workspace-write"}, "hard_code", "medium"),
     ({"mode": "workspace-write", "owned_path": ["lu_machinery/dispatcher/checks.py"]}, None, "medium"),
+    ({"mode": "workspace-write"}, "advice", "medium"), ({"mode": "workspace-write", "research_task_family": "advice"}, None, "medium"),
     ({"mode": "read-only", "research_role": "advisory"}, None, "high"), ({"mode": "read-only"}, "council", "high"),
     ({"mode": "read-only", "pr": "12", "research_role": "review"}, None, "high"), ({"mode": "read-only"}, None, "medium"),
 ])
@@ -191,11 +207,21 @@ def test_an_omitted_effort_follows_the_kind_of_job(task, kind, effort):
     assert job_routing.grok_effort(GROK5, kind, task) == effort
 
 
-def test_writing_has_one_effort_and_another_one_is_refused():
-    """Defect class: hard code quietly runs at high, which costs the shared pool and breaks the decision."""
+@pytest.mark.parametrize(("task", "kind", "given"), [
+    ({"mode": "workspace-write"}, None, "high"), ({"mode": "workspace-write"}, "advice", "high"),
+    ({"mode": "workspace-write"}, "hard_code", "low"), ({"mode": "read-only"}, "advice", "low"),
+    ({"mode": "read-only"}, "council", "medium"), ({"mode": "read-only", "research_role": "advisory"}, "fact_gathering", "low"),
+    ({"mode": "read-only"}, "code_review", "medium"),
+])
+def test_a_job_with_one_effort_refuses_another(task, kind, given):
+    """Defect class: a label of the caller buys high for code, or a vote is cast at low."""
     with pytest.raises(ValueError, match="grok_effort_refused"):
-        job_routing.grok_effort(GROK5, None, {"mode": "workspace-write", "effort": "high"})
-    assert job_routing.grok_effort(GROK5, None, {"mode": "read-only", "effort": "high"}) == "high"
+        job_routing.grok_effort(GROK5, kind, {**task, "effort": given})
+
+
+def test_other_reading_keeps_the_effort_it_was_given():
+    for given in ("low", "medium", "high"):
+        assert job_routing.grok_effort(GROK5, "fact_gathering", {"mode": "read-only", "effort": given}) == given
 
 
 def grok_pool(used: float, **row) -> dict:
@@ -270,3 +296,21 @@ def test_the_monitor_serves_the_route_of_every_paced_pool_whole():
     served = {pool: {"route": state_router._public_route(route)} for pool, route in routes.items()}
     assert {pool: row["route"] for pool, row in served.items()} == routes
     assert set(pool_pace._routes("claude", {"pools": served}) or {}) >= {"a", "b"}
+
+
+def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
+    """Defect class: the check exists, and dispatch asks it for one kind of start only."""
+    base = run_git(sandbox.repo, "rev-parse", "HEAD").strip()
+    lesson = sandbox.repo / "curriculum/a1/x.md"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("x")
+    run_git(sandbox.repo, "add", "-A")
+    run_git(sandbox.repo, "commit", "-qm", "a lesson")
+    head = run_git(sandbox.repo, "rev-parse", "HEAD").strip()
+    run_git(sandbox.repo, "reset", "-q", "--hard", base)
+    order = ("dispatch", "--agent", "grok", "--model", GROK5, "--mode", "read-only", "--dry-run", "--prompt", "Read it")
+    assert "--page bio/x" in sandbox.cli(*order[:-1], "Page: bio/x\n", "--pinned-head", base, expected=2).stderr
+    assert "GROK_UKRAINIAN_REFUSED" in sandbox.cli(*order, "--pinned-head", head, expected=2).stderr
+    tree = sandbox.repo / ".worktrees/dispatch/grok/borrowed"
+    run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)
+    assert "grok_borrowed_tree_refused" in sandbox.cli(*order, "--cwd", str(tree), expected=2).stderr

@@ -1364,7 +1364,7 @@ def apply_cursor_model_pins(model: str | None, catalog: dict[str, Any] | None = 
     text = str(model).strip()
     text_lower = text.casefold()
     if refusal := fast_variant_refusal("cursor", text):
-        raise ModelCatalogError(refusal)
+        raise ModelCatalogError(f"CURSOR_MODEL_NOT_APPROVED: {refusal}")
 
     if is_cursor_auto_selector(text):
         return text
