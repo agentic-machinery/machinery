@@ -746,6 +746,7 @@ def grok_shared_use(
     window_start = _moment((pool_state or {}).get("window_started_at")) or (
         reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
     from lu_machinery.agent_identity import normalize_seat  # noqa: PLC0415
+    from lu_machinery.common.task_store_paths import CollectorTaskIndex  # noqa: PLC0415
 
     from . import pool_burn_attribution as pba  # noqa: PLC0415  # lazy-ok: avoid import cycle
 
@@ -753,25 +754,14 @@ def grok_shared_use(
         if tasks_dir is None or not tasks_dir.is_dir():
             return _result("unknown", used, None, None, "tasks_unavailable")
         batch = pba.collector_task_batch(tasks_dir)
+        directories = batch.directories() if batch is not None else CollectorTaskIndex(tasks_dir, lambda r: r).refresh()
         paths: list[Path] = []
-        if batch is not None:
-            for listing in batch.directories().values():
-                if listing.failures or listing.moving or listing.stranded or any(
-                        isinstance(v.data, str) for v in listing.files.values()):
-                    return _result("unknown", used, None, None, "tasks_unreadable")
-                paths.extend(p for p, v in listing.files.items()
-                             if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
-        else:
-            scan_errors: list[OSError] = []
-            for path in pba.iter_task_records(tasks_dir, include_archive=True,
-                                              on_error=lambda _p, exc: scan_errors.append(exc), report_non_regular=True):
-                if path.parent.name == pba.ARCHIVE_DIR_NAME and path.stat().st_mtime < window_start.timestamp():
-                    continue
-                listed = pba.read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
-                if listed is not None and pba._in_window(listed, window_start, read_at):
-                    paths.append(path)
-            if scan_errors:
+        for listing in directories.values():
+            if listing.failures or listing.moving or listing.stranded or any(
+                    isinstance(v.data, str) for v in listing.files.values()):
                 return _result("unknown", used, None, None, "tasks_unreadable")
+            paths.extend(p for p, v in listing.files.items()
+                         if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
         found: dict[tuple[str, str], dict[str, Any]] = {}
         for path in paths:
             record = pba.read_listed_task_record(path, tasks_dir=tasks_dir)

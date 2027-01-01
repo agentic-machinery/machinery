@@ -629,6 +629,12 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
         with ctx_mgr:
             bad = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=bad_dir)["accounts"] if r["pool"] == "grok")
             assert (bad["shared_use"]["status"], bad["shared_use"]["agents_used_pct"], bad["shared_use"]["bot_and_others_used_pct"]) == ("unknown", None, None)
+    # Ordinary (non-batch) scan while archiver stages the only Grok task also reports unknown, never 0%.
+    staged_dir = tmp_path / "staged_tasks"
+    (staged_dir / "archive").mkdir(parents=True)
+    (staged_dir / "archive" / f".grok-run-1.json.1.{'a' * 32}.moving").write_text("{}", encoding="utf-8")
+    staged = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=staged_dir)["accounts"] if r["pool"] == "grok")
+    assert (staged["shared_use"]["status"], staged["shared_use"]["agents_used_pct"], staged["shared_use"]["bot_and_others_used_pct"]) == ("unknown", None, None)
     signed_out = {"state": "ok", "accounts": [{"account": "Grok", "logged_in": False, "reason_code": "grok_not_logged_in"}], "servers": []}
     assert next(r for r in state_router.build_pace_snapshot(now=_NOW, logins=signed_out, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")["sign_in"]["problem"] is True
     monkeypatch.setattr(subscriptions, "grok_is_open", lambda: False)

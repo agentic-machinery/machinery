@@ -799,7 +799,8 @@ def needed_sign_ins() -> tuple[datetime, list[dict[str, Any]]] | None:
         snapshot = _snapshot
     if snapshot is None or snapshot.get("servers_read_at") is None:
         return None
-    return datetime.fromisoformat(snapshot["servers_read_at"]), snapshot["sign_ins"]
+    rows = [row for row in snapshot["sign_ins"] if row.get("account") != "Grok" or grok_is_open()]
+    return datetime.fromisoformat(snapshot["servers_read_at"]), rows
 
 
 def _refresh() -> None:
@@ -820,7 +821,7 @@ def _refresh() -> None:
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
         sign_in = _sign_in_codes()
-        sign_ins = [{"server": server, **_login_row(row)}
+        sign_ins = [{"server": server, "expires_at": None, **_login_row(row)}
                     for server, found in {**own, **others}.items() for row in found if row["code"] in sign_in]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}

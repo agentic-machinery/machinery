@@ -853,7 +853,12 @@ def test_grok_sign_in_skips_cli_while_closed_and_asks_at_most_hourly_when_open(f
     fleet.native["Grok"] = {"logged_in": False}
     fleet.run()
     assert fleet.asked.count("Grok") == 2
-    assert any(row["account"] == "Grok" for row in account_logins.needed_sign_ins()[1])
+    from lu_machinery.api import orient_steering
+    _, brief_items = orient_steering._brief_sign_ins(
+        SimpleNamespace(account_logins=account_logins, sanitize=SimpleNamespace(opaque_host_id=lambda _s: True)), datetime.now(UTC))
+    assert any("Grok" in item["title"] for item in brief_items)
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: False)
+    assert not any(row["account"] == "Grok" for row in account_logins.needed_sign_ins()[1])
 
 
 def test_a_stale_pace_copy_names_no_sign_in_state():
