@@ -650,6 +650,9 @@ class Host:
         primary = self.settings.repositories.get(spec["origin_url"])
         if primary is None:
             raise Refusal("origin_unknown")
+        from lu_machinery.dispatcher import shared_checkout
+
+        use_shared = False
         with self.locked():
             run = self.run_dir(h)
             if self._tombstoned(h):
@@ -689,23 +692,46 @@ class Host:
                         raise Refusal(result)
                 elif (attempt := _read_doc(fetch_record)) is not None and attempt.get("result") == "pending":
                     placement_base._write_json(fetch_record, {**attempt, "result": "interrupted"}, root=self.root)
-                # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
-                # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
+                if shared_checkout.can_share(self.root / "seeds", run):
+                    use_shared = True
+                else:
+                    # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
+                    # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
+                    _git(primary, "worktree", "prune", timeout=timeout)
+                    added = shared_checkout.finish_placed_checkout(
+                        primary, checkout, spec["branch"], spec["head"],
+                        seed=None, timeout=timeout, run_git=_git, fallback_errors=(NoAnswer,),
+                    )
+                    if added.returncode:
+                        raise Refusal("worktree_refused")
+            if not use_shared:
+                # Git writes the checkout, its registration and its branch without syncing them, also before a crash
+                # that a retry finds: the report is answered only once both filesystems are synced.
+                for tree in (checkout, primary):
+                    _sync_filesystem(tree, self.settings.git_timeout_s)
+                return {"report": _checkout_report(checkout, spec["base"], self.settings.git_timeout_s)}
+        # Build or verify the shared seed outside the host lock so peer requests do not wait on seed builds.
+        timeout = self.settings.git_timeout_s
+        with shared_checkout.acquire_placed_seed(
+            primary, self.root / "seeds", spec["head"], timeout=timeout, fallback_errors=(NoAnswer,),
+        ) as seed, self.locked():
+            if self._tombstoned(h) or not run.is_dir():
+                raise Refusal("released")
+            if self._fenced(h):
+                raise Refusal("fenced")
+            if _read_doc(run / "run.json") != identity:
+                raise Refusal("identity_mismatch")
+            if not checkout.exists():
                 _git(primary, "worktree", "prune", timeout=timeout)
-                from lu_machinery.dispatcher import shared_checkout
-
-                added = shared_checkout.create_placed_checkout(
+                added = shared_checkout.finish_placed_checkout(
                     primary, checkout, spec["branch"], spec["head"],
-                    seed_root=self.root / "seeds", timeout=timeout, run_git=_git,
-                    fallback_errors=(NoAnswer,),
+                    seed=seed, timeout=timeout, run_git=_git, fallback_errors=(NoAnswer,),
                 )
                 if added.returncode:
                     raise Refusal("worktree_refused")
-            # Git writes the checkout, its registration and its branch without syncing them, also before a crash
-            # that a retry finds: the report is answered only once both filesystems are synced.
             for tree in (checkout, primary):
-                _sync_filesystem(tree, self.settings.git_timeout_s)
-            return {"report": _checkout_report(checkout, spec["base"], self.settings.git_timeout_s)}
+                _sync_filesystem(tree, timeout)
+            return {"report": _checkout_report(checkout, spec["base"], timeout)}
 
     def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> dict[str, Any]:
         """Append one chunk at the committed offset; a resend at any other offset answers the committed length."""

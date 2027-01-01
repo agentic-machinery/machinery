@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -123,24 +123,25 @@ def _build_and_publish(git_dir: Path, gens_dir: Path, meta_path: Path, commit: s
     tree.mkdir(parents=True)
     os.close(os.open(staging / "use.lock", os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600))
     base, env = ["-c", "core.sparseCheckout=false", f"--git-dir={git_dir}", f"--work-tree={tree}"], {"GIT_INDEX_FILE": str(index)}
+    gen_id = uuid.uuid4().hex[:16]
+    gen_dir = gens_dir / gen_id
+    published = False
     try:
         for cmd in (["read-tree", commit], ["checkout-index", "-a", "-f"], ["update-index", "-q", "--refresh"]):
             if _git_raw([*base, *cmd], timeout=timeout, env=env).returncode != 0:
                 raise SharedCheckoutError(f"seed_{cmd[0]}_failed")
-        gen_id = uuid.uuid4().hex[:16]
-        os.rename(staging, gens_dir / gen_id)
-        tmp = meta_path.with_name(f".current.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as fh:
-                fh.write(json.dumps({"generation": gen_id, "commit": commit, "created_at": time.time()}).encode())
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, meta_path)
-        except BaseException:
-            with suppress(OSError):
-                os.unlink(tmp)
-            raise
+        tmp_meta = staging / ".current.tmp"
+        with os.fdopen(os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as fh:
+            fh.write(json.dumps({"generation": gen_id, "commit": commit, "created_at": time.time()}).encode())
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.rename(staging, gen_dir)
+        os.replace(gen_dir / ".current.tmp", meta_path)
+        published = True
     except BaseException:
+        if not published and gen_dir.exists():
+            with suppress(OSError):
+                os.rename(gen_dir, staging)
         shutil.rmtree(staging, ignore_errors=True)
         raise
     for entry in os.listdir(gens_dir):
@@ -156,7 +157,9 @@ def _build_and_publish(git_dir: Path, gens_dir: Path, meta_path: Path, commit: s
                 suppress(BlockingIOError),
             ):
                 fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(candidate, ignore_errors=True)
+                reclaim = gens_dir / f".staging-reclaim-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                os.rename(candidate, reclaim)
+                shutil.rmtree(reclaim, ignore_errors=True)
 
 
 def _lock_ex_until(fd: int, deadline: float) -> bool:
@@ -243,34 +246,79 @@ def cleanup_worktree_attempt(repo: Path, path: Path, *, timeout: float, delete_b
 _FALLBACK_ERRORS: tuple[type[Exception], ...] = (SharedCheckoutError, OSError, subprocess.SubprocessError, ValueError, RuntimeError)
 
 
-def create_placed_checkout(
+def _ensure_same_gitattributes(repo: Path, seed_sha: str, target_sha: str, *, timeout: float) -> None:
+    if seed_sha == target_sha:
+        return
+    done = _git_raw(
+        ["-C", str(repo), "diff-tree", "-r", "--quiet", seed_sha, target_sha, "--", ".gitattributes", ":(glob)**/.gitattributes"],
+        timeout=timeout,
+    )
+    if done.returncode != 0:
+        raise SharedCheckoutError("gitattributes_changed" if done.returncode == 1 else f"gitattributes_exit_{done.returncode}")
+
+
+def _verify_checkout_clean(worktree: Path, *, timeout: float) -> None:
+    done = _git_raw(
+        ["-C", str(worktree), "status", "--porcelain", "--untracked-files=normal", "--ignored"],
+        timeout=timeout,
+    )
+    if done.returncode != 0:
+        raise SharedCheckoutError(f"status_exit_{done.returncode}")
+    if done.stdout:
+        raise SharedCheckoutError("checkout_dirty")
+
+
+@contextmanager
+def acquire_placed_seed(
+    primary: Path, seed_root: Path, head: str, *,
+    timeout: float, fallback_errors: tuple[type[Exception], ...] = (),
+) -> Iterator[tuple[Path, str] | None]:
+    """Acquire and verify a seed outside the host lock; yield ``None`` after one warning on any fault."""
+    catch = _FALLBACK_ERRORS + fallback_errors
+    with ExitStack() as stack:
+        seed: tuple[Path, str] | None = None
+        try:
+            seed_tree, seed_sha = stack.enter_context(acquire_seed(primary, seed_root, head, timeout=timeout))
+            _ensure_same_gitattributes(primary, seed_sha, head, timeout=timeout)
+            seed = (seed_tree, seed_sha)
+        except catch as exc:
+            stack.close()
+            LOGGER.warning("shared checkout fallback: %s", exc if isinstance(exc, SharedCheckoutError) else type(exc).__name__)
+        yield seed
+
+
+def finish_placed_checkout(
     primary: Path, checkout: Path, branch: str, head: str, *,
-    seed_root: Path, timeout: float, run_git: Callable[..., subprocess.CompletedProcess[bytes]],
+    seed: tuple[Path, str] | None, timeout: float,
+    run_git: Callable[..., subprocess.CompletedProcess[bytes]],
     fallback_errors: tuple[type[Exception], ...] = (),
 ) -> subprocess.CompletedProcess[bytes]:
-    """Create a placed run checkout via reflink sharing when supported, falling back once to plain Git."""
+    """Create a placed run checkout from an acquired seed, falling back once to plain Git on any fault."""
     partial = checkout.with_name(f"{checkout.name}.partial")
     if os.path.lexists(partial):
         cleanup_worktree_attempt(primary, partial, timeout=timeout)
-    if not can_share(seed_root, checkout.parent):
+    if seed is None:
         return run_git(primary, "worktree", "add", "-B", branch, str(checkout), head, timeout=timeout)
+    seed_tree, seed_sha = seed
     started = False
     catch = _FALLBACK_ERRORS + fallback_errors
     try:
-        with acquire_seed(primary, seed_root, head, timeout=timeout) as (seed_tree, seed_sha):
-            added = run_git(primary, "worktree", "add", "--no-checkout", "--detach", str(partial), seed_sha, timeout=timeout)
-            if added.returncode != 0:
-                raise SharedCheckoutError(f"worktree_add_exit_{added.returncode}")
-            started = True
-            clone_tree(seed_tree, partial, timeout=timeout)
-        for where, args in (
-            (partial, ("reset", "--mixed", seed_sha)),
-            (partial, ("checkout", "-B", branch, head)),
-            (primary, ("worktree", "move", str(partial), str(checkout))),
+        added = run_git(primary, "worktree", "add", "--no-checkout", "--detach", str(partial), seed_sha, timeout=timeout)
+        if added.returncode != 0:
+            raise SharedCheckoutError(f"worktree_add_exit_{added.returncode}")
+        started = True
+        clone_tree(seed_tree, partial, timeout=timeout)
+        for step, where, args in (
+            ("reset", partial, ("reset", "--mixed", seed_sha)),
+            ("checkout", partial, ("-c", f"core.hooksPath={os.devnull}", "checkout", "-B", branch, head)),
         ):
             done = run_git(where, *args, timeout=timeout)
             if done.returncode != 0:
-                raise SharedCheckoutError(f"git_{args[0]}_exit_{done.returncode}")
+                raise SharedCheckoutError(f"git_{step}_exit_{done.returncode}")
+        _verify_checkout_clean(partial, timeout=timeout)
+        done = run_git(primary, "worktree", "move", str(partial), str(checkout), timeout=timeout)
+        if done.returncode != 0:
+            raise SharedCheckoutError(f"git_worktree_exit_{done.returncode}")
         return done
     except catch as exc:
         LOGGER.warning("shared checkout fallback: %s", exc if isinstance(exc, SharedCheckoutError) else type(exc).__name__)
@@ -292,6 +340,7 @@ def try_shared_worktree(
     try:
         target_sha = run_git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}")
         with acquire_seed(repo, seed_root, target_sha, timeout=timeout) as (seed_tree, seed_sha):
+            _ensure_same_gitattributes(repo, seed_sha, target_sha, timeout=timeout)
             with repo_lock():
                 ensure_config()
                 run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), seed_sha)
@@ -299,7 +348,8 @@ def try_shared_worktree(
             clone_tree(seed_tree, path, timeout=timeout)
         run_git(path, "reset", "--mixed", seed_sha)
         apply_sparse()
-        run_git(path, "checkout", "--no-track", "-B", branch, target_sha)
+        run_git(path, "-c", f"core.hooksPath={os.devnull}", "checkout", "--no-track", "-B", branch, target_sha)
+        _verify_checkout_clean(path, timeout=timeout)
         return True
     except _FALLBACK_ERRORS as exc:
         LOGGER.warning("shared checkout fallback: %s", exc if isinstance(exc, SharedCheckoutError) else type(exc).__name__)
