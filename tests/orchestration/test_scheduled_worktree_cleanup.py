@@ -2983,3 +2983,105 @@ def test_receipt_keeps_deleted_branch_when_origin_changes_mid_pass(tmp_path, mon
     assert deleted == ["codex/first"]
     assert [(row["branch"], row["action"]) for row in result["branches"]] == [("codex/first", "deleted")]
     assert receipt["summary"]["branches_deleted"] == sum(result["classes"].values()) == 1
+
+
+def test_kept_runs_report_falls_back_to_cto_when_no_hygiene_owner_active(tmp_path, monkeypatch):
+    """Defect class (#3170): overdue kept runs fail hourly cleanup instead of notifying the fallback owner once."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "1" * 24
+    journal = index._path("peer", "kept-fallback", "a" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-fallback",
+                "nonce": "a" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 2500,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fallback = cleanup.disk_watermark_alert.OwnerRoute(
+        recipient="claude-cto",
+        active_hygiene_owner=False,
+        reason="no_active_hygiene_lease",
+    )
+    sent: list[tuple[str, str, tuple[str, ...]]] = []
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: fallback)
+    monkeypatch.setattr(
+        cleanup.disk_watermark_alert,
+        "fleet_comms_publisher",
+        lambda _root: lambda body, key, recipients: sent.append((body, key, recipients)),
+    )
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first == {"count": 1, "gb": pytest.approx(2500 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert len(sent) == 1
+    body, key, recipients = sent[0]
+    assert recipients == ("claude-cto",)
+    assert key == f"lu-kept-run-{run_hash}"
+    assert "kept-fallback" in body and "2500" in body and "digest_mismatch" in body
+    assert "claude-cto (fallback: no_active_hygiene_lease)" in body
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second == {"count": 1, "gb": pytest.approx(2500 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert len(sent) == 1
+
+
+def test_kept_runs_report_counts_publish_error_without_marking_sent(tmp_path, monkeypatch):
+    """Defect class (#3170): failed delivery marks a kept run sent or silently clears the error."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "2" * 24
+    journal = index._path("peer", "kept-retry", "b" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-retry",
+                "nonce": "b" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fallback = cleanup.disk_watermark_alert.OwnerRoute(
+        recipient="claude-cto",
+        active_hygiene_owner=False,
+        reason="no_active_hygiene_lease",
+    )
+    attempts: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def flaky_publish(body: str, key: str, recipients: tuple[str, ...]) -> None:
+        attempts.append((body, key, recipients))
+        if len(attempts) == 1:
+            raise cleanup.backup_failure_alert.AlertError("fleet_comms delivery failed")
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: fallback)
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: flaky_publish)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert len(attempts) == 1
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert len(attempts) == 2
+    assert attempts[0][1] == attempts[1][1] == f"lu-kept-run-{run_hash}"
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0 and len(attempts) == 2

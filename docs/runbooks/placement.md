@@ -353,8 +353,8 @@ Main accepts a previously refused tree with no deliverables only with a positive
 of excluded test folders. Recovery must also be verified. Main retries a lost release
 reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
-notifies the active hygiene owner once per run older than a day, waiting for an active owner
-if necessary. It never expires results.
+notifies the active hygiene owner once per run older than a day, falling back to `claude-cto`
+when no hygiene owner is active. It never expires results.
 
 Main automatically copies trees up to 1,200 files and 64 MiB. Both cover the observed
 1,039 files and 37 MB. Above either limit the whole tree stays together on the peer.
