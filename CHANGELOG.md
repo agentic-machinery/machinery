@@ -9,6 +9,33 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.190"></a>
+## [0.1.190] - 2027-01-01
+
+### Changed
+
+- Keep temporary Gemini pins local to their tests ([#4238](https://github.com/agentic-machinery/machinery/pull/4238))
+- Identify fixed provider names in shared launch policy ([#4237](https://github.com/agentic-machinery/machinery/pull/4237))
+- Check configured Claude logins at launch ([#4241](https://github.com/agentic-machinery/machinery/pull/4241))
+- Bind AGY sandbox launches to configured accounts ([#4246](https://github.com/agentic-machinery/machinery/pull/4246))
+- Distinguish launch and usage fields from account settings ([#4251](https://github.com/agentic-machinery/machinery/pull/4251))
+- Record the 31 December 20:00 UTC observation ([#4252](https://github.com/agentic-machinery/machinery/pull/4252))
+
+### Fixed
+
+- Retain safe scan and GitHub diagnostics for failed writer checks ([#4229](https://github.com/agentic-machinery/machinery/pull/4229))
+- Show the verified stream owner of a foreign issue ([#4240](https://github.com/agentic-machinery/machinery/pull/4240))
+- Make scheduled and manual branch cleanup report only ([#4243](https://github.com/agentic-machinery/machinery/pull/4243))
+- Keep coordinator children out of owner priority ([#4244](https://github.com/agentic-machinery/machinery/pull/4244))
+- Require verified recovery before retiring closed PR heads ([#4245](https://github.com/agentic-machinery/machinery/pull/4245))
+- Recognize a published two-PR stack at settlement ([#4247](https://github.com/agentic-machinery/machinery/pull/4247))
+- Honor Codex subscription removals in reviews and Monitor ([#4248](https://github.com/agentic-machinery/machinery/pull/4248))
+- Register open-model-data and epics overflow roots ([#4250](https://github.com/agentic-machinery/machinery/pull/4250))
+- Name the reading that keeps a job waiting for a server ([#4254](https://github.com/agentic-machinery/machinery/pull/4254))
+- Keep the Monitor's background reader far below its time limits ([#4253](https://github.com/agentic-machinery/machinery/pull/4253))
+- Support cross-mount site_deps and mounts above checkouts ([#4255](https://github.com/agentic-machinery/machinery/pull/4255))
+- Give read-only Gemini runs the worker Python and linked system tools ([#4258](https://github.com/agentic-machinery/machinery/pull/4258))
+
 <a id="v0.1.189"></a>
 ## [0.1.189] - 2026-12-31
 
@@ -4719,7 +4746,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...HEAD
+[0.1.190]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...v0.1.190
 [0.1.189]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...v0.1.189
 [0.1.188]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...v0.1.188
 [0.1.187]: https://github.com/agentic-machinery/machinery/compare/v0.1.186...v0.1.187
