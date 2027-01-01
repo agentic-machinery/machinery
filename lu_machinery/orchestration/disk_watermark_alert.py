@@ -443,9 +443,10 @@ def _format_growth_from_history(
         complete, reason = status.get(fs, (False, None))
         expected_keys.append(key)
         if complete or reason in (disk_census.REASON_UNMEASURED, disk_census.REASON_OVERCOUNT):
-            gaps[key] = val
+            # A complete census below zero counts shared copies more than once: nothing is unmeasured.
+            gaps[key] = max(0.0, val) if complete else val
             if complete:
-                latest[key] = [at, val]
+                latest[key] = [at, gaps[key]]
     alerts.write_state(growth_path, {"samples": [*kept, {"at": at, "bytes": dict(sizes), "complete": latest}]})
     sizes, selected_keys = {**sizes, **gaps}, [*selected_keys, *gaps]
     reasons_text = ", ".join(dict.fromkeys(reason for reason, _ in incomplete_reasons))
