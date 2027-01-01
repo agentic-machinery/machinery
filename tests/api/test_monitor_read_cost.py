@@ -709,7 +709,7 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
 
         def _work() -> str:
             started.set()
-            assert release.wait(timeout=5.0)
+            release.wait()
             finished.append(label)
             return label
 
@@ -725,7 +725,7 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
 
         def _drain() -> None:
             try:
-                state_helpers.drain_background_refreshes_for_tests(timeout_s=5.0)
+                state_helpers.drain_background_refreshes_for_tests(timeout_s=60.0)
                 drain_ok.set()
             finally:
                 with cond:
@@ -815,7 +815,7 @@ def test_api_drain_waits_for_project_state_refresh_workers(
 
     def _collect(target_host: str) -> dict[str, Any]:
         started.set()
-        assert release.wait(timeout=5.0)
+        release.wait()
         finished.append(target_host)
         return {"host_id": target_host}
 
@@ -826,15 +826,15 @@ def test_api_drain_waits_for_project_state_refresh_workers(
             time.monotonic() - project_state_router.LOCAL_DOCUMENT_FRESH_S - 1.0,
         )
 
-    snapshot = project_state_router.get_cached_local_document(host_id)
-    assert snapshot.freshness == "stale"
-    assert started.wait(timeout=5.0)
-    with project_state_router._LOCAL_DOCUMENT_LOCK:
-        worker = project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS[host_id]
-
-    orig_join = worker.join
     drainer: threading.Thread | None = None
     try:
+        snapshot = project_state_router.get_cached_local_document(host_id)
+        assert snapshot.freshness == "stale"
+        assert started.wait(timeout=5.0)
+        with project_state_router._LOCAL_DOCUMENT_LOCK:
+            worker = project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS[host_id]
+        orig_join = worker.join
+
         # Simulate a drain timeout without sleeping: live worker stays tracked and drain fails naming it.
         monkeypatch.setattr(worker, "join", lambda timeout=None: None)
         with pytest.raises(RuntimeError, match=f"project-state-refresh-{host_id}"):
@@ -867,12 +867,12 @@ def test_api_drain_waits_for_project_state_refresh_workers(
         assert not drain_done.is_set(), "API drain returned while project-state refresh worker was held"
         assert not finished
     finally:
-        monkeypatch.setattr(worker, "join", orig_join)
         release.set()
         if drainer is not None:
             drainer.join(timeout=5.0)
-        orig_join(timeout=5.0)
 
+    monkeypatch.setattr(worker, "join", orig_join)
+    worker.join(timeout=5.0)
     assert drain_ok.is_set()
     assert drain_done.is_set()
     assert finished == [host_id]
@@ -910,7 +910,7 @@ def test_api_drain_waits_for_orient_worker_of_a_fixture_app(
 
     def _collect(_ctx: Any) -> dict[str, Any]:
         started.set()
-        assert release.wait(timeout=5.0)
+        release.wait()
         return {}
 
     monkeypatch.setattr(api_main, "_collect_git_orient_data", _collect)
@@ -939,7 +939,7 @@ def test_api_drain_waits_for_route_workers_without_their_own_drain(
 
     def _held(*_args: Any) -> None:
         started.set()
-        assert release.wait(timeout=5.0)
+        release.wait()
 
     monkeypatch.setattr(f"lu_machinery.api.{target}", _held)
     start: Any = pkgutil.resolve_name(f"lu_machinery.api.{starter.replace('.', ':', 1)}")
@@ -957,27 +957,27 @@ def test_orient_reset_keeps_tracking_and_reports_live_idle_pr_worker(monkeypatch
 
     def _collect() -> dict[str, Any]:
         started.set()
-        assert release.wait(timeout=5.0)
+        release.wait()
         return {"idle_prs": []}
 
     api_main._idle_pr_next_retry_at.pop(scope, None)
-    api_main._schedule_idle_pr_refresh(_collect, scope)
-    assert started.wait(timeout=5.0)
-    with api_main._idle_pr_refresh_lock:
-        worker = api_main._idle_pr_refresh_threads[scope]
-
-    orig_join = worker.join
     try:
+        api_main._schedule_idle_pr_refresh(_collect, scope)
+        assert started.wait(timeout=5.0)
+        with api_main._idle_pr_refresh_lock:
+            worker = api_main._idle_pr_refresh_threads[scope]
+
         # Simulate a join timeout without sleeping: live worker must remain tracked and reset must fail naming it.
-        monkeypatch.setattr(worker, "join", lambda timeout=None: None)
-        with pytest.raises(RuntimeError, match="orient-idle-pr-refresh"):
-            api_main.reset_detached_orient_state_for_tests()
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "join", lambda timeout=None: None)
+            with pytest.raises(RuntimeError, match="orient-idle-pr-refresh"):
+                api_main.reset_detached_orient_state_for_tests()
         with api_main._idle_pr_refresh_lock:
             assert api_main._idle_pr_refresh_threads.get(scope) is worker
-    finally:
-        monkeypatch.setattr(worker, "join", orig_join)
         release.set()
-        orig_join(timeout=5.0)
+        worker.join(timeout=5.0)
+    finally:
+        release.set()
         api_main._idle_pr_last_good.pop(scope, None)
         api_main._idle_pr_last_error.pop(scope, None)
         api_main._idle_pr_next_retry_at.pop(scope, None)

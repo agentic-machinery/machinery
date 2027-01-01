@@ -249,6 +249,8 @@ def _drain_api_background_threads() -> None:
     _run_loaded("account_logins", "drain_refresh_for_tests")
     _run_loaded("model_stats_router", "drain_flights_for_tests")
     _run_loaded("state_helpers", "drain_background_refreshes_for_tests")
+    # A cache refresh can start a usage worker; a usage worker starts no cache refresh.
+    _run(_join_named_workers)
     if failures:
         raise RuntimeError("; ".join(failures))
 
