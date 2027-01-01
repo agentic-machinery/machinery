@@ -997,6 +997,25 @@ def _refresh_pr_index(index: _PrIndex, slug: str, cwd: Path, ctx: MonitorContext
             index.refreshed_at = time.monotonic()
 
 
+_pr_fill_threads: set[threading.Thread] = set()
+
+
+def drain_pr_index_fills_for_tests(timeout_s: float = 10.0) -> None:  # not-a-parameter: test-only thread join bound
+    """Wait for background PR-index fills before test teardown finishes."""
+    deadline = time.monotonic() + timeout_s
+    current = threading.current_thread()
+    while True:
+        with _pr_indexes_lock:
+            threads = [thread for thread in _pr_fill_threads if thread is not current and thread.is_alive()]
+        if not threads:
+            return
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            thread.join(timeout=remaining)
+
+
 def _pr_view(slug: str, cwd: Path, ctx: MonitorContext | None = None) -> dict[str, Any]:
     """The PR index as the report reads it: ``status`` ok or unavailable (with ``reason``), and lookups by tip and name.
 
@@ -1019,7 +1038,26 @@ def _pr_view(slug: str, cwd: Path, ctx: MonitorContext | None = None) -> dict[st
         if refresh:
             index.failure = "pr_refresh_pending"
     if start_fill:
-        threading.Thread(target=bind_collector_batch(fill_pr_index), args=(slug, cwd, ctx), name="git-pr-index-fill", daemon=True).start()
+        def _tracked_fill() -> None:
+            try:
+                fill_pr_index(slug, cwd, ctx)
+            finally:
+                with _pr_indexes_lock:
+                    _pr_fill_threads.discard(threading.current_thread())
+
+        fill_thread = threading.Thread(
+            target=bind_collector_batch(_tracked_fill), name="git-pr-index-fill", daemon=True,
+        )
+        with _pr_indexes_lock:
+            _pr_fill_threads.add(fill_thread)
+        try:
+            fill_thread.start()
+        except BaseException:
+            with _pr_indexes_lock:
+                _pr_fill_threads.discard(fill_thread)
+            with index.state:
+                index.filling = False
+            raise
     if refresh:
         try:
             _refresh_pr_index(index, slug, cwd, ctx)

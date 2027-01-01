@@ -159,21 +159,12 @@ def test_api_plane_status_invalid_mode(monkeypatch, tmp_path: Path) -> None:
 
 
 def _stub_api_startup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep lifespan tests on the authority guard, not warmup side effects."""
+    """Keep lifespan tests on the authority guard, not startup preload side effects."""
     from lu_machinery.api import main as api_main
-
-    async def _idle(*_args, **_kwargs):
-        return None
 
     monkeypatch.setattr(api_main, "preload_all", lambda *_args: None)
     monkeypatch.setattr(api_main, "install_signal_logging", lambda: None)
     monkeypatch.setattr(api_main, "seed_manifest_inventory", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(api_main.isa, "schedule_refresh", lambda force=False: None)
-    monkeypatch.setattr(api_main, "schedule_state_scan_warmup", lambda _ctx, _follow_ups=(): None)
-    monkeypatch.setattr(api_main, "refresh_pull_requests_periodically", _idle)
-    monkeypatch.setattr(api_main, "warm_pull_requests", lambda _ctx: None)
-    monkeypatch.setattr(api_main, "start_periodic_refresh", lambda: None)
-    monkeypatch.setattr(api_main, "stop_periodic_refresh", lambda: None)
 
 
 def _clear_fleet_comms_authority(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,7 +188,7 @@ def test_lifespan_authority_matches_plane_status(
     monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
     _stub_api_startup(monkeypatch)
 
-    app = api_main.create_app(fixture_context(tmp_path))
+    app = api_main.create_app(fixture_context(tmp_path), disable_background_loops=True)
     with TestClient(app):
         resolved = resolve_authority(StoreId.FLEET_COMMS).value
     status = read_plane_status(root=plane)
@@ -215,7 +206,7 @@ def test_lifespan_refuses_pg_authority_the_seats_cannot_write(monkeypatch: pytes
     monkeypatch.setenv("LEARN_UKRAINIAN_CP_PG_DSN", "postgresql://ci:ci@127.0.0.1:1/refused")
     _stub_api_startup(monkeypatch)
 
-    app = api_main.create_app(fixture_context(tmp_path))
+    app = api_main.create_app(fixture_context(tmp_path), disable_background_loops=True)
     with pytest.raises(ControlPlaneUnsupportedComponentError) as exc, TestClient(app):
         pass
     message = str(exc.value)

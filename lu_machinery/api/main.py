@@ -938,6 +938,12 @@ def _cached_idle_pr_section(
 
 def reset_detached_orient_state_for_tests(ctx: MonitorContext | None = None) -> None:
     """Drain and clear the test context, defaulting to the shared app if built."""
+    with _idle_pr_refresh_lock:
+        idle_threads = list(_idle_pr_refresh_threads.values())
+    for thread in idle_threads:
+        thread.join(timeout=2.0)  # not-a-parameter: test-only thread join bound
+    with _idle_pr_refresh_lock:
+        _idle_pr_refresh_threads.clear()
     if ctx is None:
         shared_app = globals().get("app")
         if shared_app is None:

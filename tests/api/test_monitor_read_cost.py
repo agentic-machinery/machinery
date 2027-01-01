@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
+import traceback
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -138,6 +140,15 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
         "iter_task_record_stats": 0,
         "read_cached_task_record": 0,
     }
+    first_callers: dict[str, str] = {}
+
+    def record_work(name: str, detail: str = "") -> None:
+        if not work_counts[name]:
+            thread = threading.current_thread().name
+            stack = "".join(traceback.format_stack()[:-2])
+            suffix = f" detail={detail}" if detail else ""
+            first_callers[name] = f"thread={thread!r}{suffix}\n{stack}"
+        work_counts[name] += 1
 
     orig_scandir = os.scandir
     orig_walk = os.walk
@@ -149,35 +160,35 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     orig_read_task = task_store_paths.read_cached_task_record
 
     def count_scandir(*args: Any, **kwargs: Any) -> Any:
-        work_counts["os.scandir"] += 1
+        record_work("os.scandir")
         return orig_scandir(*args, **kwargs)
 
     def count_walk(*args: Any, **kwargs: Any) -> Any:
-        work_counts["os.walk"] += 1
+        record_work("os.walk")
         return orig_walk(*args, **kwargs)
 
     def count_glob(self: Path, *args: Any, **kwargs: Any) -> Any:
-        work_counts["Path.glob"] += 1
+        record_work("Path.glob")
         return orig_glob(self, *args, **kwargs)
 
     def count_rglob(self: Path, *args: Any, **kwargs: Any) -> Any:
-        work_counts["Path.rglob"] += 1
+        record_work("Path.rglob")
         return orig_rglob(self, *args, **kwargs)
 
     def count_popen(*args: Any, **kwargs: Any) -> Any:
-        work_counts["subprocess.Popen"] += 1
+        record_work("subprocess.Popen", repr(args[0]) if args else repr(kwargs.get("args")))
         return orig_popen(*args, **kwargs)
 
     def count_run(*args: Any, **kwargs: Any) -> Any:
-        work_counts["subprocess.run"] += 1
+        record_work("subprocess.run", repr(args[0]) if args else repr(kwargs.get("args")))
         return orig_run(*args, **kwargs)
 
     def count_iter_stats(*args: Any, **kwargs: Any) -> Any:
-        work_counts["iter_task_record_stats"] += 1
+        record_work("iter_task_record_stats")
         return orig_iter_stats(*args, **kwargs)
 
     def count_read_task(*args: Any, **kwargs: Any) -> Any:
-        work_counts["read_cached_task_record"] += 1
+        record_work("read_cached_task_record")
         return orig_read_task(*args, **kwargs)
 
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
@@ -198,7 +209,10 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
             assert resp.status_code == 200, f"{url} returned {resp.status_code}"
             assert resp.headers.get("X-Snapshot-Source") == "store", f"{url} missed snapshot store"
 
-    assert work_counts == dict.fromkeys(work_counts, 0), f"Page reads performed scanning work: {work_counts}"
+    caller_details = "\n".join(f"{name}:\n{trace}" for name, trace in first_callers.items())
+    assert work_counts == dict.fromkeys(work_counts, 0), (
+        f"Page reads performed scanning work: {work_counts}\n{caller_details}"
+    )
 
 
 @pytest.mark.usefixtures("public_registry")
@@ -670,3 +684,42 @@ def test_a_listing_checks_the_model_catalog_once(monkeypatch) -> None:
     shown = delegate_router._panel_tasks({"total": 5, "tasks": rows})
     assert [row["model"] for row in shown["tasks"]] == ["claude-opus-5-6"] * 5
     assert checks == 1
+
+
+def test_background_cache_refreshes_drain_before_returning() -> None:
+    """Defect class (#3170): detached status-cache-refresh / SWR threads outlive a test and run subprocesses inside the next test."""
+    started = threading.Event()
+    release = threading.Event()
+    finished: list[str] = []
+
+    def _work(label: str) -> str:
+        started.set()
+        assert release.wait(timeout=5.0)
+        finished.append(label)
+        return label
+
+    state_helpers.schedule_cache_refresh("drain-test:ttl", 60.0, lambda: _work("ttl"))
+    assert started.wait(timeout=5.0)
+
+    drain_done = threading.Event()
+
+    def _drain() -> None:
+        state_helpers.drain_background_refreshes_for_tests(timeout_s=5.0)
+        drain_done.set()
+
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
+    # Release the worker only after the drainer is waiting on it.
+    release.set()
+    drainer.join(timeout=5.0)
+    assert drain_done.is_set()
+    assert finished == ["ttl"]
+
+    # Cover the SWR executor path too.
+    started.clear()
+    release.clear()
+    state_helpers._queue_swr_refresh("drain-test:swr", 60.0, lambda: _work("swr"))
+    assert started.wait(timeout=5.0)
+    release.set()
+    state_helpers.drain_background_refreshes_for_tests(timeout_s=5.0)
+    assert finished == ["ttl", "swr"]

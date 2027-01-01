@@ -517,7 +517,7 @@ def test_the_lists_beside_the_table_know_the_announced_reset(
     snapshot = _week(monkeypatch, used, now + timedelta(days=6), 3.0, now=now)
     monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_kwargs: snapshot)
     ctx = _announce(tmp_path, end=end)
-    with TestClient(create_app(ctx), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+    with TestClient(create_app(ctx, disable_background_loops=True), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         limits = client.get("/api/ai-accounts/v1").json()["limits"]
         brief = client.get("/api/monitor/brief/v1").json()
     item = next(item for item in limits[group] if item["id"] == "codex:a:weekly")

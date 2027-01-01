@@ -192,21 +192,44 @@ def _no_provider(directory: int, account: str) -> None:
     raise ClaudeAccountRefused("claude_account_identity_unavailable")
 
 
+def _drain_api_background_threads() -> None:
+    """Wait for detached Monitor refresh threads before cache invalidation or the next test."""
+    state_helpers = sys.modules.get("lu_machinery.api.state_helpers")
+    if state_helpers is not None:
+        state_helpers.drain_background_refreshes_for_tests()
+    main = sys.modules.get("lu_machinery.api.main")
+    if main is not None:
+        main.reset_detached_orient_state_for_tests()
+    git_hygiene = sys.modules.get("lu_machinery.api.git_hygiene_router")
+    if git_hygiene is not None:
+        git_hygiene.drain_pr_index_fills_for_tests()
+    account_logins = sys.modules.get("lu_machinery.api.account_logins")
+    if account_logins is not None:
+        account_logins.drain_refresh_for_tests()
+    model_stats = sys.modules.get("lu_machinery.api.model_stats_router")
+    if model_stats is not None:
+        model_stats.drain_flights_for_tests()
+    state_router = sys.modules.get("lu_machinery.api.state_router")
+    if state_router is not None:
+        warm = getattr(state_router, "_state_scan_warm_thread", None)
+        if warm is not None and warm.is_alive():
+            warm.join(timeout=10.0)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_status_ttl_cache(monkeypatch):
     from lu_machinery.api import claude_account_usage
     from lu_machinery.api.state_helpers import cache_invalidate
 
     # Drain detached refreshes before invalidating the TTL cache they can refill.
-    main = sys.modules.get("lu_machinery.api.main")
-    if main is not None:
-        main.reset_detached_orient_state_for_tests()
+    _drain_api_background_threads()
     cache_invalidate()
     claude_account_usage._reset_for_tests()
     monkeypatch.setattr(
         claude_account_usage, "_private_usage", lambda: SimpleNamespace(prove_claude_owner=_no_provider)
     )
     yield
+    _drain_api_background_threads()
     cache_invalidate()
     claude_account_usage._reset_for_tests()
 
