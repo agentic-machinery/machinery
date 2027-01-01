@@ -746,7 +746,7 @@ def grok_shared_use(
     window_start = _moment((pool_state or {}).get("window_started_at")) or (
         reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
     from lu_machinery.agent_identity import normalize_seat  # noqa: PLC0415
-    from lu_machinery.common.task_store_paths import CollectorTaskIndex  # noqa: PLC0415
+    from lu_machinery.common.task_store_paths import listed_task_store  # noqa: PLC0415
 
     from . import pool_burn_attribution as pba  # noqa: PLC0415  # lazy-ok: avoid import cycle
 
@@ -754,14 +754,30 @@ def grok_shared_use(
         if tasks_dir is None or not tasks_dir.is_dir():
             return _result("unknown", used, None, None, "tasks_unavailable")
         batch = pba.collector_task_batch(tasks_dir)
-        directories = batch.directories() if batch is not None else CollectorTaskIndex(tasks_dir, lambda r: r).refresh()
         paths: list[Path] = []
-        for listing in directories.values():
-            if listing.failures or listing.moving or listing.stranded or any(
-                    isinstance(v.data, str) for v in listing.files.values()):
-                return _result("unknown", used, None, None, "tasks_unreadable")
-            paths.extend(p for p, v in listing.files.items()
-                         if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
+        if batch is not None:
+            for listing in batch.directories().values():
+                if listing.failures or listing.moving or listing.stranded or any(
+                        isinstance(v.data, str) for v in listing.files.values()):
+                    return _result("unknown", used, None, None, "tasks_unreadable")
+                paths.extend(p for p, v in listing.files.items()
+                             if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
+        else:
+            with listed_task_store(tasks_dir, include_archive=True) as store_listing:
+                if store_listing.failures or store_listing.moving or store_listing.stranded:
+                    return _result("unknown", used, None, None, "tasks_unreadable")
+                for directory, (dir_fd, entries) in store_listing.directories.items():
+                    is_archive = directory.name == pba.ARCHIVE_DIR_NAME
+                    for name, inode in entries:
+                        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or info.st_ino != inode:
+                            return _result("unknown", used, None, None, "tasks_unreadable")
+                        if is_archive and info.st_mtime < window_start.timestamp():
+                            continue
+                        listed = pba.read_cached_task_record(
+                            directory / name, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
+                        if listed is not None and pba._in_window(listed, window_start, read_at):
+                            paths.append(directory / name)
         found: dict[tuple[str, str], dict[str, Any]] = {}
         for path in paths:
             record = pba.read_listed_task_record(path, tasks_dir=tasks_dir)

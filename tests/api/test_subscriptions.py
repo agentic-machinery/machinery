@@ -604,6 +604,13 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
         "status": "done", "started_at": _iso(t1 + timedelta(minutes=5)), "finished_at": _iso(t2 - timedelta(minutes=5)),
         "usage": {"input_tokens": 20000, "cached_input_tokens": 5000, "output_tokens": 5000},
     }), encoding="utf-8")
+    # Archived records older than the weekly window are skipped by mtime without decoding.
+    import os
+    old_arch = tasks_dir / "archive" / "ancient.json"
+    old_arch.parent.mkdir()
+    old_arch.write_text("{old-unopened", encoding="utf-8")
+    old_ts = (_NOW - timedelta(days=30)).timestamp()
+    os.utime(old_arch, (old_ts, old_ts))
     pace = state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks_dir)
     grok = next(row for row in pace["accounts"] if row["pool"] == "grok")
     assert grok["watch_only"] is False and grok["owner_reserve_pct"] == 15.0
