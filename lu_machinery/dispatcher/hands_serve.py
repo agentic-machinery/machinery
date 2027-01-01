@@ -1767,6 +1767,10 @@ class Host:
             primary = self.settings.repositories.get(origin) if isinstance(origin, str) else None
             if not isinstance(origin, str) or primary is None:
                 raise Refusal("origin_unknown")
+            request = placement._load_json(blobs["spec"], "placement_request_invalid") if "spec" in blobs else {}
+            if not isinstance(request, dict):
+                raise Refusal("placement_request_invalid")
+            no_admin = dispatch_isolation.restrict_worker(request, origin=origin)
             self._open_run(h)
             from lu_machinery.dispatcher import change_capture
 
@@ -1791,14 +1795,15 @@ class Host:
             before = change_capture.snapshot(checkout, protected)
             # A missing input belongs to validate_request's typed refusal, not a KeyError here.
             if "spec" in blobs:
-                request = placement._load_json(blobs["spec"], "placement_request_invalid")
-                if isinstance(request, dict):
-                    before["agent"] = request.get("agent")
+                before["agent"] = request.get("agent")
             placement_base._write_json(launch / "audit-before", before, root=self.root)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=checkout, run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs,
+                                              no_admin=no_admin,
                                               put_quota_bytes=self.settings.put_quota_bytes)
+        except dispatch_isolation.NoAdminRefused as exc:
+            self._exec_failed(h, n, str(exc))
         except (Refusal, placement_base.PlacementError) as exc:
             self._exec_failed(h, n, f"hands_serve: {exc.code}")
         except OSError as exc:

@@ -2337,6 +2337,17 @@ def _validate_alert_owners(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"subjects.host.{raw}", "expected a neutral opaque host id")
 
 
+def _validate_no_admin_repositories(data: Any, file_path: Path) -> None:
+    repos = _require_dict(data, file_path, "<root>")
+    if not repos:
+        _fail(file_path, "<root>", "expected at least one lesson repository")
+    for key, slug in repos.items():
+        if not re.fullmatch(r"[a-z0-9._-]+", key):
+            _fail(file_path, key, "expected a lowercase fleet key")
+        if not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+", _require_str(slug, file_path, key)):
+            _fail(file_path, key, "expected a lowercase owner/repository")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "advisory_watch.yaml": _validate_advisory_watch,
@@ -2366,6 +2377,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "model_catalog.yaml": _validate_model_catalog,
     "model_prices.yaml": _validate_model_prices,
     "monitor_schedule.yaml": _validate_monitor_schedule,
+    "no_admin_repositories.json": _validate_no_admin_repositories,
     "npm-audit-ignore.yaml": _validate_audit_ignore,
     "path_grants.yaml": _validate_path_grants,
     "pip-audit-ignore.yaml": _validate_audit_ignore,

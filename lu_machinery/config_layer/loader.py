@@ -60,6 +60,7 @@ NON_LIVE_CONFIGS = {
     "code_owners.yaml": "review ownership is pinned to the merge base or trusted package",
     "health_round.yaml": "the daily report follows the reviewed settings in the installed package",
     "job_routing.yaml": "shadow comparisons use the approved table in the installed package",
+    "no_admin_repositories.json": "sudo restrictions follow the reviewed list in the installed package",
     "npm-audit-ignore.yaml": "npm audit uses repository policy or an explicit ignore file",
     "path_grants.yaml": "automatic path grants follow the reviewed rule in the installed package",
     "pip-audit-ignore.yaml": "pip audit uses repository policy or an explicit ignore file",

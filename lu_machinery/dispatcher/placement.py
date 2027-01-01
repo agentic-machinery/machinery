@@ -76,7 +76,7 @@ from lu_machinery.dispatcher.placement_base import (
     unit_name,
 )
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
-from lu_machinery.orchestration import server_full
+from lu_machinery.orchestration import dispatch_isolation, server_full
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
 WEIGHTS = {"prefer": 1.5, "normal": 1.0, "less_often": 0.5, "manual_only": 0.0}
@@ -1620,6 +1620,9 @@ def pack_launch(spec, record: Mapping[str, Any], staged: dict[str, bytes], budge
     )}
     _check_deadlines(record)
     request.update({name: record[name] for name in ("run_nonce", *PLACED_DEADLINES)})
+    # Older peers reject unknown top-level fields. Never send a protected order they could run.
+    if dispatch_isolation.no_admin_required(record):
+        request["no_admin"] = True
     options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
     # Legacy peers enforce an exact option allowlist. Keep their wire format for ordinary work.
     if "rules" in options or "rules_sha256" in options:
@@ -1723,6 +1726,8 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
                 "codex_account", "recipient", "options", *PLACED_DEADLINES}
     extra = set(blobs) - {"spec", "prompt", "output-schema"}
     required.update(request.keys() & {"owned_paths", "staged_inputs", "orchestrator"})
+    if request.get("no_admin") is True and "orchestrator" not in request:
+        required.add("no_admin")
     _owned_paths(request)
     _validate_staged(request, blobs, extra)
     if request.get("agent") == "agy":

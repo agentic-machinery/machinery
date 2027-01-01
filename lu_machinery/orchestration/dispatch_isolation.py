@@ -41,6 +41,7 @@ drop-in, or a slice systemd synthesized) falls back.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import os
 import pwd
@@ -59,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.agent_runtime.redacted_env import RedactedEnv
+from lu_machinery.config_layer.loader import load_packaged_config
 
 SLICE_UNIT = "lu-dispatch.slice"
 LIMITS_DROPIN = "lu-dispatch.slice.d/10-limits.conf"
@@ -84,6 +86,7 @@ _UNIT_TOKEN_BYTES = 4
 _STDERR_EXCERPT_BYTES = 4096
 
 ENV_ISOLATION = "LU_DISPATCH_ISOLATION"
+_NO_ADMIN_REPOSITORIES = "no_admin_repositories.json"
 
 _Popen = subprocess.Popen
 _UNIT_UNSAFE = re.compile(r"[^A-Za-z0-9:_.-]+")
@@ -116,6 +119,51 @@ class DispatchIsolationError(RuntimeError):
     stopped, ``/proc`` could not be read, or a proven pre-exec ``systemd-run``
     did not exit after it was stopped. The dispatch is failed instead of relaunched.
     """
+
+
+class NoAdminRefused(ValueError):
+    """Safe to show on either host. No provider may start after this refusal."""
+
+
+def no_admin_required(record: Mapping[str, Any], *, origin: str = "") -> bool:
+    """The local record has a fleet key. Older peer uploads have only the registered origin."""
+    if "orchestrator" in record:
+        return False
+    try:
+        repos = load_packaged_config(_NO_ADMIN_REPOSITORIES).data
+    except (OSError, ValueError, RecursionError):
+        raise NoAdminRefused("Cannot start the worker because the sudo restriction list is unreadable.") from None
+    if origin:
+        if record.get("no_admin") is True:
+            return True
+        # Use the peer's registered URL, never a remote read from a worker-writable checkout.
+        from lu_machinery.orchestration.worktree_git import _parse_github_origin
+
+        parsed = _parse_github_origin(origin)
+        return parsed is not None and "/".join(parsed).lower() in repos.values()
+    return record.get("repo") in repos or any(
+        str(record.get(field)).lower() in repos.values() for field in ("repository_id", "repository")
+    )
+
+
+def _set_no_new_privs() -> bool:
+    # Linux prctl.h. The flag is per-thread, irreversible and inherited across clone, fork and exec.
+    set_nnp, get_nnp = 38, 39
+    try:
+        prctl = ctypes.CDLL(None).prctl
+        prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+        return bool(prctl(set_nnp, 1, 0, 0, 0) == 0 and prctl(get_nnp, 0, 0, 0, 0) == 1)
+    except (AttributeError, OSError):
+        return False
+
+
+def restrict_worker(record: Mapping[str, Any], *, origin: str = "") -> bool:
+    """Called only inside a dedicated supervisor or peer unit, never in the dispatching seat."""
+    if not no_admin_required(record, origin=origin):
+        return False
+    if os.geteuid() == 0 or not _set_no_new_privs():
+        raise NoAdminRefused("Cannot start the worker because Linux could not block sudo.")
+    return True
 
 
 class LaunchNotStarted(DispatchIsolationError):
