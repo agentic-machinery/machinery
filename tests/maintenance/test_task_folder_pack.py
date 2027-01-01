@@ -1014,6 +1014,7 @@ def test_identical_2mib_files_stay_unlinked_and_expire_in_one_backup_batch(
     rows = []
     for rec_path in sorted(tasks.glob("*.json")):
         rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        assert isinstance(rec, dict)
         if row := model_stats_rows.summary_row(rec_path, rec, rec_path.stat().st_mtime_ns):
             rows.append(row)
     stats_path = model_stats_rows.rows_path(tasks.parent)
@@ -1038,15 +1039,59 @@ def test_unrecorded_zst_recovery_finishes_matching_and_keeps_differing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class (N2): unrecorded matching .zst stays stuck as zst_exists, or differing/open .zst deletes original."""
+    """Defect class (N2): unrecorded matching .zst stays stuck, truncated/foreign-meta .zst misbehaves, or #name row is dropped."""
     tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
-    for tid in ("job-n2-match", "job-n2-diff", "job-n2-open"):
+    trunc_jobs = (
+        ("job-n2-a-trunc-3", "cut3.log", lambda z: z[:-3]),
+        ("job-n2-a-trunc-half", "cuthalf.log", lambda z: z[: len(z) // 2]),
+        ("job-n2-a-trunc-2b", "cut2b.log", lambda z: z[:2]),
+        ("job-n2-a-trunc-0b", "cut0b.log", lambda _z: b""),
+    )
+    other_jobs = (
+        "job-n2-b-hash",
+        "job-n2-c-mode",
+        "job-n2-c-mtime",
+        "job-n2-diff",
+        "job-n2-match",
+        "job-n2-open",
+        "job-n2-z-later",
+    )
+    for tid in (*(t for t, _, _ in trunc_jobs), *other_jobs):
         _write_record(tasks, tid, finished=old)
 
+    # F1: cut-off or empty unrecorded .zst files must stay zst_exists without aborting later jobs.
+    trunc_pairs: list[tuple[str, Path, Path, bytes, bytes]] = []
+    for tid, fname, cutter in trunc_jobs:
+        raw_t = _compressible_payload(tid, 64 * 1024)
+        p_t = _write_artifact(tasks, tid, fname, raw_t, mtime=old, mode=0o640)
+        z_t_bytes = cutter(zstd.compress(raw_t))
+        z_t = _write_artifact(tasks, tid, f"{fname}.zst", z_t_bytes, mtime=old, mode=0o640)
+        trunc_pairs.append((tid, p_t, z_t, raw_t, z_t_bytes))
+
+    raw_hash = _compressible_payload("n2-hash", 64 * 1024)
+    raw_mode = _compressible_payload("n2-mode", 64 * 1024)
+    raw_mtime = _compressible_payload("n2-mtime", 64 * 1024)
     raw_match = _compressible_payload("n2-match", 64 * 1024)
     raw_diff = _compressible_payload("n2-diff", 64 * 1024)
     other_diff = _compressible_payload("n2-other-bytes", 64 * 1024)
     raw_open = _compressible_payload("n2-open", 64 * 1024)
+    raw_later = _compressible_payload("n2-later", 64 * 1024)
+
+    # Hash-prefixed filename recovered without prior PACKED.tsv row must remain readable via read_packed_manifest.
+    p_hash = _write_artifact(tasks, "job-n2-b-hash", "#report.md", raw_hash, mtime=old, mode=0o640)
+    z_hash = _write_artifact(tasks, "job-n2-b-hash", "#report.md.zst", zstd.compress(raw_hash), mtime=old, mode=0o640)
+    z_hash_ino = z_hash.stat().st_ino
+
+    # F2: unrecorded .zst with a different mode or mtime is not a packer leftover -> stay zst_exists, write no row.
+    p_mode = _write_artifact(tasks, "job-n2-c-mode", "mode.log", raw_mode, mtime=old, mode=0o640)
+    z_mode_bytes = zstd.compress(raw_mode)
+    z_mode = _write_artifact(tasks, "job-n2-c-mode", "mode.log.zst", z_mode_bytes, mtime=old, mode=0o600)
+
+    p_mtime = _write_artifact(tasks, "job-n2-c-mtime", "mtime.log", raw_mtime, mtime=old, mode=0o640)
+    z_mtime_bytes = zstd.compress(raw_mtime)
+    z_mtime = _write_artifact(
+        tasks, "job-n2-c-mtime", "mtime.log.zst", z_mtime_bytes, mtime=old - timedelta(seconds=10), mode=0o640,
+    )
 
     p_match = _write_artifact(tasks, "job-n2-match", "report.log", raw_match, mtime=old, mode=0o640)
     z_match = _write_artifact(tasks, "job-n2-match", "report.log.zst", zstd.compress(raw_match), mtime=old, mode=0o640)
@@ -1060,13 +1105,37 @@ def test_unrecorded_zst_recovery_finishes_matching_and_keeps_differing(
     z_open = _write_artifact(tasks, "job-n2-open", "held.log.zst", zstd.compress(raw_open), mtime=old, mode=0o640)
     z_open_ino = z_open.stat().st_ino
 
+    p_later = _write_artifact(tasks, "job-n2-z-later", "after.log", raw_later, mtime=old, mode=0o640)
+
     with p_open.open("rb"):
         first = pack.sweep(tasks, apply=True, as_of=now)
 
     assert first.errors == 0
-    assert first.packed_files == 1
-    assert first.skipped_by_reason["zst_exists"] == 1
+    assert first.packed_files == 3
+    assert first.skipped_by_reason["zst_exists"] == 7
     assert first.skipped_by_reason["open_file"] == 1
+
+    # F1: all 4 truncated/empty unrecorded .zst files stayed intact as zst_exists, and the later job still packed.
+    for tid, p_t, z_t, raw_t, z_t_bytes in trunc_pairs:
+        assert p_t.read_bytes() == raw_t, tid
+        assert z_t.read_bytes() == z_t_bytes, tid
+        assert not (tasks / f"{tid}.artifacts" / pack.PACKED_MANIFEST_NAME).exists(), tid
+    assert not p_later.exists()
+    assert zstd.decompress(p_later.with_name("after.log.zst").read_bytes()) == raw_later
+
+    # F2: different mode or mtime left both files untouched and wrote no PACKED.tsv row.
+    assert p_mode.read_bytes() == raw_mode and z_mode.read_bytes() == z_mode_bytes
+    assert not (tasks / "job-n2-c-mode.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+    assert p_mtime.read_bytes() == raw_mtime and z_mtime.read_bytes() == z_mtime_bytes
+    assert not (tasks / "job-n2-c-mtime.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+
+    # Hash-prefixed filename recovered and is parsed back by read_packed_manifest.
+    assert not p_hash.exists()
+    assert z_hash.stat().st_ino == z_hash_ino
+    assert pack.read_packed_manifest(tasks / "job-n2-b-hash.artifacts")["#report.md"] == (
+        len(raw_hash),
+        hashlib.sha256(raw_hash).hexdigest(),
+    )
 
     # Matching unrecorded .zst wrote its PACKED.tsv row and finished removing the original.
     assert not p_match.exists()

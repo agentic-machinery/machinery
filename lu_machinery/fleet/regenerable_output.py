@@ -1246,6 +1246,8 @@ def _media_bytes_for_file(name: str, fh: BinaryIO, head: bytes, size: int) -> in
                     )
     except (zstd.ZstdError, EOFError, OSError, ValueError):
         return unreadable_bytes
+    if size > 0 and unpacked_size == 0:
+        return unreadable_bytes
     inner_head_bytes = bytes(inner_head)
     if inner_name.casefold().endswith(".zst") or _is_zstd_magic(inner_head_bytes):
         return max(unpacked_size, unreadable_bytes)

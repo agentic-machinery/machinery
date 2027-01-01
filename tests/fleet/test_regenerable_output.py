@@ -968,3 +968,12 @@ def test_media_bytes_for_file_detects_skippable_zstd_frames_without_zst_suffix(t
         with p.open("rb") as fh:
             head = fh.read(patterns._MEDIA_PROBE_BYTES)
             assert patterns._media_bytes_for_file(p.name, fh, head, len(raw)) == len(raw)
+
+    # F3: a non-empty stream of skippable frames only unpacks to 0 bytes and must fail closed as unreadable media.
+    skip_only = tmp_path / "skippable_only.bin"
+    skip_only_bytes = skippable(0x50, b"RIFF-opaque-payload") + skippable(0x5F, b"EXTRA")
+    skip_only.write_bytes(skip_only_bytes)
+    with skip_only.open("rb") as fh:
+        head = fh.read(patterns._MEDIA_PROBE_BYTES)
+        measured_skip_only = patterns._media_bytes_for_file(skip_only.name, fh, head, len(skip_only_bytes))
+    assert measured_skip_only == max(len(skip_only_bytes), patterns.MEDIA_HOLD_THRESHOLD_BYTES + 1)

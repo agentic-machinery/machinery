@@ -363,13 +363,13 @@ def _read_packed_manifest(artifacts_fd: int) -> dict[str, tuple[int, str]]:
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
             stripped = line.rstrip("\r\n")
-            if not stripped or stripped.startswith("#") or stripped == _PACKED_MANIFEST_HEADER:
+            if not stripped or stripped in (PACKED_MANIFEST_USAGE, _PACKED_MANIFEST_HEADER):
                 continue
             parts = stripped.split("\t")
             if len(parts) != 3:
                 continue
             name, size_s, sha = parts
-            if _HEX64_RE.fullmatch(sha) is None:
+            if not name or _HEX64_RE.fullmatch(sha) is None:
                 continue
             try:
                 size = int(size_s)
@@ -471,7 +471,7 @@ def _verify_zst_fd(
                     break
                 total += len(chunk)
                 hasher.update(chunk)
-    except (OSError, zstd.ZstdError):
+    except (OSError, EOFError, zstd.ZstdError):
         return "verify_failed"
     return "ok" if (total == expected_size and hasher.hexdigest() == expected_sha256) else "verify_failed"
 
@@ -648,6 +648,12 @@ def _recover_existing_zst(
     try:
         zst_info = os.fstat(zst_fd)
         if zst_info.st_nlink != 1:
+            return "zst_exists", 0, 0
+        if recorded is None and (
+            zst_info.st_uid != src_info.st_uid
+            or stat.S_IMODE(zst_info.st_mode) != stat.S_IMODE(src_info.st_mode)
+            or zst_info.st_mtime_ns != src_info.st_mtime_ns
+        ):
             return "zst_exists", 0, 0
         zst_before_id = _file_identity(zst_info)
         zst_size = zst_info.st_size
