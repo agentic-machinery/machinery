@@ -249,6 +249,10 @@ def test_secret_settings_never_leaks_value_and_catches_pat(box: Path) -> None:
         "env | grep -E '.*.*.*.*Z'",
         "env | grep -E 'a{10000}'",
         "env | grep -E '(a)\\1'",
+        "env | grep -E '(a+){,25}Z'",
+        "env | grep -E '(a|a){,25}Z'",
+        "env | grep -E '(a+){,}Z'",
+        "env | grep -E 'a{,10000}'",
     ],
 )
 def test_grep_redos_pattern_fails_closed_quickly(box: Path, command: str) -> None:
@@ -285,6 +289,19 @@ def test_grep_redos_pattern_fails_closed_quickly(box: Path, command: str) -> Non
         ("env | grep -v '^GH_TOKEN=x'", 2),
         ("env | grep -oE 'ghp_[A-Za-z0-9]+'", 2),
         ("env | grep -oE '^.{20}'", 2),
+        ("env | grep -oE '^GH_TOKEN=ghp_[A-Za-z0-9]+'", 2),
+        ("env | grep -oE '^GH_TOKEN.ghp_'", 2),
+        ("env | grep -oE '^GH_TOKEN\\S+'", 2),
+        ("env | grep -oE '^GH_TOKEN[!-~]+'", 2),
+        ("env | grep -oE '^[^=]+'", 0),
+        ("grep -ieKEY .env", 2),
+        ("grep -ie 'KEY' .env", 2),
+        ("grep -ie'L\\|KEY' .env", 2),
+        ("grep -ieI_KEY .env", 2),
+        ("env | grep -e ''", 2),
+        ("env | grep --regexp=", 2),
+        ("env | grep ''", 2),
+        ("grep -e '' .env", 2),
         ("env | grep -A 0 PATH", 0),
         ("env | grep --count KEY", 0),
     ],
@@ -314,6 +331,10 @@ def test_grep_long_flags_context_and_glued_e_handled(box: Path, command: str, ex
         ("env | awk -F= '{print}'", 2),
         ("env | awk -F= 'BEGIN{FS=\":\"}{print $1}'", 2),
         ("env | awk -F= '{FS=\":\"; print $1}'", 2),
+        ("env | awk -F= -v FS=: '{print $1}'", 2),
+        ("env | awk -F= --assign=FS=: '{print $1}'", 2),
+        ("env | awk -F= '{print $1}' FS=:", 2),
+        ("env | awk 'BEGIN{FS=\"=\"}{print $1}' FS=:", 2),
         ("env | awk '/TOKEN/'", 2),
         ("env | awk '/^GH_TOKEN=ghp_/'", 2),
         ("env | awk '{print $1}'", 2),
@@ -350,8 +371,21 @@ def test_sed_partial_redaction_refuses_unmatched_secret(box: Path) -> None:
         ('node -p \'"process.env"\'', 0),
         ("node -p 'process.env.PATH'", 0),
         ("node -p 'process.env'", 2),
+        ("node -pe 'process.env'", 2),
+        ("node -ep 'process.env'", 2),
+        ("node -p -e 'process.env'", 2),
+        ("node -e 'process.env' -p", 2),
         ("node --print 'JSON.stringify(process.env)'", 2),
         ("node -p 'process.env.GH_TOKEN'", 2),
+        ('node -pe \'"process.env"\'', 0),
+        ("node -pe 'process.env.PATH'", 0),
+        ("node -e 'if (!process.env.GH_TOKEN) process.exit(1)'", 0),
+        ("node -e 'console.log(process.env.GH_TOKEN)'", 2),
+        ("python3 -c 'import os, sys; sys.exit(0 if os.environ.get(\"GH_TOKEN\") else 1)'", 0),
+        ('python3 -c \'import os; print("SET" if os.getenv("GH_TOKEN") else "UNSET")\'', 0),
+        ('python3 -c \'import os; v = os.getenv("GH_TOKEN"); print(v)\'', 2),
+        ('python3 -c \'import os; v = os.getenv("GH_TOKEN"); print(v[:4])\'', 2),
+        ('python3 -c \'import os; print(os.getenv("GH_TOKEN") or "x")\'', 2),
         ("python3 -c 'import os; print(f\"{os.environ}\")'", 2),
         ("python3 -c 'import os; d = dict(os.environ); print(d)'", 2),
         ("python3 -c 'import os; print(*os.environ.items())'", 2),
@@ -393,6 +427,10 @@ def test_standalone_hook_syntax_compatible_with_python_312() -> None:
         ('ssh -o "BatchMode yes" h echo ok', 0),
         ("ssh h -o BatchMode=yes echo ok", 0),
         ("env | cat 1>&2", 2),
+        ("env | cat 1>&2 | wc -l", 2),
+        ("env | grep KEY 1>&2 | cut -d= -f1", 2),
+        ("env | tee /dev/stderr | wc -l", 2),
+        ("env | grep '^LU_' 1>&2 | wc -l", 0),
         ("env 1>&2 | grep '^LU_'", 2),
         ("env > /dev/tty | wc -l", 2),
         ("cat .env 1>&2 | grep '^PORT='", 2),
@@ -403,6 +441,41 @@ def test_standalone_hook_syntax_compatible_with_python_312() -> None:
 def test_ssh_unquoted_remote_and_visible_redirect_handled(box: Path, command: str, expected: int) -> None:
     """Defect class: `ssh` options/remote boundaries or visible `1>&2`/`/dev/tty` redirects bypassing `--known-only`."""
     assert hook(box, command, "--known-only").returncode == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("printenv GH_TOKEN | cut -d= -f1", 2),
+        ("printenv GH_TOKEN | cat | cut -d= -f1", 2),
+        ("printenv GH_TOKEN | sed 's/=.*//'", 2),
+        ("printenv GH_TOKEN | awk -F= '{print $1}'", 2),
+        ("printenv GH_TOKEN | grep '^LU_'", 2),
+        ("printenv GH_TOKEN | wc -l", 0),
+        ("printenv GH_TOKEN | grep -c x", 0),
+    ],
+)
+def test_named_printenv_bare_value_not_credited_with_kv_transforms(box: Path, command: str, expected: int) -> None:
+    """Defect class: named `printenv VAR` (bare values) credited with `NAME=value` redactors or key filters."""
+    assert hook(box, command, "--known-only").returncode == expected
+
+
+def test_effective_directory_tracked_for_relative_dotenv_reads(box: Path) -> None:
+    """Defect class: relative `.env` check reading starting-directory file after `cd` or `env -C` changes directory."""
+    sub = box / "sub"
+    sub.mkdir()
+    (sub / "seat.env").write_text(f"PORT=1\nDEMO_API_KEY={KEY}\n")
+    (sub / "clean.env").write_text("LU_PYTHON=/x\n")
+    # box/seat.env is clean (no secrets), while box/sub/seat.env holds DEMO_API_KEY.
+    assert hook(box, "cat seat.env", "--known-only").returncode == 0
+    assert hook(box, "cd sub && cat seat.env", "--known-only").returncode == 2
+    assert hook(box, "cd sub; cat seat.env", "--known-only").returncode == 2
+    assert hook(box, 'cd "$D" && cat seat.env', "--known-only").returncode == 2
+    assert hook(box, "cd - && cat seat.env", "--known-only").returncode == 2
+    assert hook(box, "env -C sub cat seat.env", "--known-only").returncode == 2
+    assert hook(box, "cd sub && cat clean.env", "--known-only").returncode == 0
+    assert hook(box, "(cd sub && cat clean.env); cat seat.env", "--known-only").returncode == 0
+    assert hook(box, "false && cd sub; cat seat.env", "--known-only").returncode == 2
 
 
 def test_known_only_resets_global_state_between_in_process_calls(monkeypatch: pytest.MonkeyPatch, box: Path) -> None:
