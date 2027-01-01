@@ -31,7 +31,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,7 @@ from lu_machinery.review.model_catalog import (
     ModelCatalogError,
     apply_cursor_model_pins,
     cursor_pinned_models,
+    fast_variant_refusal,
     is_cursor_auto_selector,
 )
 
@@ -506,8 +507,8 @@ class CursorAdapter:
         # Some Cursor versions put structured metadata on stderr while the
         # assistant stream remains on stdout. Parse only JSON events here;
         # never infer a model from free-form diagnostics.
-        if not resolved_model and stderr:
-            stderr_events = parse_json_events(stderr, source="cursor-stderr", logger=_logger)
+        stderr_events = parse_json_events(stderr, source="cursor-stderr", logger=_logger) if stderr else []
+        if not resolved_model and stderr_events:
             resolved_model = _extract_concrete_model_from_events(stderr_events)
             if resolved_model:
                 resolved_model_source = "cursor-stderr-json"
@@ -529,10 +530,19 @@ class CursorAdapter:
             failure_code = provider_failure_code(provider_error)
         rate_limited = failed_call and failure_code == "rate_limited"
 
-        ok = returncode == 0 and bool(response) and not rate_limited
+        # Every report counts, not only the first: Cursor may change the model during the run. A transcript of an
+        # older session says nothing about this one.
+        reported = [*events, *stderr_events]
+        if session_id_source != "cursor-existing-transcript":
+            reported += transcript_events
+        fast = next((name for event in reported for name in _structured_models(event)
+                     if fast_variant_refusal("cursor", name)), None)
+        ok = returncode == 0 and bool(response) and not rate_limited and fast is None
 
         stderr_excerpt = None
-        if not ok:
+        if fast is not None:
+            stderr_excerpt = f"cursor: fast_model_reported: the run used {fast!r}, which the fleet never accepts (#3980)"
+        elif not ok:
             stderr_excerpt = (stderr or stdout).strip()[:500]
 
         requested_model = _requested_model_from_plan(plan, default=self.default_model)
@@ -671,41 +681,31 @@ def _concrete_model_value(value: object) -> str | None:
     return candidate or None
 
 
-def _concrete_model_from_structured(value: object, *, depth: int = 0) -> str | None:
-    """Find a model only through known metadata containers.
+def _structured_models(value: object, *, depth: int = 0) -> Iterator[str]:
+    """Every model named in the known metadata containers.
 
     In particular, ``content``, ``text``, ``input``, and tool arguments are
     not traversed. That boundary prevents a prompt or assistant response from
     being mistaken for provider metadata.
     """
     if depth > 4:
-        return None
+        return
     if isinstance(value, Mapping):
         for raw_key, nested in value.items():
             key = str(raw_key).replace("-", "_").casefold()
             if key in _MODEL_KEYS:
-                candidate = _concrete_model_value(nested)
-                if candidate:
-                    return candidate
+                if candidate := _concrete_model_value(nested):
+                    yield candidate
             elif key in _MODEL_CONTAINER_KEYS and isinstance(nested, (Mapping, list)):
-                candidate = _concrete_model_from_structured(nested, depth=depth + 1)
-                if candidate:
-                    return candidate
+                yield from _structured_models(nested, depth=depth + 1)
     elif isinstance(value, list):
         for nested in value:
-            candidate = _concrete_model_from_structured(nested, depth=depth + 1)
-            if candidate:
-                return candidate
-    return None
+            yield from _structured_models(nested, depth=depth + 1)
 
 
 def _extract_concrete_model_from_events(events: list[dict]) -> str | None:
     """Extract the first concrete model reported by Cursor's structured data."""
-    for event in events:
-        candidate = _concrete_model_from_structured(event)
-        if candidate:
-            return candidate
-    return None
+    return next((name for event in events for name in _structured_models(event)), None)
 
 
 _CURSOR_AUTH_PATH = Path.home() / ".config" / "cursor" / "auth.json"

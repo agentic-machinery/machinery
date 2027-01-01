@@ -96,7 +96,8 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
         "The prompt claims Grok 4.7 256K High",
         "--mode",
         mode,
-        *(("--branch", "review-source") if mode == "workspace-write" else ()),
+        # A Grok model writes in the product only inside named paths (#3980).
+        *(("--branch", "review-source", "--owned-path", "scripts/audit") if mode == "workspace-write" else ()),
     )
     record = sandbox.settle(dispatched.stdout.splitlines(), expected=0 if mode == "read-only" else 1)
     known = len(models) == 1
@@ -142,7 +143,7 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
     author = sandbox.cli("dispatch", "--agent", "cursor", "--model", "grok-4.7-high", "--prompt", "Author a change",
-                         "--mode", "workspace-write").stdout.splitlines()
+                         "--mode", "workspace-write", "--owned-path", "scripts/audit").stdout.splitlines()
     record_path = sandbox.tasks / f"{author[0]}.json"
     before_init = json.loads(await_file(record_path, ready=lambda content: bool(json.loads(content)["last_output_at"])))
     assert before_init["first_output_at"] is None

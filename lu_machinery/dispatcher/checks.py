@@ -293,13 +293,13 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
 def check_grok_start(model: str | None, repo: Path, head: str, options: dict) -> None:
     """Refuse a Grok run on a commit whose change against the default branch has Ukrainian content.
 
-    A reader in a borrowed tree is refused: the tree can hold, or get, files that no check of a commit sees.
+    A borrowed tree is refused in both modes: it can stand on a landed lesson, or hold files no check of a commit sees.
     """
     if not _is_grok(model):
         return
-    if options.get("cwd") and options.get("mode") == "read-only":
-        raise ValueError("grok_borrowed_tree_refused: name the commit with --pinned-head or --branch instead of --cwd. "
-                         "A borrowed tree can change after its language check (#3980)")
+    if options.get("cwd"):
+        raise ValueError("grok_borrowed_tree_refused: a Grok run never borrows a tree with --cwd. Name the commit with "
+                         "--pinned-head or --branch, and dispatch makes a tree of its own (#3980)")
     from lu_machinery.review.record_cf_verdict import default_branch_review_base
 
     _tip, base = default_branch_review_base(repo, head)

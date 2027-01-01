@@ -11,11 +11,12 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.agent_runtime import runner
+from lu_machinery.agent_runtime.adapters.cursor import CursorAdapter
 from lu_machinery.api import runtime_router, subscriptions
 from lu_machinery.config_layer import load_config
 from lu_machinery.config_layer.agent_defaults import grok_allowed_models
 from lu_machinery.dispatcher import admission, checks, job_routing, store
-from lu_machinery.dispatcher.providers import grok
+from lu_machinery.dispatcher.providers import cursor, grok
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.review import model_catalog as mc
@@ -137,6 +138,34 @@ def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied_or_merged():
         assert "fast_model_reported" in (parsed.error or "") and parsed.incomplete
 
 
+@pytest.mark.parametrize("report", ["Grok 4.7 256K High Fast", "composer-2.5-fast", "Composer 2.5 Fast"])
+def test_a_cursor_run_that_reports_a_fast_model_fails_on_both_paths(report):
+    """Defect class: Cursor answers with a fast variant of its own choice, and the run is recorded as a success."""
+    def stream(*models):
+        frames = [{"type": "system", "subtype": "init", "model": name} for name in models]
+        frames += [{"role": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}},
+                   {"type": "result", "subtype": "success", "result": "Done."}]
+        return "".join(json.dumps(frame) + "\n" for frame in frames)
+
+    def older(stdout, stderr=""):
+        return CursorAdapter().parse_response(stdout=stdout, stderr=stderr, returncode=0, output_file=None)
+
+    assert cursor.parse(stream("Composer 2.5"), "", 0, None).error is None and older(stream("Composer 2.5")).ok
+    for models in ((report,), ("Composer 2.5", report)):  # the second: the model changed during the run
+        parsed = cursor.parse(stream(*models), "", 0, None)
+        assert "fast_model_reported" in (parsed.error or "") and parsed.incomplete
+        result = older(stream(*models))
+        assert not result.ok and "fast_model_reported" in (result.stderr_excerpt or "")
+    assert not older(stream("Composer 2.5"), json.dumps({"type": "system", "model": report})).ok
+
+
+@pytest.mark.parametrize("model", ["auto", "Default", "cursor:auto"])
+def test_the_older_runner_lets_cursor_choose_no_model(model):
+    """Defect class: an admitted write lets Cursor pick the model, and it picks a fast one."""
+    with pytest.raises(ValueError, match="cursor_auto_outside_coding_task"):
+        runner.invoke("cursor", "work", mode="workspace-write", model=model, tool_config={"cursor_auto_admitted": True})
+
+
 @pytest.mark.usefixtures("grok5_open")
 @pytest.mark.parametrize("options", [
     {"review_profile": "ukrainian"}, {"language_lane": "uk"}, {"research_task_family": "ukrainian-authoring"},
@@ -212,12 +241,13 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
     write = {"mode": "workspace-write", "owned_path": ["scripts/audit"]}
     for options in ({"mode": "read-only"}, write):
         checks.check_grok_start(GROK5, repo, code, options)
-    with pytest.raises(ValueError, match="grok_borrowed_tree_refused"):
-        checks.check_grok_start(GROK5, repo, code, {"mode": "read-only", "cwd": str(repo)})
+    for options in ({"mode": "read-only"}, write):  # a borrowed tree can stand on a landed lesson, which no diff shows
+        with pytest.raises(ValueError, match="grok_borrowed_tree_refused"):
+            checks.check_grok_start(GROK5, repo, code, {**options, "cwd": str(repo)})
     for name in ("site/src/data/a1/lessons/lesson-01/lesson.ts", "curriculum/l2-uk-en/a1/x.md"):
         run_git(repo, "checkout", "-q", "--detach", code)
         lesson = commit(name)
-        for options in ({"mode": "read-only"}, write, {**write, "cwd": str(repo)}):
+        for options in ({"mode": "read-only"}, write):
             with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
                 checks.check_grok_start(GROK5, repo, lesson, options)
         # Landed: the branch adds nothing to main any more, and the order still names the lesson's commit.
@@ -358,4 +388,5 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
     assert "GROK_UKRAINIAN_REFUSED" in sandbox.cli(*order, "--pinned-head", head, expected=2).stderr
     tree = sandbox.repo / ".worktrees/dispatch/grok/borrowed"
     run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)
-    assert "grok_borrowed_tree_refused" in sandbox.cli(*order, "--cwd", str(tree), expected=2).stderr
+    for mode in (("--mode", "read-only"), ("--mode", "workspace-write", "--owned-path", "scripts/audit")):
+        assert "grok_borrowed_tree_refused" in sandbox.cli(*order, *mode, "--cwd", str(tree), expected=2).stderr

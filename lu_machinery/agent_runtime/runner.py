@@ -3990,7 +3990,12 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
                                      or _runs_grok(canonical_agent, default_model)):
             return
         effective_model = default_model
-    from lu_machinery.review.model_catalog import fast_variant_refusal, retired_model_refusal
+    from lu_machinery.review.model_catalog import (
+        CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE,
+        fast_variant_refusal,
+        is_cursor_auto_selector,
+        retired_model_refusal,
+    )
 
     from .model_pause import _NATIVE_CLAUDE_ALIASES, _newest_claude
 
@@ -4002,6 +4007,9 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         if resolved is None:
             raise ValueError(f"Agent {agent_name!r}: cannot resolve native Claude model alias {effective_model!r}")
         check_model = resolved
+    if canonical_agent == "cursor" and is_cursor_auto_selector(check_model):
+        # Cursor would choose the model itself, and it may choose a fast variant (#3980).
+        raise ValueError(f"Agent {agent_name!r}: {CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE}: name an approved Cursor model")
     refusal = (fast_variant_refusal(canonical_agent, check_model) or retired_model_refusal(check_model)
                or _closed(check_model))
     if refusal is None and _runs_grok(canonical_agent, check_model):

@@ -19,6 +19,7 @@ from lu_machinery.dispatcher.providers import has_ambient_sources_config, worksp
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.providers.stream_json import model_observer as _observe
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from lu_machinery.review.model_catalog import fast_variant_refusal
 
 MODEL_SOURCE = "cursor-stream-json"
 _LOG = logging.getLogger(__name__)
@@ -466,9 +467,14 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     usage = usage if isinstance(usage, dict) else None
     if returncode:
         error = f"cursor: exited with status {returncode}"
+    fast = any(fast_variant_refusal("cursor", name) for name in models)
+    if fast:
+        # Cursor may answer with another model than the one asked for. Merged work does not rescue such a run (#3980).
+        error = "cursor: fast_model_reported: the run used a fast variant, which the fleet never accepts"
     return ParsedResult(
         text,
         usage,
         error or (None if result and text else "cursor: missing result"),
         one_model(models),
+        incomplete=fast,
     )
