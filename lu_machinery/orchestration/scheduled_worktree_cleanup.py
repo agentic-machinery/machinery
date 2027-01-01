@@ -2823,11 +2823,10 @@ def kept_runs_report(tasks: Path, *, apply: bool, now: float) -> dict[str, Any]:
                     root = state_root()
                     owner = disk_watermark_alert.resolve_hygiene_owner(root)
                     body = (f"Placed run {row['task']} retained over 24 hours, "
-                            f"{row.get('bytes', 'unknown')} bytes, reason {row['reason']}.")
-                    if not owner.active_hygiene_owner:
-                        body += f" Owner: {owner.recipient} (fallback: {owner.reason})."
+                            f"{row.get('bytes', 'unknown')} bytes, reason {row['reason']}. "
+                            f"Owner: {owner.recipient}.")
                     disk_watermark_alert.fleet_comms_publisher(root)(
-                        body, f"lu-kept-run-{row['h']}", (owner.recipient,))
+                        body, f"lu-kept-run-{row['h']}:{owner.recipient}", (owner.recipient,))
                     placement._write_json(path, dict(row, sent=True), root=index.durable_root)
         except FileNotFoundError:
             continue

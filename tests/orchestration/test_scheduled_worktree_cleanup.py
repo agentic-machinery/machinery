@@ -3025,9 +3025,9 @@ def test_kept_runs_report_falls_back_to_cto_when_no_hygiene_owner_active(tmp_pat
     assert len(sent) == 1
     body, key, recipients = sent[0]
     assert recipients == ("claude-cto",)
-    assert key == f"lu-kept-run-{run_hash}"
+    assert run_hash in key and "claude-cto" in key
     assert "kept-fallback" in body and "2500" in body and "digest_mismatch" in body
-    assert "claude-cto (fallback: no_active_hygiene_lease)" in body
+    assert "claude-cto" in body and "no_active_hygiene_lease" not in body
     assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
 
     second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
@@ -3080,8 +3080,210 @@ def test_kept_runs_report_counts_publish_error_without_marking_sent(tmp_path, mo
     second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
     assert second["errors"] == 0 and second["count"] == 1
     assert len(attempts) == 2
-    assert attempts[0][1] == attempts[1][1] == f"lu-kept-run-{run_hash}"
+    assert attempts[0][0] == attempts[1][0]
+    assert attempts[0][1] == attempts[1][1]
+    assert attempts[0][2] == attempts[1][2] == ("claude-cto",)
     assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
 
     third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
     assert third["errors"] == 0 and len(attempts) == 2
+
+
+def _idempotent_kept_publisher() -> tuple[
+    cleanup.disk_watermark_alert.RecipientPublisher,
+    list[tuple[tuple[str, ...], str, str]],
+]:
+    committed: dict[str, tuple[str, tuple[str, ...]]] = {}
+    deliveries: list[tuple[tuple[str, ...], str, str]] = []
+
+    def publish(body: str, key: str, recipients: tuple[str, ...]) -> None:
+        payload = (body, recipients)
+        if key in committed:
+            if committed[key] != payload:
+                raise cleanup.backup_failure_alert.AlertError("idempotency_key_reused_with_different_payload")
+            return
+        committed[key] = payload
+        deliveries.append((recipients, body, key))
+
+    return publish, deliveries
+
+
+def test_kept_runs_report_recovers_after_sent_write_failure_when_fallback_reason_changes(tmp_path, monkeypatch):
+    """Defect class (#3170): a fallback reason change after delivery before sent is written conflicts on retry."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "3" * 24
+    journal = index._path("peer", "kept-reason-change", "c" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-reason-change",
+                "nonce": "c" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 2500,
+            }
+        ),
+        encoding="utf-8",
+    )
+    routes = iter(
+        [
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="session_streams_unavailable",
+            ),
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="no_active_hygiene_lease",
+            ),
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="no_active_hygiene_lease",
+            ),
+        ]
+    )
+    publish, deliveries = _idempotent_kept_publisher()
+    real_write_json = placement._write_json
+    write_attempts = 0
+
+    def fail_first_write(*args, **kwargs):
+        nonlocal write_attempts
+        write_attempts += 1
+        if write_attempts == 1:
+            raise OSError("simulated failure before sent is persisted")
+        return real_write_json(*args, **kwargs)
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: next(routes))
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: publish)
+    monkeypatch.setattr(placement, "_write_json", fail_first_write)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert len(deliveries) == 1 and deliveries[0][0] == ("claude-cto",)
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert len(deliveries) == 1
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0 and len(deliveries) == 1
+
+
+def test_kept_runs_report_recovers_after_sent_write_failure_when_owner_changes(tmp_path, monkeypatch):
+    """Defect class (#3170): an owner change after delivery before sent is written conflicts on retry."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "4" * 24
+    journal = index._path("peer", "kept-owner-change", "d" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-owner-change",
+                "nonce": "d" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    routes = iter(
+        [
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="no_active_hygiene_lease",
+            ),
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="turn-ops-lead11",
+                active_hygiene_owner=True,
+                reason="active_hygiene_turn",
+            ),
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="turn-ops-lead11",
+                active_hygiene_owner=True,
+                reason="active_hygiene_turn",
+            ),
+        ]
+    )
+    publish, deliveries = _idempotent_kept_publisher()
+    real_write_json = placement._write_json
+    write_attempts = 0
+
+    def fail_first_write(*args, **kwargs):
+        nonlocal write_attempts
+        write_attempts += 1
+        if write_attempts == 1:
+            raise OSError("simulated failure before sent is persisted")
+        return real_write_json(*args, **kwargs)
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: next(routes))
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: publish)
+    monkeypatch.setattr(placement, "_write_json", fail_first_write)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert [recipients for recipients, _, _ in deliveries] == [("claude-cto",)]
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert [recipients for recipients, _, _ in deliveries] == [("claude-cto",), ("turn-ops-lead11",)]
+    assert deliveries[0][2] != deliveries[1][2]
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0 and len(deliveries) == 2
+
+
+def test_kept_runs_report_skips_preexisting_sent_journal(tmp_path, monkeypatch):
+    """Defect class (#3170): kept runs already marked sent are re-notified under a new key format."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    journal = index._path("peer", "kept-already-sent", "e" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-already-sent",
+                "nonce": "e" * 32,
+                "h": "5" * 24,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 1024,
+                "sent": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    publish, deliveries = _idempotent_kept_publisher()
+    monkeypatch.setattr(
+        cleanup.disk_watermark_alert,
+        "resolve_hygiene_owner",
+        lambda _root: cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="no_active_hygiene_lease",
+        ),
+    )
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: publish)
+
+    report = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert report == {"count": 1, "gb": pytest.approx(1024 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert deliveries == []
+
