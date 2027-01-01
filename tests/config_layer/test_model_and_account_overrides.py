@@ -392,7 +392,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     packaged_claude_effort = ClaudeAdapter.default_effort
     assert packaged_claude_effort != "medium"
     assert DeepSeekAdapter.default_model == "deepseek-v4.1-flash"
-    assert GrokBuildAdapter.default_model == "grok-4.7"
+    assert GrokBuildAdapter.default_model == "xai-grok5"
     assert opencode_provider.endpoint(None) == "deepseek"
     assert dispatch_cli._agent_aliases()["sol"] == "codex"
     assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-6"
@@ -768,6 +768,8 @@ def test_grok_review_uses_the_seat_effort_even_after_import(tmp_path: Path, monk
     directory = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
     monkeypatch.setattr(grok, "formal_review_admitted", lambda: True)
+    # The seat still names the closed model, which the provider no longer starts.
+    monkeypatch.setattr("lu_machinery.config_layer.agent_defaults.grok_allowed_models", lambda: frozenset({"grok-4.7"}))
     seat = load_model_catalog()["seats"]["xai_reviewer"]
     prior = seat["routes"]["native"]["effort"]
     _write_override(directory, "model_catalog.yaml", "seats:\n  xai_reviewer:\n    routes:\n      native: {effort: medium}\n")

@@ -163,9 +163,14 @@ def formal_review_admitted() -> bool:
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     from lu_machinery.config_layer.agent_defaults import grok_allowed_models
+    from lu_machinery.review.model_catalog import canonical_model_id, fast_variant_refusal, grok_wire_model
 
+    if refusal := fast_variant_refusal(CLI, spec.model):
+        raise ValueError(refusal)
     allowed = grok_allowed_models()
-    if spec.model not in allowed:
+    # The task names the fleet's id or the CLI's own; the CLI gets its own, which the catalog alone knows.
+    wire = grok_wire_model(spec.model)
+    if wire is None or canonical_model_id(wire) not in allowed:
         raise ValueError(f"grok_model_unsupported: {spec.model!r}; allowed: {', '.join(sorted(allowed))}")
     effort = validate_grok_effort(spec.effort if spec.effort is not None else GrokBuildAdapter.default_effort)
     if effort is None:
@@ -181,12 +186,15 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             raise ValueError(f"grok_review_effort_refused: a review of record runs at --effort {required}")
     # runtime_context replaces the prompt path with the launch file it writes beside the task record.
     argv = [CLI, "--prompt-file", str(spec.prompt_file), "--output-format", "streaming-messages-json",
-            "--no-alt-screen", "--cwd", str(spec.worktree), "-m", spec.model, "--effort", effort,
-            "--permission-mode", "bypassPermissions", "--always-approve", "--no-plan"]
+            "--no-alt-screen", "--cwd", str(spec.worktree), "-m", wire, "--effort", effort,
+            "--permission-mode", "bypassPermissions", "--always-approve", "--no-plan",
+            # The CLI runs its built-in ``explore`` helper on "a faster model that the daemon picks" (its user guide,
+            # 16-subagents.md). No helper, so no model but the requested one works on the task (#3980).
+            "--no-subagents"]
     if spec.mode == "read-only":
         # The OS boundary is the containment; Grok's own profile stays at its built-in ``off``, whatever a
         # configuration file or GROK_SANDBOX would choose.
-        argv += ["--sandbox", "off", "--no-memory", "--no-subagents"]
+        argv += ["--sandbox", "off", "--no-memory"]
         argv += [argument for rule in _read_only_denies() for argument in ("--deny", rule)]
         argv += ["--disallowed-tools", ",".join((*_HEADLESS_REMOVED, _NO_EDIT_TOOL))]
     elif spec.mode == "workspace-write":
@@ -249,7 +257,10 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     if text is not None and (final := _final_turn(stdout)) is not None:
         text = final.strip() or None
     error = None
-    if not result.ok:
+    if isinstance(usage, dict) and any("fast" in str(name).casefold() for name in usage):
+        # Any share of the run on a fast variant fails it, whatever the reply says (#3980).
+        error = "grok: fast_model_reported: the run used a fast variant, which the fleet never accepts"
+    elif not result.ok:
         error = (f"grok: {result.failure_code}" if result.failure_code
                  else f"grok: exited with status {returncode}" if returncode else "grok: missing final text")
     elif text is None:

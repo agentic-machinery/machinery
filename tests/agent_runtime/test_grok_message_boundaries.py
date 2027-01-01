@@ -267,7 +267,7 @@ def test_recorded_multi_message_stream_keeps_both_assistant_lines():
     assert "The fixture word is pinecone." not in result.response
     assert result.session_id == "session-placeholder"
     assert result.substitution["actual_model"] == "grok-4.7-build"
-    assert result.substitution["substituted"] is False
+    assert result.substitution["substituted"] is True  # the recorded run is older than today's default model
     assert recognized_verdicts(result.response) == []
 
 

@@ -495,9 +495,13 @@ def _newest_models(*readings: Mapping[str, tuple[datetime, str | None]]) -> dict
 
 
 def _closed_agent(defaults: object) -> bool:
-    """Whether the job table closes every model that this agent may run."""
+    """Whether the job table or the catalog closes every model that this agent may run."""
     allowed = defaults.get("allowed_models") if isinstance(defaults, dict) else None
-    return isinstance(allowed, list) and bool(allowed) and set(allowed) <= set(load_config_data("job_routing.yaml")["never"])
+    if not isinstance(allowed, list) or not allowed:
+        return False
+    models = load_model_catalog()["models"]
+    closed = {model for model in allowed if models.get(model, {}).get("modes") == []}
+    return set(allowed) <= closed | set(load_config_data("job_routing.yaml")["never"])
 
 
 def _adapters_dir(ctx: MonitorContext) -> Path:

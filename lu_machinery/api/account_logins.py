@@ -123,16 +123,25 @@ _MAX_BANKED_COUNT = 999
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
 _AGY_NAMES = {f"agy:{label}": "AGY" if label == DEFAULT_AGY_ACCOUNT else f"AGY {label}" for label in AGY_ACCOUNT_LABELS}
-# What a placed run can sign in with. No work runs on Grok, so only main asks for it.
+# What a placed run can sign in with. Grok runs on main alone, so only main asks for it.
 _PLACED_NAMES = {**_CODEX_NAMES, **_CLAUDE_NAMES, **_AGY_NAMES}
 _LOGIN_NAMES = {**_PLACED_NAMES, "grok": "Grok"}
 _CLAUDE_SIGNED_OUT = {"claude_account_credentials_expired", "claude_account_credentials_missing",
                       "claude_account_login_rejected", "claude_account_config_dir_missing"}
 _CLAUDE_SIGN_IN = _CLAUDE_SIGNED_OUT | {"claude_account_renewal_unknown", "claude_account_renewal_refused"}
-# What only a person repairs. No work waits for Grok, so its sign-in is told but not put on the first line.
+# What only a person repairs. Grok's sign-in joins once work can wait for it (:func:`_sign_in_codes`).
 _SIGN_IN = SIGN_IN_CODES | _CLAUDE_SIGN_IN | AGY_SIGNED_OUT_CODES
 OWNER_EMAIL_ERRORS = frozenset({"unconfigured", "refused", "unconfirmed", "unavailable"})
 _NATIVE_SIGNED_OUT = AGY_SIGNED_OUT_CODES | {"grok_not_logged_in"}
+
+
+def _sign_in_codes() -> set[str]:
+    """What the first line names: Grok's sign-in only while the catalog lets a Grok model run (#3980)."""
+    from lu_machinery.api import subscriptions
+
+    return set(_SIGN_IN) | (set() if subscriptions.watch_only_pools() else {"grok_not_logged_in"})
+
+
 _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing", "grok_unbound"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
 _SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server's probes run side by side and end within 35 seconds
@@ -772,8 +781,9 @@ def _refresh() -> None:
         asked_at = time.time()  # what is sent below can take minutes, in which a login is renewed
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
+        sign_in = _sign_in_codes()
         sign_ins = [{"server": server, **_login_row(row)}
-                    for server, found in {**own, **others}.items() for row in found if row["code"] in _SIGN_IN]
+                    for server, found in {**own, **others}.items() for row in found if row["code"] in sign_in]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
         answers = {**own, **others}

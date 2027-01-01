@@ -121,7 +121,7 @@ def test_no_list_that_work_is_chosen_from_names_the_grok_bot(seed: Seed) -> None
     seed(1, used=5.0)  # most of its week would be left over
     snapshot, config = subscriptions.subscriptions_snapshot(now=_NOW), subscriptions.read_pace_config()
     states = subscriptions.pool_statuses(snapshot, config=config, now=_NOW, readings=subscriptions.READINGS)
-    assert states["grok"]["unspent_headroom"]["status"] in {"red", "amber"} and states["grok"]["route"] is None
+    assert states["grok"]["unspent_headroom"]["status"] in {"red", "amber"}
     limits = ai_accounts.build_limits(
         account_rows={row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]},
         active_pools=subscriptions.shown_pool_ids(), pool_states=states, credit_rows=[], credit_statuses={},

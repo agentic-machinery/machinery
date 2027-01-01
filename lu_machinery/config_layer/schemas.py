@@ -1658,6 +1658,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
     if agy_aliases.get(agy_default, agy_default) not in agy_all:
         _fail(file_path, "accounts.agy.default", f"must be one of {sorted(agy_all)}, got {agy_default!r}")
 
+    from lu_machinery.review.model_catalog import fast_variant_refusal
+
     agents = _require_dict(root["agents"], file_path, "agents")
     required_agents = {"claude", "codex", "gemini", "grok", "deepseek", "cursor", "agy", "opencode"}
     missing_agents = sorted(required_agents - set(agents))
@@ -1702,6 +1704,11 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             allowed=frozenset(req_fields | {"default_effort", "allowed_models", "wire_models", "adapter_default_model"}),
         )
         _require_str(row["default_model"], file_path, f"{prefix}.default_model")
+        for field in ("default_model", "adapter_default_model", "allowed_models"):
+            # No default may lead to a fast variant (#3980). The catalog checks its own spellings.
+            if refusal := next(filter(None, (fast_variant_refusal(agent_name, name) for name in (
+                    row[field] if isinstance(row.get(field), list) else [row.get(field)]))), None):
+                _fail(file_path, f"{prefix}.{field}", refusal)
         supported = valid_efforts
         if "supported_efforts" in row:
             supported = set(_require_str_list(row["supported_efforts"], file_path, f"{prefix}.supported_efforts"))
@@ -1906,6 +1913,11 @@ def _validate_job_routing(data: Any, file_path: Path) -> None:
     for model, route in routes.items():
         agent = _require_dict(route, file_path, f"routes.{model}").get("agent")
         _require_str(agent, file_path, f"routes.{model}.agent")
+        efforts = route.get("efforts", {})
+        for kind, effort in _require_dict(efforts, file_path, f"routes.{model}.efforts").items():
+            _require_str(effort, file_path, f"routes.{model}.efforts.{kind}")
+            if kind not in _require_dict(table.get("jobs"), file_path, "jobs"):
+                _fail(file_path, f"routes.{model}.efforts.{kind}", "expected a job kind of this table")
     _require_str_list(table.get("never"), file_path, "never")
     credit = _require_dict(table.get("credit_preference"), file_path, "credit_preference")
     _require_str_list(credit.get("models"), file_path, "credit_preference.models")

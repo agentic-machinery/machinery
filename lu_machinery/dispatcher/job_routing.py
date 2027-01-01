@@ -14,6 +14,7 @@ from typing import Any
 
 from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import pool_pace
+from lu_machinery.fleet.credit_lane import reserve_held
 from lu_machinery.orchestration.dispatch_admission import is_read_only_review, meter_pool, subscription_meter
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
@@ -72,6 +73,25 @@ def _identity(agent: str, model: str, catalog: dict) -> str | None:
     return canonical_model_id(_normalize_native_claude_alias(agent, model, catalog), catalog)
 
 
+def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | None:
+    """The effort of a Grok run: the one its kind of job has in the table, when the caller names none (#3980).
+
+    Writing and coding have one effort, so another one is refused there and never mapped. A model without a row
+    keeps what the caller gave: admission refuses it by name later.
+    """
+    table = load_table()
+    route = table["routes"].get(canonical_model_id(model) or "")
+    given = task.get("effort")
+    if route is None:
+        return str(given) if given else None
+    kind = kind if kind in table["jobs"] else infer_kind(task, table["jobs"])
+    wanted = str(route.get("efforts", {}).get(kind, route["effort"]))
+    if given is not None and given != wanted and task.get("mode") == "workspace-write":
+        raise ValueError(f"grok_effort_refused: writing and coding run at --effort {wanted} on this model, not {given} "
+                         "(config/job_routing.yaml, #3980)")
+    return str(given) if given else wanted
+
+
 def _pool(agent: str, model: str, label: str | None) -> str | None:
     meter = subscription_meter(agent, model=model, **{f"{agent}_account": label}
                                if agent in {"agy", "claude", "codex"} else {})
@@ -99,7 +119,8 @@ def _account(
             "verdict": None,
         }
     try:
-        default = default_account(agent)[0]
+        # Grok has one account: the one its pool's route names. The other agents have a default among several.
+        default = next(iter(rows)) if agent == "grok" else default_account(agent)[0]
     except (OSError, ValueError):
         return {"pool": None, "excluded": "default_unavailable"}
     preference = table["credit_preference"]
@@ -115,6 +136,9 @@ def _account(
         if (row.get("status") in ("near_cap", "unknown") or row.get("stale") is True or row.get("spend_allowed") is False
                 or (row.get("spend_down") is True and not pool_pace.funded(row))):
             return "no_capacity"
+        used = row.get("used_pct_exact")
+        if agent == "grok" and isinstance(used, (int, float)) and reserve_held(100.0 - used, row.get("owner_reserve_pct")):
+            return "owner_reserve"
         if limited and label != funded:
             deficit = pool_pace.measured_deficit(row)
             if deficit is None or deficit < 0:
@@ -182,6 +206,8 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
             excluded = None
             if model in table["never"] or model not in table["routes"] or catalog["models"][model]["lifecycle"] != "active":
                 excluded = "not_routable"
+            elif catalog["models"][model].get("modes") == []:
+                excluded = "model_not_open"
             elif job.get("pick") == "named" and model != named_model:
                 excluded = "not_named"
             elif for_review and catalog["models"][model]["family"] == catalog["models"][author]["family"]:

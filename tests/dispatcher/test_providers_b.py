@@ -41,7 +41,7 @@ def test_instruction_free_dispatch_delivers_trusted_core(tmp_path, monkeypatch, 
     brief = tmp_path / "brief"
     original = b'Inspect "this".\r\nPreserve brief bytes.\n'
     brief.write_bytes(original)
-    model = {"cursor": "grok-4.7-high", "grok": "grok-4.7"}.get(provider, "stub")
+    model = {"cursor": "grok-4.7-high", "grok": "xai-grok5"}.get(provider, "stub")
     spec = TaskSpec("core-delivery", provider, model, "high", mode, checkout, brief, tmp_path / "result")
     monkeypatch.setattr(agy_sandbox, "launcher", lambda spec, argv: argv)
     if provider == "agy":

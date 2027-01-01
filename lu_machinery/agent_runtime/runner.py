@@ -3981,7 +3981,7 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         if not default_model or not (is_kimi_seat(canonical_agent, model=default_model) or _closed(default_model)):
             return
         effective_model = default_model
-    from lu_machinery.review.model_catalog import retired_model_refusal
+    from lu_machinery.review.model_catalog import fast_variant_refusal, retired_model_refusal
 
     from .model_pause import _NATIVE_CLAUDE_ALIASES, _newest_claude
 
@@ -3993,7 +3993,11 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         if resolved is None:
             raise ValueError(f"Agent {agent_name!r}: cannot resolve native Claude model alias {effective_model!r}")
         check_model = resolved
-    refusal = retired_model_refusal(check_model) or _closed(check_model)
+    refusal = (fast_variant_refusal(canonical_agent, check_model) or retired_model_refusal(check_model)
+               or _closed(check_model))
+    if refusal is None and canonical_agent == "grok":
+        # This path knows neither the task's language nor its job kind, so it cannot hold the Ukrainian lock (#3980).
+        refusal = "GROK_DISPATCH_ONLY: an open Grok model runs only through `dispatch --agent grok`"
     if refusal:
         raise ValueError(f"Agent {agent_name!r}: {refusal}")
     if canonical_agent == "muse":

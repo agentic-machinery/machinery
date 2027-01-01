@@ -400,10 +400,12 @@ def test_unknown_activity_and_unknown_model():
     check_model_admission("agy", "claude-opus-5-5-high", "read-only", {}, b"")
     for pin in (
         "claude-opus-5-7", "claude-sonnet-5-7", "claude-fable-5-3", "claude-opus-5-7[1m]",
-        "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-build-fast",
+        "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-builds",
     ):
         with pytest.raises(ValueError, match=re.escape(unknown_model_refusal(pin))):
             check_model_admission("codex", pin, "read-only", {}, b"")
+    with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+        check_model_admission("codex", "grok-4.7-build-fast", "read-only", {}, b"")
     with pytest.raises(ValueError, match=re.escape(unknown_model_refusal("auto"))):
         check_model_admission("codex", "auto", "read-only", {}, b"")
 

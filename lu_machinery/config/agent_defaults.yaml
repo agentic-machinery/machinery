@@ -61,13 +61,14 @@ agents:
     default_model: gemini-4-hydrogen-medium
   grok:
     supported_efforts: [low, medium, high]
-    default_model: grok-4.7
-    default_effort: high
+    # The fleet's name for Grok 5 (#3980); the catalog holds the one line with the name the CLI lists.
+    default_model: xai-grok5
+    default_effort: medium
     allowed_models:
-      - grok-4.7
+      - xai-grok5
   grok-build:
-    default_model: grok-4.7
-    default_effort: high
+    default_model: xai-grok5
+    default_effort: medium
   deepseek:
     default_model: deepseek-v4.1-flash
     default_effort: high

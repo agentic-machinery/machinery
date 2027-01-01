@@ -531,6 +531,10 @@ class GrokBuildAdapter:
                 "(historical alias: `grok-build`)."
             )
         requested_model = model or self.default_model
+        from lu_machinery.review.model_catalog import fast_variant_refusal, grok_wire_model
+
+        if refusal := fast_variant_refusal("grok", requested_model):
+            raise ValueError(f"GrokBuildAdapter: {refusal}")
         allowed_models = _grok_allowed_models()
         if requested_model not in allowed_models:
             raise ValueError(
@@ -664,7 +668,8 @@ class GrokBuildAdapter:
                 for rule in review_deny_rules:
                     cmd.extend(["--deny", rule])
 
-            cmd.extend(["-m", requested_model])
+            # The catalog alone knows the CLI's own id for the model (#3980).
+            cmd.extend(["-m", grok_wire_model(requested_model) or requested_model])
             if effective_effort:
                 # The native Grok CLI accepts only low|medium|high.
                 cmd.extend(["--effort", effective_effort])

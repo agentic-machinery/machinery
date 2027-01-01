@@ -4,8 +4,9 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 from urllib.parse import unquote
 
@@ -38,6 +39,7 @@ from lu_machinery.review.model_catalog import (
     canonical_model_id,
     cursor_pinned_models,
     effort_refusal,
+    fast_variant_refusal,
     is_cursor_auto_selector,
     load_current_model_catalog,
     load_model_catalog,
@@ -212,6 +214,76 @@ def check_coordinator_model(agent: str, model: str) -> None:
     )
 
 
+# Path parts that hold Ukrainian lessons, articles and word data in any fleet repository.
+_UKRAINIAN_PATH_PARTS = frozenset({"curriculum", "wiki", "lexicon"})
+
+
+def _is_product_repo(repo: object) -> bool:
+    """Whether ``--repo`` (a key, an owner/name or nothing) names the default repository, the Ukrainian product."""
+    rows = git_credentials.repository_registry(git._fleet_repos_path())
+    return not repo or any(row.get("default") and repo in (key, row.get("github")) for key, row in rows.items())
+
+
+def _ukrainian_path(path: str, *, product: bool) -> bool:
+    """Whether ``path`` is Ukrainian content, or in the product repository a folder that holds some."""
+    from lu_machinery.agent_runtime.mechanical_admission import CYRILLIC
+    from lu_machinery.fleet.claude_account_lane import no_claude_account
+    from lu_machinery.review.reviewer_resolver import (
+        UKRAINIAN_CONTENT_PATHS,
+        ResolverInputs,
+        is_ukrainian_content_change,
+    )
+
+    parts = PurePosixPath(path).parts
+    if set(parts) & _UKRAINIAN_PATH_PARTS or CYRILLIC.search(path):
+        return True
+    if product and any(PurePosixPath(pattern).parts[:len(parts)] == parts for pattern in UKRAINIAN_CONTENT_PATHS):
+        return True
+    return is_ukrainian_content_change(ResolverInputs(
+        author_model="", claude_account=no_claude_account(), owned_paths=(PurePosixPath(path).as_posix(),)))
+
+
+def _is_grok(model: str | None) -> bool:
+    catalog = load_model_catalog()
+    return bool(catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai")
+
+
+def check_grok_language(model: str | None, options: dict, *, kind: object = None, paths: Iterable[str] = ()) -> None:
+    """Refuse every Ukrainian task for a Grok model, in every mode (#3980).
+
+    The task's profile, lane, family and track, its job kind and every path it names decide. ``paths`` adds the
+    files of a change it only reads. A brief's own words are not judged here: the rules cover those.
+    """
+    if not _is_grok(model):
+        return
+    from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+
+    named = [*paths]
+    for field in ("owned_path", "research_owned_path", "read_path", "input"):
+        value = options.get(field)
+        # A provider's or a peer's second check has the lists as text; main has judged them already.
+        named += [item for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
+    product = _is_product_repo(options.get("repo"))
+    found = next((path for path in named if _ukrainian_path(path, product=product)), None)
+    if found is None and not is_ukrainian_content_task(options) and not str(kind or "").startswith("ukrainian"):
+        return
+    where = f" ({found})" if found is not None else ""
+    raise ValueError(f"GROK_UKRAINIAN_REFUSED: no Grok model writes, reviews or judges Ukrainian content{where}. "
+                     "Use a seat of the Ukrainian route (agents_extensions/shared/rules/model-assignment.md, #3980)")
+
+
+def check_grok_read(model: str | None, repo: Path, head: str, options: dict) -> None:
+    """Refuse a Grok reading of a commit whose change against the default branch has Ukrainian content."""
+    if not _is_grok(model):
+        return
+    from lu_machinery.review.record_cf_verdict import default_branch_review_base
+
+    _tip, base = default_branch_review_base(repo, head)
+    names = git._git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, raw=True)
+    # The files themselves decide here, never a folder above them.
+    check_grok_language(model, {**options, "repo": "change"}, paths=[name for name in names.split("\0") if name])
+
+
 _REPEATABLE_SELECTORS = frozenset({"subject_seat", "subject_family", "review_subject_seats", "review_subject_families"})
 
 
@@ -228,6 +300,9 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.review.language_lane import is_ukrainian_review, language_lane_enabled
 
+    # First, and on the spelling as given: identity lookup drops what asks for the fast variant.
+    if refusal := fast_variant_refusal(agent, model):
+        raise ValueError(refusal)
     catalog = load_model_catalog()
     # C-5307 restores an explicit review pin, not Cursor Auto or other catalog ids.
     if agent == "cursor" and not (cursor_pinned_models(catalog) or CURSOR_APPROVED_WIRE_PINS):
@@ -265,6 +340,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         raise ValueError(refusal)
     if refusal := mode_refusal(identity, mode, catalog):
         raise ValueError(refusal)
+    check_grok_language(identity, options)
     if not red_team_only:
         # Coordinator roles are checked at turn entry. Infer review from every review flag, --risk,
         # --review-mode, --language-lane, the subject selectors and a review research role.
@@ -962,7 +1038,7 @@ def check_worklist_job(agent: str, model: str, mode: str, kind: object, paths: o
     """Check queue metadata on both sides of the CLI boundary without selecting a route."""
     from lu_machinery.dispatcher import brief_gate, job_routing
 
-    if agent not in {"agy", "claude", "codex"} or mode not in {"read-only", "workspace-write"}:
+    if agent not in {"agy", "claude", "codex", "grok"} or mode not in {"read-only", "workspace-write"}:
         raise ValueError("invalid_worklist_route")
     if (not isinstance(paths, list) or bool(paths) != (mode == "workspace-write")
             or any(not isinstance(p, str) or not brief_gate._literal(p) or "[" in p or "]" in p for p in paths)

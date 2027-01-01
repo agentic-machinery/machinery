@@ -1339,6 +1339,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         from lu_machinery.dispatcher.providers.agy import transport_model
 
         args.model = transport_model(args.model)
+    if agent == "grok":
+        from lu_machinery.dispatcher import job_routing
+
+        with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+            checks.check_grok_language(args.model, vars(args), kind=observation["kind"])
+            args.effort = job_routing.grok_effort(args.model, observation["kind"], vars(args))
     # An unknown Claude account label reaches admission, which refuses it typed (claude_account_unknown).
     if agent not in providers.PROVIDERS:
         aliases = ", ".join(f"{name}={target}" for name, target in aliases_map.items())
@@ -2003,6 +2009,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 )
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
+        if agent == "grok" and args.mode == "read-only" and not args.cwd:
+            checks.check_grok_read(args.model, repo, sha, vars(args))
     push_gate = None
     if args.mode == "workspace-write" and placement_config.push_gates is not None:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):

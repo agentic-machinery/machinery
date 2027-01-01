@@ -101,7 +101,10 @@ def test_authorities_have_one_native_holder_per_family():
         (CURRENT_OPUS, "anthropic", "native_claude"),
         ("gemini-4-neon", "google", "agy"),
         ("gemini-4-neon", "google", "agy"),
+        # #3980: the fourth member. Until its name is observed it has no vote and the other three decide.
+        ("xai-grok5", "xai", "native_grok"),
     ]
+    assert [row.exclusion_reasons for row in result.candidates if row.family == "xai"] == [("model_not_open",)]
     assert [row.route_name for row in result.candidates if row.family == "openai"] == ["native_b", "native"]
     assert all(row.decision_reference and row.qualification_reference is None for row in result.candidates)
     # Excluding any council member's author family must still leave the other two independent families eligible.

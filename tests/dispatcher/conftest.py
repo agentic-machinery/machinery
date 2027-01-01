@@ -77,6 +77,15 @@ def grok_open(hermetic_monitor) -> None:
 
 
 @pytest.fixture
+def grok5_open(hermetic_monitor) -> None:
+    """Grok 5 as it is once its name is entered: the made-up names here stand for the ones its CLI will show."""
+    override = Path(os.environ["LU_CONFIG_DIR"]) / "model_catalog.yaml"
+    override.write_text("models:\n  xai-grok5:\n    observed_name: {selector: made-up-selector, reported: made-up-report}\n",
+                        encoding="utf-8")
+    override.chmod(0o600)
+
+
+@pytest.fixture
 def sources_product_root(configured_roots, tmp_path_factory, monkeypatch):
     """Keep Sources MCP data local to these dispatcher cases, away from other tranches."""
     from lu_machinery.review import product_hooks

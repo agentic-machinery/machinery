@@ -220,6 +220,7 @@ def expanded_legacy_view(catalog: dict[str, Any] | None = None) -> dict[str, Any
     for model in result["models"].values():
         model.pop("routing_wire_ids", None)
         model.pop("agy_selector", None)
+        model.pop("observed_name", None)
     for key in ("seats", "roles", "routing_schema_version", "agy", "muse_models"):
         result.pop(key, None)
     result["schema_version"] = CATALOG_SCHEMA_VERSIONS["legacy"]
@@ -542,6 +543,8 @@ def _resolve_role(
             exclusions.append("subject_family_excluded")
         if model_id in unavailable_models:
             exclusions.append("model_unavailable")
+        if "observed_name" in model and model["observed_name"] is None:
+            exclusions.append("model_not_open")
         if not set(context.get("required_capabilities", [])) <= set(route.get("capabilities", [])):
             exclusions.append("required_capability_missing")
         if context.get("isolation_required") and "isolation" not in route.get("capabilities", []):

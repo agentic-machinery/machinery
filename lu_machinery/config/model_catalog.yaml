@@ -1244,6 +1244,29 @@ models:
     weaknesses: [superseded_as_default_by_3_7_flash, not_default_critical_authority]
     sources:
       - https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash
+  # Grok 5 (#3980). The key is the fleet's own name, not xAI's: nobody has seen the real one yet.
+  xai-grok5:
+    family: xai
+    tier: frontier_authority
+    lifecycle: active
+    # The one place for the real name. null: not open yet, every start is refused. When `grok models` lists it, write
+    # {selector: "<id in grok models>", reported: "<model named in a real run's record>"}. See docs/runbooks/grok-5.md.
+    observed_name: null
+    routing_wire_ids: {native_grok: xai-grok5}  # the selector above replaces it
+    roles: [coding, implementation, architecture, consequential_advisory, advisory, recon]
+    transports: [native_grok]
+    modes: [read-only, workspace-write]
+    # Medium: all writing and coding. High: advice, council and second reviews. Low: coordination.
+    efforts: [low, medium, high]
+    strengths: [agentic_coding, independent_model_family]
+    weaknesses: [subscription_shared_with_the_bot, review_qualification_pending, no_ukrainian_work]
+    notes: >-
+      Decision 2027-01-01 (#3980): coding, second reviews of code and infrastructure, research, recon, advice and the
+      council. Never Ukrainian writing, review or judgment. It runs only through `dispatch --agent grok`. Every fast
+      variant is refused by name on the Grok program and on Cursor. It is no reviewer of record until the count of its
+      first 20 second reviews is decided (review_scheduler.endpoints.grok.formal_review_eligible).
+    sources:
+      - https://docs.x.ai/docs/models
   grok-4.7:
     family: xai
     tier: frontier_authority
@@ -1802,6 +1825,19 @@ seats:
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high
         review_profiles: [code, infra]
         capabilities: [code_review]
+  # The council's fourth member (#3980). Without an observed name the council has its three other members.
+  xai_frontier:
+    model_id: xai-grok5
+    bindings:
+    - design_approval
+    priority: 110
+    decision_reference: issue:#3980
+    routes:
+      native:
+        effort: high
+        route: grok
+        transport: native_grok
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high
   openai_advisor:
     model_id: gpt-6.3-astra
     fallback_seat: openai_frontier

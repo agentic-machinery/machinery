@@ -10,7 +10,7 @@ def test_cursor_routing_pins_accept_only_the_exact_grok_wire_pin():
         apply_cursor_model_pins("grok-4.7")
 
 def test_cursor_routing_pins_grok_refusal():
-    with pytest.raises(ModelCatalogError, match="CURSOR_MODEL_NOT_APPROVED"):
+    with pytest.raises(ModelCatalogError, match="FAST_MODEL_REFUSED"):
         apply_cursor_model_pins("grok-4.7[fast]")
     with pytest.raises(ModelCatalogError, match="CURSOR_MODEL_NOT_APPROVED"):
         apply_cursor_model_pins("grok-4.7-build")

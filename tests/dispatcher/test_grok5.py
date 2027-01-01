@@ -1,0 +1,272 @@
+"""Grok 5 in the fleet (#3980): one line opens it; no fast variant and no Ukrainian work ever reach it."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.agent_runtime import runner
+from lu_machinery.api import runtime_router, subscriptions
+from lu_machinery.config_layer import load_config
+from lu_machinery.config_layer.agent_defaults import grok_allowed_models
+from lu_machinery.dispatcher import admission, checks, job_routing
+from lu_machinery.dispatcher.providers import grok
+from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.orchestration import dispatch_admission as adm
+from lu_machinery.review import model_catalog as mc
+from lu_machinery.review.role_resolution import resolve_role
+from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_providers_c import NATIVE_GROK_BANNER, _cursor_cli
+
+GROK5 = "xai-grok5"
+NOW = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
+pytestmark = pytest.mark.usefixtures("hermetic_monitor")
+
+
+def admit(agent: str, model: str, mode: str = "workspace-write", **options) -> None:
+    checks.check_model_admission(agent, model, mode, options, b"brief")
+
+
+def observe(selector: str, reported: str) -> None:
+    path = Path(os.environ["LU_CONFIG_DIR"]) / "model_catalog.yaml"
+    path.write_text(json.dumps({"models": {GROK5: {"observed_name": {"selector": selector, "reported": reported}}}}))
+    path.chmod(0o600)
+
+
+def test_without_its_observed_name_no_path_starts_it_and_the_council_has_three_members():
+    """Defect class: a model nobody has seen is started under a guessed name, or holds a vote it cannot give."""
+    for mode in ("read-only", "workspace-write"):
+        with pytest.raises(ValueError, match="not open yet"):
+            admit("grok", GROK5, mode)
+    with pytest.raises(ValueError, match="not open yet"):
+        runner._refuse_retired_launch_model("grok", None, None)
+    rows = resolve_role("designated_authorities", purpose="inspect").candidates
+    assert {row.family for row in rows if not row.exclusion_reasons} == {"openai", "anthropic", "google"}
+    assert choose("hard_code")["candidates"][GROK5] == {"excluded": "model_not_open"}
+    assert subscriptions.is_watch_only("Grok bot") and "Grok bot" not in subscriptions.shown_pool_ids()
+    assert runtime_router._closed_agent({"allowed_models": sorted(grok_allowed_models())})
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_the_one_line_opens_every_path_under_the_observed_name(tmp_path):
+    """Defect class: after the name is entered, one reader still refuses it, starts another id or does not know its report."""
+    for model in (GROK5, "made-up-selector"):
+        for mode in ("read-only", "workspace-write"):
+            admit("grok", model, mode)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("work\n")
+    env = {"PATH": str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok"))}
+    for mode in ("read-only", "workspace-write"):
+        argv = grok.build(TaskSpec("t", "grok", GROK5, None, mode, tmp_path, prompt, tmp_path / "final"), env).argv
+        assert (argv[argv.index("-m") + 1], argv[argv.index("--effort") + 1]) == ("made-up-selector", "medium")
+        assert argv.count("--no-subagents") == 1  # the CLI's own helper may run on a fast model
+    assert mc.canonical_model_id("made-up-report") == GROK5
+    assert mc.runtime_model_matches_requested("made-up-selector", "made-up-report")
+    rows = resolve_role("designated_authorities", purpose="inspect").candidates
+    assert {row.family for row in rows if not row.exclusion_reasons} == {"openai", "anthropic", "google", "xai"}
+    assert next(row for row in rows if row.family == "xai").argv[-4:] == ("--model", "made-up-selector", "--effort", "high")
+    assert not subscriptions.is_watch_only("Grok bot") and "Grok bot" in subscriptions.shown_pool_ids()
+    assert not runtime_router._closed_agent({"allowed_models": sorted(grok_allowed_models())})
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_it_runs_only_through_dispatch_and_reviews_nothing_of_record():
+    """Defect class: a second launch path skips the language lock, or a second reading becomes the review of record."""
+    with pytest.raises(ValueError, match="GROK_DISPATCH_ONLY"):
+        runner._refuse_retired_launch_model("grok", GROK5, None)
+    with pytest.raises(ValueError, match="holds no review"):
+        admit("grok", GROK5, "read-only", review_profile="code", risk="low", pr="12", branch="claude/x")
+    admit("grok", GROK5, "read-only", research_role="advisory", pinned_head="a" * 40)  # the second reading
+
+
+@pytest.mark.usefixtures("grok5_open")
+@pytest.mark.parametrize(("agent", "model"), [
+    ("grok", "made-up-selector-fast"), ("grok", "made-up-selector[fast=true]"), ("grok", "MADE-UP-FAST-SELECTOR"),
+    ("grok", "grok-4.7-build-fast"), ("cursor", "composer-2.5-fast"), ("cursor", "grok-4.7-high-fast"),
+    ("opencode", "xai/grok-4.7-fast"),
+])
+def test_every_fast_variant_is_refused_by_name(agent, model):
+    """Defect class: a fast variant passes as its standard model, because identity lookup drops what makes it fast."""
+    with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+        admit(agent, model)
+    with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+        runner._refuse_retired_launch_model(agent, model, None)
+
+
+def test_a_fast_name_of_another_provider_is_not_this_locks_business():
+    assert mc.fast_variant_refusal("claude", "claude-opus-5-6") is None
+    assert mc.fast_variant_refusal("agy", "some-fast-model") is None
+
+
+@pytest.mark.parametrize(("selector", "reported"), [("made-up-fast", "made-up"), ("made-up", "made-up-fast")])
+def test_no_configuration_can_lead_to_a_fast_variant(tmp_path, selector, reported):
+    """Defect class: the observed name or a default is itself a fast variant, so every start is one."""
+    raw = load_config("model_catalog.yaml").data
+    raw["models"][GROK5]["observed_name"] = {"selector": selector, "reported": reported}
+    with pytest.raises(mc.ModelCatalogError, match="must not name a fast variant"):
+        mc.validate_catalog(raw)
+    for agent in ("grok", "cursor"):
+        defaults = load_config("agent_defaults.yaml").data
+        defaults["agents"][agent]["default_model"] = "made-up-fast"
+        path = tmp_path / "agent_defaults.yaml"
+        path.write_text(json.dumps(defaults, default=str))
+        with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+            load_config(path.name, base_path=path)
+
+
+def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied():
+    """Defect class: the provider swaps in a fast model for part of the run and the task still counts as done."""
+    def stream(usage):
+        frames = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}},
+                  {"type": "result", "subtype": "success", "result": "Done.", "stop_reason": "end_turn",
+                   "stopReason": "end_turn", "modelUsage": {name: {"modelCalls": 1} for name in usage}}]
+        return "".join(json.dumps(frame) + "\n" for frame in frames)
+
+    assert grok.parse(stream(["made-up-report"]), "", 0, None).error is None
+    for usage in (["made-up-fast"], ["made-up-report", "made-up-fast"]):
+        assert "fast_model_reported" in (grok.parse(stream(usage), "", 0, None).error or "")
+
+
+@pytest.mark.usefixtures("grok5_open")
+@pytest.mark.parametrize("options", [
+    {"review_profile": "ukrainian"}, {"language_lane": "uk"}, {"research_task_family": "ukrainian-authoring"},
+    {"research_track": "l2-uk-en"}, {"owned_path": ["curriculum/l2-uk-en/a1/x.md"]}, {"owned_path": ["wiki/x.md"]},
+    {"owned_path": ["scripts"]}, {"owned_path": ["."]}, {"repo": "machinery", "owned_path": ["docs/слово.md"]},
+    {"read_path": ["site/src/lib/lexicon/a.ts"]},
+])
+def test_no_ukrainian_task_reaches_it_in_any_mode(options):
+    """Defect class: only review-typed runs are checked, so Ukrainian writing or advice starts on it."""
+    for mode in ("read-only", "workspace-write"):
+        with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+            admit("grok", GROK5, mode, **options)
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_the_language_lock_leaves_code_english_lessons_and_other_models_alone():
+    admit("grok", GROK5, repo="machinery", owned_path=["docs", "lu_machinery/api"])
+    admit("grok", GROK5, repo="kube-dojo", owned_path=["src/content/docs/k8s/intro.md"])
+    checks.check_grok_language("gemini-4-neon", {"owned_path": ["curriculum/l2-uk-en/a1/x.md"]})
+    with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+        checks.check_grok_language(GROK5, {}, kind="ukrainian_writing")
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_a_second_reading_is_refused_when_the_change_itself_is_ukrainian(tmp_path, monkeypatch):
+    """Defect class: the brief names only a commit, and the change behind it holds Ukrainian lessons."""
+    from lu_machinery.review import record_cf_verdict
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+
+    def commit(name: str) -> str:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+        run_git(repo, "add", "-A")
+        run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")
+        return run_git(repo, "rev-parse", "HEAD").strip()
+
+    base = commit("README.md")
+    code = commit("scripts/tool.py")
+    lesson = commit("curriculum/l2-uk-en/a1/x.md")
+    monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, _head: (base, base))
+    checks.check_grok_read(GROK5, repo, code, {})
+    with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+        checks.check_grok_read(GROK5, repo, lesson, {})
+
+
+@pytest.mark.parametrize(("task", "kind", "effort"), [
+    ({"mode": "workspace-write"}, None, "medium"), ({"mode": "workspace-write"}, "hard_code", "medium"),
+    ({"mode": "workspace-write", "owned_path": ["lu_machinery/dispatcher/checks.py"]}, None, "medium"),
+    ({"mode": "read-only", "research_role": "advisory"}, None, "high"), ({"mode": "read-only"}, "council", "high"),
+    ({"mode": "read-only", "pr": "12", "research_role": "review"}, None, "high"), ({"mode": "read-only"}, None, "medium"),
+])
+def test_an_omitted_effort_follows_the_kind_of_job(task, kind, effort):
+    assert job_routing.grok_effort(GROK5, kind, task) == effort
+
+
+def test_writing_has_one_effort_and_another_one_is_refused():
+    """Defect class: hard code quietly runs at high, which costs the shared pool and breaks the decision."""
+    with pytest.raises(ValueError, match="grok_effort_refused"):
+        job_routing.grok_effort(GROK5, None, {"mode": "workspace-write", "effort": "high"})
+    assert job_routing.grok_effort(GROK5, None, {"mode": "read-only", "effort": "high"}) == "high"
+
+
+def grok_pool(used: float, **row) -> dict:
+    return {"route": {"agent": "grok", "account": "bot"}, "status": "cool", "used_pct": used, "used_pct_exact": used,
+            "weekly_resets_at": (NOW + timedelta(hours=66)).isoformat(), "target_reason": "reset",
+            "window_started_at": (NOW - timedelta(hours=102)).isoformat(), "spend_allowed": True,
+            "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.2, "pace_deficit_pct_per_hour": 0.8,
+            "owner_reserve_pct": 15, **row}
+
+
+def choose(kind: str, **pools) -> dict:
+    budget = {"generated_at": NOW.isoformat(), "pools": {name.replace("_", ":"): row for name, row in pools.items()}}
+    return job_routing.choose(kind, job_routing.load_table(), mc.load_model_catalog(), budget, now=NOW)
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_the_router_offers_it_from_its_own_pool_until_the_bots_share(monkeypatch):
+    """Defect class: a one-account agent borrows another agent's default account and is never offered, or takes all."""
+    def unreadable(_agent):
+        raise ValueError("another agent's account file")
+
+    monkeypatch.setattr(admission, "default_account", unreadable)
+    for kind in ("hard_code", "everyday_code", "security_code", "advice", "fact_gathering"):
+        assert (choose(kind, grok=grok_pool(30.0))["model"], choose(kind, grok=grok_pool(30.0))["pool"]) == (GROK5, "grok")
+    assert choose("hard_code", grok=grok_pool(85.0))["model"] is None
+    for kind in ("machinery_security_code", "ukrainian_writing", "ukrainian_review", "code_review"):
+        assert GROK5 not in choose(kind, grok=grok_pool(30.0))["candidates"]
+
+
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+@pytest.mark.parametrize(("used", "reset_h", "held"), [(84.9, 66, False), (85.0, 66, True), (97.0, 66, True), (97.0, -1, False)])
+def test_fleet_runs_stop_at_the_bots_share_of_the_week(mode, used, reset_h, held):
+    """Defect class: fleet runs use the last of the shared pool and the bot stops."""
+    row = grok_pool(used, weekly_resets_at=(NOW + timedelta(hours=reset_h)).isoformat())
+    budget = {"generated_at": NOW.isoformat(), "pools": {"grok": row}}
+    scan = SimpleNamespace(meter_recently_rate_limited=False, live_on_meter=0, last_meter_launch_age_s=None)
+    limits = adm.load_thresholds()
+    check = (adm._worker_meter_check("grok+cursor", budget, None, NOW, limits, scan, False, agent="grok")
+             if mode == "workspace-write"
+             else adm._read_only_meter_check("grok+cursor", budget, None, NOW, limits, scan, agent="grok"))
+    assert (check is not None and check.defer == adm.MeterDefer.OWNER_RESERVE) is held
+    if held:
+        assert "kept for the bot" in check.clause()
+
+
+@pytest.mark.parametrize("grok_row", [None, {}, {"used_pct_exact": None}, {"used_pct_exact": "x", "weekly_resets_at": 3}])
+def test_an_unreadable_grok_meter_and_another_pools_level_hold_nobody_else(monkeypatch, grok_row):
+    """Defect class: the new reserve, or a missing Grok reading, changes how another pool is judged."""
+    full = {"used_pct_exact": 99.0, "weekly_resets_at": (NOW + timedelta(hours=5)).isoformat(), "owner_reserve_pct": 15}
+    others = ("claude:a", "claude:b", "codex:a", "codex:b", "agy:gemini", "agy:gemini:b", "agy:claude_gpt")
+    budget = {"generated_at": NOW.isoformat(), "pools": {**{name: full for name in others}, "grok": grok_row}}
+    # Also if somebody gives another pool such a number: its admission stays as it was.
+    models = {"subscription_pools": {name: {"owner_reserve_pct": 15} for name in (*others, "grok")}}
+    monkeypatch.setattr(subscriptions, "read_pace_config", lambda: models)
+    for meter in (*others, "grok+cursor"):
+        assert not adm._owner_reserve_reached(meter, budget, NOW), meter
+    assert not adm._owner_reserve_reached("grok+cursor", None, NOW)
+
+
+def test_only_the_grok_pool_has_a_reserve():
+    pools = subscriptions.read_pace_config()["subscription_pools"]
+    assert {name: row["owner_reserve_pct"] for name, row in pools.items() if row.get("owner_reserve_pct")} == {"grok": 15}
+
+
+def test_the_monitor_serves_the_route_of_every_paced_pool_whole():
+    """One half route in the served budget and the dispatcher ranks no Claude, Codex or AGY account any more."""
+    from lu_machinery.api import state_router, subscriptions
+    from lu_machinery.dispatcher import pool_pace
+
+    config = subscriptions.pace_config_or_none()
+    routes = {pool: row["route"] for key in ("subscription_pools", "credit_pools") for pool, row in config[key].items()}
+    served = {pool: {"route": state_router._public_route(route)} for pool, route in routes.items()}
+    assert {pool: row["route"] for pool, row in served.items()} == routes
+    assert set(pool_pace._routes("claude", {"pools": served}) or {}) >= {"a", "b"}

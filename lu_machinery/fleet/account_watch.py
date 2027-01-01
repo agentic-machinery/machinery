@@ -60,7 +60,7 @@ OVERSPEND_RATIO, OVERSPEND_MIN_PP_PER_H = 1.5, 2.0
 # Waste: an idle pool that now needs at least this burn, sustained, to use its allowance before the refill.
 # An even weekly pace is 0.6 pp/h, so a pool that merely has not started yet stays quiet.
 WASTE_REQUIRED_PP_PER_H = 1.0
-# A pool that is only watched (subscriptions.WATCH_ONLY_POOLS) is reported when it ends more than this before its reset.
+# A pool that is only watched (subscriptions.watch_only_pools) is reported when it ends more than this before its reset.
 EARLY_END_S = 86400.0
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -995,6 +995,7 @@ def tick(
                 note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
+        watch_only = subscriptions.watch_only_pools()
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
         hold_s = _verdict_hold_seconds(config)
         verdicts = pool_pace.pool_verdicts(pools_map, now)
@@ -1016,7 +1017,7 @@ def tick(
                 )
             if fc["projected_left_pct"] is not None:
                 last_forecasts[pool] = fc["projected_left_pct"]
-            if pool in subscriptions.WATCH_ONLY_POOLS:
+            if pool in watch_only:
                 if (ends := early_end(row)) is not None:
                     name = next(name for name, pool_id in subscriptions.POOL_IDS.items() if pool_id == pool)
                     key = _canonical_window_key(state, pool, row.get("weekly_resets_at"))

@@ -315,6 +315,7 @@
   "tests/dispatcher/test_dispatch_card_gate.py": 4.326,
   "tests/dispatcher/test_drive_epic_review_docs.py": 30.364,
   "tests/dispatcher/test_environment.py": 98.383,
+  "tests/dispatcher/test_grok5.py": 12.0,
   "tests/dispatcher/test_installed_dispatch_linked_worktree.py": 8.064,
   "tests/dispatcher/test_opencode_provider.py": 0.861,
   "tests/dispatcher/test_pool_selector.py": 1.253,
