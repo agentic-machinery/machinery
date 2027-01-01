@@ -4244,12 +4244,13 @@ def _pace_sign_in(
             "reason": str(login_row.get("reason_code") or "signed_out"),
         })
     if logged_in is not True:
+        reason = str(login_row.get("reason_code") or "probe_failed")
         return _finish({
-            "status": "unknown",
+            "status": "not_checked" if reason == account_logins.GROK_NOT_CHECKED else "unknown",
             "logged_in": None,
             "expires_at": None,
-            "problem": True,
-            "reason": str(login_row.get("reason_code") or "probe_failed"),
+            "problem": reason != account_logins.GROK_NOT_CHECKED,
+            "reason": reason,
         })
     exp_dt = subscriptions._moment(login_row.get("expires_at"))
     if exp_dt is None:
@@ -4392,6 +4393,7 @@ def compute_account_pace(
     recent_avg_workers: float | None = None,
     has_credit_pool: bool = False,
     has_fallback: bool | None = None,
+    shared_use: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One active subscription account's weekly pace, with the pool's own forecast (``unspent_headroom``).
 
@@ -4735,6 +4737,8 @@ def compute_account_pace(
         "plan": _pace_plan(panel_values.mapping(row.get("plan"))),
         "sign_in": sign_in,
         "reading": reading,
+        "owner_reserve_pct": panel_values.number(verdict.get("owner_reserve_pct")),
+        **({"shared_use": dict(shared_use)} if shared_use is not None else {}),
     }
 
 
@@ -4749,6 +4753,7 @@ def build_pace_snapshot(
     pool_states: Mapping[str, Mapping[str, Any]] | None = None,
     logins: Mapping[str, Any] | None = None,
     credit_pools: list[dict[str, Any]] | None = None,
+    tasks_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build the compact per-account weekly pace projection from cached reader state only."""
     current_time = (now or datetime.now(UTC)).astimezone(UTC)
@@ -4793,6 +4798,7 @@ def build_pace_snapshot(
     burn_pools = panel_values.mapping(panel_values.mapping(burn_snapshot).get("pools"))
 
     active_pools = subscriptions.paced_pool_ids()
+    resolved_tasks = tasks_dir if tasks_dir is not None else (ctx.roots.batch_state_dir / "tasks" if ctx is not None else None)
     plan_credit_accounts = {
         str(model["account"])
         for model in panel_values.mapping(panel_values.mapping(pace_cfg).get("credit_pools")).values()
@@ -4823,6 +4829,10 @@ def build_pace_snapshot(
             recent_burn, recent_workers = _recent_pool_burn_inputs(
                 panel_values.mapping(burn_pools.get(pool_id))
             )
+            shared_use = (
+                subscriptions.grok_shared_use(row, states.get(pool_id), now=current_time, tasks_dir=resolved_tasks)
+                if pool_id == subscriptions.GROK_POOL else None
+            )
             accounts.append(
                 compute_account_pace(
                     account_name,
@@ -4839,6 +4849,7 @@ def build_pace_snapshot(
                     recent_avg_workers=recent_workers,
                     has_credit_pool=account_name in plan_credit_accounts,
                     has_fallback=fallbacks.get(pool_id, False),
+                    shared_use=shared_use,
                 )
             )
 

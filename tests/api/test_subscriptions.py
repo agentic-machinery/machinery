@@ -585,3 +585,79 @@ assert.doesNotMatch([...tonight.google.slice(0, 7), ...tonight.google.slice(8)].
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
+    seed: Seed, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class (#3980): open Grok hides shared ownership, turns unknown share into zero, or ignores sign-out."""
+    seed(1, used=45.0)
+    monkeypatch.setattr(subscriptions, "grok_is_open", lambda: True)
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    t0, t1, t2 = _NOW - timedelta(hours=3), _NOW - timedelta(hours=2), _NOW - timedelta(hours=1)
+    # 0% -> 15% (bot only), 15% -> 35% (agent run), 35% -> 45% (bot only): agents=20%, bot & others=~25%.
+    history = [(0.0, _RESET, t0), (15.0, _RESET, t1), (35.0, _RESET, t2), (45.0, _RESET, _NOW - timedelta(minutes=1))]
+    monkeypatch.setattr(subscriptions, "_quota_history", lambda pool: history if pool == "grok" else [])
+    (tasks_dir / "grok-run-1.json").write_text(json.dumps({
+        "task_id": "grok-run-1", "run_nonce": "n1", "agent": "grok", "model": "xai-grok5", "effort": "medium",
+        "status": "done", "started_at": _iso(t1 + timedelta(minutes=5)), "finished_at": _iso(t2 - timedelta(minutes=5)),
+        "usage": {"input_tokens": 20000, "cached_input_tokens": 5000, "output_tokens": 5000},
+    }), encoding="utf-8")
+    pace = state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks_dir)
+    grok = next(row for row in pace["accounts"] if row["pool"] == "grok")
+    assert grok["watch_only"] is False and grok["owner_reserve_pct"] == 15.0
+    assert grok["shared_use"] == {
+        "status": "ok", "account_label": "Grok bot & agents", "total_used_pct": 45.0, "owner_reserve_pct": 15.0,
+        "agents_used_pct": 20.0, "bot_and_others_used_pct": 25.0,
+        "estimated": True, "source": "pool_burn_attribution", "reason": None,
+    }
+    # An unmeasured/live run makes the shares unknown, never zero.
+    (tasks_dir / "grok-run-2.json").write_text(json.dumps({
+        "task_id": "grok-run-2", "run_nonce": "n2", "agent": "grok", "model": "xai-grok5",
+        "status": "running", "started_at": _iso(_NOW - timedelta(minutes=10)),
+    }), encoding="utf-8")
+    unk = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")
+    assert (unk["shared_use"]["status"], unk["shared_use"]["agents_used_pct"], unk["shared_use"]["bot_and_others_used_pct"]) == (
+        "unknown", None, None)
+    # Render both Home (machinery.js) and Subscriptions (subscriptions.html) for known shares, unknown shares & sign-ins.
+    script = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]), subsHtml = fs.readFileSync(process.argv[2], "utf8");
+const {pace, unkPace, now} = JSON.parse(fs.readFileSync(0, "utf8"));
+const inline = subsHtml.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
+const {renderAccounts} = new Function("Machinery", inline.split("\nlet ownReports")[0] + "\nreturn {renderAccounts};")(Machinery);
+const at = Date.parse(now), rd = {receivedAt: at, ageHeader: "0"};
+for (const html of [Machinery.renderPaceTable(pace, rd, at), renderAccounts(pace, rd, at)]) {
+  assert.match(html, /Grok bot &amp; agents/);
+  assert.match(html, /15\s*%.*Grok bot|Reserve for Grok bot: 15 %/);
+  assert.match(html, /Our agents: 20\s*%/);
+  assert.match(html, /Grok bot and others.*25\s*%/);
+  assert.match(html, /estimate/i);
+}
+for (const html of [Machinery.renderPaceTable(unkPace, rd, at), renderAccounts(unkPace, rd, at)]) {
+  assert.match(html, /Our agents: unknown/);
+  assert.match(html, /Grok bot and others.*unknown/);
+  assert.doesNotMatch(html, /Our agents: 0\s*%|Grok bot and others.*~0\s*%/);
+}
+// With owner_reserve_pct 0, omit the reserve text cleanly with no trailing separator gap.
+const zeroRes = {...pace.accounts[0], owner_reserve_pct: 0, shared_use: {...pace.accounts[0].shared_use, owner_reserve_pct: 0}};
+for (const html of [Machinery.renderPaceTable({...pace, accounts: [zeroRes]}, rd, at), renderAccounts({...pace, accounts: [zeroRes]}, rd, at)]) {
+  assert.doesNotMatch(html, /reserve|·\s*</i);
+}
+// Sign-in counts Grok once watch_only is false, and renders not_checked without flagging an error.
+const outLogins = {accounts: [{account: "Grok", logged_in: false}]};
+assert.equal(Machinery.summarizeSubscriptions({providers: [{accounts: [{account: "Grok bot", watch_only: true}]}]}, outLogins).signedOut, 0);
+assert.equal(Machinery.summarizeSubscriptions({providers: [{accounts: [{account: "Grok bot", watch_only: false}]}]}, outLogins).signedOut, 1);
+const ncRow = {...pace.accounts[0], sign_in: {status: "not_checked", logged_in: null, reason: "not_checked"}};
+assert.match(Machinery.renderPaceTable({...pace, accounts: [ncRow]}, rd, at), /not checked/);
+assert.match(renderAccounts({...pace, accounts: [ncRow]}, rd, at), /not checked/);
+"""
+    unk_pace = {**pace, "accounts": [unk]}
+    result = subprocess.run(
+        ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
+         str(machinery_path("api/dashboards/subscriptions.html"))],
+        input=json.dumps({"pace": {**pace, "accounts": [grok]}, "unkPace": unk_pace, "now": _iso(_NOW)}),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr

@@ -482,7 +482,7 @@ def _weekly_limit(
     reading, weekly = panel_values.mapping(row.get("reading")), panel_values.mapping(row.get("weekly"))
     read_dt = subscriptions._moment(reading.get("read_at"))
     age_s = max(0.0, (now - read_dt).total_seconds()) if read_dt is not None else None
-    item = _limit_base(f"{pool}:weekly", pool, name, "weekly", "Weekly", unit="pct", comes_back_kind="reset",
+    item = _limit_base(f"{pool}:weekly", pool, subscriptions.account_display_name(name), "weekly", "Weekly", unit="pct", comes_back_kind="reset",
                        reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
                        routing=_pool_routing(pool_state))
     uh = _pool_forecast(pool_state)
@@ -529,7 +529,7 @@ def _session_limit(
         return None
     read_dt = subscriptions._moment(reading.get("read_at"))
     age_s = max(0.0, (now - read_dt).total_seconds()) if read_dt is not None else None
-    item = _limit_base(f"{pool}:session", pool, name, "session", "5-hour", unit="pct", comes_back_kind="reset",
+    item = _limit_base(f"{pool}:session", pool, subscriptions.account_display_name(name), "session", "5-hour", unit="pct", comes_back_kind="reset",
                        reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
                        routing=_pool_routing(pool_state))
     if reading.get("status") != "fresh":

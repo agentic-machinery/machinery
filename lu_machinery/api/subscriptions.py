@@ -711,6 +711,79 @@ POOL_IDS = {
 
 
 GROK_POOL = POOL_IDS["Grok bot"]
+GROK_SHARED_ACCOUNT = "Grok bot & agents"
+
+
+def account_display_name(account: str) -> str:
+    """Public row name for ``account``: names both users once a Grok model is open (#3980)."""
+    return GROK_SHARED_ACCOUNT if account == "Grok bot" and grok_is_open() else account
+
+
+def grok_shared_use(
+    row: Mapping[str, Any], pool_state: Mapping[str, Any] | None, *, now: datetime,
+    tasks_dir: Path | None = None, history_points: Iterable[tuple[float, datetime, datetime]] | None = None,
+) -> dict[str, Any] | None:
+    """Shared Grok weekly breakdown using :mod:`pool_burn_attribution`, or ``None`` while Grok is closed."""
+    if not grok_is_open():
+        return None
+    owner_reserve = _number((pool_state or {}).get("owner_reserve_pct"))
+
+    def _result(status: str, total: float | None, agents: float | None, bot: float | None, reason: str | None) -> dict[str, Any]:
+        return {
+            "status": status, "account_label": GROK_SHARED_ACCOUNT,
+            "total_used_pct": None if total is None else round(total, 1),
+            "owner_reserve_pct": owner_reserve, "agents_used_pct": agents, "bot_and_others_used_pct": bot,
+            "estimated": True, "source": "pool_burn_attribution", "reason": reason,
+        }
+
+    reading, weekly = _dict(row.get("reading")), _dict(row.get("weekly"))
+    read_at = _moment(reading.get("read_at"))
+    fresh = reading.get("status") == "fresh" and read_at is not None and (now - read_at).total_seconds() <= STALE_AFTER_S
+    used = _window_used_pct(weekly) if fresh and weekly.get("status") == "ok" else None
+    reset = _moment(weekly.get("resets_at")) if fresh and weekly.get("status") == "ok" else None
+    if not fresh or used is None or reset is None or read_at is None:
+        return _result("unknown", None, None, None, "stale_reading" if reading.get("status") == "stale" else "no_reading")
+    window_start = _moment((pool_state or {}).get("window_started_at")) or (
+        reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
+    if tasks_dir is None or not tasks_dir.is_dir():
+        return _result("unknown", used, None, None, "tasks_unavailable")
+    from lu_machinery.agent_identity import normalize_seat  # noqa: PLC0415
+
+    from . import pool_burn_attribution  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+    try:
+        records = pool_burn_attribution.window_records(tasks_dir, window_start, read_at)
+    except (OSError, ValueError, RuntimeError):
+        return _result("unknown", used, None, None, "tasks_unreadable")
+    runs: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if normalize_seat(str(record.get("agent") or "")) not in {"grok", "cursor"} or record.get("never_started_reason") is not None:
+            continue
+        started = _moment(record.get("started_at"))
+        status = record.get("status")
+        active = isinstance(status, str) and status in pool_burn_attribution._ACTIVE
+        finished = None if active else _moment(record.get("finished_at"))
+        if started is None or started > read_at or (finished is not None and finished <= window_start):
+            continue
+        counts = pool_burn_attribution.usage_counts(record.get("usage"), pool_burn_attribution._harness(record))
+        tokens = counts.total if counts is not None and counts.output is not None and (counts.total or 0) > 0 else None
+        runs[f"{record.get('task_id')}:{record.get('run_nonce')}"] = {
+            "start": started.timestamp(), "end": None if active or finished is None else finished.timestamp(), "tokens": tokens,
+        }
+    if not runs:
+        return _result("ok", used, 0.0, round(used, 1), None)
+    if any(run["end"] is None or run["tokens"] is None for run in runs.values()):
+        return _result("unknown", used, None, None, "unmeasured_runs")
+    raw_points = _quota_history(GROK_POOL) if history_points is None else list(history_points)
+    reset_ts = reset.timestamp()
+    by_ts = {pt_at.timestamp(): max(0.0, 100.0 - float(pt_used)) for pt_used, pt_reset, pt_at in raw_points
+             if window_start <= pt_at <= read_at and abs((pt_reset - reset).total_seconds()) <= _RESET_JITTER_S}
+    by_ts.setdefault(read_at.timestamp(), max(0.0, 100.0 - used))
+    costs = pool_burn_attribution.attributed_costs([(ts, rem, reset_ts) for ts, rem in sorted(by_ts.items())], runs)
+    if set(costs) != set(runs):
+        return _result("unknown", used, None, None, "attribution_incomplete")
+    agents_pct = round(min(used, max(0.0, sum(costs.values()))), 1)
+    return _result("ok", used, agents_pct, round(max(0.0, used - agents_pct), 1), None)
 
 
 def watch_only_pools() -> frozenset[str]:
