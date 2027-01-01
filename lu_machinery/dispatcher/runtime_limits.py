@@ -80,7 +80,7 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                     aff: int | None = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
                     eff = min(float(aff), quota) if aff and quota else (quota or (float(aff) if aff else None))
                     if eff:
-                        cpus = str(int(eff)) if eff.is_integer() else f"{eff:.2f}".rstrip("0").rstrip(".")
+                        cpus = str(int(eff)) if eff.is_integer() else (f"{eff:.2f}".rstrip("0").rstrip(".") if eff >= 0.01 else f"{eff:.6f}".rstrip("0").rstrip(".") or f"{eff:g}")
                 except OSError:
                     cpus = "unknown"
         path_str = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")

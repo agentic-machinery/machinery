@@ -118,6 +118,8 @@ def test_unreadable_sources_degrade_to_unknown(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
     nocpu_text = _decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {"TMPDIR": str(tmp_path), "PATH": ""}), "codex")
     assert {"- Memory: 512 MiB scope limit, 384 MiB free now", "- Processors: unknown"} <= set(_block(nocpu_text)) and nocpu_text.endswith("Do the assigned task.\n")
+    (no_cpu / "cpu.max").write_text("1000 1000000\n", encoding="ascii")
+    assert "- Processors: 0.001" in _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {"TMPDIR": str(tmp_path), "PATH": ""}), "codex"))
     monkeypatch.setattr(runtime_limits, "own_cgroup_path", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     assert "- Memory: unknown scope limit, unknown free now" in _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {}), "codex"))
 
@@ -141,22 +143,28 @@ def test_relative_and_empty_path_entries_ignored(tmp_path: Path, monkeypatch: py
 
 
 def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: read-only launch probes uncreated temp path or pre-boundary PATH tools, or alters sealed Savant / SimpleNamespace reads."""
-    backing, key, host_bin = tmp_path / "backing", tmp_path / "savant.key", tmp_path / "host-bin"
-    backing.mkdir()
+    """Defect class: read-only launch probes uncreated temp/default scratch path or pre-boundary PATH tools, or alters sealed Savant / SimpleNamespace reads."""
+    from lu_machinery.common import scratch
+
+    cold_default, cold_override, key, host_bin = tmp_path / "cold-default", tmp_path / "cold-override/nested", tmp_path / "savant.key", tmp_path / "host-bin"
     host_bin.mkdir()
     for tool in ("pytest", "ruff"):
         (host_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
         (host_bin / tool).chmod(0o700)
     key.write_text("fixture-key\n", encoding="ascii")
     key.chmod(0o600)
-    monkeypatch.setenv("LU_SCRATCH_ROOT", str(backing))
+    monkeypatch.delenv("LU_SCRATCH_ROOT", raising=False)
+    monkeypatch.setattr(scratch, "DEFAULT_SCRATCH_ROOT", cold_default)
     monkeypatch.setenv("LU_SUBQ_API_KEY_FILE", str(key))
     monkeypatch.setattr(opencode, "_savant_runtime_refusal", lambda _env: None)
-    for agent, model, path_val in (("codex", "gpt-6.3-astra", ""), ("agy", "gemini-4-neon-high", str(host_bin)), ("claude", "claude-opus-5-6", str(host_bin))):
-        ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), "PATH": path_val}), agent)
+    for agent, model, extra_env, uncreated in (
+        ("codex", "gpt-6.3-astra", {"PATH": ""}, cold_default),
+        ("claude", "claude-opus-5-6", {"PATH": str(host_bin), "LU_SCRATCH_ROOT": str(cold_override)}, cold_override),
+        ("agy", "gemini-4-neon-high", {"PATH": str(host_bin)}, tmp_path / "absent"),
+    ):
+        ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), **extra_env}), agent)
         lines = _block(ro)
-        assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and "- Tools: unknown" in lines
+        assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and "- Tools: unknown" in lines and not uncreated.exists()
     assert not (tmp_path / "absent").exists()
     raw = runtime_context.prompt(SimpleNamespace(), b"")
     assert runtime_limits.HEADER.encode() in raw and isinstance(json.loads(raw.split(b"<dispatch-context>\n", 1)[1].split(b"\n</dispatch-context>", 1)[0])["skills"], list)
