@@ -891,6 +891,9 @@ def check_branch_author_families(
         facts = collect_branch_review_facts(
             repository=repository["github"], repo_root=repo, base_tip_sha=base, head_sha=head_sha,
             task_root=store.tasks_dir(), authorship_exclude_sha=tip, unknown_history=history,
+            owned_paths=tuple(getattr(args, "owned_path", None) or ()),
+            subject_seats=getattr(args, "subject_seat", None) or (),
+            subject_families=getattr(args, "subject_family", None) or (),
         )
         refuse_excluded_only_range(facts, repo_root=repo, exclude_sha=tip)
         require_resolved_branch_authors(facts)
@@ -911,6 +914,12 @@ def check_branch_author_families(
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
             raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
+    if reviewer in refused:
+        raise RefusalError(
+            RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+            f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
+            "choose a reviewer from another family",
+        )
     if (args.branch or args.pr) and not args.trial_role and (protected or low_tier or args.require_review_verdict):
         from lu_machinery.dispatcher.cli import ALIASES
         from lu_machinery.review.record_cf_verdict import _require_qualified_reviewer
@@ -922,17 +931,12 @@ def check_branch_author_families(
         try:
             _require_qualified_reviewer(
                 facts, task=task, model=reviewer_model, family=reviewer, review_mode=mode, low_tier=low_tier,
+                safety_refused_families=refused,
             )
         except RecordError as exc:
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {exc}") from None
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
-    if reviewer in refused:
-        raise RefusalError(
-            RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
-            f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
-            "choose a reviewer from another family",
-        )
     if red_team:
         if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
             from lu_machinery.fleet import claude_account_lane, credit_lane
@@ -967,12 +971,21 @@ def check_branch_author_families(
     if low_tier:
         return author_task_id
     scope = facts
-    if facts.mixed_family and args.review_profile in {"code", "infra"} and reviewer:
-        try:
-            if reviewer in facts.excluded_families or not facts.shared_commit:
-                scope = facts.reviewer_scope(reviewer)
-        except RecordError as exc:
-            raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, f"review independence: {exc}") from None
+    from lu_machinery.review.language_lane import is_ukrainian_review
+
+    if facts.mixed_family and args.review_profile in {"code", "infra"} and not is_ukrainian_review(vars(args)) and reviewer:
+        if reviewer in facts.excluded_families:
+            from lu_machinery.dispatcher.cli import ALIASES
+            from lu_machinery.review.record_cf_verdict import _qualification_inputs
+            from lu_machinery.review.reviewer_resolver import mixed_family_review
+
+            task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk}
+            inputs = _qualification_inputs(facts, task=task, safety_refused_families=refused)
+            try:
+                if facts.shared_commit or mixed_family_review(inputs):
+                    scope = facts.reviewer_scope(reviewer)
+            except RecordError as exc:
+                raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, f"review independence: {exc}") from None
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in scope.author_task_ids):
             raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")

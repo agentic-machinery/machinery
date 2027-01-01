@@ -776,20 +776,52 @@ def _coverage_decision(
     return (state, winner[2], seats, None, winner[1][1], winner[0])
 
 
-def _mixed_pair_pending(candidates: Sequence[tuple[datetime, tuple[datetime, int], dict[str, Any]]]) -> bool:
-    """A trusted mixed-family code record needs scoped exact-head approvals covering every author family."""
-    markers = [item[2] for item in candidates]
-    tokens = {marker["review_pair"] for marker in markers if marker.get("review_pair")} | {
+def _mixed_pair_tokens(markers: Sequence[Mapping[str, Any]]) -> set[str]:
+    return {marker["review_pair"] for marker in markers if marker.get("review_pair")} | {
         "_".join(sorted(families))
         for marker in markers
         if not is_ukrainian_review(marker)
         and marker.get("review_mode", "cross_family") == "cross_family"
         and (families := attested_author_families([marker])) in MIXED_REVIEW_SETS
     }
+
+
+def _outside_mixed_approval(
+    candidates: Sequence[tuple[datetime, tuple[datetime, int], dict[str, Any]]],
+) -> tuple[datetime, tuple[datetime, int], dict[str, Any]] | None:
+    """Latest whole-head cross-family approval outside all attested mixed-family authors, if consistent."""
+    tokens = _mixed_pair_tokens([item[2] for item in candidates])
+    if len(tokens) != 1:
+        return None
+    families = frozenset(next(iter(tokens)).split("_"))
+    return max(
+        (
+            item
+            for item in candidates
+            if item[2]["verdict"] == "APPROVED"
+            and not is_ukrainian_review(item[2])
+            and item[2].get("review_mode", "cross_family") == "cross_family"
+            and not item[2].get("review_pair")
+            and not item[2].get("denominator")
+            and model_family(item[2]["model"]) == item[2]["family"]
+            and attested_author_families([item[2]]) == families
+            and item[2]["family"] not in (families | set(item[2].get("author_families") or ()))
+        ),
+        key=lambda item: (item[0], item[1]),
+        default=None,
+    )
+
+
+def _mixed_pair_pending(candidates: Sequence[tuple[datetime, tuple[datetime, int], dict[str, Any]]]) -> bool:
+    """A trusted mixed-family code record needs an outside whole-head approval or both pair scopes."""
+    markers = [item[2] for item in candidates]
+    tokens = _mixed_pair_tokens(markers)
     if not tokens:
         return False
     if len(tokens) != 1:
         return True
+    if _outside_mixed_approval(candidates) is not None:
+        return False
     token = next(iter(tokens))
     families = frozenset(token.split("_"))
     scopes = {
@@ -953,21 +985,17 @@ def lookup_verdict(
     if not candidates:
         state = "CF-unrecorded" if legacy else "CF-stale" if other_head else "needs-CF"
         return Verdict(state, untrusted_markers=tuple(untrusted), superseded_markers=tuple(superseded))
-    # A recorded shared-commit approval proves that the pair cannot cover this head.
-    # It supersedes incomplete pair evidence, while any standing rejection still wins.
-    shared = max(
-        (item for item in candidates if item[2].get("shared_commit") and item[2]["verdict"] == "APPROVED"),
-        key=lambda item: (item[0], item[1]),
-        default=None,
-    )
+    # A whole-head approval outside all mixed-family authors (including shared-commit reviews)
+    # satisfies the head and supersedes incomplete pair evidence; any standing rejection still wins.
+    outside = None if low_tier else _outside_mixed_approval(candidates)
     covered = _coverage_decision(candidates, learner_content=learner_content)
     if covered is not None:
         state, marker, seats, reason, index, started = covered
         if reason is not None:
             return unknown(reason, index, comments[index])
         if state == "APPROVED" and not low_tier:
-            if shared is not None:
-                started, _, marker = shared
+            if outside is not None:
+                started, _, marker = outside
             elif _mixed_pair_pending(candidates):
                 state = NEEDS_SEAT
         return Verdict(
@@ -988,8 +1016,8 @@ def lookup_verdict(
     standing = [item for item in candidates if item[2]["verdict"] in REJECTED]
     if standing:
         winner = max(standing, key=lambda item: (item[0], item[1]))
-    elif shared is not None:
-        winner = shared
+    elif outside is not None:
+        winner = outside
     else:
         latest_start = max(item[0] for item in approvals)
         winner = next(item for item in approvals if item[0] == latest_start)
@@ -1007,7 +1035,7 @@ def lookup_verdict(
             # A Ukrainian head is approved only once every required seat has approved it. With no
             # Ukrainian verdict the authors are unattested, so both seats are required (#12181).
             state = NEEDS_SEAT
-    if not standing and shared is None and not low_tier and _mixed_pair_pending(candidates):
+    if not standing and outside is None and not low_tier and _mixed_pair_pending(candidates):
         state = NEEDS_SEAT
     return Verdict(
         state,

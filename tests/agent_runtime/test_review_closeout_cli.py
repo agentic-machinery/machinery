@@ -847,6 +847,8 @@ def test_target_and_freeze_are_immutable_once_baseline_frozen(tmp_path):
 
 @pytest.mark.usefixtures("neon_code_review_on")
 def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recorder(tmp_path, monkeypatch):
+    from dataclasses import replace
+
     from lu_machinery.review import record_cf_verdict as recorder
     from tests.agent_runtime.test_authoring_review_feasibility import (
         GROK,
@@ -879,13 +881,19 @@ def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recor
     medium = _run_cli(state, "resolve-reviewer", *common, "--risk", "medium")
     payload = json.loads(medium.stdout)
 
-    # Both committed families require a pair; each reviews only the other family's commits.
+    # Outsider-first: Google is eligible outside Anthropic+OpenAI, so one whole-head seat is selected.
     assert medium.returncode == 0, medium.stdout
-    assert payload["selected"] is None
-    assert {seat["family"] for seat in payload["quorum"]} == {"anthropic", "openai"}
-    assert all(seat["scope"]["author_family"] != seat["family"] for seat in payload["quorum"])
+    assert payload["selected"] is not None and payload["selected"]["family"] == "google"
+    assert not payload["quorum"]
     assert payload["branch_facts"]["existing_families"] == ["anthropic", "openai"]
-    # The recorder qualifies both seats on the same complete Git facts.
+    # Excluding Google falls back to the Anthropic+OpenAI pair.
+    fallback = _run_cli(state, "resolve-reviewer", *common, "--risk", "medium", "--subject-family", "google")
+    fallback_payload = json.loads(fallback.stdout)
+    assert fallback.returncode == 0, fallback.stdout
+    assert fallback_payload["selected"] is None
+    assert {seat["family"] for seat in fallback_payload["quorum"]} == {"anthropic", "openai"}
+    assert all(seat["scope"]["author_family"] != seat["family"] for seat in fallback_payload["quorum"])
+    # The recorder qualifies the outsider on the base facts and the pair when Google is excluded.
     frozen = json.loads(state.read_text())["target"]
     facts = recorder.collect_branch_review_facts(
         repository=REPOSITORY,
@@ -894,11 +902,18 @@ def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recor
         head_sha=frozen["head_sha"],
         task_root=tasks,
     )
+    recorder._require_qualified_reviewer(
+        facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
+    )
     for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
-        recorder._require_qualified_reviewer(facts, task={"agent": agent, "review_risk": "medium"}, model=model, family=family)
-    with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
+        with pytest.raises(recorder.RecordError, match="same family as author"):
+            recorder._require_qualified_reviewer(
+                facts, task={"agent": agent, "review_risk": "medium"}, model=model, family=family
+            )
+    no_google = replace(facts, subject_families=frozenset({"google"}))
+    for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
         recorder._require_qualified_reviewer(
-            facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
+            no_google, task={"agent": agent, "review_risk": "medium"}, model=model, family=family
         )
 
     # Adding an xAI author leaves only the Google seat at critical.

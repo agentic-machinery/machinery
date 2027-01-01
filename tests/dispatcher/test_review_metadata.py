@@ -738,8 +738,18 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
     review = ("--mode", "read-only", "--branch", "review/target", "--review-profile", "infra", "--risk", "critical")
-    dispatch(*review, agent="agy", model="gemini-4-neon-high", expected=2, refusal="review_setup_refusal")
-    assert "mixed-family review requires an Anthropic or OpenAI seat" in capsys.readouterr().err
+    # Outsider-first: author family is refused while Neon (outside Anthropic+OpenAI) is eligible.
+    dispatch(*review, agent="codex", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal")
+    assert "not outside the branch's author families" in capsys.readouterr().err
+    BRANCH_AUTHOR_FAMILIES(
+        SimpleNamespace(
+            agent="agy", task_id="check-neon", review_attempt=None, branch="review/target", pr=None,
+            review_mode="cross_family", review_profile="infra", trial_role=None, risk="critical",
+            review_author_model=None, language_lane=None, owned_path=[], require_review_verdict=False,
+            claude_account=None,
+        ),
+        repo, dict(key="public", github="example/public"), head, "gemini-4-neon-high",
+    )
     dispatch(*review, agent="agy", model="gemini-3.8-flash-high", expected=2, refusal="route_eligibility")
     assert "is retired in the model catalog" in capsys.readouterr().err
     run(

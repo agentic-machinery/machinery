@@ -1257,14 +1257,57 @@ def is_mixed_family_set(families: Iterable[str]) -> bool:
     return frozenset(families) - {VERIFIED_APP_BOT} in MIXED_REVIEW_SETS
 
 
-def mixed_family_review(inputs: ResolverInputs) -> bool:
-    """The approved mixed-family code/infra plan, never a red-team or unattested plan."""
+def _is_mixed_pair_candidate(inputs: ResolverInputs) -> bool:
+    """Whether ``inputs`` is a code/infra mixed-family branch whose commits could take the pair."""
     authors = complete_author_families(inputs, resolve_author_family(inputs.author_model, inputs.author_family))
     committed = frozenset(family for _sha, family in inputs.author_commits) - {VERIFIED_APP_BOT}
     return (
-        inputs.review_profile in {"code", "infra"}
+        inputs.review_profile in {"code", "infra"} and not inputs.language_lane
         and is_mixed_family_set(committed)
         and authors is not None and authors - {VERIFIED_APP_BOT} == committed
+    )
+
+
+def has_eligible_outside_reviewer(
+    inputs: ResolverInputs,
+    *,
+    candidates: Iterable[ReviewerCandidate] | None = None,
+    catalog: dict[str, Any] | None = None,
+) -> bool:
+    """Whether any catalog seat outside all branch author families is structurally eligible for the whole head."""
+    author_family = resolve_author_family(inputs.author_model, inputs.author_family)
+    authors = complete_author_families(inputs, author_family)
+    if authors is None:
+        return False
+    probe = replace(inputs, routing_snapshot=None, structural=True, pinned_candidate=None, formal_review=True)
+    if probe.owned_paths or probe.subject_seats or probe.subject_families:
+        prepared = prepare_subject_exclusion(
+            subject_seats=probe.subject_seats, subject_families=probe.subject_families,
+            owned_paths=probe.owned_paths, repository=probe.repository,
+        )
+        if prepared.fail_closed_reason:
+            return False
+        probe = replace(probe, subject_seats=prepared.seats, subject_families=prepared.families, subject_evidence=prepared.evidence)
+    pool = tuple(candidates) if candidates is not None else tuple(
+        c for c in REVIEW_CANDIDATES.values() if gemini_api_provider(c) is None
+    )
+    return any(
+        c.family not in authors and _evaluate_candidate(
+            c, probe, author_family=author_family, review_mode="cross_family", catalog=catalog, allow_mixed_pair=False,
+        ).status == "eligible"
+        for c in pool
+    )
+
+
+def mixed_family_review(
+    inputs: ResolverInputs,
+    *,
+    candidates: Iterable[ReviewerCandidate] | None = None,
+    catalog: dict[str, Any] | None = None,
+) -> bool:
+    """The one decision for the mixed-family pair fallback: only when no eligible whole-head outsider exists."""
+    return _is_mixed_pair_candidate(inputs) and not has_eligible_outside_reviewer(
+        inputs, candidates=candidates, catalog=catalog
     )
 
 
@@ -1936,6 +1979,7 @@ def _evaluate_candidate(
     author_family: str | None,
     review_mode: str,
     catalog: dict[str, Any] | None = None,
+    allow_mixed_pair: bool | None = None,
 ) -> CandidateResult:
     """:func:`evaluate_candidate` on inputs whose snapshot is already the account's view."""
     if review_mode not in {"cross_family", "red_team"}:
@@ -1950,7 +1994,9 @@ def _evaluate_candidate(
     if bound is not candidate and _agy_account_usable(bound):
         # An AGY seat (Gemini or Claude/GPT) runs on account b when b has more room and every gate passes it
         # on b's own reading; otherwise it is judged on account a as before.
-        on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog)
+        on_b = _evaluate_candidate(
+            bound, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog, allow_mixed_pair=allow_mixed_pair,
+        )
         if on_b.status != "excluded":
             return on_b
     candidate = bind_codex_review_account(candidate, inputs.routing_snapshot)
@@ -2178,7 +2224,11 @@ def _evaluate_candidate(
             health=health,
             capacity=capacity,
         )
-    if review_mode == "cross_family" and mixed_family_review(inputs):
+    use_pair = (
+        review_mode == "cross_family"
+        and (mixed_family_review(inputs, catalog=active_catalog) if allow_mixed_pair is None else allow_mixed_pair)
+    )
+    if use_pair:
         shared = False
         try:
             shared = has_shared_author_commit(inputs.author_commits)
@@ -2676,11 +2726,22 @@ def resolve_reviewer(
         )
     # A complete author set is already concrete; the single-author fallbacks below do not apply.
     quorum_required = author_family == UNATTESTED_AUTHOR_FAMILY and not inputs.author_families
-    mixed_pair = review_mode == "cross_family" and mixed_family_review(inputs)
+    pair_candidate = review_mode == "cross_family" and _is_mixed_pair_candidate(inputs)
+    mixed_pair = pair_candidate and mixed_family_review(
+        inputs,
+        candidates=(c for rung in active_ladder for c in rung) if ladder is not None else None,
+        catalog=catalog,
+    )
     shared = False
-    if mixed_pair:
+    if pair_candidate:
         try:
-            shared = has_shared_author_commit(inputs.author_commits)
+            if mixed_pair:
+                shared = has_shared_author_commit(inputs.author_commits)
+            else:
+                attributed = [(sha, fam) for sha, fam in inputs.author_commits if fam != VERIFIED_APP_BOT]
+                if any(not is_commit_id(sha) for sha, _fam in attributed):
+                    raise ValueError("mixed-family review requires complete commit scopes for both families")
+                shared = len({sha for sha, _fam in attributed}) != len(set(attributed))
         except ValueError as exc:
             return resolution_type(
                 selected=None, advisory=(), trace=(), substitution_note=None,
@@ -2688,6 +2749,7 @@ def resolve_reviewer(
                 catalog_reviewed_on=reviewed_on, resolved_risk=risk,
                 fail_closed_reason=str(exc),
             )
+    mixed_pair = mixed_pair and not shared
     if (quorum_required or mixed_pair) and inputs.pinned_candidate:
         return resolution_type(
             selected=None,
@@ -2698,13 +2760,11 @@ def resolve_reviewer(
             catalog_reviewed_on=reviewed_on,
             resolved_risk=risk,
             fail_closed_reason=(
-                "explicit reviewer pin cannot authorize shared-commit review"
-                if shared else "explicit reviewer pin cannot satisfy the dual-family quorum required "
+                "explicit reviewer pin cannot satisfy the dual-family quorum required "
                 + ("for this mixed-family target" if mixed_pair else "for an unattested-harness author")
                 + " — two distinct-family seats must be resolved"
             ),
         )
-    mixed_pair = mixed_pair and not shared
     if author_family in UNRESOLVED_AUTHOR_FAMILIES and not quorum_required and not inputs.author_families:
         reason = {
             UNKNOWN_AUTHOR_FAMILY: (
@@ -2796,7 +2856,7 @@ def resolve_reviewer(
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
             result = _evaluate_candidate(
-                candidate, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog
+                candidate, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog, allow_mixed_pair=mixed_pair,
             )
             capacity_reason = capacity_exclusions.get(candidate.name)
             if candidate.route == "codex" and result.credit and capacity_reason in ALLOWANCE_EXHAUSTION_REASONS:
