@@ -27,6 +27,11 @@ Every rule reads the command as the shell will: POSIX words with quotes and
 escapes resolved, so a quoted commit message stays one word and a split-quoted
 word (`'e'nv`) is the word it spells. Text the shell could not parse, such as an
 unterminated quote, is refused. This is defense-in-depth, not a sandbox.
+
+`--known-only [--log FILE]` is the rule for the hook of a whole server. It
+refuses only what it recognises as printing a key. What it cannot read, the
+process kills and a harmless filter behind `env` pass. FILE counts the unread
+ones by time, program, repository and reason, never with the command.
 """
 
 # Known limits
@@ -79,9 +84,12 @@ unterminated quote, is refused. This is defense-in-depth, not a sandbox.
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import re
+import stat
 import sys
+import time
 import unicodedata
 
 # Don't write __pycache__ next to deployed hooks (#9108).
@@ -274,7 +282,7 @@ _VAR_REF_RE = re.compile(
 def _read_payload() -> dict | None:
     try:
         payload = json_depth.loads(sys.stdin.read() or "{}", max_depth=_PAYLOAD_MAX_DEPTH)
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -1404,12 +1412,555 @@ def _env_source_reason(segment: list[str]) -> str | None:
     return f"`{cmd}` would print shell environment values"
 
 
+# --known-only, for the hook of a whole server: refuse only what is recognised as printing a key.
+# Everything unreadable passes and is noted in `_unread`.
+_known_only = False
+_unread: list[str] = []
+# The folder of the command, for the names in a settings file; None on another server.
+_cwd: str | None = None
+_AWK_COMMANDS = frozenset({"awk", "gawk", "mawk", "nawk"})
+_KNOWN_ONLY_GREP = GREP_COMMANDS | {"egrep", "fgrep"}
+# Commands that hand on the lines they read, so a key in the input is still in the output.
+_LINE_COMMANDS = DISPLAY_FILE_COMMANDS | _AWK_COMMANDS | {
+    "more", "sort", "uniq", "tr", "cut", "sed", "strings", "column", "nl", "tee",
+    "base64", "xxd", "od", "hexdump", "paste", "tac", "dd",
+}
+_ENV_PRINTED = re.compile(
+    r"(?:print|pprint|write|dumps|echo|puts|pp?|console\.\w+|var_dump|print_r)\s*\(?\s*"
+    r"(?:(?:\w+\.)?(?:dict|str|repr|sorted|list|dumps|stringify|entries|values)\s*\(\s*)*"
+    r"(?:(?:os\.)?environb?|(?:process|Bun)\.env|ENV|%ENV|\$_ENV|getenv\(\))"
+    r"(?:\.(?:items|values|copy|to_a|to_h|inspect)(?:\(\))?)*\s*(?:[,);\n}]|\Z)"
+    r"|\{(?:os\.)?environb?\}"
+    r"|for\s+\w+\s*,\s*\w+\s+in\s+(?:sorted\()?(?:os\.)?environb?\.items\(\)\)?\s*:\s*print\("
+    r"|(?:run|call|check_call|check_output|Popen|popen|system|exec\w*|spawn\w*)\s*\(?\s*\[?\s*[\"'](?:/usr/bin/)?(?:env|printenv|export -p)[\"']"
+)
+
+# Standalone hook safety caps for --known-only regex evaluation, settings reads and unread log size.
+_NAME_LIMIT = 1 << 20  # not-a-parameter: standalone hook safety cap on bytes read from a settings file
+_LOG_LIMIT = 5 << 20  # not-a-parameter: standalone hook safety cap on unread log size
+_GREP_PATTERN_LIMIT = 256  # not-a-parameter: standalone hook ReDoS cap on one pattern length
+_GREP_TOTAL_LIMIT = 512  # not-a-parameter: standalone hook ReDoS cap on combined pattern length
+_GREP_MAX_PATTERNS = 16  # not-a-parameter: standalone hook ReDoS cap on pattern count
+_REGEX_MAX_REPEAT = 32  # not-a-parameter: standalone hook ReDoS cap on {m,n} quantifier bound
+_REGEX_MAX_DEPTH = 8  # not-a-parameter: standalone hook ReDoS cap on regex group nesting
+_REGEX_MAX_BRANCH_VAR_QUANTS = 3  # not-a-parameter: standalone hook ReDoS cap on variable quantifiers per branch
+_REGEX_MAX_TOTAL_QUANTS = 16  # not-a-parameter: standalone hook ReDoS cap on total quantifiers per pattern
+_NAME_MATCH_LIMIT = 128  # not-a-parameter: standalone hook ReDoS cap on matched variable-name length
+
+_BRACE_QUANT_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
+_SIMPLE_INLINE_FLAG_RE = re.compile(r"\(\?[aiLmsux-]+(?::|\))")
+
+
+def _bre_to_ere(pattern: str) -> str:
+    """Convert basic regular expression operators (\\|, \\(, \\), \\{, \\}, \\+, \\?) to Python regex syntax."""
+    out, in_class, i = [], False, 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if in_class:
+            if ch == "\\" and i + 1 < len(pattern):
+                out.append(pattern[i : i + 2])
+                i += 2
+                continue
+            in_class = ch != "]"
+            out.append(ch)
+            i += 1
+        elif ch == "[":
+            j = i + 1 + (i + 1 < len(pattern) and pattern[i + 1] == "^")
+            j += j < len(pattern) and pattern[j] == "]"
+            out.append(pattern[i:j])
+            in_class, i = True, j
+        elif ch == "\\" and i + 1 < len(pattern):
+            out.append(pattern[i + 1] if pattern[i + 1] in "|(){}+?" else pattern[i : i + 2])
+            i += 2
+        else:
+            out.append("\\" + ch if ch in "|(){}+?" else ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_safe_regex(pattern: str) -> bool:
+    """Return True only when `pattern` is bounded against exponential or heavy polynomial backtracking."""
+    if len(pattern) > _GREP_PATTERN_LIMIT:
+        return False
+    # Stack frame: [has_quant, has_alt, branch_var_quants, max_branch_var_quants].
+    stack, total_quants, last_atom, last_group, i = [[0, 0, 0, 0]], 0, None, None, 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= len(pattern) or (pattern[i + 1].isdigit() and pattern[i + 1] != "0"):
+                return False
+            last_atom, last_group, i = "atom", None, i + 2
+        elif ch == "[":
+            i += 1 + (i + 1 < len(pattern) and pattern[i + 1] == "^")
+            i += i < len(pattern) and pattern[i] == "]"
+            while i < len(pattern) and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            if i >= len(pattern):
+                return False
+            last_atom, last_group, i = "atom", None, i + 1
+        elif ch == "(":
+            if len(stack) > _REGEX_MAX_DEPTH:
+                return False
+            if pattern.startswith("(?:", i):
+                i += 3
+            elif m := _SIMPLE_INLINE_FLAG_RE.match(pattern, i):
+                i = m.end()
+                if pattern[i - 1] == ")":
+                    last_atom = last_group = None
+                    continue
+            elif pattern.startswith("(?", i):
+                return False
+            else:
+                i += 1
+            stack.append([0, 0, 0, 0])
+            last_atom = last_group = None
+        elif ch == ")":
+            if len(stack) == 1:
+                return False
+            closed = stack.pop()
+            parent = stack[-1]
+            parent[0] |= closed[0]
+            parent[2] += max(closed[3], closed[2])
+            if parent[2] > _REGEX_MAX_BRANCH_VAR_QUANTS:
+                return False
+            last_atom, last_group, i = "group", closed, i + 1
+        elif ch == "|":
+            stack[-1][1], stack[-1][3], stack[-1][2] = 1, max(stack[-1][3], stack[-1][2]), 0
+            last_atom, last_group, i = None, None, i + 1
+        elif ch in "*+?" or (ch == "{" and _BRACE_QUANT_RE.match(pattern, i)):
+            if last_atom is None or (total_quants := total_quants + 1) > _REGEX_MAX_TOTAL_QUANTS:
+                return False
+            if ch == "{":
+                qm = _BRACE_QUANT_RE.match(pattern, i)
+                assert qm is not None
+                low, high = int(qm[1]), int(qm[2]) if qm[2] else (None if "," in qm[0] else int(qm[1]))
+                if low > _REGEX_MAX_REPEAT or (high is not None and high > _REGEX_MAX_REPEAT):
+                    return False
+                can_repeat, var_len, i = (high is None or high > 1), (high is None or low != high), qm.end()
+            else:
+                can_repeat, var_len, i = ch in "*+", True, i + 1
+            i += i < len(pattern) and pattern[i] in "?+"
+            if last_atom == "group" and last_group and can_repeat and (last_group[0] or last_group[1]):
+                return False
+            stack[-1][0] = 1
+            if var_len:
+                stack[-1][2] += 1
+                if stack[-1][2] > _REGEX_MAX_BRANCH_VAR_QUANTS:
+                    return False
+            last_atom = last_group = None
+        else:
+            last_atom, last_group, i = "atom", None, i + 1
+    return len(stack) == 1
+
+
+def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str] | None:
+    """Compile `pattern` only if it passes `_is_safe_regex`; return None otherwise."""
+    if not _is_safe_regex(pattern):
+        return None
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return None
+
+
+def _match_line(name: str) -> str:
+    """Format one variable name as a bounded `NAME=x` probe line for regex filters."""
+    if len(name) > _NAME_MATCH_LIMIT:
+        half = _NAME_MATCH_LIMIT // 2
+        name = f"{name[:half]}_{name[-half:]}"
+    return f"{name}=x"
+
+
+_GREP_LONG_FLAGS = {
+    "--count": "no", "--files-with-matches": "no", "--files-without-match": "no", "--quiet": "no", "--silent": "no",
+    "--ignore-case": "i", "--invert-match": "v", "--only-matching": "o",
+    "--fixed-strings": "F", "--extended-regexp": "E", "--perl-regexp": "P", "--basic-regexp": "G",
+}
+_GREP_VALUE_LONG = frozenset({"--max-count", "--directories", "--devices", "--label", "--binary-files", "--color"})
+_GREP_CONTEXT_LONG = frozenset({"--after-context", "--before-context", "--context"})
+
+
+def _grep_keeps(args: list[str], *, default_mode: str = "G"):
+    """Return a predicate saying whether grep hands on a `NAME=x` line.
+
+    Returns `lambda _: False` for non-printing flags (`-c`/`-l`/`-L`/`-q`), `lambda _: True`
+    for context flags (`-A`/`-B`/`-C`) or unsafe/ReDoS patterns (fail closed without hanging),
+    and `None` when the pattern is dynamic (`$VAR`), from `-f`, or syntactically unreadable.
+    """
+    clean = _without_redirects(args)
+    mode, flags_seen = default_mode, set()
+    has_context = has_file = False
+    patterns: list[str] = []
+    positionals: list[str] = []
+    options, i = True, 0
+    while i < len(clean):
+        arg = clean[i]
+        if options and arg == "--":
+            options, i = False, i + 1
+            continue
+        if options and arg.startswith("--"):
+            name, has_eq, val = arg.partition("=")
+            if mapped := _GREP_LONG_FLAGS.get(name):
+                if mapped in "FEPG":
+                    mode = mapped
+                else:
+                    flags_seen.add(mapped)
+            elif name == "--regexp" and (has_eq or i + 1 < len(clean)):
+                patterns.append(val if has_eq else clean[i + 1])
+                i += not has_eq
+            elif name == "--file":
+                has_file = True
+                i += not has_eq and i + 1 < len(clean)
+            elif name in _GREP_CONTEXT_LONG:
+                cval = val if has_eq else (clean[i + 1] if i + 1 < len(clean) else "")
+                i += not has_eq and i + 1 < len(clean)
+                has_context |= cval != "0"
+            elif name in _GREP_VALUE_LONG:
+                i += not has_eq and i + 1 < len(clean)
+        elif options and arg.startswith("-") and len(arg) > 1:
+            for pos, flag in enumerate(arg[1:], 1):
+                if flag in "clLq":
+                    flags_seen.add("no")
+                elif flag in "ivo":
+                    flags_seen.add(flag)
+                elif flag in "FEPG":
+                    mode = flag
+                elif flag == "e":
+                    if pos < len(arg) - 1 or i + 1 < len(clean):
+                        patterns.append(arg[pos + 1 :] if pos < len(arg) - 1 else clean[i + 1])
+                        i += pos == len(arg) - 1
+                    break
+                elif flag in "fABCmdD":
+                    tail = arg[pos + 1 :] if pos < len(arg) - 1 else (clean[i + 1] if i + 1 < len(clean) else "")
+                    i += pos == len(arg) - 1 and i + 1 < len(clean)
+                    has_file |= flag == "f"
+                    has_context |= flag in "ABC" and tail != "0"
+                    break
+        else:
+            positionals.append(arg)
+        i += 1
+    if "no" in flags_seen:
+        return lambda _line: False
+    if has_context:
+        return lambda _line: True
+    if has_file:
+        return None
+    patterns = patterns or positionals[:1]
+    if not patterns or any("$" in p and re.search(r"\$[\w{(]", p) for p in patterns):
+        return None
+    if len(patterns) > _GREP_MAX_PATTERNS or sum(len(p) for p in patterns) > _GREP_TOTAL_LIMIT:
+        return lambda _line: True
+    re_flags = re.IGNORECASE if "i" in flags_seen else 0
+    compiled: list[re.Pattern[str]] = []
+    for raw in patterns:
+        converted = re.escape(raw) if mode == "F" else _bre_to_ere(raw) if mode == "G" else raw
+        if not _is_safe_regex(converted):
+            return lambda _line: True
+        try:
+            compiled.append(re.compile(converted, re_flags))
+        except re.error:
+            return None
+    if "o" in flags_seen and "v" not in flags_seen:
+        return lambda line: any("=" in m[0] for pat in compiled for m in pat.finditer(line))
+    return lambda line: any(pat.search(line) is not None for pat in compiled) != ("v" in flags_seen)
+
+
+# Names in a settings file that hold a key. Wider than the names of shell variables.
+_SECRET_SETTING = re.compile(r"(?i)key|token|secret|passw|passphrase|credential|dsn|database_url|(?:^|_)pat$|(?:^|_)creds?$")
+_SETTING_NAME_RE = re.compile(rb"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def _secret_settings(path: str) -> set[str] | None:
+    """The names, never the values, of the settings with a key in a file of this server; None when not readable."""
+    if _cwd is None or "$" in path or _SUBSTITUTION_MARKER in path:
+        return None
+    try:
+        # Open non-blocking first, then fstat to avoid TOCTOU and never hang on a FIFO or device.
+        fd = os.open(os.path.join(_cwd, os.path.expanduser(path)), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError, ValueError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _NAME_LIMIT and (chunk := os.read(fd, _NAME_LIMIT + 1 - total)):
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if total > _NAME_LIMIT:
+        return None
+    found: set[str] = set()
+    # Partition each record at `=` on raw bytes so value bytes are never decoded, matched or retained.
+    for record in re.split(rb"[\0\n]", b"".join(chunks)):
+        before, sep, _ = record.partition(b"=")
+        if sep and (match := _SETTING_NAME_RE.fullmatch(before)):
+            name = match[1].decode("ascii")
+            if _SECRET_SETTING.search(name) or _is_secret_var_name(name):
+                found.add(name)
+    return found
+
+
+def _sed_read_delimited(text: str, start: int, delim: str) -> tuple[str, int] | None:
+    """Read a `sed` pattern or replacement ending at an unescaped `delim`."""
+    i = start
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 2
+        elif text[i] == delim:
+            return text[start:i], i + 1
+        else:
+            i += 1
+    return None
+
+
+def _sed_erases_value(ere_pat: str, repl: str) -> bool:
+    """True when `ere_pat` consumes everything after `=` and `repl` re-emits no value."""
+    tail = re.search(r"=(?:\)\s*)*\.[*+]\$?\Z", ere_pat)
+    if not tail:
+        return False
+    key_part = ere_pat[: tail.start()] + "=" + re.sub(r"\.[*+]\$?\Z", "", ere_pat[tail.start() + 1 : tail.end()])
+    # Strip escaped pairs and character classes before counting capturing groups before `=`.
+    no_class = re.sub(r"\\.|\[[^\]]*\]", "", key_part)
+    key_groups = len(re.findall(r"\((?!\?:)", no_class))
+    if re.search(r"(?<!\\)(?:\\\\)*&", repl):
+        return False
+    return all(m[1] != "0" and int(m[1]) <= key_groups for m in re.finditer(r"(?<!\\)(?:\\\\)*\\(\d)", repl))
+
+
+def _sed_split_commands(script: str) -> list[str] | None:
+    """Split a simple sed script on `;` and newlines; return None for line ranges or complex commands."""
+    commands, i, n = [], 0, len(script)
+    while i < n:
+        while i < n and script[i] in " \t\r\n;":
+            i += 1
+        if i >= n:
+            break
+        start = i
+        if script[i] == "/":
+            if (parsed := _sed_read_delimited(script, i + 1, "/")) is None:
+                return None
+            i = parsed[1]
+            while i < n and script[i] in " \t":
+                i += 1
+        if i >= n:
+            return None
+        if script[i] == "s" and i + 1 < n:
+            p1 = _sed_read_delimited(script, i + 2, script[i + 1])
+            p2 = _sed_read_delimited(script, p1[1], script[i + 1]) if p1 else None
+            if p2 is None:
+                return None
+            i = p2[1]
+            while i < n and script[i].isalpha():
+                i += 1
+        elif script[i] in "dp":
+            i += 1
+        else:
+            return None
+        commands.append(script[start:i])
+        while i < n and script[i] in " \t":
+            i += 1
+        if i < n and script[i] not in ";\r\n":
+            return None
+    return commands
+
+
+def _sed_survives(args: list[str], names: set[str]) -> set[str]:
+    """Return the subset of `names` whose values may still be printed by `sed`."""
+    clean = _without_redirects(args)
+    quiet = extended = False
+    scripts: list[str] = []
+    positionals: list[str] = []
+    options, i = True, 0
+    while i < len(clean):
+        arg = clean[i]
+        if options and arg == "--":
+            options, i = False, i + 1
+            continue
+        if options and arg.startswith("--"):
+            name, has_eq, val = arg.partition("=")
+            if name == "--in-place":
+                return set()
+            if name == "--file":
+                return set(names)
+            quiet |= name in {"--quiet", "--silent"}
+            extended |= name == "--regexp-extended"
+            if name == "--expression" and (has_eq or i + 1 < len(clean)):
+                scripts.append(val if has_eq else clean[i + 1])
+                i += not has_eq
+        elif options and arg.startswith("-") and len(arg) > 1:
+            for pos, flag in enumerate(arg[1:], 1):
+                if flag == "i":
+                    return set()
+                if flag == "f":
+                    return set(names)
+                quiet |= flag == "n"
+                extended |= flag in "Er"
+                if flag == "e":
+                    if pos < len(arg) - 1 or i + 1 < len(clean):
+                        scripts.append(arg[pos + 1 :] if pos < len(arg) - 1 else clean[i + 1])
+                        i += pos == len(arg) - 1
+                    break
+        else:
+            positionals.append(arg)
+        i += 1
+    scripts = scripts or positionals[:1]
+    all_cmds: list[str] = []
+    for script in scripts:
+        if (parsed := _sed_split_commands(script)) is None:
+            return set(names)
+        all_cmds.extend(parsed)
+    if not all_cmds:
+        return set(names)
+    remaining, printed = set(names), set()
+    for stmt in all_cmds:
+        addr_re, cur = None, 0
+        if stmt.startswith("/"):
+            if (parsed_addr := _sed_read_delimited(stmt, 1, "/")) is None:
+                return set(names)
+            addr_raw, cur = parsed_addr
+            if (addr_re := _compile_safe_regex(addr_raw if extended else _bre_to_ere(addr_raw))) is None:
+                return set(names)
+            while cur < len(stmt) and stmt[cur] in " \t":
+                cur += 1
+        matched = {n for n in remaining if addr_re is None or addr_re.search(_match_line(n))}
+        op = stmt[cur]
+        if op == "d":
+            remaining -= matched
+        elif op == "p":
+            printed |= matched
+        elif op == "s":
+            delim = stmt[cur + 1]
+            p1 = _sed_read_delimited(stmt, cur + 2, delim)
+            p2 = _sed_read_delimited(stmt, p1[1], delim) if p1 else None
+            if p1 is None or p2 is None or (set(stmt[p2[1] :]) - set("gipI")):
+                return set(names)
+            sflags = stmt[p2[1] :]
+            ere_pat = p1[0] if extended else _bre_to_ere(p1[0])
+            if (cpat := _compile_safe_regex(ere_pat, re.IGNORECASE if set("iI") & set(sflags) else 0)) is None:
+                return set(names)
+            if _sed_erases_value(ere_pat, p2[0]):
+                remaining -= {n for n in matched if cpat.search(_match_line(n))}
+            if "p" in sflags:
+                printed |= {n for n in remaining & matched if cpat.search(_match_line(n))}
+        else:
+            return set(names)
+    return printed if quiet else (printed | remaining)
+
+
+_AWK_UNSAFE_FIELD = re.compile(r"\$(?:0|[2-9]\d*|1\d+|NF\b|\(|[A-Za-z_])")
+_AWK_BARE_PRINT = re.compile(r"\bprint\s*(?:[;}\n]|\Z)")
+_AWK_SIMPLE_FILTER = re.compile(r"^\s*/((?:\\.|[^/])+)/\s*(?:\{[^}]*\})?\s*\Z")
+_AWK_KEY_EQ = re.compile(r"""^\s*\$1\s*==\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*(?:\{[^}]*\})?\s*\Z""")
+_AWK_SUB_ERASE = re.compile(
+    r"""^\s*\{\s*g?sub\s*\(\s*/=\.\*\$?/\s*,\s*"([^"&\\]*)"\s*\)\s*;\s*print(?:\s+\$0)?\s*;?\s*\}\s*\Z"""
+)
+
+
+def _awk_survives(args: list[str], names: set[str]) -> set[str]:
+    """Return the subset of `names` whose values may still be printed by `awk`."""
+    clean, fs, positionals, options, i = _without_redirects(args), None, [], True, 0
+    while i < len(clean):
+        arg = clean[i]
+        if options and arg == "--":
+            options, i = False, i + 1
+            continue
+        if options and arg.startswith("-") and len(arg) > 1:
+            if arg in {"-f", "--file"} or arg.startswith(("--file=", "-f")):
+                return set(names)
+            if arg == "-F" or arg.startswith(("-F", "--field-separator=")):
+                fs = arg.split("=", 1)[1] if arg.startswith("--") else (arg[2:] or (clean[i + 1] if i + 1 < len(clean) else ""))
+                i += 2 if arg == "-F" else 1
+                continue
+            if arg == "-v" or arg.startswith("-v"):
+                if (arg[2:] or (clean[i + 1] if i + 1 < len(clean) else "")) == "FS==":
+                    fs = "="
+                i += 2 if arg == "-v" else 1
+                continue
+            i += 1
+            continue
+        positionals.append(arg)
+        i += 1
+    if not positionals:
+        return set(names)
+    program = re.sub(r"#[^\n]*", "", positionals[0]).strip()
+    if re.search(r"""BEGIN\s*\{[^}]*\bFS\s*=\s*["']=["']""", program):
+        fs = "="
+    if re.fullmatch(r"END\s*\{\s*print\s+NR\s*;?\s*\}", program) or _AWK_SUB_ERASE.fullmatch(program):
+        return set()
+    if (
+        fs == "="
+        and "{" in program
+        and not re.search(r"\b(?:getline|ENVIRON)\b", program)
+        and not _AWK_UNSAFE_FIELD.search(program)
+        and not _AWK_BARE_PRINT.search(program)
+        and re.fullmatch(r"(?:[^{}]*\{[^{}]*\}\s*)+", program)
+    ):
+        return set()
+    if fs == "=" and (key_eq := _AWK_KEY_EQ.fullmatch(program)):
+        return {key_eq[1]} if (key_eq[1] in names or _is_secret_var_name(key_eq[1])) else set()
+    if (filt := _AWK_SIMPLE_FILTER.fullmatch(program)) and (cpat := _compile_safe_regex(filt[1])):
+        return {n for n in names if cpat.search(_match_line(n))}
+    return set(names)
+
+
+def _secret_survives(pipeline: list[list[str]], index: int, names: set[str] | None = None) -> bool:
+    """Whether the variables with a key, in lines NAME=value, pass all filters behind `index`."""
+    if names is None:
+        names = KNOWN_SECRET_VARS | {name for name in os.environ if _is_secret_var_name(name)}
+    if not names:
+        return False
+    for segment in pipeline[index + 1 :]:
+        found = _command_at(segment)
+        if found is None or _is_safe_transform(segment):
+            return False
+        cmd, args, _ = found
+        target = _stdout_target(args)
+        if target is not None and not any(_names_stream(target, name) for name in ("stdout", "stderr", "tty")):
+            return False
+        if cmd in _KNOWN_ONLY_GREP:
+            if _grep_has_safe_flag("grep", args):
+                return False
+            default_mode = "F" if cmd == "fgrep" else "E" if cmd != "grep" else "G"
+            keeps = _grep_keeps(args, default_mode=default_mode)
+            if keeps is None:
+                _unread.append("grep filter not readable")
+                return False
+            names = {name for name in names if keeps(_match_line(name))}
+        elif cmd == "sed":
+            names = _sed_survives(args, names)
+        elif cmd in _AWK_COMMANDS:
+            names = _awk_survives(args, names)
+        elif cmd not in _LINE_COMMANDS:
+            return False
+        if not names:
+            return False
+    return True
+
+
+def _prints_no_input(segment: list[str]) -> bool:
+    """A reader of `<(...)` that prints a count or a verdict, not the lines."""
+    found = _command_at(segment)
+    if found is None:
+        return False
+    return found[0] in _KNOWN_ONLY_GREP and any(
+        re.fullmatch(r"-[A-Za-z]*[cqlL][A-Za-z]*", arg)
+        or arg in {"--count", "--quiet", "--silent", "--files-with-matches", "--files-without-match"}
+        for arg in _without_redirects(found[1])
+    )
+
+
 def _env_dump_reason(
     pipeline: list[list[str]], dumped_files: set[str], substitutions: dict[str, tuple[str, str]]
 ) -> str | None:
     for index, segment in enumerate(pipeline):
         reason = _env_source_reason(segment)
         if not reason or _has_override(segment):
+            continue
+        if _known_only and (_strip_quotes(segment[0]) == "compgen" or not _secret_survives(pipeline, index)):
             continue
         found = _command_at(segment)
         target = written = _stdout_target(found[1], substitutions) if found else None
@@ -1656,7 +2207,7 @@ def _python_strings(program: str) -> list[str]:
 
     try:
         tree = ast.parse(program)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    except SyntaxError, ValueError, RecursionError, MemoryError:
         return []
     budget = _PYTHON_STRING_BUDGET
     folded: dict[int, str] = {}
@@ -1718,9 +2269,285 @@ def _shell_pipelines(text: str) -> list[list[list[str]]]:
     return found
 
 
+_PY_OUTPUT_CALLS = frozenset({"print", "pprint", "write"})
+_PY_VALUE_WRAPPERS = frozenset({"dict", "str", "repr", "dumps", "pformat", "format", "join", "tuple", "list", "set"})
+_PY_CHILD_FUNCS = frozenset(
+    {"run", "call", "check_call", "check_output", "Popen", "popen", "system", "getoutput", "getstatusoutput"}
+)
+
+
+def _known_only_python_reason(program: str, dumped_files: set[str] = frozenset()) -> str | None:
+    """Inspect a Python program's AST in `--known-only` mode so string literals and comments never false-positive."""
+    import ast
+    import warnings
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(program)
+    except SyntaxError, ValueError, RecursionError, MemoryError:
+        if "environ" in program:
+            _unread.append("program uses the environment")
+        return None
+
+    os_mods, subproc_mods = {"os", "posix"}, {"subprocess"}
+    env_names, getenv_names, child_names = set(), set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                local = a.asname or a.name.split(".", 1)[0]
+                (os_mods if a.name in {"os", "posix"} else subproc_mods).add(local) if a.name in {"os", "posix", "subprocess"} else None
+        elif isinstance(node, ast.ImportFrom) and node.module in {"os", "posix", "subprocess"}:
+            for a in node.names:
+                local = a.asname or a.name
+                if node.module == "subprocess" and a.name in _PY_CHILD_FUNCS:
+                    child_names.add(local)
+                elif node.module != "subprocess":
+                    if a.name in {"environ", "environb"}:
+                        env_names.add(local)
+                    elif a.name in {"getenv", "getenvb"}:
+                        getenv_names.add(local)
+                    elif a.name in {"system", "popen"} or a.name.startswith(("exec", "spawn")):
+                        child_names.add(local)
+
+    def const_key(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str | bytes):
+            return node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+        return None
+
+    def is_env_map(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in env_names) or (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"environ", "environb"}
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_mods
+        )
+
+    def env_iter_kind(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
+            "sorted", "list", "tuple", "reversed", "iter", "enumerate"
+        } and node.args:
+            return env_iter_kind(node.args[0])
+        if is_env_map(node):
+            return "keys"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and is_env_map(node.func.value):
+            return node.func.attr if node.func.attr in {"items", "values", "keys"} else None
+        return None
+
+    def bind_iter(target: ast.AST, kind: str | None, vals: set[str], keys: set[str]) -> None:
+        if kind == "values":
+            vals.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        elif kind == "keys":
+            keys.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        elif kind == "items":
+            if isinstance(target, ast.Tuple | ast.List) and len(target.elts) == 2:
+                if isinstance(target.elts[0], ast.Name):
+                    keys.add(target.elts[0].id)
+                if isinstance(target.elts[1], ast.Name):
+                    vals.add(target.elts[1].id)
+            else:
+                vals.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+
+    def is_secret_lookup(node: ast.AST) -> bool:
+        key_node = None
+        if isinstance(node, ast.Subscript) and is_env_map(node.value):
+            key_node = node.slice
+        elif isinstance(node, ast.Call) and node.args:
+            f = node.func
+            if (isinstance(f, ast.Attribute) and is_env_map(f.value) and f.attr == "get") or (
+                isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in os_mods and f.attr in {"getenv", "getenvb"}
+            ) or (isinstance(f, ast.Name) and f.id in getenv_names):
+                key_node = node.args[0]
+        key = const_key(key_node)
+        return key is not None and _is_secret_var_name(key)
+
+    def child_dumps_env(node: ast.Call) -> bool:
+        f = node.func
+        is_child = (isinstance(f, ast.Name) and f.id in child_names) or (
+            isinstance(f, ast.Attribute)
+            and isinstance(f.value, ast.Name)
+            and (
+                (f.value.id in subproc_mods and f.attr in _PY_CHILD_FUNCS)
+                or (f.value.id in os_mods and (f.attr in {"system", "popen"} or f.attr.startswith(("exec", "spawn"))))
+            )
+        )
+        if not is_child:
+            return False
+        arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return any(_env_source_reason(seg) for pipe in _shell_pipelines(arg.value) for seg in pipe)
+        if isinstance(arg, ast.List | ast.Tuple) and arg.elts and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in arg.elts):
+            return bool(_env_source_reason([e.value for e in arg.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]))
+        return False
+
+    def exposes_env(node: ast.AST, vals: set[str], keys: set[str]) -> bool:
+        if isinstance(node, ast.Starred):
+            return exposes_env(node.value, vals, keys)
+        if is_env_map(node) or (isinstance(node, ast.Name) and node.id in vals):
+            return True
+        if isinstance(node, ast.Subscript) and is_env_map(node.value):
+            k = const_key(node.slice)
+            return True if k is None else _is_secret_var_name(k)
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute) and is_env_map(f.value):
+                if f.attr in {"items", "values", "copy"}:
+                    return True
+                if f.attr == "get" and node.args:
+                    k = const_key(node.args[0])
+                    return _is_secret_var_name(k) if k is not None else (isinstance(node.args[0], ast.Name) and node.args[0].id in keys)
+                return False
+            if isinstance(f, ast.Name) and f.id in {"list", "sorted", "tuple", "set"} and node.args and is_env_map(node.args[0]):
+                return False
+            fname = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+            return fname in _PY_VALUE_WRAPPERS and any(exposes_env(a, vals, keys) for a in node.args)
+        if isinstance(node, ast.JoinedStr):
+            return any(exposes_env(v.value, vals, keys) for v in node.values if isinstance(v, ast.FormattedValue))
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp):
+            lv, lk = set(vals), set(keys)
+            for gen in node.generators:
+                bind_iter(gen.target, env_iter_kind(gen.iter), lv, lk)
+            parts = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
+            return any(exposes_env(p, lv, lk) for p in parts)
+        if isinstance(node, ast.Tuple | ast.List | ast.Set):
+            return any(exposes_env(e, vals, keys) for e in node.elts)
+        if isinstance(node, ast.Dict):
+            return any((k is not None and exposes_env(k, vals, keys)) or exposes_env(v, vals, keys) for k, v in zip(node.keys, node.values, strict=True))
+        if isinstance(node, ast.BinOp):
+            return exposes_env(node.left, vals, keys) or exposes_env(node.right, vals, keys)
+        return False
+
+    uses_env = False
+
+    def scan(stmts: list[ast.stmt], vals: set[str], keys: set[str]) -> str | None:
+        nonlocal uses_env
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign) and exposes_env(stmt.value, vals, keys):
+                vals.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+            elif isinstance(stmt, ast.For):
+                lv, lk = set(vals), set(keys)
+                bind_iter(stmt.target, env_iter_kind(stmt.iter), lv, lk)
+                for block in (stmt.body, stmt.orelse):
+                    if reason := scan(block, lv, lk):
+                        return reason
+                continue
+            for node in ast.walk(stmt):
+                uses_env |= is_env_map(node)
+                if is_secret_lookup(node):
+                    return "inline program can expose a secret environment value"
+                if isinstance(node, ast.Call):
+                    if child_dumps_env(node):
+                        return "inline program prints the environment"
+                    fname = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                    if fname in _PY_OUTPUT_CALLS and any(
+                        exposes_env(a, vals, keys) for a in (*node.args, *(kw.value for kw in node.keywords))
+                    ):
+                        return "inline program prints the environment"
+                    if dumped_files and fname in {"open", "read_text", "read_bytes"} and any(
+                        isinstance(a, ast.Constant) and isinstance(a.value, str) and _normalized_path(a.value) in dumped_files
+                        for a in node.args
+                    ):
+                        return "inline program would display a redirected environment dump"
+            for block in (getattr(stmt, "body", None), getattr(stmt, "orelse", None), getattr(stmt, "finalbody", None), *(h.body for h in (getattr(stmt, "handlers", None) or ()))):
+                if isinstance(block, list) and (reason := scan(block, set(vals), set(keys))):
+                    return reason
+        return None
+
+    if reason := scan(tree.body, set(), set()):
+        return reason
+    if uses_env:
+        _unread.append("program uses the environment")
+    return None
+
+
+def _program_code_only(program: str, runtime: str) -> str:
+    """Strip comments and string-literal bodies for non-Python `--known-only` checks, keeping interpolations."""
+    comments = _LINE_COMMENTS.get(runtime, ("#",))
+    out: list[str] = []
+    i, n = 0, len(program)
+    while i < n:
+        ch = program[i]
+        if ch in "\"'`":
+            end = i + 1
+            while end < n and program[end] != ch:
+                end += 2 if program[end] == "\\" else 1
+            body = program[i + 1 : end]
+            if ch == "`" and runtime in {"node", "deno", "bun"}:
+                out.append(" ".join(re.findall(r"\$\{([^}]*)\}", body)))
+            elif ch == '"' and runtime == "ruby":
+                out.append(" ".join(re.findall(r"#\{([^}]*)\}", body)))
+            else:
+                out.append('""')
+            i = min(end + 1, n)
+        elif program.startswith(comments, i) or (runtime in {"node", "deno", "bun", "php"} and program.startswith("/*", i)):
+            closer = "*/" if program.startswith("/*", i) else "\n"
+            found = program.find(closer, i)
+            i = n if found < 0 else found + len(closer)
+            out.append("\n" if closer == "\n" else " ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _known_only_inline_codes(cmd: str, args: list[str]) -> list[str]:
+    """Extract only actual inline program code operands for `--known-only`, ignoring script CLI arguments."""
+    values = _without_redirects(args)
+    if _is_python_command(cmd):
+        i = 0
+        while i < len(values):
+            val = values[i]
+            if val == "-c":
+                return values[i + 1 : i + 2]
+            if glued := _PYTHON_GLUED_PROGRAM.match(val):
+                return [glued[1]]
+            if val in {"-m", "-"} or not val.startswith("-"):
+                return []
+            i += 2 if val in {"-W", "-X", "--check-hash-based-pycs"} else 1
+        return []
+    if cmd == "deno":
+        return [a for a in values[1:] if not a.startswith("-")][:1] if values[:1] == ["eval"] else []
+    if cmd in _AWK_COMMANDS:
+        i = 0
+        while i < len(values):
+            val = values[i]
+            if val in {"-f", "--file"} or val.startswith(("--file=", "-f")):
+                return []
+            if not val.startswith("-"):
+                return [val]
+            i += 2 if val in {"-F", "-v"} else 1
+        return []
+    flag_chars = {"node": "ep", "nodejs": "ep", "bun": "ep", "ruby": "e", "perl": "eE", "lua": "e", "php": "r"}.get(cmd, "")
+    long_flags = ("--eval", "--print") if cmd in {"node", "nodejs", "bun"} else ()
+    codes, i = [], 0
+    while i < len(values) and values[i] != "--" and values[i].startswith("-"):
+        val = values[i]
+        if val in long_flags and i + 1 < len(values):
+            codes.append(values[i + 1])
+            i += 2
+        elif any(val.startswith(f"{lf}=") for lf in long_flags):
+            codes.append(val.split("=", 1)[1])
+            i += 1
+        elif not val.startswith("--") and len(val) > 1:
+            if val[-1] in flag_chars and i + 1 < len(values):
+                codes.append(values[i + 1])
+                i += 2
+                continue
+            for pos, ch in enumerate(val[1:], 1):
+                if ch in flag_chars and pos + 1 < len(val):
+                    codes.append(val[pos + 1 :])
+                    break
+            i += 1
+        else:
+            i += 1
+    return codes
+
+
 def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str | None:
     if not _is_interpreter_command(cmd):
         return None
+    if _known_only and _is_python_command(cmd):
+        return _known_only_python_reason(program)
     text, literals, boundaries, templates = _normalize_program(program)
     # Literal dumpers count in child-process calls or shell-executing backticks,
     # not in printed text, paths or ordinary flag values. Ruby/Perl also accept
@@ -1737,7 +2564,25 @@ def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str 
     )
     # A backtick literal runs its text in Ruby, Perl and PHP even without a call.
     backticks = cmd in {"ruby", "perl", "php"} and "`" in program
-    if child_call or backticks:
+    if _known_only:
+        code_only = _program_code_only(program, runtime)
+        if _ENV_PRINTED.search(code_only):
+            return "inline program prints the environment"
+        # Check child-process calls with literal env dumpers only when the call itself is in code (not a string).
+        code_child = any(
+            pattern.search(code_only)
+            for language, pattern in _CHILD_PROCESS_APIS
+            if language == runtime or (runtime in {"bun", "deno"} and language == "node")
+        ) or (cmd in {"ruby", "perl"} and re.search(r"\b(?:system|exec|spawn|open|readpipe)\s+", code_only))
+        if code_child or backticks:
+            try:
+                texts = _program_texts(program, runtime, words)
+            except ValueError:
+                texts = []
+            for value in texts:
+                if any(_env_source_reason(segment) for pipeline in _shell_pipelines(value) for segment in pipeline):
+                    return "inline program prints the environment"
+    elif child_call or backticks:
         try:
             texts = _program_texts(program, runtime, words)
         except ValueError:
@@ -1761,6 +2606,8 @@ def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str 
         start, end = mention.span()
         if start < cursor:
             continue
+        if _known_only and all(literals[start:end]):
+            continue
         if start and start not in boundaries and (text[start - 1].isalnum() or text[start - 1] in "_$"):
             continue
         if end < len(text) and end not in boundaries and (text[end].isalnum() or text[end] in "_$"):
@@ -1777,6 +2624,9 @@ def _program_reason(cmd: str, program: str, words: tuple[str, ...] = ()) -> str 
                     return "inline program can expose a secret environment value"
                 cursor = access.end()
                 continue
+        if _known_only:
+            _unread.append("program uses the environment")
+            return None
         return "inline program mentions an environment identifier without an allowed literal lookup"
     return None
 
@@ -1812,6 +2662,16 @@ def _inline_program_reason(segment: list[str], dumped_files: set[str]) -> str | 
     reason = _worker_env_reason(segment)
     if reason:
         return reason
+    if _known_only:
+        for code in _known_only_inline_codes(cmd, args):
+            reason = (
+                _known_only_python_reason(code, dumped_files)
+                if _is_python_command(cmd)
+                else _program_reason(cmd, code, (code,))
+            )
+            if reason:
+                return reason
+        return None
     # Read the shell values of all arguments, and again with every short option
     # that may hold a glued program (`-e'ENV'`, `-0777e'...'`) split after each of
     # its option characters, and long options split at `=`. Do not infer which flags select program text.
@@ -2059,7 +2919,9 @@ def _track_secret_copies(seg: list[str], copied: set[str], named: dict[str, str]
         # value's quotes are data. Keep the word's own opening quote on the text after `=`.
         before, _, spelled = token.partition("=")
         spelled = before[0] + spelled if before[:1] in {"'", '"'} else spelled
-        if _expanded_secret_var(spelled, copied, named) or (nameref and (_is_secret_var_name(value) or value in copied)):
+        if _expanded_secret_var(spelled, copied, named) or (
+            nameref and (_is_secret_var_name(value) or value in copied)
+        ):
             copied.add(name)
             named.pop(name, None)
         else:
@@ -2097,10 +2959,10 @@ def _danger_reason(
 
     for i, segment in enumerate(pipeline):
         for token in segment:
-            for marker, (_, body) in substitutions.items():
+            for marker, (prefix, body) in substitutions.items():
                 if marker in token:
                     reason = _scan_command(body, set(copied), dict(named), depth=depth + 1, dumped_files=dumped_files)
-                    if reason:
+                    if reason and not (_known_only and prefix == "<(" and _prints_no_input(segment)):
                         return reason
         reason = _sensitive_file_reason(pipeline, i, dumped_files)
         if reason:
@@ -2188,6 +3050,27 @@ def _sensitive_file_reason(pipeline: list[list[str]], index: int, dumped_files: 
     sensitive = [path for path in paths if _sensitive_path(path) or _normalized_path(path) in dumped_files]
     if not sensitive:
         return None
+    if _known_only:
+        named = [path for path in sensitive if not re.match(r"--(?:include|exclude)", path)]
+        sed_inplace = cmd == "sed" and (
+            _has_short_flag(args, "i")
+            or any(_strip_quotes(arg) == "--in-place" or _strip_quotes(arg).startswith("--in-place=") for arg in args)
+        )
+        if cmd not in _LINE_COMMANDS | _KNOWN_ONLY_GREP or not named or sed_inplace:
+            return None
+        if all(re.search(r"(?:^|/)environ$|\.env(?:\.\w+)?$", path) for path in named):
+            # Lines NAME=value. A filter in the reading command itself counts like one behind it.
+            own = [arg for arg in args if arg != "<" and _strip_quotes(arg) not in sensitive]
+            start = [[cmd, *own]] if cmd in _KNOWN_ONLY_GREP | _AWK_COMMANDS | {"sed", "cut"} else []
+            names: set[str] = set()
+            for path in named:
+                settings = _secret_settings(path)
+                # Unknown names, and the whole environment of a process, count like `env`.
+                names |= (settings or set()) | (
+                    KNOWN_SECRET_VARS if settings is None or path.endswith("environ") else set()
+                )
+            if not _secret_survives([[], *start, *pipeline[index + 1 :]], 0, names):
+                return None
     options = [arg for arg in _without_redirects(args) if arg not in sensitive]
     if _non_printing_command(cmd, options) or _is_safe_transform([cmd, *options]):
         return None
@@ -2610,6 +3493,22 @@ def _process_facts(command: str, *, depth: int = 0) -> set[str]:
     return facts
 
 
+_SSH_VALUE_OPTS = frozenset("BbcDEeFIiJLlmOopQRSWw")
+
+
+def _ssh_remote_command(args: list[str]) -> str | None:
+    """Return the remote command line after OpenSSH options and destination host, or None."""
+    words, i = _without_redirects(args), 0
+    while i < len(words) and words[i].startswith("-") and len(words[i]) > 1:
+        word = words[i]
+        if word == "--":
+            i += 1
+            break
+        i += 2 if word[-1] in _SSH_VALUE_OPTS and all(ch not in _SSH_VALUE_OPTS for ch in word[1:-1]) else 1
+    remote = words[i + 1 :]
+    return " ".join(remote) if remote else None
+
+
 def _scan_command(
     command: str,
     copied: set[str],
@@ -2619,6 +3518,9 @@ def _scan_command(
     dumped_files: set[str] | None = None,
 ) -> str | None:
     if depth >= 12:
+        if _known_only:
+            _unread.append("shell command not readable")
+            return None
         return "shell recursion limit reached while scanning for secret output"
     if named is None:
         named = {}
@@ -2644,7 +3546,22 @@ def _scan_command(
                 spelling = prefix + body + ("`" if prefix.startswith("`") else ")")
                 args = [arg.replace(marker, spelling) for arg in args]
             if cmd == "__UNDECIDABLE_SECRET_COMMAND__":
+                if _known_only:
+                    _unread.append("shell command not readable")
+                    continue
                 return "shell command could not be parsed safely"
+            if _known_only and cmd == "ssh":
+                # The words behind the host are a command line for the other server.
+                remote = _ssh_remote_command(args)
+                if remote:
+                    global _cwd
+                    here, _cwd = _cwd, None
+                    try:
+                        reason = _scan_command(remote, set(copied), dict(named), depth=depth + 1)
+                        if reason:
+                            return reason
+                    finally:
+                        _cwd = here
             if cmd == "eval" and args:
                 if any(_substitution_bodies(arg) for arg in args) and _eval_secret_source(args, copied, named):
                     return "dynamic eval can reach a known secret source"
@@ -2677,6 +3594,66 @@ def _block_msg(reason: str) -> str:
     )
 
 
+def _note_unread(log: str, payload: dict) -> None:
+    """Count what passed unread: time, program, repository and reason, never the command."""
+    try:
+        path = os.path.relpath(str(payload.get("cwd") or "/"), os.path.expanduser("~")).split(os.sep)
+        row = {
+            "time": int(time.time()),
+            "program": "codex" if "/sessions/" in str(payload.get("transcript_path")) else "claude",
+            "repository": "other" if path[0] in {"..", "."} else path[0],
+        }
+        handle = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(handle)
+            if stat.S_ISREG(st.st_mode) and st.st_size < _LOG_LIMIT:
+                lines = [json.dumps({**row, "reason": reason}) + "\n" for reason in sorted(set(_unread))]
+                os.write(handle, "".join(lines).encode())
+        finally:
+            os.close(handle)
+    except OSError, ValueError:
+        # The count must never stop a command.
+        return
+
+
+def _known_only_main(args: list[str]) -> int:
+    """The rule for a whole server: refuse only what is recognised, count what is not readable."""
+    global _known_only, _cwd
+    _known_only = True
+    _cwd = None
+    _unread.clear()
+    try:
+        if args == ["--self-test"]:
+            if _self_test() or _scan_command("bash $DIR/x.sh", set()) is not None:
+                return 1
+            # An older release ignores the switch and prints nothing.
+            print("known-only")
+            return 0
+        payload = _read_payload() or {}
+        command = (
+            (payload.get("tool_input") or {}).get("command") if isinstance(payload.get("tool_input"), dict) else None
+        )
+        if not isinstance(command, str):
+            _unread.append("hook payload not readable")
+        elif command and os.environ.get("LEARN_UK_SECRETS_OK") != "1":
+            _cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+            try:
+                reason = _scan_command(command, set())
+            except Exception:
+                reason = None
+                _unread.append("command not readable")
+            if reason:
+                sys.stderr.write(_block_msg(reason))
+                return 2
+        if _unread and args[:1] == ["--log"] and len(args) == 2:
+            _note_unread(args[1], payload)
+        return 0
+    finally:
+        _known_only = False
+        _cwd = None
+        _unread.clear()
+
+
 def _self_test() -> int:
     """Block the seeded echo shapes. Used by pre-commit; prints no secret values."""
     seeded = (
@@ -2693,6 +3670,8 @@ def _self_test() -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--known-only"]:
+        return _known_only_main(args[1:])
     if args == ["--self-test"]:
         return _self_test()
     # The secret-output override does not cover process kills.
