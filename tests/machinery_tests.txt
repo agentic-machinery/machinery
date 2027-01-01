@@ -818,6 +818,7 @@ tests/dispatcher/test_retention_inventory.py
 tests/dispatcher/test_review_metadata.py
 tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
+tests/dispatcher/test_runtime_limits.py
 tests/dispatcher/test_scratch_rendezvous.py
 tests/dispatcher/test_site_deps_node.py
 tests/dispatcher/test_status_many.py
