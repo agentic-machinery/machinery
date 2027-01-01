@@ -1305,7 +1305,7 @@ def publish_failed_record(record: dict, path: Path) -> None:
 
 def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[str]]:
     """Return the worktree and the literal grant paths the task's own checkout can already accommodate."""
-    from lu_machinery.dispatcher import ownership, placement_base, scope
+    from lu_machinery.dispatcher import checks, ownership, placement_base, scope
 
     root = _grant_worktree(record)
 
@@ -1327,6 +1327,7 @@ def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[s
     paths = sorted(set(validate(path) for path in paths))
     expanded, _ = scope.with_generated_outputs(paths, record.get("repo"))
     paths = list(dict.fromkeys(validate(path) for path in expanded))
+    checks.check_grok_language(record.get("model"), {"repo": record.get("repo"), "owned_path": paths})
     placed = record.get("placement")
     if isinstance(placed, dict) and placed.get("server") not in (None, placement_base.MAIN):
         # The worker edits the peer's checkout, which ``hands_serve.Host.prepare`` makes without sparse rules.

@@ -50,7 +50,7 @@ To close it again, set `observed_name: null`. Everything above goes back to the 
 | --- | --- |
 | `FAST_MODEL_REFUSED` | The model name has `fast` in it, on the Grok program or on Cursor. Dispatch, the older runner and the provider each check it. The catalog, the agent defaults and a Cursor pin cannot name one. |
 | `fast_model_reported` | The run's own record names a fast variant. The run has failed, whatever it replied, and a merged pull request does not change that. |
-| `GROK_UKRAINIAN_REFUSED` | The job kind, the review profile, the language lane, the research family or track, a page or a path is Ukrainian, or the commit it starts from, or the landed commit it is asked to read, changes Ukrainian content. In the product repository a folder or a glob that reaches such content counts too. |
+| `GROK_UKRAINIAN_REFUSED` | The job kind, the review profile, the language lane, the research family or track, a page or a path is Ukrainian, or the commit it starts from, or the landed commit it is asked to read, changes Ukrainian content. A folder or a glob that reaches such content counts too, and so does a writing order without `--owned-path` in the product or the KubeDojo repository. A path granted during the run is judged the same way. |
 | `grok_borrowed_tree_refused` | A reader is sent into an existing tree with `--cwd`. Name the commit with `--pinned-head` or `--branch`. |
 | `grok_effort_refused` | A writing job asks for an effort other than medium, or a review, advice or council vote for one other than high. |
 | `GROK_DISPATCH_ONLY` | Something other than `dispatch --agent grok` starts it. |

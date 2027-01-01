@@ -215,40 +215,41 @@ def check_coordinator_model(agent: str, model: str) -> None:
     )
 
 
-# Path parts that hold Ukrainian lessons, articles and word data in any fleet repository.
+# Path parts that hold Ukrainian lessons, articles, word data and translations in any fleet repository.
 _UKRAINIAN_PATH_PARTS = frozenset({"curriculum", "wiki", "lexicon"})
-# The product's own trees of lessons, drafts, sound and language records.
-_PRODUCT_CONTENT_TREES = ("site/src/content", "site/src/data", "site/src/pages/a1", "site/src/pages/bio",
-                          "site/src/pages/hist", "site/src/pages/readings", "site/page-versions", "site/public/audio",
-                          "plans", "registry", "data")
+_UK_LOCALE = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)")
+# Trees of lessons, drafts, sound, language records and translations, by repository key (``config/fleet_repos.yaml``).
+_CONTENT_TREES = {
+    "public": ("site/src/content", "site/src/data", "site/src/pages/a1", "site/src/pages/bio", "site/src/pages/hist",
+               "site/src/pages/readings", "site/page-versions", "site/public/audio", "plans", "registry", "data"),
+    "kube-dojo": ("src/content/docs/uk", "src/pages/uk"),
+}
 
 
-def _is_product_repo(repo: object) -> bool:
-    """Whether ``--repo`` (a key, an owner/name or nothing) names the default repository, the Ukrainian product."""
+def _content_trees(repo: object) -> tuple[str, ...]:
+    """The Ukrainian trees of the repository that ``--repo`` (a key, an owner/name or nothing for the default) names."""
+    from lu_machinery.review.reviewer_resolver import UKRAINIAN_CONTENT_PATHS
+
     rows = git_credentials.repository_registry(git._fleet_repos_path())
-    return not repo or any(row.get("default") and repo in (key, row.get("github")) for key, row in rows.items())
+    key = next((key for key, row in rows.items()
+                if (repo in (key, row.get("github"), row.get("alternate_github")) if repo else row.get("default"))), None)
+    trees = _CONTENT_TREES.get(str(key), ())
+    return (*UKRAINIAN_CONTENT_PATHS, *trees) if key is not None and rows[key].get("default") else trees
 
 
-def _ukrainian_path(path: str, *, product: bool, folders: bool = True) -> bool:
-    """Whether ``path`` is Ukrainian content, or in the product repository a folder or glob that reaches some."""
+def _ukrainian_path(path: str, trees: tuple[str, ...], *, folders: bool = True) -> bool:
+    """Whether ``path`` is Ukrainian content or, as a folder or a glob, reaches one of the repository's ``trees``."""
     from lu_machinery.agent_runtime.mechanical_admission import CYRILLIC
     from lu_machinery.fleet.claude_account_lane import no_claude_account
-    from lu_machinery.review.reviewer_resolver import (
-        UKRAINIAN_CONTENT_PATHS,
-        ResolverInputs,
-        is_ukrainian_content_change,
-    )
+    from lu_machinery.review.reviewer_resolver import ResolverInputs, is_ukrainian_content_change
 
     literal = (_literal_root(path) or "") if folders else path
     parts = PurePosixPath(literal).parts
-    if set(PurePosixPath(path).parts) & _UKRAINIAN_PATH_PARTS or CYRILLIC.search(path):
+    if set(PurePosixPath(path).parts) & _UKRAINIAN_PATH_PARTS or _UK_LOCALE.search(path) or CYRILLIC.search(path):
         return True
-    if product:
-        if any(parts[:len(tree)] == tree for tree in (PurePosixPath(name).parts for name in _PRODUCT_CONTENT_TREES)):
-            return True
+    for tree in (PurePosixPath(name).parts for name in trees):
         # A file is judged as it is, a folder by what it may hold. No literal part means the whole repository.
-        if folders and any(PurePosixPath(name).parts[:len(parts)] == parts
-                           for name in (*UKRAINIAN_CONTENT_PATHS, *_PRODUCT_CONTENT_TREES)):
+        if parts[:len(tree)] == tree or (folders and tree[:len(parts)] == parts):
             return True
     return is_ukrainian_content_change(ResolverInputs(
         author_model="", claude_account=no_claude_account(), owned_paths=(PurePosixPath(path).as_posix(), literal)))
@@ -274,10 +275,12 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
         value = options.get(field)
         # A provider's or a peer's second check has the lists as text; main has judged them already.
         named += [item.strip() for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
-    product = _is_product_repo(options.get("repo"))
-    found = next((path for path in named if _ukrainian_path(path, product=product)), None) or next(
-        (path for path in changed if _ukrainian_path(path, product=product, folders=False)), None)
+    trees = _content_trees(options.get("repo"))
+    found = next((path for path in named if _ukrainian_path(path, trees)), None) or next(
+        (path for path in changed if _ukrainian_path(path, trees, folders=False)), None)
     found = found or (f"--page {options['page']}" if options.get("page") else None)
+    if trees and options.get("mode") == "workspace-write" and not options.get("owned_path"):
+        found = found or "without --owned-path the run may write anywhere in this repository"
     # The routing table takes a family for a kind of job too, with either spelling.
     marked = any(str(name or "").strip().casefold().startswith("ukrainian") for name in (kind, options.get("research_task_family")))
     if found is None and not marked and not is_ukrainian_content_task(options):
@@ -301,7 +304,7 @@ def check_grok_start(model: str | None, repo: Path, head: str, options: dict) ->
 
     _tip, base = default_branch_review_base(repo, head)
     names = git._git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, raw=True)
-    if base == head and (options.get("pinned_head") or options.get("branch")):
+    if base == head and (options.get("pinned_head") or options.get("branch") or options.get("base") not in (None, "origin/main")):
         # It has landed already, so the branch adds nothing. What was asked for is the commit itself.
         names = git._git(repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "--no-renames", "--name-only", "-z",
                          head, raw=True)

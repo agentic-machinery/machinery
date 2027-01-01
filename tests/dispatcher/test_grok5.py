@@ -14,7 +14,7 @@ from lu_machinery.agent_runtime import runner
 from lu_machinery.api import runtime_router, subscriptions
 from lu_machinery.config_layer import load_config
 from lu_machinery.config_layer.agent_defaults import grok_allowed_models
-from lu_machinery.dispatcher import admission, checks, job_routing
+from lu_machinery.dispatcher import admission, checks, job_routing, store
 from lu_machinery.dispatcher.providers import grok
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration import dispatch_admission as adm
@@ -145,6 +145,8 @@ def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied_or_merged():
     {"read_path": ["site/src/lib/lexicon/a.ts"]}, {"owned_path": ["site/src/data/a1/lessons"]}, {"owned_path": ["site/src"]},
     {"owned_path": ["site/src/content/docs/a1/lesson.mdx"]}, {"owned_path": ["scripts/**"]}, {"owned_path": ["**/*.json"]},
     {"read_path": [" ./site/page-versions/a1"]}, {"sparse_include": ["curriculum/"]}, {"sparse_include": ["site/src/data"]},
+    {"repo": "kube-dojo", "owned_path": ["src/content/docs/uk/k8s/intro.md"]}, {"repo": "kube-dojo", "owned_path": ["src/content"]},
+    {"repo": "kube-dojo/kube-dojo.github.io", "owned_path": ["src/**"]}, {"repo": "machinery", "owned_path": ["docs/page.uk.md"]},
     {"page": "bio/oleksa-dovbush"}, {"research_task_family": "ukrainian_review"}, {"research_task_family": "Ukrainian_Writing"},
 ])
 def test_no_ukrainian_task_reaches_it_in_any_mode(options):
@@ -155,6 +157,18 @@ def test_no_ukrainian_task_reaches_it_in_any_mode(options):
 
 
 @pytest.mark.usefixtures("grok5_open")
+@pytest.mark.parametrize(("repo", "refused"), [(None, True), ("public", True), ("kube-dojo", True), ("machinery", False)])
+def test_a_writer_that_names_no_path_is_refused_where_lessons_are(repo, refused):
+    """Defect class: an order without owned paths passes, and the run may write every lesson."""
+    options = {"repo": repo, "mode": "workspace-write", "owned_path": []}
+    if refused:
+        with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+            checks.check_grok_language(GROK5, options)
+    else:
+        checks.check_grok_language(GROK5, options)
+
+
+@pytest.mark.usefixtures("grok5_open")
 def test_the_language_lock_leaves_code_english_lessons_and_other_models_alone():
     admit("grok", GROK5, repo="machinery", owned_path=["docs", "lu_machinery/api", "tests/**", "data"])
     admit("grok", GROK5, owned_path=["site/src/components/Card.tsx", "scripts/audit/*.py"])
@@ -162,6 +176,17 @@ def test_the_language_lock_leaves_code_english_lessons_and_other_models_alone():
     checks.check_grok_language("gemini-4-neon", {"owned_path": ["curriculum/l2-uk-en/a1/x.md"]})
     with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
         checks.check_grok_language(GROK5, {}, kind="ukrainian_writing")
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_a_path_granted_during_a_run_is_judged_too(tmp_path, monkeypatch):
+    """Defect class: a run starts on code, and a later grant hands it the lessons."""
+    monkeypatch.setattr(store, "_grant_worktree", lambda _record: tmp_path)
+    record = {"model": GROK5, "repo": "public", "placement": {"server": "peer"}}  # a peer's checkout is not sparse
+    assert store._grant_paths_validated(record, ["scripts/audit/x.py"])[1] == ["scripts/audit/x.py"]
+    with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+        store._grant_paths_validated(record, ["site/src/data/a1/lessons"])
+    assert store._grant_paths_validated({**record, "model": "gpt-6.2-sol"}, ["site/src/data/a1/lessons"])[1]
 
 
 @pytest.mark.usefixtures("grok5_open")
@@ -184,21 +209,24 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
     base = commit("README.md")
     monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, _head: (base, base))
     code = commit("site/src/pages/[...slug].astro")  # a file, not a glob that reaches the lesson pages beside it
-    for mode in ("read-only", "workspace-write"):
-        checks.check_grok_start(GROK5, repo, code, {"mode": mode})
+    write = {"mode": "workspace-write", "owned_path": ["scripts/audit"]}
+    for options in ({"mode": "read-only"}, write):
+        checks.check_grok_start(GROK5, repo, code, options)
     with pytest.raises(ValueError, match="grok_borrowed_tree_refused"):
         checks.check_grok_start(GROK5, repo, code, {"mode": "read-only", "cwd": str(repo)})
     for name in ("site/src/data/a1/lessons/lesson-01/lesson.ts", "curriculum/l2-uk-en/a1/x.md"):
         run_git(repo, "checkout", "-q", "--detach", code)
         lesson = commit(name)
-        for options in ({"mode": "read-only"}, {"mode": "workspace-write"}, {"mode": "workspace-write", "cwd": str(repo)}):
+        for options in ({"mode": "read-only"}, write, {**write, "cwd": str(repo)}):
             with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
                 checks.check_grok_start(GROK5, repo, lesson, options)
         # Landed: the branch adds nothing to main any more, and the order still names the lesson's commit.
         monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, head: (head, head))
         with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
             checks.check_grok_start(GROK5, repo, lesson, {"mode": "read-only", "pinned_head": lesson})
-        checks.check_grok_start(GROK5, repo, lesson, {"mode": "workspace-write"})  # main's tip is where new code starts
+        with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+            checks.check_grok_start(GROK5, repo, lesson, {"mode": "read-only", "base": lesson})
+        checks.check_grok_start(GROK5, repo, lesson, {**write, "base": "origin/main"})  # where all new code starts
         checks.check_grok_start(GROK5, repo, code, {"mode": "read-only", "pinned_head": code})
         monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, _head: (base, base))
 
@@ -221,6 +249,7 @@ def test_an_omitted_effort_follows_the_kind_of_job(task, kind, effort):
     ({"mode": "read-only"}, "council", "medium"), ({"mode": "read-only", "research_role": "advisory"}, "fact_gathering", "low"),
     ({"mode": "read-only"}, "code_review", "medium"), ({"mode": "read-only", "research_role": "consult"}, None, "low"),
     ({"mode": "read-only", "research_role": "advisory", "research_task_family": "fact_gathering"}, None, "low"),
+    ({"mode": "read-only", "advisory_role": "design", "research_task_family": "fact_gathering"}, None, "low"),
 ])
 def test_a_job_with_one_effort_refuses_another(task, kind, given):
     """Defect class: a label of the caller buys high for code, or a vote is cast at low."""
