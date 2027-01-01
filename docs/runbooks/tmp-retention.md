@@ -1213,10 +1213,13 @@ are read-only reports, pass `--apply` to pack).
 .venv/bin/python -m lu_machinery.maintenance.task_folder_pack --apply
 ```
 
-- **Folder eligibility.** Only `<task-id>.artifacts` folders of worker jobs
-  whose task records prove a terminal state ended at least 2 days ago.
-  Coordinator and lead tasks (`turn-*` or anything failing
-  `task_log_retention._is_worker_family`), live or unsettled jobs, orphan
+- **Folder eligibility.** Only `<task-id>.artifacts` folders of settled jobs
+  whose task records prove a terminal state ended at least 2 days ago (including
+  `core`, `reviewer`, `research`, and `worker` seats). Coordinator and lead
+  tasks (`turn-*`, `rules_seat: "coordinator"`, `start_page` starting with
+  `"coordinator"`, `mode: "orchestrator"`, or any lead marker in
+  `task_log_retention`'s `_LEAD_PRESENCE_KEYS`, `_LEAD_VALUE_KEYS`,
+  `_LEAD_OPTION_KEYS`, `_LEAD_ROLES`), live or unsettled jobs, orphan
   folders, living-task handoff targets, published-duplicate folders proven
   reclaimable by `regenerable_output.prove_reclaimable_artifacts` (left intact
   for nightly retention expiry), and held or kept families

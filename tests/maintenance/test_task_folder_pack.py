@@ -206,7 +206,12 @@ def test_pack_round_trip_mode_mtime_manifest_and_second_run_noop(
         f"sub/trace.jsonl\t{len(raw_nested)}\t{hashlib.sha256(raw_nested).hexdigest()}",
     }
 
-    # Ineligible, protected, and pre-existing .zst files remain untouched.
+    # Ineligible, protected, and pre-existing .zst files remain untouched, with split skip reasons.
+    assert applied.skipped_by_reason["executable"] == 1
+    assert applied.skipped_by_reason["multi_linked"] == 1
+    assert applied.skipped_by_reason["too_small"] == 1
+    assert applied.skipped_by_reason["zst_exists"] == 1
+    assert applied.skipped_by_reason["reader_protected"] == 1
     assert p_small.read_bytes() == raw_small
     assert p_rand.read_bytes() == raw_rand
     assert p_exec.read_bytes() == raw_exec
@@ -798,3 +803,47 @@ def test_mid_file_time_limit_and_backup_window_abort_cleanly(
     assert res_bw.stopped_reason == "backup_window" and res_bw.errors == 0 and res_bw.packed_files == 0
     assert p.read_bytes() == raw and not p.with_name("huge.log.zst").exists()
     assert list(art.glob(".task-pack.*.tmp")) == []
+
+
+def test_seat_classification_packs_core_reviewer_research_worker_and_holds_coordinators(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: positive worker-only deletion rule blocks core, reviewer, and research jobs from packing."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    payload = _compressible_payload("seat-check", 64 * 1024)
+
+    # Real-store ordinary job seats that MUST be packed.
+    packable = [
+        ("job-core", {"rules_seat": "core", "mode": "workspace-write"}),
+        ("job-reviewer", {"rules_seat": "reviewer", "mode": "read-only"}),
+        ("job-research", {"rules_seat": "research", "mode": "read-only", "research_role": "researcher"}),
+        ("job-worker", {"rules_seat": "worker", "mode": "workspace-write"}),
+    ]
+    # Coordinator / lead seats that MUST stay untouched.
+    held_leads = [
+        ("job-coord-seat", {"rules_seat": "coordinator", "mode": "workspace-write"}),
+        ("job-coord-start", {"rules_seat": "core", "start_page": "coordinator", "mode": "workspace-write"}),
+        ("job-lead-no-turn", {"rules_seat": "core", "mode": "workspace-write", "handoff_receipt": {"id": "h9"}}),
+        ("job-lead-stream", {"rules_seat": "core", "mode": "workspace-write", "options": {"stream": "ops"}}),
+        ("turn-coord-1", {"rules_seat": "worker", "mode": "workspace-write"}),
+    ]
+
+    pack_files: list[Path] = []
+    for tid, fields in packable:
+        _write_record(tasks, tid, finished=old, **fields)
+        pack_files.append(_write_artifact(tasks, tid, "out.log", payload, mtime=old))
+
+    lead_files: list[Path] = []
+    for tid, fields in held_leads:
+        _write_record(tasks, tid, finished=old, **fields)
+        lead_files.append(_write_artifact(tasks, tid, "out.log", payload, mtime=old))
+
+    res = pack.sweep(tasks, apply=True, as_of=now)
+    assert res.errors == 0
+    assert res.packed_files == len(packable)
+    assert res.held_by_reason["coordinator"] == len(held_leads)
+    for pf in pack_files:
+        assert not pf.exists() and zstd.decompress(pf.with_name("out.log.zst").read_bytes()) == payload
+    for lf in lead_files:
+        assert lf.read_bytes() == payload and not lf.with_name("out.log.zst").exists()

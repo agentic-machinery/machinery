@@ -220,6 +220,36 @@ def _stop_reason(
     return None
 
 
+def _is_coordinator_record(record: Mapping[str, Any]) -> bool:
+    """Positive coordinator/lead predicate reusing ``task_log_retention``'s lead constants.
+
+    Unlike ``task_log_retention._is_worker_record`` (which gates deletion and accepts only
+    ``rules_seat == "worker"``), packing deletes nothing and allows ordinary non-lead jobs
+    (``core``, ``reviewer``, ``research``, ``worker``, and legacy records without ``rules_seat``).
+    """
+    if record.get("mode") == "orchestrator":
+        return True
+    if isinstance(start_page := record.get("start_page"), str) and start_page.startswith("coordinator"):
+        return True
+    if "options" in record and record["options"] is not None and not isinstance(record["options"], dict):
+        return True
+    if any(k in record for k in retention._LEAD_PRESENCE_KEYS):
+        return True
+    if any(record.get(k) is not None for k in retention._LEAD_VALUE_KEYS):
+        return True
+    options = retention.model_stats_rows._options(record)
+    if any(options.get(k) not in (None, "", "None") for k in retention._LEAD_OPTION_KEYS):
+        return True
+    return any(
+        isinstance(role, str) and role.strip().casefold() in retention._LEAD_ROLES
+        for role in (record.get("rules_seat"), record.get("research_role"), options.get("research_role"))
+    )
+
+
+def _is_coordinator_family(task_id: str, records: Mapping[tuple[str, str], tuple[dict[str, Any], str]]) -> bool:
+    return task_id.startswith(_COORDINATOR_PREFIX) or any(_is_coordinator_record(rec) for rec, _ in records.values())
+
+
 def _is_utf8_safe(text: str) -> bool:
     if any(ch in text for ch in ("\t", "\n", "\r", "\x00")):
         return False
@@ -652,13 +682,16 @@ def _pack_one_file(
     tmp_name: str | None = None
     try:
         src_info = os.fstat(src_fd)
-        if (
-            not stat.S_ISREG(src_info.st_mode)
-            or src_info.st_uid != uid
-            or src_info.st_nlink != 1
-            or (src_info.st_mode & 0o7111) != 0
-        ):
-            return "ineligible", 0, 0, src_info
+        if not stat.S_ISREG(src_info.st_mode):
+            return "non_regular", 0, 0, src_info
+        if src_info.st_uid != uid:
+            return "foreign_owner", 0, 0, src_info
+        if src_info.st_nlink != 1:
+            return "multi_linked", 0, 0, src_info
+        if (src_info.st_mode & 0o111) != 0:
+            return "executable", 0, 0, src_info
+        if (src_info.st_mode & 0o7000) != 0:
+            return "special_mode", 0, 0, src_info
         if src_info.st_size < MIN_PACK_BYTES:
             return "too_small", 0, 0, src_info
         if src_info.st_mtime > cutoff:
@@ -1547,7 +1580,7 @@ def sweep(
                             result.folders_held += 1
                             result.held_by_reason["task_record_missing"] += 1
                             continue
-                        if not retention._is_worker_family(records):
+                        if _is_coordinator_family(task_id, records):
                             result.folders_held += 1
                             result.held_by_reason["coordinator"] += 1
                             continue
