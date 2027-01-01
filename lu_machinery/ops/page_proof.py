@@ -12,11 +12,13 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 from collections import Counter, deque
+from compression import zstd
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
@@ -39,6 +41,7 @@ from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import product_root, project_interpreter
 from lu_machinery.guardrails.worktree_containment import resolve_main_root_without_git
 from lu_machinery.intake import http_safe
+from lu_machinery.maintenance import task_folder_pack
 from lu_machinery.ops import page_state
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
@@ -319,9 +322,32 @@ class TaskFiles:
         def make():
             sizes = {}
             for folder in ("*.inputs", "*.artifacts"):
-                for path in self.root.glob(f"{folder}/*"):
-                    with suppress(OSError):  # A file that went away is no copy.
-                        sizes.setdefault(path.stat().st_size, []).append(path)
+                is_artifacts = folder == "*.artifacts"
+                for folder_path in self.root.glob(folder):
+                    if not folder_path.is_dir():
+                        continue
+                    packed = task_folder_pack.read_packed_manifest(folder_path) if is_artifacts else {}
+                    with suppress(OSError):
+                        for path in folder_path.iterdir():
+                            with suppress(OSError):  # A file that went away is no copy.
+                                sizes.setdefault(path.stat().st_size, []).append(path)
+                                if is_artifacts and path.name.endswith(".zst"):
+                                    orig_name = path.name[:-4]
+                                    raw_path = path.with_name(orig_name)
+                                    if orig_name and not raw_path.exists():
+                                        orig_size = (
+                                            packed[orig_name][0]
+                                            if orig_name in packed
+                                            else _zst_frame_unpacked_size(path)
+                                        )
+                                        if orig_size is not None and orig_size >= 0:
+                                            sizes.setdefault(orig_size, []).append(raw_path)
+                    for rel_name, (orig_size, _) in packed.items():
+                        if "/" in rel_name and not rel_name.startswith("/") and ".." not in Path(rel_name).parts:
+                            raw_path = folder_path / rel_name
+                            with suppress(OSError):
+                                if not raw_path.exists() and raw_path.with_name(f"{raw_path.name}.zst").is_file():
+                                    sizes.setdefault(orig_size, []).append(raw_path)
             return sizes
 
         return self._once("attachments", make)
@@ -376,11 +402,31 @@ class TaskFiles:
             yield from self.attachments.get(size, ())
 
         for copy in copies():
-            with suppress(OSError, ValueError):  # Another copy may still be there.
-                raw = store.read_regular_bytes(copy)
+            with suppress(OSError, ValueError, zstd.ZstdError, EOFError):  # Another copy may still be there.
+                raw = task_folder_pack.read_artifact_bytes(copy, max_bytes=size)
                 if digest(raw) == sha:
                     return read(raw)
         return read(b"")
+
+
+def _zst_frame_unpacked_size(path: Path) -> int | None:
+    """Read the Zstandard frame header's declared unpacked size without decompressing, if present."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        head = os.read(fd, 32)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return zstd.get_frame_info(head).decompressed_size
+    except (zstd.ZstdError, ValueError):
+        return None
 
 
 class Runs:

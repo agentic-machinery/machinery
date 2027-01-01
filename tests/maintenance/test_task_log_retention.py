@@ -408,7 +408,8 @@ def _seed_stats(tasks: Path) -> None:
 
 
 def _summary(capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
-    line, tracker = capsys.readouterr().out.splitlines()
+    lines = [row for row in capsys.readouterr().out.splitlines() if not row.startswith("task-folder-pack ")]
+    line, tracker = lines
     prefix, *fields = line.split()
     assert prefix == "task-retention"
     prefix, *tracked = tracker.split()

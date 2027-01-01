@@ -1071,16 +1071,55 @@ def attached(life):
     return life, packet, attach
 
 
-@pytest.mark.parametrize("place", ["given path", "permanent copy", "folder of another run"])
+@pytest.mark.parametrize(
+    "place",
+    [
+        "given path",
+        "packed at given path",
+        "permanent copy",
+        "folder of another run",
+        "packed in folder of another run",
+        "packed without manifest in folder of another run",
+    ],
+)
 def test_comparison_with_an_attached_order_counts(attached, capsys, place):
-    """Defect class: a complete comparison counts as never made because its questions came in a file, or that file was moved."""
+    """Defect class: a complete comparison counts as never made because its questions came in a file, or that file was moved or packed."""
+    from compression import zstd
+
+    from lu_machinery.maintenance import task_folder_pack
+
     (root, *_, compare, _, prove), packet, attach = attached
     compare("source-sol", SOL, ["00000001", "00000002"], faults=[("00000002", "wrong", "The source says no.")])
     attach()
-    if place != "given path":
-        copy = root / (f"page-proof-packets/{sha(packet.read_text())}.md" if place == "permanent copy" else "tasks/next.artifacts/moved.md")
+    raw = packet.read_bytes()
+    if place == "packed at given path":
+        with zstd.ZstdFile(packet.with_name(f"{packet.name}.zst"), mode="wb") as zf:
+            zf.write(raw)
+        packet.unlink()
+    elif place == "permanent copy":
+        copy = root / f"page-proof-packets/{sha(packet.read_text())}.md"
         copy.parent.mkdir()
         packet.rename(copy)
+    elif place == "folder of another run":
+        copy = root / "tasks/next.artifacts/moved.md"
+        copy.parent.mkdir()
+        packet.rename(copy)
+    elif place == "packed in folder of another run":
+        other = root / "tasks/next.artifacts"
+        other.mkdir()
+        # Stream with ZstdFile (no frame content size) so PACKED.tsv must supply the original size.
+        with zstd.ZstdFile(other / "moved.md.zst", mode="wb") as zf:
+            zf.write(raw)
+        (other / task_folder_pack.PACKED_MANIFEST_NAME).write_text(
+            f"{task_folder_pack.PACKED_MANIFEST_USAGE}\nname\tsize\tsha256\nmoved.md\t{len(raw)}\t{sha(packet.read_text())}\n",
+            encoding="utf-8",
+        )
+        packet.unlink()
+    elif place == "packed without manifest in folder of another run":
+        other = root / "tasks/next.artifacts"
+        other.mkdir()
+        (other / "moved.md.zst").write_bytes(zstd.compress(raw))
+        packet.unlink()
     found = [c for c in proof.Runs(root, PERSON).comparisons({datetime(2026, 12, 25, tzinfo=UTC).date()})
              if c.run["task_id"] == "source-sol"]
     assert [(c.asked, c.answered, c.faults) for c in found] == [
