@@ -1,0 +1,652 @@
+"""Real-file tests for settled task ``.artifacts`` zstd packing and >1 MiB hardlink deduplication."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import stat
+import subprocess
+import sys
+from compression import zstd
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.config_layer import CONFIG_DIR_ENV
+from lu_machinery.dispatcher import worker
+from lu_machinery.maintenance import task_folder_pack as pack
+from lu_machinery.maintenance import task_log_retention as retention
+from lu_machinery.orchestration import fleet_repos, issue_stream_audit
+
+FIXED_NOW = datetime(2027, 1, 1, 15, 30, 0, tzinfo=UTC)
+
+
+def _setup_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    live_workers: set[str] | None = None,
+) -> tuple[Path, Path, Path, datetime, datetime]:
+    tasks = tmp_path / "batch_state" / "tasks"
+    archive = tasks / "archive"
+    archive.mkdir(parents=True)
+    monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
+    empty_config = tmp_path / "empty-config"
+    empty_config.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(empty_config))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv("LU_TASK_LOG_COMPRESS", raising=False)
+    monkeypatch.delenv("LU_TASK_FOLDER_PACK", raising=False)
+    monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
+
+    hold_list = tmp_path / "holds.json"
+    hold_list.write_text('{"schema":"batch-state-retention.v1","holds":[]}', encoding="utf-8")
+    monkeypatch.setattr(retention, "RETENTION_LIST", hold_list)
+    repo = fleet_repos.FleetRepo("fixture", "org/repo", "fixture", "public-fixture")
+    monkeypatch.setattr(retention, "load_fleet_repos", lambda: {repo.key: repo})
+    monkeypatch.setattr(retention, "fetch_open_prs", lambda _slug: [])
+    monkeypatch.setattr(retention, "_tracker_refs", set)
+    monkeypatch.setattr(issue_stream_audit, "fetch_open_issues", lambda **_kwargs: [])
+
+    live = live_workers or set()
+    monkeypatch.setattr(retention, "worker_liveness", lambda rec: rec["task_id"] in live)
+    orig_provider = retention.worker._provider_alive
+    monkeypatch.setattr(
+        retention.worker,
+        "_provider_alive",
+        lambda rec: (rec["task_id"] in live if rec.get("launch_mode") == "scope" else orig_provider(rec)),
+    )
+    old = FIXED_NOW - timedelta(days=4)
+    return tasks, archive, hold_list, FIXED_NOW, old
+
+
+def _write_record(
+    where: Path,
+    task_id: str,
+    *,
+    finished: datetime,
+    name: str | None = None,
+    **extra: object,
+) -> Path:
+    rec: dict[str, object] = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "run_nonce": "a" * 32,
+        "status": "done",
+        "mode": "workspace-write",
+        "finished_at": finished.isoformat(),
+        "pid": None,
+        "provider_pgid": None,
+    }
+    rec.update(extra)
+    path = where / (name or f"{task_id}.json")
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    return path
+
+
+def _write_artifact(
+    tasks: Path,
+    task_id: str,
+    rel: str,
+    data: bytes,
+    *,
+    mtime: datetime,
+    mode: int = 0o640,
+    parent: str = "",
+) -> Path:
+    base = (tasks / parent / f"{task_id}.artifacts") if parent else (tasks / f"{task_id}.artifacts")
+    target = base / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(mode)
+    ts = mtime.timestamp()
+    os.utime(target, (ts, ts))
+    return target
+
+
+def _compressible_payload(tag: str, size: int = 64 * 1024) -> bytes:
+    line = f'{{"tag":"{tag}","line":"repeatable artifact log entry for lossless packing"}}\n'.encode()
+    return (line * ((size // len(line)) + 1))[:size]
+
+
+def _incompressible_payload(seed: int, size: int = 64 * 1024) -> bytes:
+    return random.Random(seed).randbytes(size)
+
+
+def test_pack_round_trip_mode_mtime_manifest_and_second_run_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: packed files lose bytes/mode/mtime, overwrite .zst, skip manifest, or re-try incompressible files."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+
+    compact_data = _compressible_payload("compact", 48 * 1024)
+    compact_sha = hashlib.sha256(compact_data).hexdigest()
+    compact_name = f"audit_files-{compact_sha}.json"
+    _write_record(
+        tasks,
+        "job-pack",
+        finished=old,
+        audit={"actual": {"files": {"path": f"job-pack.artifacts/{compact_name}", "sha256": compact_sha, "count": 1}}},
+    )
+
+    raw_top = _compressible_payload("top", 72 * 1024)
+    raw_nested = _compressible_payload("nested", 48 * 1024)
+    raw_small = _compressible_payload("small", 16 * 1024)
+    raw_rand = _incompressible_payload(42, 64 * 1024)
+    raw_exec = _compressible_payload("exec", 48 * 1024)
+    raw_git = _compressible_payload("git", 48 * 1024)
+    raw_linked = _compressible_payload("linked", 48 * 1024)
+    raw_existing = _compressible_payload("existing", 48 * 1024)
+    sentinel_zst = b"preexisting-zst-must-never-be-overwritten"
+
+    p_top = _write_artifact(tasks, "job-pack", "report.json", raw_top, mtime=old, mode=0o640)
+    p_nested = _write_artifact(tasks, "job-pack", "sub/trace.jsonl", raw_nested, mtime=old, mode=0o600)
+    p_small = _write_artifact(tasks, "job-pack", "tiny.txt", raw_small, mtime=old)
+    p_rand = _write_artifact(tasks, "job-pack", "random.bin", raw_rand, mtime=old)
+    p_exec = _write_artifact(tasks, "job-pack", "run.sh", raw_exec, mtime=old, mode=0o750)
+    p_git = _write_artifact(tasks, "job-pack", ".git/objects/pack.dat", raw_git, mtime=old)
+    p_linked = _write_artifact(tasks, "job-pack", "linked.log", raw_linked, mtime=old)
+    os.link(p_linked, tmp_path / "external-hardlink.log")
+    p_existing = _write_artifact(tasks, "job-pack", "existing.log", raw_existing, mtime=old)
+    p_existing_zst = _write_artifact(tasks, "job-pack", "existing.log.zst", sentinel_zst, mtime=old)
+    p_compact = _write_artifact(tasks, "job-pack", compact_name, compact_data, mtime=old)
+    p_symlink = tasks / "job-pack.artifacts" / "link.txt"
+    p_symlink.symlink_to(p_top)
+
+    top_before = p_top.stat()
+    nested_before = p_nested.stat()
+
+    # Default report mode changes nothing on disk and projects exact savings.
+    preview = pack.sweep(tasks, apply=False, as_of=now)
+    assert preview.errors == 0
+    assert preview.would_pack_files == 2
+    assert preview.would_pack_before_bytes == len(raw_top) + len(raw_nested)
+    assert 0 < preview.would_pack_after_bytes < preview.would_pack_before_bytes // 4
+    assert preview.incompressible_files == 1
+    assert preview.packed_files == 0
+    assert p_top.exists() and not p_top.with_name("report.json.zst").exists()
+    assert not (tasks / "job-pack.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+
+    # Apply mode packs only the two eligible compressible files.
+    applied = pack.sweep(tasks, apply=True, as_of=now)
+    assert applied.errors == 0
+    assert applied.packed_files == 2
+    assert applied.packed_before_bytes == len(raw_top) + len(raw_nested)
+    assert applied.packed_after_bytes == preview.would_pack_after_bytes
+    assert applied.incompressible_files == 1
+
+    z_top = p_top.with_name("report.json.zst")
+    z_nested = p_nested.with_name("trace.jsonl.zst")
+    assert not p_top.exists() and z_top.is_file()
+    assert not p_nested.exists() and z_nested.is_file()
+    assert zstd.decompress(z_top.read_bytes()) == raw_top
+    assert zstd.decompress(z_nested.read_bytes()) == raw_nested
+    assert pack.read_artifact_bytes(p_top) == raw_top
+    assert pack.read_artifact_bytes(p_nested) == raw_nested
+    assert pack.read_artifact_bytes(p_small) == raw_small
+
+    top_after = z_top.stat()
+    nested_after = z_nested.stat()
+    assert stat.S_IMODE(top_after.st_mode) == stat.S_IMODE(top_before.st_mode) == 0o640
+    assert top_after.st_mtime_ns == top_before.st_mtime_ns
+    assert stat.S_IMODE(nested_after.st_mode) == stat.S_IMODE(nested_before.st_mode) == 0o600
+    assert nested_after.st_mtime_ns == nested_before.st_mtime_ns
+
+    # PACKED.tsv first line tells how to read a file, followed by header and rows.
+    manifest_lines = (tasks / "job-pack.artifacts" / pack.PACKED_MANIFEST_NAME).read_text(encoding="utf-8").splitlines()
+    assert "zstd -d NAME.zst" in manifest_lines[0]
+    assert manifest_lines[1] == "name\tsize\tsha256"
+    assert set(manifest_lines[2:]) == {
+        f"report.json\t{len(raw_top)}\t{hashlib.sha256(raw_top).hexdigest()}",
+        f"sub/trace.jsonl\t{len(raw_nested)}\t{hashlib.sha256(raw_nested).hexdigest()}",
+    }
+
+    # Ineligible, protected, and pre-existing .zst files remain untouched.
+    assert p_small.read_bytes() == raw_small
+    assert p_rand.read_bytes() == raw_rand
+    assert p_exec.read_bytes() == raw_exec
+    assert p_git.read_bytes() == raw_git
+    assert p_linked.read_bytes() == raw_linked
+    assert p_existing.read_bytes() == raw_existing
+    assert p_existing_zst.read_bytes() == sentinel_zst
+    assert p_compact.read_bytes() == compact_data
+    assert p_symlink.is_symlink()
+
+    # Second run does nothing and does NOT retry the incompressible file.
+    attempts: list[str] = []
+    real_write_temp = pack._write_and_verify_temp
+
+    def spy_write_temp(*args, **kwargs):
+        attempts.append("called")
+        return real_write_temp(*args, **kwargs)
+
+    monkeypatch.setattr(pack, "_write_and_verify_temp", spy_write_temp)
+    second = pack.sweep(tasks, apply=True, as_of=now)
+    assert second.errors == 0
+    assert second.packed_files == 0
+    assert second.incompressible_files == 0
+    assert second.cached_incompressible_files == 1
+    assert attempts == []
+
+
+@pytest.mark.parametrize("cutoff_stage", [
+    "after_temp_write",
+    "before_place",
+    "after_place_before_manifest",
+    "after_manifest_before_unlink",
+])
+def test_cutoff_after_each_step_loses_nothing_and_recovers(
+    cutoff_stage: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: crash after any packing step loses data or leaves permanent half files."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-crash", finished=old)
+    raw = _compressible_payload("crash", 64 * 1024)
+    p = _write_artifact(tasks, "job-crash", "data.log", raw, mtime=old)
+    z = p.with_name("data.log.zst")
+    art_dir = tasks / "job-crash.artifacts"
+
+    real_write = pack._write_and_verify_temp
+    real_place = pack._place_zst
+    real_manifest = pack._append_packed_manifest
+    real_unlink = pack._unlink_original
+
+    if cutoff_stage == "after_temp_write":
+        # Simulate a hard process kill leaving a half-written .task-pack.*.tmp behind (bypassing finally).
+        abandoned = art_dir / f".task-pack.{os.getpid()}.0123456789abcdef.tmp"
+        abandoned.write_bytes(b"half-written-zstd-frame")
+        assert p.read_bytes() == raw
+        recovered = pack.sweep(tasks, apply=True, as_of=now)
+        assert recovered.cleaned_tmp == 1
+        assert recovered.packed_files == 1
+        assert not abandoned.exists()
+        assert not p.exists() and zstd.decompress(z.read_bytes()) == raw
+        return
+
+    if cutoff_stage == "before_place":
+        def stop_before_place(dir_fd: int, tmp_name: str, dst_name: str) -> None:
+            raise KeyboardInterrupt("simulated kill before rename")
+
+        monkeypatch.setattr(pack, "_place_zst", stop_before_place)
+        with pytest.raises(KeyboardInterrupt):
+            pack.sweep(tasks, apply=True, as_of=now)
+        assert p.read_bytes() == raw
+        assert not z.exists()
+        assert list(art_dir.glob(".task-pack.*.tmp")) == []
+        monkeypatch.setattr(pack, "_place_zst", real_place)
+        recovered = pack.sweep(tasks, apply=True, as_of=now)
+        assert recovered.packed_files == 1
+        assert not p.exists() and zstd.decompress(z.read_bytes()) == raw
+        return
+
+    if cutoff_stage == "after_place_before_manifest":
+        def stop_before_manifest(*args, **kwargs) -> None:
+            raise KeyboardInterrupt("simulated kill before PACKED.tsv")
+
+        monkeypatch.setattr(pack, "_append_packed_manifest", stop_before_manifest)
+        with pytest.raises(KeyboardInterrupt):
+            pack.sweep(tasks, apply=True, as_of=now)
+        # Both original and verified .zst exist; zero bytes lost; no half temp file left.
+        assert p.read_bytes() == raw
+        assert zstd.decompress(z.read_bytes()) == raw
+        assert list(art_dir.glob(".task-pack.*.tmp")) == []
+        monkeypatch.setattr(pack, "_append_packed_manifest", real_manifest)
+        z_ino = z.stat().st_ino
+        follow = pack.sweep(tasks, apply=True, as_of=now)
+        assert follow.errors == 0
+        assert z.stat().st_ino == z_ino
+        assert p.read_bytes() == raw
+        return
+
+    # after_manifest_before_unlink
+    def stop_before_unlink(*args, **kwargs) -> None:
+        raise KeyboardInterrupt("simulated kill before removing original")
+
+    monkeypatch.setattr(pack, "_unlink_original", stop_before_unlink)
+    with pytest.raises(KeyboardInterrupt):
+        pack.sweep(tasks, apply=True, as_of=now)
+    assert p.read_bytes() == raw
+    assert zstd.decompress(z.read_bytes()) == raw
+    assert (art_dir / pack.PACKED_MANIFEST_NAME).is_file()
+    z_ino = z.stat().st_ino
+    monkeypatch.setattr(pack, "_unlink_original", real_unlink)
+    monkeypatch.setattr(pack, "_write_and_verify_temp", real_write)
+    recovered = pack.sweep(tasks, apply=True, as_of=now)
+    assert recovered.errors == 0
+    assert recovered.packed_files == 1
+    assert not p.exists()
+    assert z.stat().st_ino == z_ino
+    assert zstd.decompress(z.read_bytes()) == raw
+
+
+def test_file_changed_while_packing_is_left_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: mutating a file mid-pack unlinks the new bytes or publishes stale .zst."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-race", finished=old)
+    raw = _compressible_payload("before", 64 * 1024)
+    p = _write_artifact(tasks, "job-race", "changing.log", raw, mtime=old)
+    mutated = _compressible_payload("after!", 64 * 1024)
+    assert len(mutated) == len(raw) and mutated != raw
+
+    real_write = pack._write_and_verify_temp
+
+    def mutate_during_pack(dir_fd: int, src_fd: int, src_info: os.stat_result, tmp_name: str):
+        outcome = real_write(dir_fd, src_fd, src_info, tmp_name)
+        p.write_bytes(mutated)
+        os.utime(p, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
+        return outcome
+
+    monkeypatch.setattr(pack, "_write_and_verify_temp", mutate_during_pack)
+    res = pack.sweep(tasks, apply=True, as_of=now)
+    assert res.packed_files == 0
+    assert p.read_bytes() == mutated
+    assert not p.with_name("changing.log.zst").exists()
+    assert not (tasks / "job-race.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+    assert list((tasks / "job-race.artifacts").glob(".task-pack.*.tmp")) == []
+
+
+def test_open_file_stays_unpacked_until_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: packing or reporting an open file as eligible while another reader holds it."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-open", finished=old)
+    raw = _compressible_payload("open", 64 * 1024)
+    p = _write_artifact(tasks, "job-open", "held.log", raw, mtime=old)
+
+    # Same-process open descriptor.
+    with p.open("rb"):
+        rep = pack.sweep(tasks, apply=False, as_of=now)
+        assert rep.would_pack_files == 0
+        assert rep.skipped_by_reason["open_file"] == 1
+        app = pack.sweep(tasks, apply=True, as_of=now)
+        assert app.packed_files == 0
+        assert app.skipped_by_reason["open_file"] == 1
+        assert p.exists() and not p.with_name("held.log.zst").exists()
+
+    # Cross-process open descriptor.
+    script = "import sys\nwith open(sys.argv[1], 'rb'):\n print('open', flush=True)\n sys.stdin.read()\n"
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(p)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as child:
+        assert child.stdout is not None and child.stdout.readline() == b"open\n"
+        app_sub = pack.sweep(tasks, apply=True, as_of=now)
+        assert app_sub.packed_files == 0
+        assert app_sub.skipped_by_reason["open_file"] == 1
+        assert p.exists() and not p.with_name("held.log.zst").exists()
+
+    # Once all holders close it, packing succeeds.
+    done = pack.sweep(tasks, apply=True, as_of=now)
+    assert done.packed_files == 1
+    assert not p.exists() and zstd.decompress(p.with_name("held.log.zst").read_bytes()) == raw
+
+
+def test_held_live_young_and_coordinator_families_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: held, live, young, orphan, or coordinator families get packed."""
+    tasks, _archive, hold_list, now, old = _setup_store(
+        tmp_path, monkeypatch, live_workers={"live-worker"},
+    )
+    young = now - timedelta(days=1)
+    payload = _compressible_payload("protect", 64 * 1024)
+
+    # Coordinator by turn-* name and by orchestrator record field.
+    _write_record(tasks, "turn-ops-lead9", finished=old)
+    _write_record(tasks, "coord-by-mode", finished=old, mode="orchestrator")
+    # Live jobs: running status and live worker liveness.
+    _write_record(tasks, "running-job", finished=old, status="running")
+    _write_record(tasks, "live-worker", finished=old, pid=1234, launch_mode="scope")
+    # Young job (<2d) and old job with young file (<2d).
+    _write_record(tasks, "young-job", finished=young)
+    _write_record(tasks, "young-file-job", finished=old)
+    # Held/kept families: retention hold, batch_state hold, open PR, driver_state tracker, living handoff, orphan.
+    _write_record(tasks, "held-record", finished=old, worktree_retention_hold=True)
+    _write_record(tasks, "held-batch", finished=old)
+    _write_record(tasks, "held-pr", finished=old, pr=77)
+    _write_record(tasks, "held-tracker", finished=old)
+    _write_record(tasks, "held-handoff", finished=old)
+    # Living task whose prompt references held-handoff.artifacts.
+    _write_record(tasks, "living-reader", finished=old, status="running")
+    (tasks / "living-reader.prompt").write_text("Read held-handoff.artifacts/out.log\n", encoding="utf-8")
+    # Eligible control job.
+    _write_record(tasks, "eligible-job", finished=old)
+
+    hold_list.write_text(
+        json.dumps({"schema": "batch-state-retention.v1", "holds": [
+            {"path": "batch_state/tasks/held-batch.artifacts", "reason": "test hold"},
+        ]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(retention, "fetch_open_prs", lambda _slug: [{"number": 77, "headRefName": "branch"}])
+    monkeypatch.setattr(retention, "_tracker_refs", lambda: {"held-tracker"})
+
+    protected_ids = [
+        "turn-ops-lead9", "coord-by-mode", "running-job", "live-worker", "young-job",
+        "held-record", "held-batch", "held-pr", "held-tracker", "held-handoff", "orphan-dir",
+    ]
+    protected_files = [_write_artifact(tasks, tid, "out.log", payload, mtime=old) for tid in protected_ids]
+    young_file = _write_artifact(tasks, "young-file-job", "fresh.log", payload, mtime=young)
+    eligible_file = _write_artifact(tasks, "eligible-job", "out.log", payload, mtime=old)
+
+    res = pack.sweep(tasks, apply=True, as_of=now)
+    assert res.errors == 0
+    assert res.packed_files == 1
+    assert not eligible_file.exists() and eligible_file.with_name("out.log.zst").is_file()
+    for pf in (*protected_files, young_file):
+        assert pf.read_bytes() == payload, pf
+        assert not pf.with_name(pf.name + ".zst").exists(), pf
+    assert res.held_by_reason["coordinator"] == 2
+    assert res.held_by_reason["task_not_settled"] == 1
+    assert res.held_by_reason["task_liveness_unproven"] == 1
+    assert res.held_by_reason["task_too_recent"] == 1
+    assert res.held_by_reason["retention_hold"] == 1
+    assert res.held_by_reason["batch_state_hold"] == 1
+    assert res.held_by_reason["open_pr"] == 1
+    assert res.held_by_reason["driver_state"] == 1
+    assert res.held_by_reason["living_task_reference"] == 1
+    assert res.held_by_reason["task_record_missing"] == 1
+
+
+def test_time_limit_and_backup_window_stop_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: run ignores 10-minute budget or runs during the 23:15-01:00 UTC backup window."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-budget", finished=old)
+    p1 = _write_artifact(tasks, "job-budget", "a.log", _compressible_payload("a", 64 * 1024), mtime=old)
+    p2 = _write_artifact(tasks, "job-budget", "b.log", _compressible_payload("b", 64 * 1024), mtime=old)
+    p3 = _write_artifact(tasks, "job-budget", "c.log", _compressible_payload("c", 64 * 1024), mtime=old)
+
+    # Backup window boundaries.
+    assert not pack.in_backup_window(datetime(2027, 1, 1, 23, 14, 59, tzinfo=UTC))
+    assert pack.in_backup_window(datetime(2027, 1, 1, 23, 15, 0, tzinfo=UTC))
+    assert pack.in_backup_window(datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC))
+    assert pack.in_backup_window(datetime(2027, 1, 2, 0, 59, 59, tzinfo=UTC))
+    assert not pack.in_backup_window(datetime(2027, 1, 2, 1, 0, 0, tzinfo=UTC))
+
+    # Starting inside the backup window stops immediately without touching files.
+    bw = pack.sweep(tasks, apply=True, as_of=datetime(2027, 1, 1, 23, 30, 0, tzinfo=UTC))
+    assert bw.stopped_reason == "backup_window"
+    assert bw.packed_files == 0
+    assert all(p.exists() for p in (p1, p2, p3))
+
+    # Monotonic clock crossing max_seconds right after the first file stops cleanly without half files.
+    clock_now = [0.0]
+    real_pack_one = pack._pack_one_file
+
+    def pack_one_then_expire(*args, **kwargs):
+        out = real_pack_one(*args, **kwargs)
+        clock_now[0] = 15.0
+        return out
+
+    monkeypatch.setattr(pack, "_pack_one_file", pack_one_then_expire)
+    limited = pack.sweep(tasks, apply=True, max_seconds=10.0, as_of=now, monotonic_fn=lambda: clock_now[0])
+    assert limited.stopped_reason == "time_limit"
+    assert limited.errors == 0
+    assert limited.packed_files == 1
+    assert not p1.exists() and p1.with_name("a.log.zst").is_file()
+    assert p2.exists() and p3.exists()
+    assert list((tasks / "job-budget.artifacts").glob(".task-pack.*.tmp")) == []
+
+    # Mid-run crossing into 23:15 UTC backup window stops cleanly before packing remaining files.
+    wall = [datetime(2027, 1, 1, 23, 14, 59, tzinfo=UTC)]
+
+    def pack_one_then_enter_backup(*args, **kwargs):
+        out = real_pack_one(*args, **kwargs)
+        wall[0] = datetime(2027, 1, 1, 23, 15, 0, tzinfo=UTC)
+        return out
+
+    monkeypatch.setattr(pack, "_pack_one_file", pack_one_then_enter_backup)
+    bw_mid = pack.sweep(tasks, apply=True, now_fn=lambda: wall[0])
+    assert bw_mid.stopped_reason == "backup_window"
+    assert bw_mid.packed_files == 1
+    assert not p2.exists() and p3.exists()
+
+    # Follow-up run finishes remaining file.
+    monkeypatch.setattr(pack, "_pack_one_file", real_pack_one)
+    rest = pack.sweep(tasks, apply=True, as_of=now)
+    assert rest.stopped_reason == "complete"
+    assert rest.packed_files == 1
+    assert not p3.exists()
+
+
+def test_hardlink_identical_files_over_1mib_and_skip_changed_between_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: identical >1 MiB files not hardlinked, <=1 MiB hardlinked, or mid-change duplicate linked."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    for tid in ("dup-a", "dup-b", "dup-c", "exact-1mib-a", "exact-1mib-b"):
+        _write_record(tasks, tid, finished=old)
+
+    big_bytes = _incompressible_payload(99, 1024 * 1024 + 4096)
+    mutated_bytes = b"\xff" * 4096 + big_bytes[4096:]
+    assert len(mutated_bytes) == len(big_bytes) and mutated_bytes != big_bytes
+    exact_1mib = _incompressible_payload(7, 1024 * 1024)
+
+    pa = _write_artifact(tasks, "dup-a", "blob.bin", big_bytes, mtime=old, mode=0o640)
+    pb = _write_artifact(tasks, "dup-b", "blob.bin", big_bytes, mtime=old, mode=0o640)
+    pc = _write_artifact(tasks, "dup-c", "blob.bin", big_bytes, mtime=old, mode=0o640)
+    pe1 = _write_artifact(tasks, "exact-1mib-a", "one.bin", exact_1mib, mtime=old, mode=0o640)
+    pe2 = _write_artifact(tasks, "exact-1mib-b", "one.bin", exact_1mib, mtime=old, mode=0o640)
+
+    # Report mode previews 2 duplicates (dup-b and dup-c) without linking anything.
+    rep = pack.sweep(tasks, apply=False, as_of=now)
+    assert rep.errors == 0
+    assert rep.would_hardlink_files == 2
+    assert rep.would_hardlink_bytes == 2 * len(big_bytes)
+    assert pa.stat().st_ino != pb.stat().st_ino != pc.stat().st_ino
+
+    # Mutate dup-c right between Read 1 (_first_hash_candidate) and Read 2 (_compare_and_hardlink_pair).
+    real_compare = pack._compare_and_hardlink_pair
+
+    def mutate_c_before_second_read(fds, keep, src, **kwargs):
+        if src.task_id == "dup-c":
+            st_before = pc.stat()
+            pc.write_bytes(mutated_bytes)
+            os.utime(pc, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        return real_compare(fds, keep, src, **kwargs)
+
+    monkeypatch.setattr(pack, "_compare_and_hardlink_pair", mutate_c_before_second_read)
+
+    applied = pack.sweep(tasks, apply=True, as_of=now)
+    assert applied.errors == 0
+    assert applied.hardlinked_files == 1
+    assert applied.hardlinked_bytes == len(big_bytes)
+    assert applied.skipped_by_reason["hardlink_changed"] == 1
+
+    # dup-a and dup-b share one inode; dup-c kept its own inode and mutated bytes; exact 1 MiB untouched.
+    sa, sb, sc = pa.stat(), pb.stat(), pc.stat()
+    assert sa.st_ino == sb.st_ino and sa.st_nlink == 2
+    assert sc.st_ino != sa.st_ino and sc.st_nlink == 1
+    assert pa.read_bytes() == big_bytes and pb.read_bytes() == big_bytes
+    assert pc.read_bytes() == mutated_bytes
+    assert pe1.stat().st_ino != pe2.stat().st_ino
+
+    # Second run does nothing.
+    monkeypatch.setattr(pack, "_compare_and_hardlink_pair", real_compare)
+    second = pack.sweep(tasks, apply=True, as_of=now)
+    assert second.hardlinked_files == 0
+    assert second.packed_files == 0
+
+
+def test_scheduled_hook_cli_and_withheld_keep_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: hourly --scheduled hook skips packing, ignores switches, or fails open on withheld keep set."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-sched", finished=old)
+    raw = _compressible_payload("sched", 64 * 1024)
+    p = _write_artifact(tasks, "job-sched", "out.log", raw, mtime=old)
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(retention, "datetime", _FrozenDateTime)
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
+
+    # Invalid LU_TASK_FOLDER_PACK fails closed.
+    monkeypatch.setenv("LU_TASK_FOLDER_PACK", "yes")
+    assert retention.main(["--scheduled"]) == 1
+    capsys.readouterr()
+
+    # LU_TASK_FOLDER_PACK=0 keeps scheduled run report-only even with LU_TASK_RETENTION_APPLY=1.
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    monkeypatch.setenv("LU_TASK_FOLDER_PACK", "0")
+    assert retention.main(["--scheduled"]) == 0
+    out_off = capsys.readouterr().out
+    assert "task-folder-pack mode=report " in out_off and "would_pack_files=1" in out_off
+    assert p.exists()
+
+    # Default LU_TASK_FOLDER_PACK (unset -> "1") with LU_TASK_RETENTION_APPLY=1 packs on the hourly run.
+    monkeypatch.delenv("LU_TASK_FOLDER_PACK", raising=False)
+    assert retention.main(["--scheduled"]) == 0
+    out_on = capsys.readouterr().out
+    assert "task-folder-pack mode=apply " in out_on and "packed_files=1" in out_on
+    assert not p.exists() and zstd.decompress(p.with_name("out.log.zst").read_bytes()) == raw
+
+    # CLI --json report mode and --tasks-dir.
+    assert pack.main(["--tasks-dir", str(tasks), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["mode"] == "report" and data["folders_eligible"] == 1 and data["packed_files"] == 0
+
+    # Withheld keep source fails closed and packs nothing.
+    p2 = _write_artifact(tasks, "job-sched", "second.log", raw, mtime=old)
+    monkeypatch.setattr(
+        retention,
+        "_keep_set",
+        lambda _root, *, apply: retention.KeepSet(withheld="driver_state", withheld_error="OperationalError"),
+    )
+    withheld = pack.sweep(tasks, apply=True, as_of=now)
+    assert withheld.errors == 1 and withheld.withheld == "driver_state" and withheld.packed_files == 0
+    assert p2.exists() and not p2.with_name("second.log.zst").exists()
+
+
+def test_lower_process_priority_sets_nice_19_in_subprocess() -> None:
+    """Defect class: lower_process_priority fails to lower CPU scheduling priority."""
+    code = (
+        "import os; from lu_machinery.maintenance.task_folder_pack import lower_process_priority; "
+        "lower_process_priority(); print(os.nice(0))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=15)
+    assert int(proc.stdout.strip()) == 19

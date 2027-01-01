@@ -2086,24 +2086,31 @@ def main(argv: list[str] | None = None) -> int:
     apply = args.apply
     compress = args.compress_logs
     backup_artifacts = args.expire_backed_up_artifacts
+    pack_scheduled = False
+    pack_apply = False
     if args.scheduled:
         try:
             hour = int(os.environ.get("LU_TASK_RETENTION_HOUR_UTC", str(DEFAULT_NIGHTLY_HOUR_UTC)))
             apply_value = os.environ.get("LU_TASK_RETENTION_APPLY", "0")
             compress_value = os.environ.get("LU_TASK_LOG_COMPRESS", "0")
             backup_value = os.environ.get("LU_TASK_RETENTION_BACKUP_ARTIFACTS", "0")
+            pack_value = os.environ.get("LU_TASK_FOLDER_PACK", "1")
             if (not 0 <= hour <= 23 or apply_value not in {"0", "1"} or compress_value not in {"0", "1"}
-                    or backup_value not in {"0", "1"}
+                    or backup_value not in {"0", "1"} or pack_value not in {"0", "1"}
                     or args.apply or args.compress_logs or args.expire_backed_up_artifacts):
                 raise ValueError("invalid nightly retention settings")
         except ValueError:
             _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
             return 1
+        pack_apply = apply_value == "1" and pack_value == "1"
         if as_of.hour != hour:
-            return 0
+            from lu_machinery.maintenance import task_folder_pack
+
+            return task_folder_pack.scheduled_main(apply=pack_apply, now_fn=lambda: datetime.now(UTC))
         apply = apply_value == "1"
         compress = apply and compress_value == "1"
         backup_artifacts = apply and backup_value == "1"
+        pack_scheduled = True
     backup_manifest = args.backup_manifest or _env_path("LU_TASK_RESULTS_BACKUP_MANIFEST") if backup_artifacts else None
     backup_deletion_log = args.backup_deletion_log or _env_path("LU_TASK_RESULTS_BACKUP_DELETION_LOG") if backup_artifacts else None
     media_release_list = args.media_release_list or _env_path("LU_TASK_RESULTS_MEDIA_RELEASE_LIST") if backup_artifacts else None
@@ -2144,7 +2151,12 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             result.errors += 1
     _journal(result, apply=apply, started=started)
-    return int(bool(result.errors))
+    rc = int(bool(result.errors))
+    if pack_scheduled:
+        from lu_machinery.maintenance import task_folder_pack
+
+        rc = max(rc, task_folder_pack.scheduled_main(apply=pack_apply, now_fn=lambda: datetime.now(UTC)))
+    return rc
 
 
 if __name__ == "__main__":

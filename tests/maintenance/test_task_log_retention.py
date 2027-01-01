@@ -408,7 +408,8 @@ def _seed_stats(tasks: Path) -> None:
 
 
 def _summary(capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
-    line, tracker = capsys.readouterr().out.splitlines()
+    lines = [row for row in capsys.readouterr().out.splitlines() if not row.startswith("task-folder-pack ")]
+    line, tracker = lines
     prefix, *fields = line.split()
     assert prefix == "task-retention"
     prefix, *tracked = tracker.split()
@@ -1521,11 +1522,13 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     assert default_apply["compressed_entries"] == "0"
     assert raw_out.is_file() and raw_err.is_file()
 
-    # Scheduled mode skips outside its configured hour and keeps compression OFF by default when matched.
+    # Scheduled mode skips nightly retention outside its configured hour while running the hourly folder packer,
+    # and keeps log compression OFF by default when matched.
     monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
     monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
     assert task_log_retention.main(["--scheduled"]) == 0
-    assert capsys.readouterr().out == ""
+    off_hour_lines = capsys.readouterr().out.splitlines()
+    assert len(off_hour_lines) == 1 and off_hour_lines[0].startswith("task-folder-pack ")
     assert raw_out.is_file()
 
     monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))

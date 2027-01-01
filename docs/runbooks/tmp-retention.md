@@ -1200,6 +1200,47 @@ task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
 read only from repository directories. A link or another file type in either
 root still withholds the run.
 
+#### Hourly packing and deduplication of settled `.artifacts` folders (infra #2484)
+
+Every hour when `learn-ukrainian-tmp-sweep.service` invokes
+`lu_machinery.maintenance.task_log_retention --scheduled`, it also runs
+`lu_machinery.maintenance.task_folder_pack` (applying when
+`LU_TASK_RETENTION_APPLY=1` unless `LU_TASK_FOLDER_PACK=0`; default manual runs
+are read-only reports, pass `--apply` to pack).
+
+```bash
+.venv/bin/python -m lu_machinery.maintenance.task_folder_pack
+.venv/bin/python -m lu_machinery.maintenance.task_folder_pack --apply
+```
+
+- **Folder eligibility.** Only `<task-id>.artifacts` folders of jobs whose task
+  records prove a terminal state ended at least 2 days ago. Coordinator tasks
+  (`turn-*` or coordinator/orchestrator record markers), live or unsettled
+  jobs, orphan folders, living-task handoff targets, and held or kept families
+  (`worktree_retention_hold`, `batch_state_retention.json`, open PRs,
+  `driver_state`, open issue lifecycles, active release pauses) stay untouched
+  using `task_log_retention`'s existing keep and hold rules.
+- **File packing.** Only own-user regular files of at least 32 KiB, single-linked,
+  non-executable, not open (proven via Linux `F_SETLEASE`), outside `.git` and
+  bare repositories, unchanged for 2 days, and not referenced by retained
+  `compact_file_rows` / handoff readers. Each candidate is compressed with
+  Python 3.14 `compression.zstd` to an exclusive temporary file, checked for
+  packed size at most 85 %, decompressed back and compared by SHA-256, given the
+  original mode and timestamps, fsynced, placed beside the original as
+  `NAME.zst` without overwriting an existing `.zst`, recorded in the folder's
+  `PACKED.tsv` (`zstd -d NAME.zst` on line 1, then `name`, `size`, `sha256`),
+  and only then unlinked. Incompressible files stay plain and are recorded by
+  identity in `<batch_state>/task_folder_pack_skip.tsv` so later hourly runs
+  do not retry them unless modified. Readers needing transparent `.zst`
+  fallback can call `lu_machinery.maintenance.task_folder_pack.read_artifact_bytes`.
+- **Hard-link deduplication.** Byte-identical regular files over 1 MiB across
+  eligible ended `.artifacts` folders (same device, owner, group and mode) are
+  read and compared byte-for-byte a second time under per-task locks and
+  exclusive leases before atomically hard-linking to one staying copy.
+- **Self-stopping and priority.** Runs stop after at most 10 minutes, do not
+  run during the 23:15–01:00 UTC backup window, and lower themselves to nice 19
+  and Linux idle I/O priority.
+
 ## Claude worker transcripts (#3198)
 
 Preview candidate files, `min_age_days`, and decimal GB with `.venv/bin/python -m lu_machinery.maintenance.session_transcripts`. Scheduled cleanup requires apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1` (off by default).
