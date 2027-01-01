@@ -82,7 +82,8 @@ def report_instruction(spec: TaskSpec) -> str:
 
 def _limits_block(spec: TaskSpec, env: Mapping[str, str] | None = None) -> str:
     tmp_dir: Path | None = None
-    if getattr(spec, "mode", None) == "read-only":
+    read_only = getattr(spec, "mode", None) == "read-only"
+    if read_only:
         from lu_machinery.common.scratch import SCRATCH_ROOT_ENV_VAR, fallback_scratch_root, resolve_scratch_root
         try:
             override = ((env.get(SCRATCH_ROOT_ENV_VAR, "") if env else "") or os.environ.get(SCRATCH_ROOT_ENV_VAR, "")).strip()
@@ -90,7 +91,8 @@ def _limits_block(spec: TaskSpec, env: Mapping[str, str] | None = None) -> str:
             tmp_dir = root.parent if (not override and not root.exists() and root == fallback_scratch_root()) else root
         except OSError:
             tmp_dir = None
-    return runtime_limits.format_limits(getattr(spec, "worktree", None), env, tmp_dir=tmp_dir)
+    block = runtime_limits.format_limits(getattr(spec, "worktree", None), env, tmp_dir=tmp_dir)
+    return re.sub(r"(?m)^- Tools: .*$", "- Tools: unknown", block) if read_only else block
 
 
 def prompt(spec: TaskSpec, launch_prompt: bytes | None = None, *, placed_tasks: Path | None = None, env: Mapping[str, str] | None = None) -> bytes:

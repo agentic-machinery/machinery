@@ -115,16 +115,23 @@ def test_unreadable_sources_and_truncated_mountinfo_degrade_to_unknown(tmp_path:
 
 
 def test_readonly_temp_backing_root_and_savant_sealed_packet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: read-only launch probes uncreated temp path, or limits alter sealed Savant / SimpleNamespace reads."""
-    backing, key = tmp_path / "backing", tmp_path / "savant.key"
+    """Defect class: read-only launch probes uncreated temp path or pre-boundary PATH tools, or alters sealed Savant / SimpleNamespace reads."""
+    backing, key, host_bin = tmp_path / "backing", tmp_path / "savant.key", tmp_path / "host-bin"
     backing.mkdir()
+    host_bin.mkdir()
+    for tool in ("pytest", "ruff"):
+        (host_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        (host_bin / tool).chmod(0o700)
     key.write_text("fixture-key\n", encoding="ascii")
     key.chmod(0o600)
     monkeypatch.setenv("LU_SCRATCH_ROOT", str(backing))
     monkeypatch.setenv("LU_SUBQ_API_KEY_FILE", str(key))
     monkeypatch.setattr(opencode, "_savant_runtime_refusal", lambda _env: None)
-    ro = _decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra", mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), "PATH": ""}), "codex")
-    assert any(ln.startswith("- Temp disk:") and "free (" in ln for ln in _block(ro)) and not (tmp_path / "absent").exists()
+    for agent, model, path_val in (("codex", "gpt-6.3-astra", ""), ("agy", "gemini-4-neon-high", str(host_bin)), ("claude", "claude-opus-5-6", str(host_bin))):
+        ro = _decoded(runtime_context.build(_spec(tmp_path, agent, model, mode="read-only"), {"TMPDIR": str(tmp_path / "absent"), "PATH": path_val}), agent)
+        lines = _block(ro)
+        assert any(ln.startswith("- Temp disk:") and "free (" in ln for ln in lines) and "- Tools: unknown" in lines
+    assert not (tmp_path / "absent").exists()
     raw = runtime_context.prompt(SimpleNamespace(), b"")
     assert runtime_limits.HEADER.encode() in raw and isinstance(json.loads(raw.split(b"<dispatch-context>\n", 1)[1].split(b"\n</dispatch-context>", 1)[0])["skills"], list)
     savant = replace(_spec(tmp_path, "opencode", SAVANT_MODEL, mode="read-only", options={"data_class": "private-code", "research_role": "advisory"}), provider=SAVANT_PROVIDER)
