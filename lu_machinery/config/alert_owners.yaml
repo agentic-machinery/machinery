@@ -72,6 +72,7 @@ owners:
   HostOomKill: Servers and security
   HostSettingUnconfirmed: Servers and security
   JobScheduleUnavailable: Technical debt and hygiene
+  KernelDiskError: Servers and security
   ListenerEvidenceUnavailable: Servers and security
   LitestreamReplicaLag: Servers and security
   LitestreamRestoreUnproven: Servers and security

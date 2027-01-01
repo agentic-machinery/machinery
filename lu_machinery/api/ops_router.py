@@ -336,6 +336,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | tuple[str, ...] | None, tuple[
     "JobScheduleUnavailable": (
         "Scheduled-jobs list cannot be read", "One of our own checks is not running; nothing you use is touched.",
         "The infrastructure lane restores the record and checks for missed runs.", None, ("own_check",)),
+    "KernelDiskError": (
+        "Server disk or file system stopped answering", "A disk stopped answering or a file system went read-only or shut down; work may fail.",
+        "The servers lead checks the kernel log and the disk of that server and stops new work there until it is healthy.", "host", ()),
     "ListenerEvidenceUnavailable": (
         "Open-port check could not run", "One of our own checks is not running; nothing you use is touched.",
         "The infrastructure lane restores the check.", "host", ("own_check",)),

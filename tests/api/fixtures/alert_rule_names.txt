@@ -67,6 +67,7 @@ HostMemoryPressure
 HostOomKill
 HostSettingUnconfirmed
 JobScheduleUnavailable
+KernelDiskError
 ListenerEvidenceUnavailable
 LitestreamReplicaLag
 LitestreamRestoreUnproven
