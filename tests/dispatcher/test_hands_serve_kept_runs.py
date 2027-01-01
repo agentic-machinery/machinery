@@ -1305,3 +1305,108 @@ def test_linked_files_count_once_in_the_disk_census(placed):
         assert (placed.source / "large").is_file()
         linked = used()
     assert used() >= 1 << 20 and linked - used() < 64 << 10
+
+
+@pytest.mark.parametrize("mutation", ["reason", "size"])
+def test_kept_runs_report_recovers_after_settlement_updates_reason_or_size(refused, tmp_path, monkeypatch, mutation):
+    """Defect class (#3170): placement settlement updating reason or size after Fleet commit breaks retry recovery."""
+    import sys
+
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.chmod(0o700)
+    authority_root = tmp_path / "authority"
+    with AuthorityService(root=authority_root) as service:
+        service.create_channel("cto")
+    sandbox_ctx = tmp_path / "sandbox-state.v1.json"
+    sandbox_ctx.write_text(
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_dir.resolve())}),
+        encoding="utf-8",
+    )
+    sandbox_ctx.chmod(0o600)
+    real_run = subprocess.run
+
+    def isolated_run(command, **kwargs):
+        assert command[0] == sys.executable
+        assert command[1:4] == ["-I", "-m", "lu_machinery.fleet_comms"]
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_HOST_CONTEXT": str(sandbox_ctx),
+        }
+        return real_run(
+            [sys.executable, *command[1:], "--root", str(authority_root)],
+            **{**kwargs, "cwd": state_dir, "env": env},
+        )
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert.subprocess, "run", isolated_run)
+    monkeypatch.setattr(cleanup.backup_failure_alert.subprocess, "run", isolated_run)
+    monkeypatch.setattr(cleanup, "state_root", lambda: state_dir)
+    monkeypatch.setattr(
+        cleanup.disk_watermark_alert,
+        "resolve_hygiene_owner",
+        lambda _root: cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="no_active_hygiene_lease",
+        ),
+    )
+
+    row = json.loads(refused.journal.read_text(encoding="utf-8"))
+    if mutation == "size":
+        row.pop("bytes", None)
+        refused.journal.write_text(json.dumps(row), encoding="utf-8")
+    initial_reason = row["reason"]
+    overdue_now = row["since"] + 86401.0
+
+    real_write_json = pl._write_json
+    write_attempts = 0
+
+    def fail_first_sent_write(path, data, *args, **kwargs):
+        nonlocal write_attempts
+        if path == refused.journal and data.get("sent"):
+            write_attempts += 1
+            if write_attempts == 1:
+                raise OSError("simulated failure before sent is persisted")
+        return real_write_json(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "_write_json", fail_first_sent_write)
+    first = cleanup.kept_runs_report(refused.tasks, apply=True, now=overdue_now)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert not json.loads(refused.journal.read_text(encoding="utf-8")).get("sent")
+
+    if mutation == "reason":
+        with monkeypatch.context() as broken:
+            broken.setattr(
+                pl,
+                "export_artifacts",
+                Mock(side_effect=pl.HandsUnreachable("peer down")),
+            )
+            refused.settle()
+        updated = json.loads(refused.journal.read_text(encoding="utf-8"))
+        assert updated["reason"] == "placement_unreachable" and updated["reason"] != initial_reason
+    else:
+        with monkeypatch.context() as still_refused:
+            still_refused.setattr(
+                pl,
+                "export_artifacts",
+                Mock(side_effect=pl.PlacementError("placement_artifacts_invalid_file_count")),
+            )
+            refused.settle()
+        updated = json.loads(refused.journal.read_text(encoding="utf-8"))
+        assert isinstance(updated.get("bytes"), int) and updated["bytes"] > 0
+
+    second = cleanup.kept_runs_report(refused.tasks, apply=True, now=overdue_now + 3600.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert json.loads(refused.journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(refused.tasks, apply=True, now=overdue_now + 7200.0)
+    assert third["errors"] == 0 and third["count"] == 1
+
+    with AuthorityService(root=authority_root) as service:
+        deliveries = service._conn.execute("SELECT message_id, recipient FROM authority_deliveries").fetchall()
+        assert len(deliveries) == 1
+        assert deliveries[0]["recipient"] == "claude-cto"
+

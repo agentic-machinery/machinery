@@ -2822,13 +2822,13 @@ def kept_runs_report(tasks: Path, *, apply: bool, now: float) -> dict[str, Any]:
                 if apply and now - row["since"] > 86400 and not row.get("sent"):
                     root = state_root()
                     owner = disk_watermark_alert.resolve_hygiene_owner(root)
-                    if not owner.active_hygiene_owner:
-                        errors += 1
-                        continue
                     body = (f"Placed run {row['task']} retained over 24 hours, "
                             f"{row.get('bytes', 'unknown')} bytes, reason {row['reason']}.")
-                    disk_watermark_alert.fleet_comms_publisher(root)(
-                        body, f"lu-kept-run-{row['h']}", (owner.recipient,))
+                    if not owner.active_hygiene_owner:
+                        body += f" Owner: {owner.recipient} (fallback: {owner.reason})."
+                    with contextlib.suppress(backup_failure_alert.IdempotencyConflictError):
+                        disk_watermark_alert.fleet_comms_publisher(root)(
+                            body, f"lu-kept-run-{row['h']}", (owner.recipient,))
                     placement._write_json(path, dict(row, sent=True), root=index.durable_root)
         except FileNotFoundError:
             continue

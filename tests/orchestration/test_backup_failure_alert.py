@@ -502,3 +502,131 @@ def test_legacy_zero_delivery_key_cannot_be_upgraded_and_reconciliation_is_retry
         assert service.get_message(old.message_id).delivery_ids == ()
         rows = service._conn.execute("SELECT recipient FROM authority_deliveries").fetchall()
         assert [row["recipient"] for row in rows] == ["claude-cto", "claude-cto"]
+
+
+def test_publisher_classifies_exact_idempotency_conflict_without_leaking_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): exact key-reuse conflicts are indistinguishable from other Fleet errors or leak stderr."""
+    publish = alert.fleet_comms_publisher(tmp_path)
+
+    def exact_conflict(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command,
+            3,
+            stdout="secret-stdout-token",
+            stderr="idempotency_key_reused_with_different_payload\n",
+        )
+
+    monkeypatch.setattr(alert.subprocess, "run", exact_conflict)
+    with pytest.raises(alert.IdempotencyConflictError) as exc_info:
+        publish("body", "lu-kept-run-test")
+    assert isinstance(exc_info.value, alert.AlertError)
+    assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
+    assert "secret-stdout-token" not in str(exc_info.value)
+
+    non_conflict_cases = [
+        ("publish", 3, "error: idempotency_key_reused_with_different_payload\n"),
+        ("publish", 3, "idempotency_key_reused_with_different_payload extra\n"),
+        ("publish", 3, "line1\nidempotency_key_reused_with_different_payload\n"),
+        ("publish", 1, "idempotency_key_reused_with_different_payload\n"),
+        ("publish", 3, "channel_not_found\n"),
+        ("status", 3, "idempotency_key_reused_with_different_payload\n"),
+    ]
+    for stage, code, stderr in non_conflict_cases:
+        def fake_run(
+            command: list[str],
+            *,
+            _stage: str = stage,
+            _code: int = code,
+            _stderr: str = stderr,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            if _stage == "publish":
+                return subprocess.CompletedProcess(command, _code, stdout="secret-stdout", stderr=_stderr)
+            if "publish" in command:
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "message_id": "msg-1",
+                            "recipient": alert.RECIPIENT,
+                            "sender": alert.SENDER,
+                            "kind": alert.KIND,
+                            "correlation_id": "lu-kept-run-test",
+                            "content_sha256": hashlib.sha256(b"body").hexdigest(),
+                            "delivery_ids": ["del-1"],
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(command, _code, stdout="secret-stdout", stderr=_stderr)
+
+        monkeypatch.setattr(alert.subprocess, "run", fake_run)
+        with pytest.raises(alert.AlertError) as err_info:
+            publish("body", "lu-kept-run-test")
+        assert not isinstance(err_info.value, alert.IdempotencyConflictError)
+        assert "idempotency_key_reused_with_different_payload" not in str(err_info.value)
+        assert "secret-stdout" not in str(err_info.value)
+        assert "channel_not_found" not in str(err_info.value)
+
+
+def test_real_authority_idempotency_conflict_raises_subclass_and_handle_still_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): real Fleet key-reuse conflict must raise IdempotencyConflictError while callers still fail."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.chmod(0o700)
+    root = tmp_path / "authority"
+    with AuthorityService(root=root) as service:
+        service.create_channel("cto")
+    sandbox_ctx = tmp_path / "sandbox-state.v1.json"
+    sandbox_ctx.write_text(
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_dir.resolve())}),
+        encoding="utf-8",
+    )
+    sandbox_ctx.chmod(0o600)
+    real_run = subprocess.run
+
+    def isolated_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[0] == sys.executable
+        assert command[1:4] == ["-I", "-m", "lu_machinery.fleet_comms"]
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_HOST_CONTEXT": str(sandbox_ctx),
+        }
+        return real_run(
+            [sys.executable, *command[1:], "--root", str(root)],
+            **{**kwargs, "cwd": tmp_path, "env": env},
+        )
+
+    monkeypatch.setattr(alert.subprocess, "run", isolated_run)
+    publish = alert.fleet_comms_publisher(tmp_path)
+    key = "lu-backup-alert:conflict-check"
+    publish("first body", key)
+
+    with pytest.raises(alert.IdempotencyConflictError) as exc_info:
+        publish("second body", key)
+    assert isinstance(exc_info.value, alert.AlertError)
+    assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
+
+    # Ordinary callers such as handle() still treat IdempotencyConflictError as a fatal AlertError.
+    path = alert.state_path(tmp_path / "alerts", BACKUP)
+    pending = path.with_name(path.name + ".pending")
+    alert.write_state(pending, {"message": "conflicting pending body", "key": key, "state": {"state": "failed"}})
+    with pytest.raises(alert.AlertError):
+        _handle(tmp_path, "failed", BACKUP, publish, "now")
+    assert not path.exists() and pending.exists()
+
+    with AuthorityService(root=root) as service:
+        deliveries = service._conn.execute("SELECT message_id, recipient FROM authority_deliveries").fetchall()
+        assert len(deliveries) == 1
+        assert deliveries[0]["recipient"] == alert.RECIPIENT
+
