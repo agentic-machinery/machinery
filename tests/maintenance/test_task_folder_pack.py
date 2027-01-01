@@ -340,8 +340,8 @@ def test_file_changed_while_packing_is_left_untouched(
 
     real_write = pack._write_and_verify_temp
 
-    def mutate_during_pack(dir_fd: int, src_fd: int, src_info: os.stat_result, tmp_name: str):
-        outcome = real_write(dir_fd, src_fd, src_info, tmp_name)
+    def mutate_during_pack(dir_fd: int, src_fd: int, src_info: os.stat_result, tmp_name: str, **kwargs):
+        outcome = real_write(dir_fd, src_fd, src_info, tmp_name, **kwargs)
         p.write_bytes(mutated)
         os.utime(p, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
         return outcome
@@ -405,9 +405,12 @@ def test_held_live_young_and_coordinator_families_untouched(
     young = now - timedelta(days=1)
     payload = _compressible_payload("protect", 64 * 1024)
 
-    # Coordinator by turn-* name and by orchestrator record field.
+    # Coordinator/lead by turn-* name and by retention._is_worker_family lead markers.
     _write_record(tasks, "turn-ops-lead9", finished=old)
     _write_record(tasks, "coord-by-mode", finished=old, mode="orchestrator")
+    _write_record(tasks, "lead-handoff", finished=old, handoff_receipt={"id": "h1"})
+    _write_record(tasks, "lead-successor", finished=old, successor_of="earlier-turn")
+    _write_record(tasks, "lead-role", finished=old, research_role="lead")
     # Live jobs: running status and live worker liveness.
     _write_record(tasks, "running-job", finished=old, status="running")
     _write_record(tasks, "live-worker", finished=old, pid=1234, launch_mode="scope")
@@ -436,7 +439,8 @@ def test_held_live_young_and_coordinator_families_untouched(
     monkeypatch.setattr(retention, "_tracker_refs", lambda: {"held-tracker"})
 
     protected_ids = [
-        "turn-ops-lead9", "coord-by-mode", "running-job", "live-worker", "young-job",
+        "turn-ops-lead9", "coord-by-mode", "lead-handoff", "lead-successor", "lead-role",
+        "running-job", "live-worker", "young-job",
         "held-record", "held-batch", "held-pr", "held-tracker", "held-handoff", "orphan-dir",
     ]
     protected_files = [_write_artifact(tasks, tid, "out.log", payload, mtime=old) for tid in protected_ids]
@@ -450,7 +454,7 @@ def test_held_live_young_and_coordinator_families_untouched(
     for pf in (*protected_files, young_file):
         assert pf.read_bytes() == payload, pf
         assert not pf.with_name(pf.name + ".zst").exists(), pf
-    assert res.held_by_reason["coordinator"] == 2
+    assert res.held_by_reason["coordinator"] == 5
     assert res.held_by_reason["task_not_settled"] == 1
     assert res.held_by_reason["task_liveness_unproven"] == 1
     assert res.held_by_reason["task_too_recent"] == 1
@@ -650,3 +654,147 @@ def test_lower_process_priority_sets_nice_19_in_subprocess() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=15)
     assert int(proc.stdout.strip()) == 19
+
+
+def test_published_duplicate_folder_left_unpacked_for_retention_reclaim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1): packing published-duplicate .artifacts makes them permanently unreclaimable by retention."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+    from lu_machinery.fleet import regenerable_output
+
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    repo = tmp_path / "published-repo"
+    (repo / "docs").mkdir(parents=True)
+    pub_bytes = _compressible_payload("published", 64 * 1024)
+    (repo / "docs" / "big.json").write_bytes(pub_bytes)
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.org",
+               "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.org"}
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "add", "docs/big.json"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"], check=True, env=git_env)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", head], check=True, env=git_env)
+
+    pub_roots = regenerable_output.PublishedArtifactRoots(repos=(("fixture", repo),))
+    orig_keep_set = retention._keep_set
+
+    def keep_with_published(root: Path, *, apply: bool) -> retention.KeepSet:
+        ks = orig_keep_set(root, apply=apply)
+        ks.published_roots = pub_roots
+        return ks
+
+    monkeypatch.setattr(retention, "_keep_set", keep_with_published)
+
+    _write_record(tasks, "job-pub", finished=old)
+    p_pub = _write_artifact(tasks, "job-pub", "docs/big.json", pub_bytes, mtime=old)
+    _write_record(tasks, "job-unpub", finished=old)
+    p_unpub = _write_artifact(tasks, "job-unpub", "docs/unique.json", _compressible_payload("unique", 64 * 1024), mtime=old)
+
+    res = pack.sweep(tasks, apply=True, as_of=now)
+    assert res.errors == 0
+    assert res.held_by_reason["reclaimable_published"] == 1
+    assert res.packed_files == 1
+    assert p_pub.read_bytes() == pub_bytes
+    assert not p_pub.with_name("big.json.zst").exists()
+    assert not (tasks / "job-pub.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+    assert not p_unpub.exists() and p_unpub.with_name("unique.json.zst").is_file()
+
+    # Retention's own reclaim proof still succeeds on job-pub.artifacts after packing runs.
+    tfd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        mnt = fd_mount_id(tfd)
+        assert mnt is not None
+        proof = regenerable_output.prove_reclaimable_artifacts(
+            tfd, "job-pub.artifacts", tasks / "job-pub.artifacts",
+            roots=pub_roots, expected_dev=os.fstat(tfd).st_dev, expected_mount=mnt,
+        )
+        assert proof.reclaimable and proof.reason == "published_repositories"
+    finally:
+        os.close(tfd)
+
+
+def test_non_utf8_filenames_skipped_without_aborting_sweep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F2): surrogate-escaped non-UTF-8 filenames crash PACKED.tsv or skip-cache writes."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-bytes", finished=old)
+    art = tasks / "job-bytes.artifacts"
+    art.mkdir()
+    comp_bytes = _compressible_payload("nonutf8", 64 * 1024)
+    incomp_bytes = _incompressible_payload(11, 64 * 1024)
+    later_bytes = _compressible_payload("later", 64 * 1024)
+
+    bad_comp = os.fsdecode(os.fsencode(art) + b"/caf\xe9.log")
+    bad_incomp = os.fsdecode(os.fsencode(art) + b"/bin\xff.dat")
+    ts = old.timestamp()
+    for raw_path, data in ((bad_comp, comp_bytes), (bad_incomp, incomp_bytes)):
+        with open(raw_path, "wb") as fh:
+            fh.write(data)
+        os.chmod(raw_path, 0o640)
+        os.utime(raw_path, (ts, ts))
+    p_later = _write_artifact(tasks, "job-bytes", "z-later.log", later_bytes, mtime=old)
+
+    first = pack.sweep(tasks, apply=True, as_of=now)
+    assert first.errors == 0 and first.withheld == "none"
+    assert first.packed_files == 1
+    assert first.skipped_by_reason["unsafe_name"] == 2
+    assert not p_later.exists() and zstd.decompress(p_later.with_name("z-later.log.zst").read_bytes()) == later_bytes
+    assert Path(bad_comp).read_bytes() == comp_bytes
+    assert Path(bad_incomp).read_bytes() == incomp_bytes
+    assert not Path(bad_comp + ".zst").exists()
+
+    second = pack.sweep(tasks, apply=True, as_of=now)
+    assert second.errors == 0 and second.withheld == "none" and second.packed_files == 0
+
+
+def test_mid_file_time_limit_and_backup_window_abort_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F4): single multi-chunk file ignores time limit or backup window during apply compression."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-large", finished=old)
+    raw = _compressible_payload("multichunk", 4 * 64 * 1024)
+    p = _write_artifact(tasks, "job-large", "huge.log", raw, mtime=old)
+    art = tasks / "job-large.artifacts"
+
+    # Trigger time limit on the 2nd chunk read inside _write_and_verify_temp.
+    mono_val = [0.0]
+    read_calls = [0]
+    real_read = os.read
+
+    def read_advancing_mono(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        if n == pack._CHUNK_BYTES:
+            read_calls[0] += 1
+            if read_calls[0] >= 2:
+                mono_val[0] = 20.0
+        return data
+
+    monkeypatch.setattr(os, "read", read_advancing_mono)
+    res_tl = pack.sweep(tasks, apply=True, max_seconds=10.0, as_of=now, monotonic_fn=lambda: mono_val[0])
+    assert res_tl.stopped_reason == "time_limit" and res_tl.errors == 0 and res_tl.packed_files == 0
+    assert p.read_bytes() == raw and not p.with_name("huge.log.zst").exists()
+    assert list(art.glob(".task-pack.*.tmp")) == []
+
+    # Trigger 23:15 UTC backup window on the 2nd chunk read inside _write_and_verify_temp.
+    wall = [datetime(2027, 1, 1, 23, 14, 59, tzinfo=UTC)]
+    read_calls[0] = 0
+
+    def read_entering_backup(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        if n == pack._CHUNK_BYTES:
+            read_calls[0] += 1
+            if read_calls[0] >= 2:
+                wall[0] = datetime(2027, 1, 1, 23, 15, 0, tzinfo=UTC)
+        return data
+
+    monkeypatch.setattr(os, "read", read_entering_backup)
+    res_bw = pack.sweep(tasks, apply=True, now_fn=lambda: wall[0])
+    assert res_bw.stopped_reason == "backup_window" and res_bw.errors == 0 and res_bw.packed_files == 0
+    assert p.read_bytes() == raw and not p.with_name("huge.log.zst").exists()
+    assert list(art.glob(".task-pack.*.tmp")) == []

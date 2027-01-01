@@ -37,6 +37,7 @@ from typing import Any, BinaryIO
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.task_scratch import fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.fleet import regenerable_output
 from lu_machinery.hygiene.tmp_sweep import rename_noreplace
 from lu_machinery.maintenance import task_log_retention as retention
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, task_archive_lock
@@ -207,22 +208,26 @@ def read_artifact_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
         return b"".join(chunks)
 
 
-def _is_coordinator_task(task_id: str, records: Mapping[tuple[str, str], tuple[dict[str, Any], str]]) -> bool:
-    if task_id.startswith(_COORDINATOR_PREFIX):
-        return True
-    for record, _ in records.values():
-        if (
-            "orchestrator" in record
-            or record.get("mode") == "orchestrator"
-            or record.get("rules_seat") == "coordinator"
-        ):
-            return True
-        if isinstance(start_page := record.get("start_page"), str) and start_page.startswith("coordinator"):
-            return True
-        options = record.get("options")
-        if isinstance(options, dict) and options.get("orchestrator_stream") not in (None, "", "None"):
-            return True
-    return False
+def _stop_reason(
+    deadline: float,
+    now_fn: Callable[[], datetime],
+    monotonic_fn: Callable[[], float],
+) -> str | None:
+    if in_backup_window(now_fn()):
+        return "backup_window"
+    if monotonic_fn() >= deadline:
+        return "time_limit"
+    return None
+
+
+def _is_utf8_safe(text: str) -> bool:
+    if any(ch in text for ch in ("\t", "\n", "\r", "\x00")):
+        return False
+    try:
+        text.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _record_protected_artifact_paths(
@@ -307,7 +312,7 @@ def _save_skip_cache(
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(_SKIP_CACHE_HEADER)
                 for (folder_rel, file_rel), (dev, ino, size, mtime_ns, ctime_ns) in sorted(entries.items()):
-                    if any(ch in folder_rel or ch in file_rel for ch in ("\t", "\n", "\r")):
+                    if not _is_utf8_safe(folder_rel) or not _is_utf8_safe(file_rel):
                         continue
                     stream.write(f"{folder_rel}\t{file_rel}\t{dev}\t{ino}\t{size}\t{mtime_ns}\t{ctime_ns}\n")
                 stream.flush()
@@ -391,7 +396,15 @@ def _place_zst(dir_fd: int, tmp_name: str, dst_name: str) -> None:
     os.fsync(dir_fd)
 
 
-def _verify_zst_fd(fd: int, *, expected_size: int, expected_sha256: str) -> bool:
+def _verify_zst_fd(
+    fd: int,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+    deadline: float | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> str:
     """Stream-decompress ``fd`` from offset 0 to EOF and verify exact byte count and SHA-256."""
     dup_fd = os.dup(fd)
     try:
@@ -404,12 +417,22 @@ def _verify_zst_fd(fd: int, *, expected_size: int, expected_sha256: str) -> bool
     total = 0
     try:
         with backing, zstd.ZstdFile(backing, mode="rb") as reader:
-            while chunk := reader.read(_CHUNK_BYTES):
+            while True:
+                if (
+                    deadline is not None
+                    and now_fn is not None
+                    and monotonic_fn is not None
+                    and (stop := _stop_reason(deadline, now_fn, monotonic_fn))
+                ):
+                    return stop
+                chunk = reader.read(_CHUNK_BYTES)
+                if not chunk:
+                    break
                 total += len(chunk)
                 hasher.update(chunk)
     except (OSError, zstd.ZstdError):
-        return False
-    return total == expected_size and hasher.hexdigest() == expected_sha256
+        return "verify_failed"
+    return "ok" if (total == expected_size and hasher.hexdigest() == expected_sha256) else "verify_failed"
 
 
 def _estimate_zst_size(
@@ -417,6 +440,7 @@ def _estimate_zst_size(
     expected_size: int,
     *,
     deadline: float,
+    now_fn: Callable[[], datetime],
     monotonic_fn: Callable[[], float],
 ) -> tuple[str, int]:
     """Compute exact zstd-compressed byte count in memory with O(1) RAM (for report mode)."""
@@ -425,8 +449,8 @@ def _estimate_zst_size(
     raw_total = 0
     packed_total = 0
     while True:
-        if monotonic_fn() >= deadline:
-            return "time_limit", 0
+        if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+            return stop, 0
         chunk = os.read(src_fd, _CHUNK_BYTES)
         if not chunk:
             break
@@ -445,6 +469,10 @@ def _write_and_verify_temp(
     src_fd: int,
     src_info: os.stat_result,
     tmp_name: str,
+    *,
+    deadline: float,
+    now_fn: Callable[[], datetime],
+    monotonic_fn: Callable[[], float],
 ) -> tuple[str, int, str]:
     """Pack ``src_fd`` into ``tmp_name``, check ratio, verify round-trip SHA-256, preserve mode/mtime, fsync."""
     tmp_fd = os.open(
@@ -464,7 +492,12 @@ def _write_and_verify_temp(
             os.close(write_dup)
             raise
         with raw_out, zstd.ZstdFile(raw_out, mode="wb", level=_ZSTD_COMPRESS_LEVEL) as writer:
-            while chunk := os.read(src_fd, _CHUNK_BYTES):
+            while True:
+                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                    return stop, 0, ""
+                chunk = os.read(src_fd, _CHUNK_BYTES)
+                if not chunk:
+                    break
                 raw_bytes += len(chunk)
                 if raw_bytes > src_info.st_size:
                     return "changed", 0, ""
@@ -480,8 +513,16 @@ def _write_and_verify_temp(
         if packed_bytes * 100 > raw_bytes * MAX_PACKED_RATIO_PCT or (orig_alloc > 0 and packed_alloc > orig_alloc):
             return "incompressible", packed_bytes, ""
         digest = hasher.hexdigest()
-        if not _verify_zst_fd(tmp_fd, expected_size=raw_bytes, expected_sha256=digest):
-            return "verify_failed", 0, ""
+        vstatus = _verify_zst_fd(
+            tmp_fd,
+            expected_size=raw_bytes,
+            expected_sha256=digest,
+            deadline=deadline,
+            now_fn=now_fn,
+            monotonic_fn=monotonic_fn,
+        )
+        if vstatus != "ok":
+            return vstatus, 0, ""
         os.fchmod(tmp_fd, stat.S_IMODE(src_info.st_mode))
         os.utime(tmp_fd, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
         os.fsync(tmp_fd)
@@ -495,18 +536,35 @@ def _unlink_original(dir_fd: int, name: str) -> None:
     os.fsync(dir_fd)
 
 
-def _hash_fd(fd: int, expected_size: int) -> tuple[int, str] | None:
+def _hash_fd(
+    fd: int,
+    expected_size: int,
+    *,
+    deadline: float | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> tuple[str, int, str]:
     os.lseek(fd, 0, os.SEEK_SET)
     hasher = hashlib.sha256()
     total = 0
-    while chunk := os.read(fd, _CHUNK_BYTES):
+    while True:
+        if (
+            deadline is not None
+            and now_fn is not None
+            and monotonic_fn is not None
+            and (stop := _stop_reason(deadline, now_fn, monotonic_fn))
+        ):
+            return stop, 0, ""
+        chunk = os.read(fd, _CHUNK_BYTES)
+        if not chunk:
+            break
         total += len(chunk)
         if total > expected_size:
-            return None
+            return "changed", 0, ""
         hasher.update(chunk)
     if total != expected_size:
-        return None
-    return total, hasher.hexdigest()
+        return "changed", 0, ""
+    return "ok", total, hasher.hexdigest()
 
 
 def _recover_recorded_pack(
@@ -518,13 +576,21 @@ def _recover_recorded_pack(
     before_id: tuple[int, int, int, int, int, int, int],
     recorded: tuple[int, str],
     verify_records: Callable[[], bool],
+    *,
+    deadline: float,
+    now_fn: Callable[[], datetime],
+    monotonic_fn: Callable[[], float],
 ) -> tuple[str, int, int]:
     """Finish unlinking ``name`` only when ``PACKED.tsv`` and ``dst_name`` prove an interrupted post-manifest pack."""
     rec_size, rec_sha = recorded
     if src_info.st_size != rec_size:
         return "zst_exists", 0, 0
-    hashed = _hash_fd(src_fd, rec_size)
-    if hashed is None or hashed != (rec_size, rec_sha):
+    hstatus, hbytes, hsha = _hash_fd(
+        src_fd, rec_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
+    )
+    if hstatus in ("time_limit", "backup_window"):
+        return hstatus, 0, 0
+    if hstatus != "ok" or (hbytes, hsha) != (rec_size, rec_sha):
         return "zst_exists", 0, 0
     try:
         zst_fd = safe_open_below(dir_fd, dst_name, os.O_RDONLY)
@@ -532,7 +598,17 @@ def _recover_recorded_pack(
         return "zst_exists", 0, 0
     try:
         zst_size = os.fstat(zst_fd).st_size
-        if not _verify_zst_fd(zst_fd, expected_size=rec_size, expected_sha256=rec_sha):
+        vstatus = _verify_zst_fd(
+            zst_fd,
+            expected_size=rec_size,
+            expected_sha256=rec_sha,
+            deadline=deadline,
+            now_fn=now_fn,
+            monotonic_fn=monotonic_fn,
+        )
+        if vstatus in ("time_limit", "backup_window"):
+            return vstatus, 0, 0
+        if vstatus != "ok":
             return "zst_exists", 0, 0
     finally:
         os.close(zst_fd)
@@ -563,6 +639,7 @@ def _pack_one_file(
     packed_manifest: dict[str, tuple[int, str]],
     verify_records: Callable[[], bool],
     deadline: float,
+    now_fn: Callable[[], datetime],
     monotonic_fn: Callable[[], float],
 ) -> tuple[str, int, int, os.stat_result | None]:
     """Evaluate or pack one regular file. Returns ``(outcome, orig_bytes, packed_bytes, stat_info)``."""
@@ -599,14 +676,24 @@ def _pack_one_file(
         if dst_exists:
             if apply and rel_name in packed_manifest:
                 outcome, before_b, after_b = _recover_recorded_pack(
-                    dir_fd, name, dst_name, src_fd, src_info, before_id, packed_manifest[rel_name], verify_records,
+                    dir_fd,
+                    name,
+                    dst_name,
+                    src_fd,
+                    src_info,
+                    before_id,
+                    packed_manifest[rel_name],
+                    verify_records,
+                    deadline=deadline,
+                    now_fn=now_fn,
+                    monotonic_fn=monotonic_fn,
                 )
                 return outcome, before_b, after_b, src_info
             return "zst_exists", 0, 0, src_info
 
         if not apply:
             status, est_bytes = _estimate_zst_size(
-                src_fd, src_info.st_size, deadline=deadline, monotonic_fn=monotonic_fn,
+                src_fd, src_info.st_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
             )
             if status != "ok":
                 return status, 0, 0, src_info
@@ -617,9 +704,19 @@ def _pack_one_file(
             return "would_pack", src_info.st_size, est_bytes, src_info
 
         tmp_name = f"{_PACK_TMP_PREFIX}{os.getpid()}.{secrets.token_hex(8)}.tmp"
-        status, packed_bytes, digest = _write_and_verify_temp(dir_fd, src_fd, src_info, tmp_name)
+        status, packed_bytes, digest = _write_and_verify_temp(
+            dir_fd,
+            src_fd,
+            src_info,
+            tmp_name,
+            deadline=deadline,
+            now_fn=now_fn,
+            monotonic_fn=monotonic_fn,
+        )
         if status != "ok":
             return status, src_info.st_size, packed_bytes, src_info
+        if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+            return stop, 0, 0, src_info
 
         # Final pre-commit checks: records, source identity, and zero concurrent openers.
         if not verify_records():
@@ -702,7 +799,10 @@ def _first_hash_candidate(
     *,
     root_dev: int,
     root_mount: int,
-) -> bool:
+    deadline: float,
+    now_fn: Callable[[], datetime],
+    monotonic_fn: Callable[[], float],
+) -> str:
     """First read for hardlink grouping: safely open, record identity, hash bytes."""
     uid = os.geteuid()
     try:
@@ -717,19 +817,23 @@ def _first_hash_candidate(
                     or before.st_dev != root_dev
                     or (before.st_mode & 0o7111) != 0
                 ):
-                    return False
+                    return "skip"
                 before_id = _file_identity(before)
-                hashed = _hash_fd(fd, before.st_size)
-                if hashed is None or _file_identity(os.fstat(fd)) != before_id:
-                    return False
-                cand.sha256 = hashed[1]
+                hstatus, _hbytes, hsha = _hash_fd(
+                    fd, before.st_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
+                )
+                if hstatus in ("time_limit", "backup_window"):
+                    return hstatus
+                if hstatus != "ok" or _file_identity(os.fstat(fd)) != before_id:
+                    return "skip"
+                cand.sha256 = hsha
                 cand.first_id = before_id
                 cand.info = before
-                return True
+                return "ok"
             finally:
                 os.close(fd)
     except (OSError, UnsafeEntryError):
-        return False
+        return "skip"
 
 
 def _compare_and_hardlink_pair(
@@ -740,6 +844,9 @@ def _compare_and_hardlink_pair(
     apply: bool,
     root_dev: int,
     root_mount: int,
+    deadline: float,
+    now_fn: Callable[[], datetime],
+    monotonic_fn: Callable[[], float],
 ) -> str:
     """Second read + byte-for-byte comparison of ``keep`` and ``src``, then atomic hardlink replace."""
     uid = os.geteuid()
@@ -783,6 +890,8 @@ def _compare_and_hardlink_pair(
             hasher = hashlib.sha256()
             total = 0
             while True:
+                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                    return stop
                 left = os.read(keep_fd, _CHUNK_BYTES)
                 right = os.read(src_fd, _CHUNK_BYTES)
                 if left != right:
@@ -795,6 +904,8 @@ def _compare_and_hardlink_pair(
                 hasher.update(left)
             if total != keep_st.st_size or hasher.hexdigest() != keep.sha256:
                 return "changed"
+            if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                return stop
 
             if (
                 _file_identity(os.fstat(keep_fd)) != keep.first_id
@@ -997,6 +1108,7 @@ def _walk_and_pack_folder(
     root_dev: int,
     root_mount: int,
     mounts: frozenset[str],
+    published_roots: regenerable_output.PublishedArtifactRoots,
     skip_cache: dict[tuple[str, str], tuple[int, int, int, int, int]],
     skip_dirty: list[bool],
     hardlink_candidates: list[_HardlinkCandidate],
@@ -1037,6 +1149,21 @@ def _walk_and_pack_folder(
             result.held_by_reason["unsafe_folder"] += 1
             return
 
+        # Leave published-duplicate folders intact so task_log_retention can reclaim them at its 7-day floor.
+        if (published_roots.repos or published_roots.audio_roots) and os.listdir(artifacts_fd):
+            proof = regenerable_output.prove_reclaimable_artifacts(
+                fds[parent],
+                folder_name,
+                task_root / folder_rel,
+                roots=published_roots,
+                expected_dev=root_dev,
+                expected_mount=root_mount,
+            )
+            if proof.reclaimable:
+                result.folders_held += 1
+                result.held_by_reason["reclaimable_published"] += 1
+                return
+
         result.folders_eligible += 1
         packed_manifest = _read_packed_manifest(artifacts_fd)
 
@@ -1052,11 +1179,8 @@ def _walk_and_pack_folder(
                 result.skipped_by_reason["git_tree"] += 1
                 return
             for name in names:
-                if in_backup_window(now_fn()):
-                    result.stopped_reason = "backup_window"
-                    return
-                if monotonic_fn() >= deadline:
-                    result.stopped_reason = "time_limit"
+                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                    result.stopped_reason = stop
                     return
                 try:
                     info = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
@@ -1073,6 +1197,9 @@ def _walk_and_pack_folder(
                 if stat.S_ISDIR(info.st_mode):
                     if name == ".git":
                         result.skipped_by_reason["git_tree"] += 1
+                        continue
+                    if not _is_utf8_safe(name):
+                        result.skipped_by_reason["unsafe_name"] += 1
                         continue
                     try:
                         child_fd = os.open(name, _DIR_FLAGS, dir_fd=cur_fd)
@@ -1099,7 +1226,8 @@ def _walk_and_pack_folder(
                     continue
                 if rel_parts == (PACKED_MANIFEST_NAME,):
                     continue
-                if any(ch in "/".join(rel_parts) for ch in ("\t", "\n", "\r")):
+                rel_posix = "/".join(rel_parts)
+                if not _is_utf8_safe(rel_posix):
                     result.skipped_by_reason["unsafe_name"] += 1
                     continue
                 if _is_reader_protected(rel_parts, protected_paths):
@@ -1107,7 +1235,6 @@ def _walk_and_pack_folder(
                     continue
 
                 result.files_scanned += 1
-                rel_posix = "/".join(rel_parts)
                 is_zst = name.endswith(".zst")
                 would_pack = False
                 packed_now = False
@@ -1128,10 +1255,11 @@ def _walk_and_pack_folder(
                             packed_manifest=packed_manifest,
                             verify_records=_verify_records,
                             deadline=deadline,
+                            now_fn=now_fn,
                             monotonic_fn=monotonic_fn,
                         )
-                        if outcome == "time_limit":
-                            result.stopped_reason = "time_limit"
+                        if outcome in ("time_limit", "backup_window"):
+                            result.stopped_reason = outcome
                             return
                         if outcome == "packed":
                             result.packed_files += 1
@@ -1217,13 +1345,22 @@ def _deduplicate_hardlinks(
             continue
         by_sha: dict[str, list[_HardlinkCandidate]] = defaultdict(list)
         for cand in group:
-            if in_backup_window(now_fn()):
-                result.stopped_reason = "backup_window"
+            if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                result.stopped_reason = stop
                 return
-            if monotonic_fn() >= deadline:
-                result.stopped_reason = "time_limit"
+            hstatus = _first_hash_candidate(
+                fds,
+                cand,
+                root_dev=root_dev,
+                root_mount=root_mount,
+                deadline=deadline,
+                now_fn=now_fn,
+                monotonic_fn=monotonic_fn,
+            )
+            if hstatus in ("time_limit", "backup_window"):
+                result.stopped_reason = hstatus
                 return
-            if _first_hash_candidate(fds, cand, root_dev=root_dev, root_mount=root_mount):
+            if hstatus == "ok":
                 by_sha[cand.sha256].append(cand)
 
         for sha_group in by_sha.values():
@@ -1235,11 +1372,8 @@ def _deduplicate_hardlinks(
             )
             keeper = sha_group[0]
             for src in sha_group[1:]:
-                if in_backup_window(now_fn()):
-                    result.stopped_reason = "backup_window"
-                    return
-                if monotonic_fn() >= deadline:
-                    result.stopped_reason = "time_limit"
+                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+                    result.stopped_reason = stop
                     return
                 if keeper.info.st_nlink >= _MAX_HARDLINKS:
                     keeper = src
@@ -1250,8 +1384,19 @@ def _deduplicate_hardlinks(
                     result.skipped_by_reason["hardlink_multi_linked"] += 1
                     continue
                 outcome = _compare_and_hardlink_pair(
-                    fds, keeper, src, apply=apply, root_dev=root_dev, root_mount=root_mount,
+                    fds,
+                    keeper,
+                    src,
+                    apply=apply,
+                    root_dev=root_dev,
+                    root_mount=root_mount,
+                    deadline=deadline,
+                    now_fn=now_fn,
+                    monotonic_fn=monotonic_fn,
                 )
+                if outcome in ("time_limit", "backup_window"):
+                    result.stopped_reason = outcome
+                    return
                 if outcome == "hardlinked":
                     result.hardlinked_files += 1
                     result.hardlinked_bytes += src.info.st_size
@@ -1367,6 +1512,11 @@ def sweep(
                 ):
                     result.withheld, result.errors = "task_inventory_changed", result.errors + 1
                     break
+                fresh_ok, fresh_refs = retention._scan_hot_living_handoffs(tasks_fd)
+                if not fresh_ok:
+                    result.withheld, result.errors = "living_handoffs", result.errors + 1
+                    break
+                living_refs = living_refs | fresh_refs
                 parents = [(p, fd, sorted(os.listdir(fd))) for p, fd in fds.items()]
                 for parent, folder_name, task_id, folder_info in batch:
                     if task_id.startswith(_COORDINATOR_PREFIX):
@@ -1397,7 +1547,7 @@ def sweep(
                             result.folders_held += 1
                             result.held_by_reason["task_record_missing"] += 1
                             continue
-                        if _is_coordinator_task(task_id, records):
+                        if not retention._is_worker_family(records):
                             result.folders_held += 1
                             result.held_by_reason["coordinator"] += 1
                             continue
@@ -1418,11 +1568,8 @@ def sweep(
             if result.withheld != "none":
                 break
             for parent, folder_name, task_id, records in eligible_batch:
-                if in_backup_window(clock_utc()):
-                    result.stopped_reason = "backup_window"
-                    break
-                if clock_mono() >= deadline:
-                    result.stopped_reason = "time_limit"
+                if stop := _stop_reason(deadline, clock_utc, clock_mono):
+                    result.stopped_reason = stop
                     break
                 _walk_and_pack_folder(
                     task_root,
@@ -1436,6 +1583,7 @@ def sweep(
                     root_dev=root_dev,
                     root_mount=root_mount,
                     mounts=mounts,
+                    published_roots=keep.published_roots,
                     skip_cache=skip_cache,
                     skip_dirty=skip_dirty,
                     hardlink_candidates=hardlink_candidates,
