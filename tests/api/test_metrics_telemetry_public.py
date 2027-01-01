@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import model_stats_router, model_stats_rows, subscriptions
+from lu_machinery.api import comms_prometheus, model_stats_router, model_stats_rows, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import ProductContribution
@@ -75,6 +75,16 @@ def _fixture_scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(emit_mod, "DEFAULT_LIMITS", LIMITS)
     monkeypatch.setattr(store, "now", lambda: NOW.isoformat())
     monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda: {})
+    # A background Comms refresh can outlive cache invalidation when pytest reuses a root.
+    # Give the real collector the same fresh, empty authority snapshot and age on every scrape.
+    comms = {
+        "source": "authority", "store": {"reachable": True},
+        "failure_windows": {
+            window: {metric: {"total": 0, "by_recipient": {}} for metric in comms_prometheus._FAILURE_METRICS}
+            for window in ("24h", "7d")
+        },
+    }
+    monkeypatch.setattr(comms_prometheus, "cached_panel_metrics", lambda _ctx: (comms, 1.0))
     monkeypatch.setattr(reader, "_ROWS", reader._RowsCursor())
 
     def snapshot_now(ctx, *, public_only: bool = False):
