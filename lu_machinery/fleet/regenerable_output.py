@@ -957,6 +957,7 @@ _BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024  # not-a-parameter: local manifest
 _MEDIA_RELEASE_LIST_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: local media release list read safety cap
 _MEDIA_PROBE_BYTES = 8192  # not-a-parameter: header bytes inspected for media content signature
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"  # not-a-parameter: RFC 8878 Zstandard frame magic prefix
+_ZSTD_SKIPPABLE_MAGIC_TAIL = b"\x2a\x4d\x18"  # not-a-parameter: RFC 8878 Zstandard skippable frame bytes 1..3
 _MAX_ZST_MEDIA_INSPECT_BYTES = 2 * 1024 * 1024 * 1024  # not-a-parameter: decompression-bomb cap when inspecting .zst media
 BACKUP_MANIFEST_MAX_AGE_SECONDS = 72 * 3600  # not-a-parameter: 72-hour backup manifest freshness limit (#3198)
 WEEKLY_SNAPSHOT_MAX_AGE_SECONDS = 8 * 86400  # not-a-parameter: one weekly interval plus a day for publication (#3198)
@@ -1215,10 +1216,16 @@ def _is_media_file(name: str, head: bytes, size: int) -> bool:
     return not (head.startswith(_NON_MEDIA_BINARY_PREFIXES) or (len(head) >= 12 and head[8:12] == b"DUCK"))
 
 
+def _is_zstd_magic(head: bytes) -> bool:
+    return head.startswith(_ZSTD_MAGIC) or (
+        len(head) >= 4 and 0x50 <= head[0] <= 0x5F and head[1:4] == _ZSTD_SKIPPABLE_MAGIC_TAIL
+    )
+
+
 def _media_bytes_for_file(name: str, fh: BinaryIO, head: bytes, size: int) -> int:
     """Return media bytes for one regular file, looking through ``.zst`` streams (fail-closed if unreadable)."""
     is_zst_name = name.casefold().endswith(".zst")
-    if not is_zst_name and not head.startswith(_ZSTD_MAGIC):
+    if not is_zst_name and not _is_zstd_magic(head):
         return size if _is_media_file(name, head, size) else 0
     inner_name = name[:-4] if is_zst_name else name
     unreadable_bytes = max(size, MEDIA_HOLD_THRESHOLD_BYTES + 1)
@@ -1240,7 +1247,7 @@ def _media_bytes_for_file(name: str, fh: BinaryIO, head: bytes, size: int) -> in
     except (zstd.ZstdError, EOFError, OSError, ValueError):
         return unreadable_bytes
     inner_head_bytes = bytes(inner_head)
-    if inner_name.casefold().endswith(".zst") or inner_head_bytes.startswith(_ZSTD_MAGIC):
+    if inner_name.casefold().endswith(".zst") or _is_zstd_magic(inner_head_bytes):
         return max(unpacked_size, unreadable_bytes)
     return unpacked_size if _is_media_file(inner_name, inner_head_bytes, unpacked_size) else 0
 

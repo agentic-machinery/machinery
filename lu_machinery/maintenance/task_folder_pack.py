@@ -1,9 +1,9 @@
-"""Pack cold files and deduplicate large duplicates inside settled task ``.artifacts`` folders.
+"""Pack cold files inside settled task ``.artifacts`` folders.
 
 Reuses the settlement, keep, hold and lock rules from
 :mod:`lu_machinery.maintenance.task_log_retention`. Default mode is a read-only
 report; ``--apply`` packs eligible files beside themselves as ``NAME.zst`` with a
-per-folder ``PACKED.tsv`` manifest and hard-links byte-identical files over 1 MiB.
+per-folder ``PACKED.tsv`` manifest.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import secrets
 import signal
 import stat
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable, Mapping
 from compression import zstd
 from contextlib import ExitStack
@@ -61,13 +61,11 @@ __all__ = [
 DEFAULT_MIN_AGE_DAYS = 2  # not-a-parameter: infra #2484 fixed 2-day ended/unchanged age floor
 DEFAULT_MAX_SECONDS = 600  # not-a-parameter: infra #2484 fixed 10-minute self-stop run cap
 MIN_PACK_BYTES = 32 * 1024  # not-a-parameter: infra #2484 fixed 32 KiB minimum packed file size
-MIN_HARDLINK_BYTES = 1024 * 1024  # not-a-parameter: infra #2484 fixed 1 MiB hardlink threshold
 MAX_PACKED_RATIO_PCT = 85  # not-a-parameter: infra #2484 fixed 85% maximum packed size ratio
 _BACKUP_START_MINUTES_UTC = 23 * 60 + 15  # not-a-parameter: infra #2484 fixed 23:15 UTC backup window start
 _BACKUP_END_MINUTES_UTC = 60  # not-a-parameter: infra #2484 fixed 01:00 UTC backup window end
 _ZSTD_COMPRESS_LEVEL = 6  # not-a-parameter: balanced single-thread zstd level for artifact packing
 _CHUNK_BYTES = 64 * 1024  # not-a-parameter: streaming I/O buffer size
-_MAX_HARDLINKS = 1000  # not-a-parameter: conservative per-inode link safety cap below ext4/xfs limits
 _LOCK_BATCH_SIZE = 64  # not-a-parameter: batch size matching task_log_retention lock bounds
 _NICE_LOWEST = 19  # not-a-parameter: POSIX lowest CPU scheduling priority
 _IOPRIO_WHO_PROCESS = 1  # not-a-parameter: Linux ioprio_set target constant
@@ -77,9 +75,7 @@ _SYS_IOPRIO_SET = {"x86_64": 251, "aarch64": 30}  # not-a-parameter: Linux sysca
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _PACK_TMP_PREFIX = ".task-pack."
-_LINK_TMP_PREFIX = ".task-link."
 _PACK_TMP_RE = re.compile(r"\.task-pack\.[1-9][0-9]*\.[0-9a-f]{16}\.tmp\Z")
-_LINK_TMP_RE = re.compile(r"\.task-link\.[1-9][0-9]*\.[0-9a-f]{16}\.tmp\Z")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _BARE_GIT_REQUIRED = frozenset({"HEAD", "objects", "refs", "config"})
 
@@ -612,41 +608,53 @@ def _hash_fd(
     return "ok", total, hasher.hexdigest()
 
 
-def _recover_recorded_pack(
+def _recover_existing_zst(
+    artifacts_fd: int,
     dir_fd: int,
     name: str,
+    rel_name: str,
     dst_name: str,
     src_fd: int,
     src_info: os.stat_result,
     before_id: tuple[int, int, int, int, int, int, int],
-    recorded: tuple[int, str],
+    packed_manifest: dict[str, tuple[int, str]],
     verify_records: Callable[[], bool],
     *,
     deadline: float,
     now_fn: Callable[[], datetime],
     monotonic_fn: Callable[[], float],
 ) -> tuple[str, int, int]:
-    """Finish unlinking ``name`` only when ``PACKED.tsv`` and ``dst_name`` prove an interrupted post-manifest pack."""
-    rec_size, rec_sha = recorded
-    if src_info.st_size != rec_size:
-        return "zst_exists", 0, 0
+    """Finish an interrupted pack when ``dst_name`` unpacks to ``src_fd``'s exact bytes and SHA-256."""
+    recorded = packed_manifest.get(rel_name)
+    if recorded is not None:
+        expected_size, expected_sha = recorded
+        if src_info.st_size != expected_size:
+            return "zst_exists", 0, 0
+    else:
+        expected_size, expected_sha = src_info.st_size, None
     hstatus, hbytes, hsha = _hash_fd(
-        src_fd, rec_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
+        src_fd, expected_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
     )
     if hstatus in ("time_limit", "backup_window"):
         return hstatus, 0, 0
-    if hstatus != "ok" or (hbytes, hsha) != (rec_size, rec_sha):
+    if hstatus != "ok":
+        return ("zst_exists" if recorded is not None else "changed"), 0, 0
+    if expected_sha is not None and (hbytes, hsha) != (expected_size, expected_sha):
         return "zst_exists", 0, 0
     try:
         zst_fd = safe_open_below(dir_fd, dst_name, os.O_RDONLY)
     except (FileNotFoundError, UnsafeEntryError, OSError):
         return "zst_exists", 0, 0
     try:
-        zst_size = os.fstat(zst_fd).st_size
+        zst_info = os.fstat(zst_fd)
+        if zst_info.st_nlink != 1:
+            return "zst_exists", 0, 0
+        zst_before_id = _file_identity(zst_info)
+        zst_size = zst_info.st_size
         vstatus = _verify_zst_fd(
             zst_fd,
-            expected_size=rec_size,
-            expected_sha256=rec_sha,
+            expected_size=hbytes,
+            expected_sha256=hsha,
             deadline=deadline,
             now_fn=now_fn,
             monotonic_fn=monotonic_fn,
@@ -655,22 +663,48 @@ def _recover_recorded_pack(
             return vstatus, 0, 0
         if vstatus != "ok":
             return "zst_exists", 0, 0
+        if stop := _stop_reason(deadline, now_fn, monotonic_fn):
+            return stop, 0, 0
+        if recorded is None:
+            if not verify_records():
+                return "changed", 0, 0
+            try:
+                if (
+                    _file_identity(os.fstat(src_fd)) != before_id
+                    or _file_identity(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) != before_id
+                    or _file_identity(os.fstat(zst_fd)) != zst_before_id
+                    or _file_identity(os.stat(dst_name, dir_fd=dir_fd, follow_symlinks=False)) != zst_before_id
+                ):
+                    return "changed", 0, 0
+            except OSError:
+                return "changed", 0, 0
+            if not _probe_not_open(src_fd) or not _probe_not_open(zst_fd):
+                return "open_file", 0, 0
+            _append_packed_manifest(artifacts_fd, rel_name, hbytes, hsha)
+            packed_manifest[rel_name] = (hbytes, hsha)
+        if not verify_records():
+            return "changed", 0, 0
+        if not _acquire_exclusive_lease(src_fd):
+            return "open_file", 0, 0
+        try:
+            try:
+                if (
+                    _file_identity(os.fstat(src_fd)) != before_id
+                    or _file_identity(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) != before_id
+                    or _file_identity(os.fstat(zst_fd)) != zst_before_id
+                    or _file_identity(os.stat(dst_name, dir_fd=dir_fd, follow_symlinks=False)) != zst_before_id
+                ):
+                    return "changed", 0, 0
+            except OSError:
+                return "changed", 0, 0
+            if not _probe_not_open(zst_fd):
+                return "open_file", 0, 0
+            _unlink_original(dir_fd, name)
+        finally:
+            _release_lease(src_fd)
     finally:
         os.close(zst_fd)
-    if not verify_records():
-        return "changed", 0, 0
-    if not _acquire_exclusive_lease(src_fd):
-        return "open_file", 0, 0
-    try:
-        if (
-            _file_identity(os.fstat(src_fd)) != before_id
-            or _file_identity(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) != before_id
-        ):
-            return "changed", 0, 0
-        _unlink_original(dir_fd, name)
-    finally:
-        _release_lease(src_fd)
-    return "packed", rec_size, zst_size
+    return "packed", hbytes, zst_size
 
 
 def _pack_one_file(
@@ -722,15 +756,17 @@ def _pack_one_file(
         except FileNotFoundError:
             dst_exists = False
         if dst_exists:
-            if apply and rel_name in packed_manifest:
-                outcome, before_b, after_b = _recover_recorded_pack(
+            if apply:
+                outcome, before_b, after_b = _recover_existing_zst(
+                    artifacts_fd,
                     dir_fd,
                     name,
+                    rel_name,
                     dst_name,
                     src_fd,
                     src_info,
                     before_id,
-                    packed_manifest[rel_name],
+                    packed_manifest,
                     verify_records,
                     deadline=deadline,
                     now_fn=now_fn,
@@ -805,193 +841,6 @@ def _pack_one_file(
 
 
 @dataclass
-class _HardlinkCandidate:
-    task_id: str
-    parent: str  # "" or "archive"
-    folder_name: str
-    rel_parts: tuple[str, ...]  # relative path inside folder (including filename)
-    info: os.stat_result
-    records: dict[tuple[str, str], tuple[dict[str, Any], str]]
-    sha256: str = ""
-    first_id: tuple[int, int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0, 0)
-
-
-@contextlib.contextmanager
-def _open_candidate_parent(
-    fds: Mapping[str, int],
-    cand: _HardlinkCandidate,
-    *,
-    root_dev: int,
-    root_mount: int,
-):
-    """Descriptor-safe walk to ``cand``'s parent directory without following symlinks or crossing mounts."""
-    uid = os.geteuid()
-    stack = ExitStack()
-    try:
-        cur_fd = fds[cand.parent]
-        for component in (cand.folder_name, *cand.rel_parts[:-1]):
-            child = os.open(component, _DIR_FLAGS, dir_fd=cur_fd)
-            stack.callback(os.close, child)
-            st = os.fstat(child)
-            if st.st_uid != uid or st.st_dev != root_dev or fd_mount_id(child) != root_mount:
-                raise OSError("unsafe directory component")
-            cur_fd = child
-        yield cur_fd
-    finally:
-        stack.close()
-
-
-def _first_hash_candidate(
-    fds: Mapping[str, int],
-    cand: _HardlinkCandidate,
-    *,
-    root_dev: int,
-    root_mount: int,
-    deadline: float,
-    now_fn: Callable[[], datetime],
-    monotonic_fn: Callable[[], float],
-) -> str:
-    """First read for hardlink grouping: safely open, record identity, hash bytes."""
-    uid = os.geteuid()
-    try:
-        with _open_candidate_parent(fds, cand, root_dev=root_dev, root_mount=root_mount) as dir_fd:
-            fd = safe_open_below(dir_fd, cand.rel_parts[-1], os.O_RDONLY)
-            try:
-                before = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(before.st_mode)
-                    or before.st_uid != uid
-                    or before.st_size != cand.info.st_size
-                    or before.st_dev != root_dev
-                    or (before.st_mode & 0o7111) != 0
-                ):
-                    return "skip"
-                before_id = _file_identity(before)
-                hstatus, _hbytes, hsha = _hash_fd(
-                    fd, before.st_size, deadline=deadline, now_fn=now_fn, monotonic_fn=monotonic_fn,
-                )
-                if hstatus in ("time_limit", "backup_window"):
-                    return hstatus
-                if hstatus != "ok" or _file_identity(os.fstat(fd)) != before_id:
-                    return "skip"
-                cand.sha256 = hsha
-                cand.first_id = before_id
-                cand.info = before
-                return "ok"
-            finally:
-                os.close(fd)
-    except (OSError, UnsafeEntryError):
-        return "skip"
-
-
-def _compare_and_hardlink_pair(
-    fds: dict[str, int],
-    keep: _HardlinkCandidate,
-    src: _HardlinkCandidate,
-    *,
-    apply: bool,
-    root_dev: int,
-    root_mount: int,
-    deadline: float,
-    now_fn: Callable[[], datetime],
-    monotonic_fn: Callable[[], float],
-) -> str:
-    """Second read + byte-for-byte comparison of ``keep`` and ``src``, then atomic hardlink replace."""
-    uid = os.geteuid()
-    with ExitStack() as stack:
-        for task_id in sorted({keep.task_id, src.task_id}):
-            if retention._lock_task(fds[""], task_id, apply=apply, stack=stack) is not None:
-                return "lock_busy"
-        try:
-            if not retention._unchanged(fds, keep.records) or not retention._unchanged(fds, src.records):
-                return "changed"
-            keep_dir = stack.enter_context(_open_candidate_parent(fds, keep, root_dev=root_dev, root_mount=root_mount))
-            src_dir = stack.enter_context(_open_candidate_parent(fds, src, root_dev=root_dev, root_mount=root_mount))
-            keep_name, src_name = keep.rel_parts[-1], src.rel_parts[-1]
-            keep_fd = safe_open_below(keep_dir, keep_name, os.O_RDONLY)
-            stack.callback(os.close, keep_fd)
-            src_fd = safe_open_below(src_dir, src_name, os.O_RDONLY)
-            stack.callback(os.close, src_fd)
-
-            keep_st, src_st = os.fstat(keep_fd), os.fstat(src_fd)
-            if keep_st.st_ino == src_st.st_ino and keep_st.st_dev == src_st.st_dev:
-                return "already_linked"
-            if (
-                keep_st.st_uid != uid
-                or src_st.st_uid != uid
-                or src_st.st_nlink != 1
-                or keep_st.st_nlink >= _MAX_HARDLINKS
-                or keep_st.st_dev != src_st.st_dev
-                or (keep_st.st_mode, keep_st.st_uid, keep_st.st_gid) != (src_st.st_mode, src_st.st_uid, src_st.st_gid)
-                or keep_st.st_size != src_st.st_size
-            ):
-                return "ineligible"
-            if _file_identity(keep_st) != keep.first_id or _file_identity(src_st) != src.first_id:
-                return "changed"
-
-            if not _probe_not_open(src_fd) or not _probe_not_open(keep_fd):
-                return "open_file"
-
-            # Second read: simultaneous byte-for-byte comparison + SHA-256 verification against first read.
-            os.lseek(keep_fd, 0, os.SEEK_SET)
-            os.lseek(src_fd, 0, os.SEEK_SET)
-            hasher = hashlib.sha256()
-            total = 0
-            while True:
-                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
-                    return stop
-                left = os.read(keep_fd, _CHUNK_BYTES)
-                right = os.read(src_fd, _CHUNK_BYTES)
-                if left != right:
-                    return "changed"
-                if not left:
-                    break
-                total += len(left)
-                if total > keep_st.st_size:
-                    return "changed"
-                hasher.update(left)
-            if total != keep_st.st_size or hasher.hexdigest() != keep.sha256:
-                return "changed"
-            if stop := _stop_reason(deadline, now_fn, monotonic_fn):
-                return stop
-
-            if (
-                _file_identity(os.fstat(keep_fd)) != keep.first_id
-                or _file_identity(os.fstat(src_fd)) != src.first_id
-                or _file_identity(os.stat(keep_name, dir_fd=keep_dir, follow_symlinks=False)) != keep.first_id
-                or _file_identity(os.stat(src_name, dir_fd=src_dir, follow_symlinks=False)) != src.first_id
-            ):
-                return "changed"
-            if not _probe_not_open(src_fd) or not _probe_not_open(keep_fd):
-                return "open_file"
-            if not retention._unchanged(fds, keep.records) or not retention._unchanged(fds, src.records):
-                return "changed"
-            if not apply:
-                return "would_hardlink"
-
-            tmp_name = f"{_LINK_TMP_PREFIX}{os.getpid()}.{secrets.token_hex(8)}.tmp"
-            try:
-                os.link(keep_name, tmp_name, src_dir_fd=keep_dir, dst_dir_fd=src_dir)
-                linked_st = os.stat(tmp_name, dir_fd=src_dir, follow_symlinks=False)
-                if (linked_st.st_dev, linked_st.st_ino) != (keep_st.st_dev, keep_st.st_ino):
-                    return "changed"
-                os.replace(tmp_name, src_name, src_dir_fd=src_dir, dst_dir_fd=src_dir)
-                os.fsync(src_dir)
-                tmp_name = ""
-            finally:
-                if tmp_name:
-                    with contextlib.suppress(FileNotFoundError, OSError):
-                        os.unlink(tmp_name, dir_fd=src_dir)
-            # Update keep.first_id so subsequent links to keep see its new ctime/nlink accurately.
-            keep_after = os.fstat(keep_fd)
-            keep.info = keep_after
-            keep.first_id = _file_identity(keep_after)
-            return "hardlinked"
-        except (OSError, UnsafeEntryError):
-            return "error"
-
-
-@dataclass
 class PackResult:
     mode: str = "report"
     folders_scanned: int = 0
@@ -1008,10 +857,6 @@ class PackResult:
     incompressible_files: int = 0
     cached_incompressible_files: int = 0
     skipped_by_reason: Counter[str] = field(default_factory=Counter)
-    would_hardlink_files: int = 0
-    would_hardlink_bytes: int = 0
-    hardlinked_files: int = 0
-    hardlinked_bytes: int = 0
     cleaned_tmp: int = 0
     stopped_reason: str = "complete"
     withheld: str = "none"
@@ -1044,10 +889,6 @@ class PackResult:
             "incompressible_files": self.incompressible_files,
             "cached_incompressible_files": self.cached_incompressible_files,
             "skipped_by_reason": dict(sorted(self.skipped_by_reason.items())),
-            "would_hardlink_files": self.would_hardlink_files,
-            "would_hardlink_bytes": self.would_hardlink_bytes,
-            "hardlinked_files": self.hardlinked_files,
-            "hardlinked_bytes": self.hardlinked_bytes,
             "cleaned_tmp": self.cleaned_tmp,
             "withheld_source": self.withheld,
             "withheld_error": self.withheld_error,
@@ -1125,7 +966,7 @@ def _is_reader_protected(rel_parts: tuple[str, ...], protected_paths: set[str]) 
 
 
 def _cleanup_stale_tmp(dir_fd: int, name: str) -> bool:
-    """Unlink an abandoned ``.task-pack.*`` or ``.task-link.*`` temp file we own if nobody holds it open."""
+    """Unlink an abandoned ``.task-pack.*`` temp file we own if nobody holds it open."""
     try:
         fd = safe_open_below(dir_fd, name, os.O_RDONLY)
     except (FileNotFoundError, UnsafeEntryError, OSError):
@@ -1159,7 +1000,6 @@ def _walk_and_pack_folder(
     published_roots: regenerable_output.PublishedArtifactRoots,
     skip_cache: dict[tuple[str, str], tuple[int, int, int, int, int]],
     skip_dirty: list[bool],
-    hardlink_candidates: list[_HardlinkCandidate],
     result: PackResult,
     deadline: float,
     now_fn: Callable[[], datetime],
@@ -1268,7 +1108,7 @@ def _walk_and_pack_folder(
                 if not stat.S_ISREG(info.st_mode):
                     result.skipped_by_reason["non_regular"] += 1
                     continue
-                if _PACK_TMP_RE.fullmatch(name) or _LINK_TMP_RE.fullmatch(name):
+                if _PACK_TMP_RE.fullmatch(name):
                     if apply and _cleanup_stale_tmp(cur_fd, name):
                         result.cleaned_tmp += 1
                     continue
@@ -1283,10 +1123,7 @@ def _walk_and_pack_folder(
                     continue
 
                 result.files_scanned += 1
-                is_zst = name.endswith(".zst")
-                would_pack = False
-                packed_now = False
-                if not is_zst:
+                if not name.endswith(".zst"):
                     cache_key = _skip_cache_key(folder_rel, rel_posix)
                     file_sig = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                     if skip_cache.get(cache_key) == file_sig:
@@ -1313,29 +1150,10 @@ def _walk_and_pack_folder(
                             result.packed_files += 1
                             result.packed_before_bytes += before_b
                             result.packed_after_bytes += after_b
-                            packed_now = True
-                            # Check whether the newly created .zst file itself is > 1 MiB for hardlink dedup.
-                            try:
-                                zst_info = os.stat(f"{name}.zst", dir_fd=cur_fd, follow_symlinks=False)
-                                if (
-                                    stat.S_ISREG(zst_info.st_mode)
-                                    and zst_info.st_size > MIN_HARDLINK_BYTES
-                                    and zst_info.st_uid == uid
-                                    and (zst_info.st_mode & 0o7111) == 0
-                                    and zst_info.st_mtime <= cutoff
-                                ):
-                                    hardlink_candidates.append(
-                                        _HardlinkCandidate(
-                                            task_id, parent, folder_name, (*rel_prefix, f"{name}.zst"), zst_info, records,
-                                        )
-                                    )
-                            except OSError:
-                                pass
                         elif outcome == "would_pack":
                             result.would_pack_files += 1
                             result.would_pack_before_bytes += before_b
                             result.would_pack_after_bytes += after_b
-                            would_pack = True
                         elif outcome == "incompressible":
                             result.incompressible_files += 1
                             result.skipped_by_reason["incompressible"] += 1
@@ -1354,108 +1172,7 @@ def _walk_and_pack_folder(
                         else:
                             result.skipped_by_reason[outcome] += 1
 
-                # Collect > 1 MiB remaining regular files (raw incompressible or existing .zst) for hardlink dedup.
-                if (
-                    not packed_now
-                    and not would_pack
-                    and info.st_size > MIN_HARDLINK_BYTES
-                    and (info.st_mode & 0o7111) == 0
-                    and info.st_mtime <= cutoff
-                ):
-                    hardlink_candidates.append(
-                        _HardlinkCandidate(task_id, parent, folder_name, rel_parts, info, records)
-                    )
-
         _walk_dir(artifacts_fd, ())
-
-
-def _deduplicate_hardlinks(
-    fds: dict[str, int],
-    candidates: list[_HardlinkCandidate],
-    *,
-    apply: bool,
-    root_dev: int,
-    root_mount: int,
-    result: PackResult,
-    deadline: float,
-    now_fn: Callable[[], datetime],
-    monotonic_fn: Callable[[], float],
-) -> None:
-    """Group >1 MiB candidates by metadata+hash, then compare byte-for-byte and hardlink."""
-    by_meta: dict[tuple[int, int, int, int, int], list[_HardlinkCandidate]] = defaultdict(list)
-    for cand in candidates:
-        key = (cand.info.st_dev, cand.info.st_size, cand.info.st_mode, cand.info.st_uid, cand.info.st_gid)
-        by_meta[key].append(cand)
-
-    for group in by_meta.values():
-        distinct_inodes = {(c.info.st_dev, c.info.st_ino) for c in group}
-        if len(distinct_inodes) < 2:
-            continue
-        by_sha: dict[str, list[_HardlinkCandidate]] = defaultdict(list)
-        for cand in group:
-            if stop := _stop_reason(deadline, now_fn, monotonic_fn):
-                result.stopped_reason = stop
-                return
-            hstatus = _first_hash_candidate(
-                fds,
-                cand,
-                root_dev=root_dev,
-                root_mount=root_mount,
-                deadline=deadline,
-                now_fn=now_fn,
-                monotonic_fn=monotonic_fn,
-            )
-            if hstatus in ("time_limit", "backup_window"):
-                result.stopped_reason = hstatus
-                return
-            if hstatus == "ok":
-                by_sha[cand.sha256].append(cand)
-
-        for sha_group in by_sha.values():
-            if len({(c.info.st_dev, c.info.st_ino) for c in sha_group}) < 2:
-                continue
-            # Prefer an already-multi-linked or oldest inode as the staying copy.
-            sha_group.sort(
-                key=lambda c: (-c.info.st_nlink, c.info.st_mtime_ns, c.parent, c.folder_name, c.rel_parts)
-            )
-            keeper = sha_group[0]
-            for src in sha_group[1:]:
-                if stop := _stop_reason(deadline, now_fn, monotonic_fn):
-                    result.stopped_reason = stop
-                    return
-                if keeper.info.st_nlink >= _MAX_HARDLINKS:
-                    keeper = src
-                    continue
-                if src.info.st_ino == keeper.info.st_ino:
-                    continue
-                if src.info.st_nlink != 1:
-                    result.skipped_by_reason["hardlink_multi_linked"] += 1
-                    continue
-                outcome = _compare_and_hardlink_pair(
-                    fds,
-                    keeper,
-                    src,
-                    apply=apply,
-                    root_dev=root_dev,
-                    root_mount=root_mount,
-                    deadline=deadline,
-                    now_fn=now_fn,
-                    monotonic_fn=monotonic_fn,
-                )
-                if outcome in ("time_limit", "backup_window"):
-                    result.stopped_reason = outcome
-                    return
-                if outcome == "hardlinked":
-                    result.hardlinked_files += 1
-                    result.hardlinked_bytes += src.info.st_size
-                elif outcome == "would_hardlink":
-                    result.would_hardlink_files += 1
-                    result.would_hardlink_bytes += src.info.st_size
-                elif outcome == "error":
-                    result.errors += 1
-                    result.skipped_by_reason["hardlink_error"] += 1
-                elif outcome != "already_linked":
-                    result.skipped_by_reason[f"hardlink_{outcome}"] += 1
 
 
 def sweep(
@@ -1469,7 +1186,7 @@ def sweep(
     monotonic_fn: Callable[[], float] | None = None,
     started_monotonic: float | None = None,
 ) -> PackResult:
-    """Report or apply lossless zstd packing and >1 MiB hardlink dedup on settled ``.artifacts`` folders."""
+    """Report or apply lossless zstd packing on settled ``.artifacts`` folders."""
     if not task_root.is_absolute():
         raise ValueError("task root must be absolute")
     if not math.isfinite(min_age_days) or min_age_days < DEFAULT_MIN_AGE_DAYS:
@@ -1544,7 +1261,6 @@ def sweep(
                 del skip_cache[k]
             skip_dirty[0] = True
 
-        hardlink_candidates: list[_HardlinkCandidate] = []
         for offset in range(0, len(folders), _LOCK_BATCH_SIZE):
             if in_backup_window(clock_utc()):
                 result.stopped_reason = "backup_window"
@@ -1628,7 +1344,6 @@ def sweep(
                     published_roots=keep.published_roots,
                     skip_cache=skip_cache,
                     skip_dirty=skip_dirty,
-                    hardlink_candidates=hardlink_candidates,
                     result=result,
                     deadline=deadline,
                     now_fn=clock_utc,
@@ -1636,19 +1351,6 @@ def sweep(
                 )
                 if result.stopped_reason != "complete":
                     break
-
-        if result.withheld == "none" and result.stopped_reason == "complete" and hardlink_candidates:
-            _deduplicate_hardlinks(
-                fds,
-                hardlink_candidates,
-                apply=apply,
-                root_dev=root_dev,
-                root_mount=root_mount,
-                result=result,
-                deadline=deadline,
-                now_fn=clock_utc,
-                monotonic_fn=clock_mono,
-            )
 
         if apply and skip_dirty[0] and result.withheld == "none":
             with contextlib.suppress(OSError, UnsafeEntryError):
@@ -1672,8 +1374,6 @@ def _journal(result: PackResult) -> None:
         f"packed_after_bytes={result.packed_after_bytes} "
         f"incompressible_files={result.incompressible_files} "
         f"cached_incompressible_files={result.cached_incompressible_files} "
-        f"would_hardlink_files={result.would_hardlink_files} would_hardlink_bytes={result.would_hardlink_bytes} "
-        f"hardlinked_files={result.hardlinked_files} hardlinked_bytes={result.hardlinked_bytes} "
         f"cleaned_tmp={result.cleaned_tmp} errors={result.errors} duration_s={result.duration_s:.3f} "
         f"held_by_reason={held} skipped_by_reason={skipped} "
         f"withheld_source={result.withheld} withheld_error={result.withheld_error}"
@@ -1707,8 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     parser = argparse.ArgumentParser(
         description=(
-            "Report or pack cold files (>=32 KiB) and hard-link large duplicates (>1 MiB) "
-            "inside settled task .artifacts folders."
+            "Report or pack cold files (>=32 KiB) inside settled task .artifacts folders."
         ),
         epilog=(
             "Examples:\n"
@@ -1721,7 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--apply", action="store_true", help="Pack files to .zst and hard-link duplicates. Default is report-only.")
+    parser.add_argument("--apply", action="store_true", help="Pack files to .zst. Default is report-only.")
     parser.add_argument("--tasks-dir", type=Path, default=None, help="Task store directory (default: LU_TASKS_DIR or state tasks dir).")
     parser.add_argument(
         "--min-age-days",

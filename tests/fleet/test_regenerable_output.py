@@ -857,3 +857,114 @@ def test_dir_tree_digest_and_backup_proof_look_through_zst_media(tmp_path):
         dg, pr = prove_folder(d)
         assert dg.media_bytes > patterns.MEDIA_HOLD_THRESHOLD_BYTES, label
         assert (pr.reclaimable, pr.reason) == (False, "media_lead_approval_required"), label
+
+
+def test_media_bytes_for_file_detects_skippable_zstd_frames_without_zst_suffix(tmp_path):
+    """Defect class (N1): zstd stream without .zst suffix starting with a skippable frame evades unpacked media check."""
+    import struct
+    from compression import zstd
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    wav_raw = b"RIFF\x00\x00\x00\x00WAVEfmt " + (b"\x00\x01\x02\x03" * 1_500_000)
+    wav_zst = zstd.compress(wav_raw)
+    text_raw = ("hello українська\n" * 300_000).encode("utf-8")
+    text_zst = zstd.compress(text_raw)
+
+    def skippable(first_byte: int, payload: bytes = b"META") -> bytes:
+        return bytes([first_byte, 0x2A, 0x4D, 0x18]) + struct.pack("<I", len(payload)) + payload
+
+    # Boundary magic values 0x50 and 0x5f without .zst suffix must unpack and report full WAV media size.
+    for tag, first_byte in (("low", 0x50), ("high", 0x5F)):
+        stream = skippable(first_byte) + wav_zst
+        assert len(stream) < patterns.MEDIA_HOLD_THRESHOLD_BYTES
+        p = tmp_path / f"take_{tag}.bin"
+        p.write_bytes(stream)
+        with p.open("rb") as fh:
+            head = fh.read(patterns._MEDIA_PROBE_BYTES)
+            measured = patterns._media_bytes_for_file(p.name, fh, head, len(stream))
+        assert measured == len(wav_raw), tag
+
+    # Full dir_tree_digest + prove_backed_up_artifacts holds the folder on media_lead_approval_required.
+    art = tmp_path / "skip_wav.artifacts"
+    art.mkdir()
+    (art / "recording.dat").write_bytes(skippable(0x50) + wav_zst)
+    base_day = (datetime.now(UTC) + timedelta(days=1)).date()
+    snap_date = base_day + timedelta(days=(6 - base_day.weekday()) % 7)
+    snap_started = datetime(snap_date.year, snap_date.month, snap_date.day, 1, 0, 0, tzinfo=UTC)
+    as_of = snap_started + timedelta(days=2)
+    kept_until = snap_date + timedelta(days=42)
+    finished = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    old_ts = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC).timestamp()
+    for node in [*art.rglob("*"), art]:
+        os.utime(node, (old_ts, old_ts))
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dev, mnt = os.fstat(parent_fd).st_dev, fd_mount_id(parent_fd)
+        assert mnt is not None
+        child_fd = os.open(art.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            dg = patterns.dir_tree_digest(child_fd, device=dev, mount_id=mnt)
+        finally:
+            os.close(child_fd)
+        assert dg.media_bytes == len(wav_raw)
+        manifest = patterns.BackupManifest(
+            snapshot="a" * 64,
+            snapshot_started=snap_started,
+            generated_at=snap_started,
+            kept_until=kept_until,
+            retention_policy=patterns.BackupRetentionPolicy(keep_daily=7, keep_weekly=7, prune_weekday=0),
+            folders={
+                art.name: patterns.BackupFolderEntry(
+                    snapshot="a" * 64,
+                    snapshot_started=snap_started,
+                    kept_until=kept_until,
+                    weekly=True,
+                    files=dg.files,
+                    bytes=dg.total_bytes,
+                    sha256=dg.sha256,
+                ),
+            },
+        )
+        proof = patterns.prove_backed_up_artifacts(
+            parent_fd,
+            art.name,
+            art.name,
+            task_id="worker-skip",
+            manifest=manifest,
+            media_releases=patterns.MediaReleaseList(),
+            as_of=as_of,
+            newest_finished=finished,
+            earliest_finished=finished,
+            expected_dev=dev,
+            expected_mount=mnt,
+        )
+        assert (proof.reclaimable, proof.reason) == (False, "media_lead_approval_required")
+    finally:
+        os.close(parent_fd)
+
+    # Skippable-frame zstd of plain UTF-8 text without .zst suffix is not media.
+    txt_file = tmp_path / "notes.dat"
+    txt_stream = skippable(0x5A) + text_zst
+    txt_file.write_bytes(txt_stream)
+    with txt_file.open("rb") as fh:
+        head = fh.read(patterns._MEDIA_PROBE_BYTES)
+        assert patterns._media_bytes_for_file(txt_file.name, fh, head, len(txt_stream)) == 0
+
+    # Nested zstd whose inner stream begins with a skippable frame fails closed.
+    nested_file = tmp_path / "nested.dat"
+    nested_stream = zstd.compress(skippable(0x53) + wav_zst)
+    nested_file.write_bytes(nested_stream)
+    with nested_file.open("rb") as fh:
+        head = fh.read(patterns._MEDIA_PROBE_BYTES)
+        assert patterns._media_bytes_for_file(nested_file.name, fh, head, len(nested_stream)) > patterns.MEDIA_HOLD_THRESHOLD_BYTES
+
+    # Adjacent non-skippable first bytes (0x4f, 0x60) are not treated as zstd streams.
+    for out_of_range in (0x4F, 0x60):
+        raw = bytes([out_of_range, 0x2A, 0x4D, 0x18]) + b"\x00\xff" * 16
+        p = tmp_path / f"not_zstd_{out_of_range:x}.bin"
+        p.write_bytes(raw)
+        with p.open("rb") as fh:
+            head = fh.read(patterns._MEDIA_PROBE_BYTES)
+            assert patterns._media_bytes_for_file(p.name, fh, head, len(raw)) == len(raw)

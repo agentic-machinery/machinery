@@ -1205,7 +1205,7 @@ task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
 read only from repository directories. A link or another file type in either
 root still withholds the run.
 
-#### Daily packing and deduplication of settled `.artifacts` folders (infra #2484)
+#### Daily packing of settled `.artifacts` folders (infra #2484)
 
 Once a day, at the configured nightly UTC hour when
 `learn-ukrainian-tmp-sweep.service` invokes
@@ -1245,21 +1245,22 @@ every hour while files age by whole days.
   SHA-256, given the original mode and timestamps, fsynced, placed beside the
   original as `NAME.zst` without overwriting an existing `.zst`, recorded in
   the folder's `PACKED.tsv` (`zstd -d NAME.zst` on line 1, then `name`, `size`,
-  `sha256`), and only then unlinked. Incompressible files stay plain and are
+  `sha256`), and only then unlinked. If a crash left both `NAME` and `NAME.zst`
+  without a `PACKED.tsv` row, the next `--apply` run compares the unpacked
+  SHA-256 against `NAME`, writes the row and removes `NAME` under the same
+  locks and checks when identical, or leaves both untouched (`zst_exists`) when
+  they differ. Incompressible files stay plain and are
   recorded by identity in `<batch_state>/task_folder_pack_skip.tsv` so later
   runs do not retry them unless modified. Readers needing transparent `.zst`
   fallback (such as `lu_machinery.ops.page_proof`, which reads packed order
   attachments via `read_artifact_bytes` and `PACKED.tsv`) can call
   `lu_machinery.maintenance.task_folder_pack.read_artifact_bytes`. Backup-expiry
   media detection (`lu_machinery.fleet.regenerable_output.dir_tree_digest`)
-  inspects `.zst` files by their inner name, unpacked header bytes, and unpacked
-  size (failing closed as media if a `.zst` cannot be read), so the pre-rule
-  >5 MB media hold remains active on packed WAV/media files.
-- **Hard-link deduplication.** Byte-identical regular files over 1 MiB across
-  eligible ended `.artifacts` folders (same device, owner, group and mode) are
-  read and compared byte-for-byte a second time under per-task locks and
-  exclusive leases before atomically hard-linking to one staying copy (sharing
-  the kept copy's inode and modification time).
+  inspects `.zst` files (including zstd streams without a `.zst` suffix, whether
+  beginning with a standard or skippable frame) by their inner name, unpacked
+  header bytes, and unpacked size (failing closed as media if a stream cannot be
+  read), so the pre-rule >5 MB media hold remains active on packed WAV/media
+  files.
 - **Self-stopping and priority.** Runs count the 10-minute cap from program
   start (including preparation), do not run during the 23:15–01:00 UTC backup
   window, and lower themselves to nice 19 and Linux idle I/O priority.

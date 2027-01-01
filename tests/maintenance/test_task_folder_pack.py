@@ -1,4 +1,4 @@
-"""Real-file tests for settled task ``.artifacts`` zstd packing and >1 MiB hardlink deduplication."""
+"""Real-file tests for settled task ``.artifacts`` zstd packing."""
 
 from __future__ import annotations
 
@@ -306,8 +306,11 @@ def test_cutoff_after_each_step_loses_nothing_and_recovers(
         z_ino = z.stat().st_ino
         follow = pack.sweep(tasks, apply=True, as_of=now)
         assert follow.errors == 0
+        assert follow.packed_files == 1
         assert z.stat().st_ino == z_ino
-        assert p.read_bytes() == raw
+        assert not p.exists()
+        assert zstd.decompress(z.read_bytes()) == raw
+        assert pack.read_packed_manifest(art_dir)["data.log"] == (len(raw), hashlib.sha256(raw).hexdigest())
         return
 
     # after_manifest_before_unlink
@@ -528,66 +531,6 @@ def test_time_limit_and_backup_window_stop_cleanly(
     assert rest.stopped_reason == "complete"
     assert rest.packed_files == 1
     assert not p3.exists()
-
-
-def test_hardlink_identical_files_over_1mib_and_skip_changed_between_reads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Defect class: identical >1 MiB files not hardlinked, <=1 MiB hardlinked, or mid-change duplicate linked."""
-    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
-    for tid in ("dup-a", "dup-b", "dup-c", "exact-1mib-a", "exact-1mib-b"):
-        _write_record(tasks, tid, finished=old)
-
-    big_bytes = _incompressible_payload(99, 1024 * 1024 + 4096)
-    mutated_bytes = b"\xff" * 4096 + big_bytes[4096:]
-    assert len(mutated_bytes) == len(big_bytes) and mutated_bytes != big_bytes
-    exact_1mib = _incompressible_payload(7, 1024 * 1024)
-
-    pa = _write_artifact(tasks, "dup-a", "blob.bin", big_bytes, mtime=old, mode=0o640)
-    pb = _write_artifact(tasks, "dup-b", "blob.bin", big_bytes, mtime=old, mode=0o640)
-    pc = _write_artifact(tasks, "dup-c", "blob.bin", big_bytes, mtime=old, mode=0o640)
-    pe1 = _write_artifact(tasks, "exact-1mib-a", "one.bin", exact_1mib, mtime=old, mode=0o640)
-    pe2 = _write_artifact(tasks, "exact-1mib-b", "one.bin", exact_1mib, mtime=old, mode=0o640)
-
-    # Report mode previews 2 duplicates (dup-b and dup-c) without linking anything.
-    rep = pack.sweep(tasks, apply=False, as_of=now)
-    assert rep.errors == 0
-    assert rep.would_hardlink_files == 2
-    assert rep.would_hardlink_bytes == 2 * len(big_bytes)
-    assert pa.stat().st_ino != pb.stat().st_ino != pc.stat().st_ino
-
-    # Mutate dup-c right between Read 1 (_first_hash_candidate) and Read 2 (_compare_and_hardlink_pair).
-    real_compare = pack._compare_and_hardlink_pair
-
-    def mutate_c_before_second_read(fds, keep, src, **kwargs):
-        if src.task_id == "dup-c":
-            st_before = pc.stat()
-            pc.write_bytes(mutated_bytes)
-            os.utime(pc, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
-        return real_compare(fds, keep, src, **kwargs)
-
-    monkeypatch.setattr(pack, "_compare_and_hardlink_pair", mutate_c_before_second_read)
-
-    applied = pack.sweep(tasks, apply=True, as_of=now)
-    assert applied.errors == 0
-    assert applied.hardlinked_files == 1
-    assert applied.hardlinked_bytes == len(big_bytes)
-    assert applied.skipped_by_reason["hardlink_changed"] == 1
-
-    # dup-a and dup-b share one inode; dup-c kept its own inode and mutated bytes; exact 1 MiB untouched.
-    sa, sb, sc = pa.stat(), pb.stat(), pc.stat()
-    assert sa.st_ino == sb.st_ino and sa.st_nlink == 2
-    assert sc.st_ino != sa.st_ino and sc.st_nlink == 1
-    assert pa.read_bytes() == big_bytes and pb.read_bytes() == big_bytes
-    assert pc.read_bytes() == mutated_bytes
-    assert pe1.stat().st_ino != pe2.stat().st_ino
-
-    # Second run does nothing.
-    monkeypatch.setattr(pack, "_compare_and_hardlink_pair", real_compare)
-    second = pack.sweep(tasks, apply=True, as_of=now)
-    assert second.hardlinked_files == 0
-    assert second.packed_files == 0
 
 
 def test_scheduled_hook_cli_and_withheld_keep_source(
@@ -981,3 +924,174 @@ def test_packed_wav_preserves_backup_media_hold_and_torn_manifest_row(
         assert (proof.reclaimable, proof.reason) == (False, "media_lead_approval_required")
     finally:
         os.close(parent_fd)
+
+
+def test_identical_2mib_files_stay_unlinked_and_expire_in_one_backup_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F7): cross-job hard-linking breaks single-batch backed-up artifact expiry."""
+    from lu_machinery.api import delegate_router, model_stats_rows
+    from lu_machinery.common.task_scratch import fd_mount_id
+    from lu_machinery.fleet import regenerable_output
+    from lu_machinery.fleet_comms import peer_relay
+
+    tasks, _archive, _holds, _now, _old = _setup_store(tmp_path, monkeypatch)
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
+    monkeypatch.setattr(peer_relay, "placed_review", lambda: False)
+    monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", tasks.parent)
+
+    # Future Wednesday expiry clock and its Sunday weekly snapshot, strictly after current kernel ctime.
+    base = max(datetime.now(UTC) + timedelta(days=30), datetime(2027, 1, 13, tzinfo=UTC))
+    expiry_now = (base + timedelta(days=(2 - base.weekday()) % 7)).replace(hour=10, minute=0, second=0, microsecond=0)
+    snap_started = (expiry_now - timedelta(days=3)).replace(hour=0, minute=45)
+    finished = snap_started - timedelta(days=10)
+    pack_now = (snap_started - timedelta(days=2)).replace(hour=12, minute=0)
+
+    # Exactly 2 MiB payload that compresses to ~1.2 MiB (<=85% ratio AND >1 MiB packed).
+    two_mib = random.Random(2027).randbytes(1_200_000) + b"\x00" * (2 * 1024 * 1024 - 1_200_000)
+    assert len(two_mib) == 2 * 1024 * 1024
+
+    job_ids = ("job-dup-a", "job-dup-b", "job-dup-c")
+    for tid in job_ids:
+        _write_record(tasks, tid, finished=finished, rules_seat="worker", mode="workspace-write")
+        _write_artifact(tasks, tid, "shared.bin", two_mib, mtime=finished, mode=0o640)
+
+    pack_res = pack.sweep(tasks, apply=True, as_of=pack_now)
+    assert pack_res.errors == 0
+    assert pack_res.packed_files == 3
+
+    packed_paths = [tasks / f"{tid}.artifacts" / "shared.bin.zst" for tid in job_ids]
+    stats_before = [p.stat() for p in packed_paths]
+    assert all(st.st_size > 1024 * 1024 for st in stats_before)
+
+    # Backdate packed file mtimes before the Sunday snapshot and build COMPLETE weekly manifest.
+    pre_snap_ts = (snap_started - timedelta(days=1)).timestamp()
+    folders_manifest: dict[str, dict[str, object]] = {}
+    citation = {
+        "snapshot": "c" * 64,
+        "snapshot_started": snap_started.isoformat(),
+        "weekly": True,
+        "kept_until": (snap_started.date() + timedelta(weeks=6)).isoformat(),
+    }
+    for tid in job_ids:
+        art = tasks / f"{tid}.artifacts"
+        for node in [*art.rglob("*"), art]:
+            os.utime(node, (pre_snap_ts, pre_snap_ts))
+        fd = os.open(art, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            mnt = fd_mount_id(fd)
+            assert mnt is not None
+            dg = regenerable_output.dir_tree_digest(fd, device=os.fstat(fd).st_dev, mount_id=mnt)
+        finally:
+            os.close(fd)
+        folders_manifest[art.name] = {**citation, "files": dg.files, "bytes": dg.total_bytes, "sha256": dg.sha256}
+
+    manifest_path = tmp_path / "backup-manifest.json"
+    manifest_path.write_text(
+        json.dumps({
+            **citation,
+            "schema": regenerable_output.BACKUP_MANIFEST_SCHEMA,
+            "run": snap_started.strftime("%Y%m%dT%H%M%SZ"),
+            "complete": True,
+            "status": "COMPLETE",
+            "generated_at": (snap_started + timedelta(hours=2)).isoformat(),
+            "host": "fixture",
+            "tasks_root": str(tasks),
+            "retention_policy": {"keep_daily": 7, "keep_weekly": 7, "prune_weekday": 6},
+            "digest_format": regenerable_output.BACKUP_DIGEST_FORMAT,
+            "excluded_entries_recorded": False,
+            "folders_total": len(folders_manifest),
+            "folders_listed": len(folders_manifest),
+            "folders_pending": 0,
+            "incomplete_reason": None,
+            "folders": folders_manifest,
+        }),
+        encoding="utf-8",
+    )
+
+    # Seed model_stats rows so task_log_retention runs cleanly without model_stats holds.
+    rows = []
+    for rec_path in sorted(tasks.glob("*.json")):
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        if row := model_stats_rows.summary_row(rec_path, rec, rec_path.stat().st_mtime_ns):
+            rows.append(row)
+    stats_path = model_stats_rows.rows_path(tasks.parent)
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
+    stats_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    class _FrozenExpiryDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return expiry_now if tz is None else expiry_now.astimezone(tz)
+
+    monkeypatch.setattr(retention, "datetime", _FrozenExpiryDatetime)
+    rc = retention.main(["--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest_path)])
+    assert rc == 0
+    for tid in job_ids:
+        assert not (tasks / f"{tid}.artifacts").exists(), tid
+    assert len({st.st_ino for st in stats_before}) == 3
+    assert [st.st_nlink for st in stats_before] == [1, 1, 1]
+
+
+def test_unrecorded_zst_recovery_finishes_matching_and_keeps_differing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (N2): unrecorded matching .zst stays stuck as zst_exists, or differing/open .zst deletes original."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    for tid in ("job-n2-match", "job-n2-diff", "job-n2-open"):
+        _write_record(tasks, tid, finished=old)
+
+    raw_match = _compressible_payload("n2-match", 64 * 1024)
+    raw_diff = _compressible_payload("n2-diff", 64 * 1024)
+    other_diff = _compressible_payload("n2-other-bytes", 64 * 1024)
+    raw_open = _compressible_payload("n2-open", 64 * 1024)
+
+    p_match = _write_artifact(tasks, "job-n2-match", "report.log", raw_match, mtime=old, mode=0o640)
+    z_match = _write_artifact(tasks, "job-n2-match", "report.log.zst", zstd.compress(raw_match), mtime=old, mode=0o640)
+    z_match_ino = z_match.stat().st_ino
+
+    p_diff = _write_artifact(tasks, "job-n2-diff", "other.log", raw_diff, mtime=old, mode=0o640)
+    z_diff_bytes = zstd.compress(other_diff)
+    z_diff = _write_artifact(tasks, "job-n2-diff", "other.log.zst", z_diff_bytes, mtime=old, mode=0o640)
+
+    p_open = _write_artifact(tasks, "job-n2-open", "held.log", raw_open, mtime=old, mode=0o640)
+    z_open = _write_artifact(tasks, "job-n2-open", "held.log.zst", zstd.compress(raw_open), mtime=old, mode=0o640)
+    z_open_ino = z_open.stat().st_ino
+
+    with p_open.open("rb"):
+        first = pack.sweep(tasks, apply=True, as_of=now)
+
+    assert first.errors == 0
+    assert first.packed_files == 1
+    assert first.skipped_by_reason["zst_exists"] == 1
+    assert first.skipped_by_reason["open_file"] == 1
+
+    # Matching unrecorded .zst wrote its PACKED.tsv row and finished removing the original.
+    assert not p_match.exists()
+    assert z_match.stat().st_ino == z_match_ino
+    assert zstd.decompress(z_match.read_bytes()) == raw_match
+    assert pack.read_packed_manifest(tasks / "job-n2-match.artifacts")["report.log"] == (
+        len(raw_match),
+        hashlib.sha256(raw_match).hexdigest(),
+    )
+
+    # Differing unrecorded .zst left both untouched and wrote no PACKED.tsv row.
+    assert p_diff.read_bytes() == raw_diff
+    assert z_diff.read_bytes() == z_diff_bytes
+    assert not (tasks / "job-n2-diff.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+
+    # Open file stayed untouched until closed, then recovered cleanly on the next run.
+    assert p_open.read_bytes() == raw_open
+    assert not (tasks / "job-n2-open.artifacts" / pack.PACKED_MANIFEST_NAME).exists()
+
+    second = pack.sweep(tasks, apply=True, as_of=now)
+    assert second.errors == 0
+    assert second.packed_files == 1
+    assert not p_open.exists()
+    assert z_open.stat().st_ino == z_open_ino
+    assert pack.read_packed_manifest(tasks / "job-n2-open.artifacts")["held.log"] == (
+        len(raw_open),
+        hashlib.sha256(raw_open).hexdigest(),
+    )
