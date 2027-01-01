@@ -4730,26 +4730,28 @@ def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_work
     monkeypatch.setattr(providers, "load_product_sources_server", lambda *_a, **_k: None)
 
     for account in (None, "b", "api"):
-        coord_spec = TaskSpec(
-            task_id=f"turn-claude-{account or 'a'}",
-            agent="claude",
-            model="claude-opus-5-6",
-            effort="high",
-            mode="workspace-write",
-            worktree=tmp_path,
-            prompt_file=prompt_file,
-            final_file=final_file,
-            claude_account=account,
-            options={"orchestrator_stream": STREAM, "dry_run": "True"},
-        )
-        coord_inv = claude.build(coord_spec, {})
-        assert coord_inv.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == "400000"
-        if account is not None:
-            assert coord_inv.argv[coord_inv.argv.index("--settings") + 1] == claude._LABELLED_SETTINGS
-            assert "--setting-sources" in coord_inv.argv
-        else:
-            assert "--settings" not in coord_inv.argv
-            assert "--setting-sources" not in coord_inv.argv
+        for model in ("claude-opus-5-6", "opus[1m]", "Opus"):
+            coord_spec = TaskSpec(
+                task_id=f"turn-claude-{account or 'a'}",
+                agent="claude",
+                model=model,
+                effort="high",
+                mode="workspace-write",
+                worktree=tmp_path,
+                prompt_file=prompt_file,
+                final_file=final_file,
+                claude_account=account,
+                options={"orchestrator_stream": STREAM, "dry_run": "True"},
+            )
+            coord_inv = claude.build(coord_spec, {})
+            assert coord_inv.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == "400000"
+            assert coord_inv.argv[coord_inv.argv.index("--model") + 1] == model
+            if account is not None:
+                assert coord_inv.argv[coord_inv.argv.index("--settings") + 1] == claude._LABELLED_SETTINGS
+                assert "--setting-sources" in coord_inv.argv
+            else:
+                assert "--settings" not in coord_inv.argv
+                assert "--setting-sources" not in coord_inv.argv
 
         worker_spec = TaskSpec(
             task_id=f"worker-claude-{account or 'a'}",

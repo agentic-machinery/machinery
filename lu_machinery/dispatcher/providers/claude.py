@@ -288,7 +288,7 @@ def _coordinator_compact_window(spec: TaskSpec) -> int | None:
         return None
     from lu_machinery.lib.context_profiles import resolve_coordinator_profile
 
-    profile = resolve_coordinator_profile(spec.agent, spec.model)
+    profile = resolve_coordinator_profile(spec.agent, model_id(spec.model) or spec.model)
     window = profile.get("coordinator_auto_compact_tokens") if profile else None
     return window if type(window) is int and window > 0 else None
 
