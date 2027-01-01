@@ -326,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("subject-seat", "subject-family"):
         dispatch.add_argument(f"--{flag}", action="append", default=[],
                               help="Excluded review subject, e.g. grok or xai (repeatable; default: none)")
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--required-capability", action="append", default=argparse.SUPPRESS, metavar="CAPABILITY",
+        help="Capability the reviewer must advertise, e.g. browser (repeatable; default: none)",
+    )
     dispatch.add_argument("--require-review-verdict", action="store_true", default=None,
                           help="Require an unambiguous review verdict; Codex, AGY, and Claude bind the existing "
                           "structured findings schema (read-only; default: off)")
@@ -714,7 +719,7 @@ def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
 # Review flags, by argument name, that make a dispatch charge a review round although ``admission.review_typed``
 # does not read them: the record stores them as ``review_risk``, ``review_mode``, ``language_lane``,
 # ``review_subject_seats`` and ``review_subject_families``, which the recorder reads (#2499).
-_ROUND_CHARGING_ARGS = ("risk", "review_mode", "language_lane", "subject_seat", "subject_family")
+_ROUND_CHARGING_ARGS = ("risk", "review_mode", "language_lane", "subject_seat", "subject_family", "required_capability")
 
 
 _REVIEW_DESCRIPTION_CHARS = 12_000  # not-a-parameter: fixed excerpt size for the review prompt's description field
@@ -774,7 +779,7 @@ def _seat_only_review(args) -> bool:
 _ORCHESTRATOR_REFUSED = (
     "owned_path", "research_owned_path", "branch", "pinned_head", "expected_head", "cwd", "pr", "pr_scope",
     "review_author_model", "review_profile", "risk", "review_mode", "language_lane", "require_review_verdict", "subject_seat",
-    "subject_family", "review_id", "attempt_id", "review_attempt", "review_access", "advisory_task", "advisory_role",
+    "subject_family", "required_capability", "review_id", "attempt_id", "review_attempt", "review_access", "advisory_task", "advisory_role",
     "advisory_binding", "verify_command", "trial_role", "trial_qualified_task", "input", "read_path", "output_schema",
     "print_advisory_binding",
 )
@@ -1268,6 +1273,13 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed during admission")
     if args.require_review_verdict and args.mode != "read-only":
         raise ValueError("--require-review-verdict requires --mode read-only")
+    raw_capabilities = getattr(args, "required_capability", None)
+    if raw_capabilities is not None:
+        if args.mode != "read-only":
+            raise ValueError("--required-capability requires --mode read-only")
+        if not all(isinstance(item, str) and item.strip() for item in raw_capabilities):
+            raise ValueError("--required-capability requires a non-empty capability name")
+        args.required_capability = sorted({item.strip() for item in raw_capabilities})
     if (args.prompt is None) == (args.prompt_file is None):
         raise ValueError("provide exactly one of --prompt or --prompt-file")
     source = args.prompt if args.prompt is not None else args.prompt_file
@@ -1295,7 +1307,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     selectors = vars(args)
     reviewer = (
         args.mode == "read-only" and selectors.get("provider") != SAVANT_PROVIDER
-        and (selectors.get("branch") or "review" in dispatch_roles(selectors) or is_ukrainian_review(selectors))
+        and (
+            selectors.get("branch") or "review" in dispatch_roles(selectors)
+            or is_ukrainian_review(selectors) or bool(selectors.get("required_capability"))
+        )
     )
     role = ("reviewer" if reviewer else "coordinator" if orchestrator is not None
             else "research" if args.mode == "read-only" else "worker")
@@ -1640,7 +1655,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     review_flags = any((
         args.review_profile, args.language_lane, args.review_author_model, args.risk,
         args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
-        args.subject_family, binding,
+        args.subject_family, getattr(args, "required_capability", None), binding,
     ))
     with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, refusal_reason=RefusalReason.RELEASE_PAUSED):
         takeover_grant, pause_refusal = _release_pause.evaluate_dispatch_admission(
@@ -2181,7 +2196,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.mode == "read-only" and (args.branch or args.pr or binding) and (
         admission.review_typed(vars(args))
         or bool(binding)
-        or any((args.risk, args.review_mode, args.subject_seat, args.subject_family))
+        or any((args.risk, args.review_mode, args.subject_seat, args.subject_family,
+                getattr(args, "required_capability", None)))
     ):
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                             refusal_reason=RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE):
@@ -2192,7 +2208,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             gate_fields.update(_review_labels(author_task_id, info["key"], gate_fields.get("page")))
     review = any((args.review_profile, args.language_lane, args.review_author_model, args.risk,
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
-                  args.subject_family))
+                  args.subject_family, getattr(args, "required_capability", None)))
     # A read-only review resolves its subjects from owned paths, and a bounded or advisory task has them sealed
     # by its envelope or helper admission; any other read-only task cannot write them, so owned paths there mean the mode was
     # forgotten (#12141).
@@ -2208,6 +2224,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             (args.review_profile or "").strip().casefold() == "ukrainian" or args.language_lane
         ):
             raise ValueError("protected subject scope needs a code-profile review without --language-lane")
+    if getattr(args, "required_capability", None):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                            refusal_reason=RefusalReason.REVIEW_REVIEWER_INELIGIBLE):
+            args.required_capability = checks.check_review_required_capabilities(
+                agent, args.model, args.required_capability, options=vars(args),
+            )
     takeover_ctx = (
         _dispatch_admission.allow_release_pause_takeover(takeover_grant)
         if takeover_grant is not None

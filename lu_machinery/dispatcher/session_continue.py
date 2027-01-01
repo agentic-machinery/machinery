@@ -248,6 +248,8 @@ def request(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argpar
     start.risk = old.get("review_risk")
     start.subject_seat = old.get("review_subject_seats", [])
     start.subject_family = old.get("review_subject_families", [])
+    if old.get("review_required_capabilities"):
+        start.required_capability = list(old["review_required_capabilities"])
     if not isinstance(old.get("owned_paths"), list) or not old.get("repo"):
         raise ValueError("continue_scope_unknown")
     start.owned_path = ownership.effective_scope(old)

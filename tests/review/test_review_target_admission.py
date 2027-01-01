@@ -458,6 +458,8 @@ def test_the_fallback_guard_detects_a_kimi_destination():
 
 @pytest.mark.usefixtures("neon_code_review_on")
 def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_path, monkeypatch):
+    from dataclasses import replace
+
     from lu_machinery.agent_runtime.target_admission import ReviewAdmissionRefused
     from lu_machinery.review import record_cf_verdict as recorder
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, REPOSITORY, SOL, mini_repo
@@ -479,27 +481,36 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
         "review_risk": "medium",
     }
 
-    # Complete mixed-family facts admit the Claude seat for the OpenAI commits.
+    # Complete mixed-family facts admit the eligible Google outsider for the whole head and refuse author families.
     (legacy,) = resolve_and_admit(("claude",), model="claude-opus-5-6", **trusted, claude_account=HOST_ACCOUNT)
     assert legacy.recipient == "claude"
-    (scoped,) = resolve_and_admit(
-        ("claude",), model="claude-opus-5-6", review_facts=facts, **trusted, claude_account=HOST_ACCOUNT
+    (outsider,) = resolve_and_admit(
+        ("agy",), model="gemini-4-neon-high", review_facts=lambda: facts, **trusted, claude_account=HOST_ACCOUNT
     )
-    assert scoped.recipient == "claude"
-    # An outside seat cannot replace the pair on a separable branch.
-    with pytest.raises(ReviewAdmissionRefused, match="mixed-family review requires"):
+    assert outsider.recipient == "agy"
+    with pytest.raises(ReviewAdmissionRefused):
         resolve_and_admit(
-            ("agy",), model="gemini-4-neon-high", review_facts=lambda: facts, **trusted, claude_account=HOST_ACCOUNT
+            ("claude",), model="claude-opus-5-6", review_facts=facts, **trusted, claude_account=HOST_ACCOUNT
         )
 
     # The recorder reaches the same verdicts on the same facts.
     recorder._require_qualified_reviewer(
-        facts, task={"agent": "claude", "review_risk": "medium"}, model="claude-opus-5-6", family="anthropic"
+        facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
     )
-    with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
+    with pytest.raises(recorder.RecordError, match="same family as author"):
         recorder._require_qualified_reviewer(
-            facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
+            facts, task={"agent": "claude", "review_risk": "medium"}, model="claude-opus-5-6", family="anthropic"
         )
+
+    # When no eligible outsider exists (Google excluded), admission and recorder fall back to the pair.
+    no_google = replace(facts, subject_families=frozenset({"google"}))
+    (scoped,) = resolve_and_admit(
+        ("claude",), model="claude-opus-5-6", review_facts=no_google, **trusted, claude_account=HOST_ACCOUNT
+    )
+    assert scoped.recipient == "claude"
+    recorder._require_qualified_reviewer(
+        no_google, task={"agent": "claude", "review_risk": "medium"}, model="claude-opus-5-6", family="anthropic"
+    )
 
     repo.commit(f"{OPUS}\nX-Agent: {SOL}", message="shared commit")
     shared = recorder.collect_branch_review_facts(

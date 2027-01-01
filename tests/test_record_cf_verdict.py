@@ -5703,7 +5703,10 @@ def test_mixed_family_branch_resolves_one_seat_per_family(tmp_path, monkeypatch)
     args = ("resolve-reviewer", "--author-model", CURRENT_SOL, "--repository", REPOSITORY,
             "--task-root", str(tmp_path / "tasks"), "--risk", "low", "--domain", "infra",
             "--review-profile", "infra", "--routing-snapshot-file", str(snapshot))
-    resolved = run(*args)
+    # With Google eligible, the outsider is selected first; excluding Google falls back to the pair.
+    outsider = run(*args)
+    assert outsider.returncode == 0 and json.loads(outsider.stdout)["selected"]["family"] == "google"
+    resolved = run(*args, "--subject-family", "google")
     assert resolved.returncode == 0, resolved.stdout + resolved.stderr
     payload = json.loads(resolved.stdout)
     assert payload["selected"] is None and payload["resolved_risk"] == "critical"
@@ -5718,7 +5721,7 @@ def test_mixed_family_branch_resolves_one_seat_per_family(tmp_path, monkeypatch)
         "reviewer_family": "openai", "author_family": "anthropic", "commits": [anthropic], "context_head": openai,
     }
     assert json.loads(state.read_text())["resolved_reviewer"] == payload
-    excluded = run(*args, "--subject-family", "openai")
+    excluded = run(*args, "--subject-family", "google", "--subject-family", "openai")
     assert excluded.returncode == 1 and not json.loads(excluded.stdout)["quorum"]
 
 
@@ -5736,8 +5739,11 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
     anthropic = repo.commit(OPUS, message="Anthropic change")
     head = repo.commit(SOL, message="OpenAI change")
     tasks, comments, calls = setup_record(monkeypatch, tmp_path, head=head)
-    facts = recorder.collect_branch_review_facts(
-        repository=REPOSITORY, repo_root=repo.root, base_tip_sha=repo.sha("origin/main"), head_sha=head, task_root=tasks,
+    facts = replace(
+        recorder.collect_branch_review_facts(
+            repository=REPOSITORY, repo_root=repo.root, base_tip_sha=repo.sha("origin/main"), head_sha=head, task_root=tasks,
+        ),
+        subject_families=frozenset({"google"}),
     )
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts)
     statuses = []
@@ -5937,14 +5943,18 @@ def test_three_family_head_needs_an_outside_approval_for_every_family(tmp_path, 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_anthropic_openai_pair_resolves_as_before(tmp_path, monkeypatch):
-    """Control: widening the pair to the critical tier changes the Anthropic/OpenAI pair or admits Neon to it."""
+    """Outsider-first selects Google on Anthropic/OpenAI; excluding Google falls back to the pair as before."""
+    from dataclasses import replace
+
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, SOL, mini_repo
 
     repo = mini_repo(tmp_path, monkeypatch)
     anthropic = repo.commit(OPUS, message="Anthropic change")
     openai = repo.commit(SOL, message="OpenAI change")
     facts = _branch_facts(repo, openai, tmp_path / "tasks")
-    result = _resolve(facts)
+    outside = _resolve(facts)
+    assert outside.selected is not None and outside.selected.family == "google" and not outside.quorum
+    result = _resolve(replace(facts, subject_families=frozenset({"google"})))
     assert {seat.family for seat in result.quorum} == {"anthropic", "openai"}
     assert {scope.reviewer_family: (scope.author_family, scope.commits) for scope in result.review_scopes} == {
         "anthropic": ("openai", (openai,)), "openai": ("anthropic", (anthropic,)),
@@ -5958,14 +5968,16 @@ def test_anthropic_openai_pair_resolves_as_before(tmp_path, monkeypatch):
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots", "grok_review_on")
 def test_single_google_branch_still_excludes_google(tmp_path, monkeypatch):
-    """Control: the three-family pair admits a Google seat to a Google-only branch, or pairs Anthropic/Google."""
+    """Control: a Google-only branch never pairs; Anthropic/Google takes an eligible outsider ahead of the pair."""
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, mini_repo
 
     repo = mini_repo(tmp_path, monkeypatch)
     google = repo.commit(NEON, message="Google change")
     for head, authors in ((google, {"google"}), (repo.commit(OPUS, message="Anthropic change"), {"anthropic", "google"})):
         facts = _branch_facts(repo, head, tmp_path / "tasks")
-        assert facts.existing_families == authors and not facts.mixed_family
+        assert facts.existing_families == authors
+        if authors == {"google"}:
+            assert not facts.mixed_family
         result = _resolve(facts)
         assert result.selected is not None and result.selected.family not in authors
         assert not result.quorum and not result.review_scopes

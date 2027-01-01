@@ -2288,6 +2288,16 @@ def _task_flag_values(task: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _task_required_capabilities(task: Mapping[str, Any]) -> frozenset[str]:
+    """Required capabilities declared on a review task (empty for older records without the field)."""
+    raw = task.get("review_required_capabilities")
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise RecordError("review task review_required_capabilities malformed")
+    return frozenset(item.strip() for item in raw)
+
+
 def _superseded_seat(agent: str, model: str | None) -> list[Any]:
     """The family's current seat, standing in for the model it replaced on the route that model ran on (#3160).
 
@@ -2371,9 +2381,36 @@ def _verdict_already_posted(
     )
 
 
+def _qualification_inputs(
+    facts: BranchReviewFacts,
+    *,
+    task: Mapping[str, Any],
+    review_mode: str = "cross_family",
+    safety_refused_families: frozenset[str] = frozenset(),
+) -> ResolverInputs:
+    """Structural resolver inputs matching ``_require_qualified_reviewer`` and ``record``."""
+    profile = str(task.get("review_profile") or "code").strip().casefold()
+    risk = str(task.get("review_risk") or "medium")
+    seat_profile, risk = ("infra", "critical") if profile == "security" else (profile, risk)
+    agent = normalize_seat(str(task.get("agent") or "")) or ""
+    return facts.resolver_inputs(
+        risk=risk,
+        review_profile=seat_profile,
+        author_model=task.get("review_author_model") or "" if review_mode == "red_team" else "",
+        # The reviewer ran as the account its own task record names (#10630); no quota decides a finished review.
+        claude_account=account_from_record(task, agent=agent),
+        structural=True,
+        # Lane flags and task families make this a Ukrainian review whatever the profile field says, so Ukrainian
+        # seat rules apply and no code/infra author exclusion does (C-10094).
+        language_lane=is_ukrainian_review(task),
+        required_capabilities=_task_required_capabilities(task),
+        safety_refused_families=safety_refused_families,
+    )
+
+
 def _require_qualified_reviewer(
     facts: BranchReviewFacts, *, task: dict[str, Any], model: str, family: str, review_mode: str = "cross_family",
-    low_tier: bool = False, published: bool = False,
+    low_tier: bool = False, published: bool = False, safety_refused_families: frozenset[str] = frozenset(),
 ) -> None:
     """Evaluate the actual reviewer against the resolver's rules on the branch facts (AC-01).
 
@@ -2384,14 +2421,6 @@ def _require_qualified_reviewer(
     path inference only raises it.
     """
     profile = str(task.get("review_profile") or "code").strip().casefold()
-    risk = str(task.get("review_risk") or "medium")
-    # ``security`` is not a catalog profile. Qualifying it as critical infra
-    # keeps the sign-off seats and refuses every other seat. The marker still
-    # records code, and the findings stay withheld.
-    if profile == "security":
-        seat_profile, risk = "infra", "critical"
-    else:
-        seat_profile = profile
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     # Lane flags and task-family aliases classify a review as Ukrainian even
     # when the profile field says code. The seat allowlist covers that too.
@@ -2407,17 +2436,13 @@ def _require_qualified_reviewer(
     if profile == "ukrainian":
         if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
+        required = _task_required_capabilities(task)
+        if required and not any(required <= candidate.capabilities for candidate in candidates):
+            missing = min((sorted(required - candidate.capabilities) for candidate in candidates), key=len)
+            raise RecordError(f"reviewer not qualified for this branch: missing required capabilities: {missing}")
         return
-    inputs = facts.resolver_inputs(
-        risk=risk,
-        review_profile=seat_profile,
-        author_model=task.get("review_author_model") or "" if review_mode == "red_team" else "",
-        # The reviewer ran as the account its own task record names (#10630); no quota decides a finished review.
-        claude_account=account_from_record(task, agent=agent),
-        structural=True,
-        # Lane flags and task families make this a Ukrainian review whatever the profile field says, so Ukrainian
-        # seat rules apply and no code/infra author exclusion does (C-10094).
-        language_lane=is_ukrainian_review(task),
+    inputs = _qualification_inputs(
+        facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused_families,
     )
     if low_tier:
         # Only family independence is waived. The original facts still prove
@@ -2431,8 +2456,10 @@ def _require_qualified_reviewer(
             reasons = "; ".join(sorted({reason for reason in refusals.values() if reason}))
             raise RecordError(f"reviewer not qualified for this branch: {reasons}")
         inputs = replace(inputs, author_families=frozenset(), author_commits=(), author_model="", author_family=None)
-    if review_mode == "cross_family" and mixed_family_review(inputs) and (
-        family in facts.excluded_families or not facts.shared_commit
+    if (
+        not low_tier and review_mode == "cross_family" and profile in {"code", "infra"}
+        and not is_ukrainian_review(task) and family in inputs.author_families
+        and (mixed_family_review(inputs) or (bool(inputs.author_commits) and facts.shared_commit))
     ):
         facts.reviewer_scope(family)
     results = [evaluate_candidate(candidate, inputs, review_mode=review_mode) for candidate in candidates]
@@ -5954,10 +5981,30 @@ def record(
         or ukrainian or learner_content or tier not in {"trivial", "low", "medium"}
     ):
         raise RecordError(f"{HEAD_MOVED}: a High tier, critical, Ukrainian or learner-content approval is never carried")
+    safety_refused: frozenset[str] = frozenset()
+    if facts.mixed_family and review_mode == "cross_family" and not ukrainian and not low_tier:
+        from lu_machinery.review.review_lineage import (
+            LineageRefused,
+            ReviewRecordsUnreadable,
+            pr_safety_refused_families,
+        )
+
+        try:
+            safety_refused = pr_safety_refused_families(
+                task_root, repository=repository, number=number, branch=branch,
+            )
+        except (LineageRefused, ReviewRecordsUnreadable) as exc:
+            raise RecordError(str(exc)) from None
+    profile = str(task.get("review_profile") or "code").strip().casefold()
     shared = review_mode == "cross_family" and not ukrainian and not low_tier and facts.shared_commit
-    mixed_pair = review_mode == "cross_family" and not ukrainian and not low_tier and facts.mixed_family and (
-        not shared or family in facts.excluded_families
+    use_pair = (
+        review_mode == "cross_family" and not ukrainian and not low_tier and not shared
+        and profile in {"code", "infra"} and facts.mixed_family
+        and mixed_family_review(_qualification_inputs(
+            facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused,
+        ))
     )
+    mixed_pair = family in facts.excluded_families and (use_pair or shared)
     scope = facts.reviewer_scope(family) if mixed_pair else facts
     if review_mode == "red_team" or mixed_pair or low_tier:
         if low_tier and any(
@@ -6001,6 +6048,7 @@ def record(
             raise RecordError(f"comment lookup failed: {exc}") from exc
     _require_qualified_reviewer(
         facts, task=task, model=model, family=family, review_mode=review_mode, low_tier=low_tier, published=published,
+        safety_refused_families=safety_refused,
     )
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
     chunk = _item_chunk(task, reply, verdict, source_claims_validated=ukrainian and verdict == "APPROVED")

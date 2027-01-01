@@ -196,6 +196,8 @@ def test_trailered_commit_never_asks_for_bot_proof(tmp_path):
 
 
 def test_resolver_treats_a_verified_bot_as_complete_authorship_excluding_no_family():
+    from dataclasses import replace
+
     inputs = ResolverInputs(author_model="", author_families=frozenset({VERIFIED_APP_BOT}), claude_account=HOST_ACCOUNT)
     assert complete_author_families(inputs, "unknown") == {VERIFIED_APP_BOT}
     mixed = ResolverInputs(author_model="", author_families=frozenset({VERIFIED_APP_BOT, "anthropic"}), claude_account=HOST_ACCOUNT)
@@ -205,7 +207,9 @@ def test_resolver_treats_a_verified_bot_as_complete_authorship_excluding_no_fami
         author_commits=(("a" * 40, "anthropic"), ("b" * 40, "openai"), ("c" * 40, VERIFIED_APP_BOT)),
         risk="critical", claude_account=HOST_ACCOUNT, structural=True,
     )
-    plan = resolve_reviewer(pair)
+    outside = resolve_reviewer(pair)
+    assert outside.selected is not None and outside.selected.family == "google" and not outside.quorum
+    plan = resolve_reviewer(replace(pair, subject_families=frozenset({"google"})))
     assert plan.selected is None and {seat.family for seat in plan.quorum} == {"anthropic", "openai"}
     assert {scope.reviewer_family: scope.commits for scope in plan.review_scopes} == {
         "anthropic": ("b" * 40,), "openai": ("a" * 40,),

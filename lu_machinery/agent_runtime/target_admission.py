@@ -287,6 +287,8 @@ def resolve_and_admit(
     review_changed_paths: tuple[str, ...] | Callable[[], tuple[str, ...]] = (),
     review_subject_seats: frozenset[str] = frozenset(),
     review_subject_families: frozenset[str] = frozenset(),
+    review_safety_refused_families: frozenset[str] = frozenset(),
+    review_required_capabilities: frozenset[str] = frozenset(),
     review_facts: Any = None,
     review_mode: str = "cross_family",
     review_task_id: str | None = None,
@@ -478,6 +480,8 @@ def resolve_and_admit(
                 changed_paths=review_changed_paths,
                 subject_seats=review_subject_seats,
                 subject_families=review_subject_families,
+                safety_refused_families=review_safety_refused_families,
+                required_capabilities=review_required_capabilities,
                 facts=review_facts,
                 review_mode=review_mode,
                 reviewer_task_id=review_task_id,
@@ -681,6 +685,8 @@ def _resolve_review_target(
     changed_paths: tuple[str, ...] = (),
     subject_seats: frozenset[str] = frozenset(),
     subject_families: frozenset[str] = frozenset(),
+    safety_refused_families: frozenset[str] = frozenset(),
+    required_capabilities: frozenset[str] = frozenset(),
     facts: Any = None,
     review_mode: str = "cross_family",
     reviewer_task_id: str | None = None,
@@ -712,6 +718,7 @@ def _resolve_review_target(
         ReviewerCandidate,
         candidate_dispatch_model,
         evaluate_candidate,
+        mixed_family_review,
         red_team_seat_refusal,
         resolve_author_family,
         resolve_family,
@@ -749,20 +756,6 @@ def _resolve_review_target(
             raise ReviewAdmissionRefused(refusal)
     concrete = requested_model.split("[", 1)[0]
     family = resolve_family(concrete or "")
-    if (
-        review_mode == "cross_family" and profile in {"code", "infra"} and facts is not None
-        and facts.mixed_family
-    ):
-        from lu_machinery.review.record_cf_verdict import RecordError
-
-        try:
-            scope = facts if family not in facts.excluded_families and facts.shared_commit else facts.reviewer_scope(family)
-        except RecordError as exc:
-            raise ReviewAdmissionRefused(f"REVIEW_ROUTE_REFUSED: {exc}") from exc
-        reviewer_ids = review_task_id_comparison_keys(reviewer_task_id or "", agent=seat)
-        author_ids = {key for identity in scope.author_task_ids for key in review_task_id_comparison_keys(identity)}
-        if reviewer_ids & author_ids:
-            raise ReviewAdmissionRefused("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     # The seat's registered pin reviews too when no model is named (#9583).
     _refuse_non_review_models((requested_model,))
     if attempt and seat in {"grok", "grok-build"}:
@@ -807,6 +800,13 @@ def _resolve_review_target(
     )
     if subject.fail_closed_reason:
         raise ReviewAdmissionRefused(f"REVIEW_ROUTE_REFUSED: {subject.fail_closed_reason}")
+    ukrainian_review = ukrainian_review or profile == "ukrainian"
+    cleaned_capabilities: set[str] = set()
+    for item in required_capabilities:
+        if not isinstance(item, str) or not item.strip():
+            raise ReviewAdmissionRefused("REVIEW_ROUTE_REFUSED: required capability must be a non-empty string")
+        cleaned_capabilities.add(item.strip())
+    required_capabilities = frozenset(cleaned_capabilities)
     if facts is not None:
         # The shared calculation already holds the declared owned paths and
         # explicit subjects it was collected with, plus every changed path.
@@ -815,8 +815,16 @@ def _resolve_review_target(
             review_profile=profile,
             author_model=author_model or "",
             routing_snapshot=snapshot,
+            language_lane=ukrainian_review,
+            required_capabilities=required_capabilities,
+            safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
+        if subject.seats or subject.families:
+            inputs = replace(
+                inputs, subject_seats=inputs.subject_seats | subject.seats,
+                subject_families=inputs.subject_families | subject.families,
+            )
     else:
         inputs = ResolverInputs(
             author_model=author_model or "",
@@ -824,13 +832,32 @@ def _resolve_review_target(
             domain=profile,
             risk=effective_review_risk(risk or "medium", changed_paths, owned_paths, profile=profile),
             routing_snapshot=snapshot,
+            language_lane=ukrainian_review,
+            required_capabilities=required_capabilities,
             owned_paths=owned_paths,
             changed_paths=changed_paths,
             subject_seats=subject.seats,
             subject_families=subject.families,
             subject_evidence=subject.evidence,
+            safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
+    if (
+        review_mode == "cross_family" and profile in {"code", "infra"} and facts is not None
+        and facts.mixed_family and not ukrainian_review
+    ):
+        from lu_machinery.review.record_cf_verdict import RecordError
+
+        scope = facts
+        if family in facts.excluded_families and (facts.shared_commit or mixed_family_review(inputs)):
+            try:
+                scope = facts.reviewer_scope(family)
+            except RecordError as exc:
+                raise ReviewAdmissionRefused(f"REVIEW_ROUTE_REFUSED: {exc}") from exc
+        reviewer_ids = review_task_id_comparison_keys(reviewer_task_id or "", agent=seat)
+        author_ids = {key for identity in scope.author_task_ids for key in review_task_id_comparison_keys(identity)}
+        if reviewer_ids & author_ids:
+            raise ReviewAdmissionRefused("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if review_mode == "red_team":
         # Preserve the existing whole-branch precedence probes, rather than resolving a pair here.
         inputs = replace(inputs, author_commits=())
@@ -859,9 +886,9 @@ def _resolve_review_target(
         # Cursor passes the actual slug unchanged, including any suffix.
         return dispatch_model == (requested_model if candidate.transport == "cursor" else concrete)
 
-    ukrainian_review = ukrainian_review or profile == "ukrainian"
     if ukrainian_review and not any(
         "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)
+        and required_capabilities <= candidate.capabilities
         for candidate in REVIEW_CANDIDATES.values()
     ):
         code = "REVIEW_ATTEMPT_IDENTITY_REFUSED" if attempt else "REVIEW_ROUTE_REFUSED"

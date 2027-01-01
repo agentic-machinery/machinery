@@ -579,9 +579,15 @@ def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
 
     assert auto.incoming_family == "cursor"
     assert auto.excluded_families == {"anthropic", "openai", "cursor"}
-    # AGY remains independent. No Cursor review route remains (the xAI seat runs the native grok CLI since
-    # #2133), so no reviewer shares the Cursor harness with a Cursor-authored branch.
-    pair = recorder.structural_review_route(facts(repo, tasks, writer=OPUS), risk="medium", claude_account=HOST_ACCOUNT)
+    # AGY remains independent and is selected as an outside reviewer ahead of the pair.
+    mixed_facts = facts(repo, tasks, writer=OPUS)
+    outside = recorder.structural_review_route(mixed_facts, risk="medium", claude_account=HOST_ACCOUNT)
+    assert outside.selected is not None and outside.selected.family not in {"anthropic", "openai"} and not outside.quorum
+    # Excluding all outside families falls back to the Anthropic+OpenAI pair.
+    pair = recorder.structural_review_route(
+        replace(mixed_facts, subject_families=frozenset({"google", "xai"})),
+        risk="medium", claude_account=HOST_ACCOUNT,
+    )
     assert pair.selected is None and {seat.family for seat in pair.quorum} == {"anthropic", "openai"}
     assert {scope.reviewer_family: scope.commits for scope in pair.review_scopes} == {
         "anthropic": (repo.sha("HEAD"),), "openai": (repo.sha("HEAD^"),),

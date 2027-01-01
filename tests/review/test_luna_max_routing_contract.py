@@ -2596,15 +2596,21 @@ def test_complete_author_set_excludes_every_member_not_only_the_latest():
     latest_only = resolve_reviewer(
         ResolverInputs(author_model=CURRENT_SOL, risk="medium", changed_paths=("docs/a.md",), claude_account=HOST_ACCOUNT)
     )
-    complete = resolve_reviewer(ResolverInputs(
+    complete_inputs = ResolverInputs(
         author_model=CURRENT_SOL, author_families=frozenset({"anthropic", "openai"}),
         author_commits=(("a" * 40, "anthropic"), ("b" * 40, "openai")),
         risk="medium", changed_paths=("docs/a.md",), claude_account=HOST_ACCOUNT,
-    ))
+    )
+    complete = resolve_reviewer(complete_inputs)
 
     assert latest_only.selected.family == "anthropic"
-    assert complete.selected is None and {seat.family for seat in complete.quorum} == {"anthropic", "openai"}
-    assert {scope.reviewer_family: scope.commits for scope in complete.review_scopes} == {
+    assert complete.selected is not None and complete.selected.family == "google"
+    assert complete.quorum == () and complete.review_scopes == ()
+    assert {entry.family for entry in complete.trace if entry.status in {"excluded", "advisory_only"}} >= {"anthropic", "openai"}
+    assert all(entry.status in {"excluded", "advisory_only"} for entry in complete.trace if entry.family in {"anthropic", "openai"})
+    fallback = resolve_reviewer(replace(complete_inputs, subject_families=frozenset({"google", "xai"})))
+    assert fallback.selected is None and {seat.family for seat in fallback.quorum} == {"anthropic", "openai"}
+    assert {scope.reviewer_family: scope.commits for scope in fallback.review_scopes} == {
         "anthropic": ("b" * 40,), "openai": ("a" * 40,),
     }
     # NEON-SOLTIER-1120: Neon covers critical when Anthropic, OpenAI and xAI authored the branch; adding Google leaves none.
