@@ -9,6 +9,21 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.194"></a>
+## [0.1.194] - 2027-01-01
+
+### Added
+
+- Share unchanged checkout files via reflink seed ([#4281](https://github.com/agentic-machinery/machinery/pull/4281))
+
+### Changed
+
+- Stabilize Comms input to settlement privacy scrapes ([#4280](https://github.com/agentic-machinery/machinery/pull/4280))
+
+### Fixed
+
+- Fall back to claude-cto for overdue kept runs ([#4278](https://github.com/agentic-machinery/machinery/pull/4278))
+
 <a id="v0.1.193"></a>
 ## [0.1.193] - 2027-01-01
 
@@ -4775,7 +4790,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.194...HEAD
+[0.1.194]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...v0.1.194
 [0.1.193]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...v0.1.193
 [0.1.192]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...v0.1.192
 [0.1.191]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...v0.1.191
