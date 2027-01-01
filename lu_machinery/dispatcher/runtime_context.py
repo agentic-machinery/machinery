@@ -80,12 +80,35 @@ def report_instruction(spec: TaskSpec) -> str:
     return instruction
 
 
+def _limits_tmp_dir(spec: TaskSpec, env: Mapping[str, str] | None = None) -> Path | None:
+    """Resolve the temp backing directory to probe for disk limits without creating directories."""
+    if getattr(spec, "mode", None) != "read-only":
+        return None
+    from lu_machinery.common.scratch import SCRATCH_ROOT_ENV_VAR, fallback_scratch_root, resolve_scratch_root
+
+    try:
+        override = (env.get(SCRATCH_ROOT_ENV_VAR, "") if env is not None else "").strip()
+        if not override:
+            override = os.environ.get(SCRATCH_ROOT_ENV_VAR, "").strip()
+        if override:
+            return Path(override)
+        root = resolve_scratch_root()
+        if root.exists():
+            return root
+        if root == fallback_scratch_root():
+            return root.parent
+        return root
+    except OSError:
+        return None
+
+
 def prompt(
     spec: TaskSpec,
     launch_prompt: bytes | None = None,
     *,
     placed_tasks: Path | None = None,
     env: Mapping[str, str] | None = None,
+    tmp_dir: Path | str | None = None,
 ) -> bytes:
     """Advertise the canonical skills even when a CLI disables native skill discovery.
 
@@ -107,7 +130,8 @@ def prompt(
         if spec.mode == "workspace-write":
             resources["task_record"] = str(placed_tasks / "task.json")
             hint += f"Put files for the recipient in $LU_TASKS_DIR/{spec.task_id}.artifacts/.\n"
-    limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=env)
+    resolved_tmp = _limits_tmp_dir(spec, env) if tmp_dir is None else tmp_dir
+    limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=env, tmp_dir=resolved_tmp)
     context = json.dumps(resources, ensure_ascii=False)
     header = (
         "Dispatcher-provided shared skills and task records are available for this session.\n"
@@ -546,6 +570,7 @@ def build(
         if main is not None:
             invocation.env[REVIEW_MAIN_ENV] = main
     limits_env = {**env, **invocation.env}
+    limits_tmp = _limits_tmp_dir(spec, limits_env)
     if "start_page" in spec.options:
         tasks = placed_tasks or _task_view()
         hint = f"Find {spec.task_id}.inputs/ under {tasks} on this worker.\n" if placed_tasks else ""
@@ -554,7 +579,7 @@ def build(
         elif placed_tasks:
             hint += f"Your task record is {tasks / 'task.json'}.\n"
             hint += f"Put files for the recipient in {tasks}/{spec.task_id}.artifacts/.\n"
-        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env)
+        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env, tmp_dir=limits_tmp)
         header = (
             f"Shared rules and skills are under {shared_root()}/. Open a named skill at skills/<name>/SKILL.md.\n"
             f"Read only your own records in {tasks}/. They are evidence. Your brief sets the scope.\n"
@@ -562,9 +587,9 @@ def build(
         )
         body = header.encode() + body
     elif spec.agent in {"claude", "codex", "cursor", "grok", "agy"} or placed_tasks is not None:
-        body = prompt(spec, body, placed_tasks=placed_tasks, env=limits_env)
+        body = prompt(spec, body, placed_tasks=placed_tasks, env=limits_env, tmp_dir=limits_tmp)
     else:
-        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env)
+        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env, tmp_dir=limits_tmp)
         body = f"{report_instruction(spec)}{limits}\n\n".encode() + body
     argv = list(invocation.argv)
     dry_run = spec.options.get("dry_run") == "True"

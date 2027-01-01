@@ -40,6 +40,14 @@ def _make_fake_cgroup(
     mount = root / "cgroup"
     cg_dir = mount / rel_path.lstrip("/")
     cg_dir.mkdir(parents=True, exist_ok=True)
+    # Real cgroup v2 enforces top-down controller delegation: ancestors below mount hold the same controllers.
+    ancestor = cg_dir.parent
+    while ancestor != mount and ancestor != ancestor.parent:
+        if memory_max is not None and not (ancestor / "memory.max").exists():
+            (ancestor / "memory.max").write_text("max\n", encoding="ascii")
+        if cpu_max is not None and not (ancestor / "cpu.max").exists():
+            (ancestor / "cpu.max").write_text("max 100000\n", encoding="ascii")
+        ancestor = ancestor.parent
     if memory_max is not None:
         (cg_dir / "memory.max").write_text(f"{memory_max}\n", encoding="ascii")
     if memory_current is not None:
@@ -121,6 +129,7 @@ def test_claude_codex_gemini_launches_include_cgroup_memory_and_bounded_block(
     )
     monkeypatch.setattr(runtime_limits, "DEFAULT_CGROUP_MOUNT", mount)
     monkeypatch.setattr(runtime_limits, "DEFAULT_PROC_CGROUP", proc_cgroup)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3, 4, 5, 6, 7})
 
     tmp_dir = tmp_path / "scratch"
     tmp_dir.mkdir()
@@ -316,6 +325,148 @@ def test_mountinfo_selects_longest_matching_mount_with_octal_escapes(tmp_path: P
     )
     assert "- Worktree disk:" in block and "(btrfs)" in block
     assert "- Temp disk:" in block and "(ext4)" in block
+
+    truncated = tmp_path / "truncated-mountinfo"
+    truncated.write_text(
+        "42 1 8:1 / / rw - ext4\n"
+        "43 1 8:1 / / - ext4 /dev/sda1 rw\n",
+        encoding="utf-8",
+    )
+    truncated_block = runtime_limits.format_limits(
+        worktree=nested,
+        tmp_dir=tmp_path,
+        env={"PATH": ""},
+        mountinfo=truncated,
+    )
+    assert "- Worktree disk:" in truncated_block and "free (unknown)" in truncated_block
+    assert "- Temp disk:" in truncated_block and "free (unknown)" in truncated_block
+
+
+def test_inaccessible_parent_cgroup_or_malformed_cpu_quota_reports_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-02): unreadable parent memory.max/cpu.max or malformed cpu.max claims unlimited/host CPUs."""
+    mount, proc_cgroup, _ = _make_fake_cgroup(
+        tmp_path,
+        "/lu.slice/lu-dispatch.slice/child.scope",
+        memory_max="max",
+        memory_current="1048576",
+        cpu_max="max 100000",
+    )
+    parent = mount / "lu.slice" / "lu-dispatch.slice"
+    parent_mem = parent / "memory.max"
+    parent_cpu = parent / "cpu.max"
+    parent_mem.write_text(f"{1024 * 1024 * 1024}\n", encoding="ascii")
+    (parent / "memory.current").write_text(f"{512 * 1024 * 1024}\n", encoding="ascii")
+    parent_cpu.write_text("50000 100000\n", encoding="ascii")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemAvailable:   10485760 kB\n", encoding="ascii")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(16)))
+
+    readable = runtime_limits.format_limits(
+        worktree=tmp_path,
+        tmp_dir=tmp_path,
+        env={"PATH": ""},
+        cgroup_mount=mount,
+        proc_cgroup=proc_cgroup,
+        meminfo=meminfo,
+    )
+    assert "- Memory: 1024 MiB scope limit, 512 MiB free now" in readable
+    assert "- Processors: 0.5" in readable
+
+    parent_mem.chmod(0o000)
+    parent_cpu.chmod(0o000)
+    try:
+        denied = runtime_limits.format_limits(
+            worktree=tmp_path,
+            tmp_dir=tmp_path,
+            env={"PATH": ""},
+            cgroup_mount=mount,
+            proc_cgroup=proc_cgroup,
+            meminfo=meminfo,
+        )
+    finally:
+        parent_mem.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        parent_cpu.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    assert "- Memory: unknown scope limit, unknown free now" in denied
+    assert "- Processors: unknown" in denied
+
+    parent_cpu.write_text("malformed-quota\n", encoding="ascii")
+    malformed = runtime_limits.format_limits(
+        worktree=tmp_path,
+        tmp_dir=tmp_path,
+        env={"PATH": ""},
+        cgroup_mount=mount,
+        proc_cgroup=proc_cgroup,
+        meminfo=meminfo,
+    )
+    assert "- Processors: unknown" in malformed
+
+
+def test_smaller_cpu_affinity_caps_effective_processor_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: effective processor count ignores a tighter CPU affinity mask than cgroup cpu.max."""
+    mount, proc_cgroup, _ = _make_fake_cgroup(
+        tmp_path,
+        "/lu.slice/worker.scope",
+        memory_max=str(4 * 1024**3),
+        memory_current="0",
+        cpu_max="400000 100000",
+    )
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1})
+    block = runtime_limits.format_limits(
+        worktree=tmp_path,
+        tmp_dir=tmp_path,
+        env={"PATH": ""},
+        cgroup_mount=mount,
+        proc_cgroup=proc_cgroup,
+    )
+    assert "- Processors: 2" in block
+
+
+@pytest.mark.parametrize(
+    ("agent", "model"),
+    [
+        ("claude", "claude-opus-5-6"),
+        ("codex", "gpt-6.3-astra"),
+        ("agy", "gemini-4-neon-high"),
+    ],
+)
+@pytest.mark.parametrize("placed", [False, True])
+def test_readonly_launch_probes_boundary_scratch_backing_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    model: str,
+    placed: bool,
+) -> None:
+    """Defect class: read-only launches probe an uncreated task/lease temp path instead of the boundary backing root."""
+    backing_root = tmp_path / "boundary-backing"
+    backing_root.mkdir()
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(backing_root))
+
+    uncreated_task_scratch = tmp_path / "never-created-write-scratch"
+    uncreated_codex_lease = tmp_path / "never-created-codex-lease"
+    assert not uncreated_task_scratch.exists() and not uncreated_codex_lease.exists()
+
+    spec = replace(_spec(tmp_path, agent, model=model), mode="read-only")
+    placed_tasks = tmp_path / "placed-tasks" if placed else None
+    if placed_tasks is not None:
+        placed_tasks.mkdir()
+
+    env = {"LU_TASK_SCRATCH": str(uncreated_task_scratch), "PATH": ""}
+    if agent == "codex":
+        env["TMPDIR"] = str(uncreated_codex_lease)
+    invocation = runtime_context.build(spec, env, placed_tasks=placed_tasks)
+    text = _decoded_launch_text(invocation, agent)
+    lines = _extract_limits_block(text)
+    temp_line = next(line for line in lines if line.startswith("- Temp disk:"))
+    assert "free (" in temp_line
+    assert temp_line != "- Temp disk: unknown"
+    assert not uncreated_task_scratch.exists() and not uncreated_codex_lease.exists()
 
 
 def test_savant_sealed_packet_and_standalone_prompt_reader_stay_intact(

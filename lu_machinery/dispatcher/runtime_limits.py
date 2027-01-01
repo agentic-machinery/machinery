@@ -61,11 +61,19 @@ def own_cgroup_path(
     return mount / rel if rel else mount
 
 
-def _read_ascii(path: Path) -> str | None:
+def _read_cgroup_file(path: Path) -> tuple[str, str | None]:
+    """Read an ASCII cgroup control file, distinguishing missing from unreadable."""
     try:
-        return path.read_text(encoding="ascii").strip()
+        return "ok", path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return "missing", None
     except (OSError, UnicodeError):
-        return None
+        return "unreadable", None
+
+
+def _read_ascii(path: Path) -> str | None:
+    status, value = _read_cgroup_file(path)
+    return value if status == "ok" else None
 
 
 def _parse_uint(raw: str | None) -> int | None:
@@ -127,8 +135,8 @@ def _read_meminfo_available(meminfo: Path) -> int | None:
 def _memory_summary(cgroup_dir: Path | None, cgroup_mount: Path, meminfo: Path) -> str:
     if cgroup_dir is None:
         return "unknown scope limit, unknown free now"
-    raw_max = _read_ascii(cgroup_dir / "memory.max")
-    if raw_max is None:
+    status, raw_max = _read_cgroup_file(cgroup_dir / "memory.max")
+    if status != "ok" or raw_max is None:
         return "unknown scope limit, unknown free now"
     if raw_max.isdecimal():
         limit_bytes = int(raw_max)
@@ -138,8 +146,15 @@ def _memory_summary(cgroup_dir: Path | None, cgroup_mount: Path, meminfo: Path) 
     if raw_max == "max":
         tightest: tuple[int, Path] | None = None
         for ancestor in _cgroup_chain(cgroup_dir, cgroup_mount)[1:]:
-            anc_limit = _parse_uint(_read_ascii(ancestor / "memory.max"))
-            if anc_limit is not None and (tightest is None or anc_limit < tightest[0]):
+            anc_status, anc_raw = _read_cgroup_file(ancestor / "memory.max")
+            if anc_status != "ok" or anc_raw is None:
+                return "unknown scope limit, unknown free now"
+            if anc_raw == "max":
+                continue
+            if not anc_raw.isdecimal():
+                return "unknown scope limit, unknown free now"
+            anc_limit = int(anc_raw)
+            if tightest is None or anc_limit < tightest[0]:
                 tightest = (anc_limit, ancestor)
         if tightest is not None:
             anc_limit, anc_dir = tightest
@@ -154,22 +169,37 @@ def _memory_summary(cgroup_dir: Path | None, cgroup_mount: Path, meminfo: Path) 
     return "unknown scope limit, unknown free now"
 
 
-def _read_cpu_quota(cgroup_dir: Path | None, cgroup_mount: Path) -> float | None:
+def _read_cpu_quota(cgroup_dir: Path | None, cgroup_mount: Path) -> tuple[str, float | None]:
     if cgroup_dir is None:
-        return None
+        return "unreadable", None
     tightest: float | None = None
+    seen_controller = False
     for directory in _cgroup_chain(cgroup_dir, cgroup_mount):
-        raw = _read_ascii(directory / "cpu.max")
-        if not raw:
+        status, raw = _read_cgroup_file(directory / "cpu.max")
+        if status == "missing":
+            if seen_controller:
+                return "unreadable", None
             continue
+        if status != "ok" or raw is None:
+            return "unreadable", None
+        seen_controller = True
         parts = raw.split()
-        if len(parts) == 2 and parts[0].isdecimal() and parts[1].isdecimal():
-            quota, period = int(parts[0]), int(parts[1])
-            if quota > 0 and period > 0:
-                cpus = quota / period
-                if tightest is None or cpus < tightest:
-                    tightest = cpus
-    return tightest
+        if len(parts) != 2 or not parts[1].isdecimal():
+            return "unreadable", None
+        period = int(parts[1])
+        if period <= 0:
+            return "unreadable", None
+        if parts[0] == "max":
+            continue
+        if not parts[0].isdecimal():
+            return "unreadable", None
+        quota = int(parts[0])
+        if quota <= 0:
+            return "unreadable", None
+        cpus = quota / period
+        if tightest is None or cpus < tightest:
+            tightest = cpus
+    return "ok", tightest
 
 
 def _read_affinity_cpus() -> int | None:
@@ -186,7 +216,9 @@ def _read_affinity_cpus() -> int | None:
 
 
 def _processors_summary(cgroup_dir: Path | None, cgroup_mount: Path) -> str:
-    quota = _read_cpu_quota(cgroup_dir, cgroup_mount)
+    quota_status, quota = _read_cpu_quota(cgroup_dir, cgroup_mount)
+    if quota_status != "ok":
+        return "unknown"
     affinity = _read_affinity_cpus()
     if quota is not None and affinity is not None:
         effective = min(float(affinity), quota)
@@ -219,7 +251,7 @@ def _mount_fstype(target: Path, mountinfo: Path) -> str:
             continue
         head_parts = head.split()
         tail_parts = tail.split()
-        if len(head_parts) < 5 or not tail_parts:
+        if len(head_parts) < 6 or len(tail_parts) < 3:
             continue
         mount_point = _unescape_mount_path(head_parts[4])
         mp_norm = "/" if mount_point == "/" else mount_point.rstrip("/")
