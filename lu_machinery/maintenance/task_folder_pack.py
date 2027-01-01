@@ -53,6 +53,7 @@ __all__ = [
     "main",
     "open_artifact",
     "read_artifact_bytes",
+    "read_packed_manifest",
     "scheduled_main",
     "sweep",
 ]
@@ -383,6 +384,18 @@ def _read_packed_manifest(artifacts_fd: int) -> dict[str, tuple[int, str]]:
     return records
 
 
+def read_packed_manifest(folder: Path) -> dict[str, tuple[int, str]]:
+    """Read ``PACKED.tsv`` from ``folder`` safely, returning ``{}`` if absent or unreadable."""
+    try:
+        dir_fd = os.open(folder, _DIR_FLAGS)
+    except OSError:
+        return {}
+    try:
+        return _read_packed_manifest(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _append_packed_manifest(artifacts_fd: int, rel_name: str, orig_size: int, sha256_hex: str) -> None:
     """Create or append one verified row to ``PACKED.tsv`` and fsync."""
     existed = True
@@ -390,7 +403,7 @@ def _append_packed_manifest(artifacts_fd: int, rel_name: str, orig_size: int, sh
         os.stat(PACKED_MANIFEST_NAME, dir_fd=artifacts_fd, follow_symlinks=False)
     except FileNotFoundError:
         existed = False
-    fd = safe_open_below(artifacts_fd, PACKED_MANIFEST_NAME, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = safe_open_below(artifacts_fd, PACKED_MANIFEST_NAME, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -398,6 +411,8 @@ def _append_packed_manifest(artifacts_fd: int, rel_name: str, orig_size: int, sh
             buf = io.BytesIO()
             if info.st_size == 0:
                 buf.write(f"{PACKED_MANIFEST_USAGE}\n{_PACKED_MANIFEST_HEADER}\n".encode())
+            elif os.pread(fd, 1, info.st_size - 1) != b"\n":
+                buf.write(b"\n")
             buf.write(f"{rel_name}\t{orig_size}\t{sha256_hex}\n".encode())
             payload = buf.getvalue()
             view = memoryview(payload)

@@ -11,10 +11,11 @@ import stat
 import subprocess
 import tomllib
 from collections.abc import Mapping
+from compression import zstd
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from packaging.requirements import Requirement
@@ -955,6 +956,8 @@ _BACKUP_JSON_MAX_DEPTH = 64  # not-a-parameter: fixed JSON depth bound for local
 _BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024  # not-a-parameter: local manifest read safety cap
 _MEDIA_RELEASE_LIST_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: local media release list read safety cap
 _MEDIA_PROBE_BYTES = 8192  # not-a-parameter: header bytes inspected for media content signature
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"  # not-a-parameter: RFC 8878 Zstandard frame magic prefix
+_MAX_ZST_MEDIA_INSPECT_BYTES = 2 * 1024 * 1024 * 1024  # not-a-parameter: decompression-bomb cap when inspecting .zst media
 BACKUP_MANIFEST_MAX_AGE_SECONDS = 72 * 3600  # not-a-parameter: 72-hour backup manifest freshness limit (#3198)
 WEEKLY_SNAPSHOT_MAX_AGE_SECONDS = 8 * 86400  # not-a-parameter: one weekly interval plus a day for publication (#3198)
 BACKUP_MIN_FETCHBACK_DAYS = 28  # not-a-parameter: council-approved 28-day fetch-back guarantee (#3198)
@@ -1212,6 +1215,36 @@ def _is_media_file(name: str, head: bytes, size: int) -> bool:
     return not (head.startswith(_NON_MEDIA_BINARY_PREFIXES) or (len(head) >= 12 and head[8:12] == b"DUCK"))
 
 
+def _media_bytes_for_file(name: str, fh: BinaryIO, head: bytes, size: int) -> int:
+    """Return media bytes for one regular file, looking through ``.zst`` streams (fail-closed if unreadable)."""
+    is_zst_name = name.casefold().endswith(".zst")
+    if not is_zst_name and not head.startswith(_ZSTD_MAGIC):
+        return size if _is_media_file(name, head, size) else 0
+    inner_name = name[:-4] if is_zst_name else name
+    unreadable_bytes = max(size, MEDIA_HOLD_THRESHOLD_BYTES + 1)
+    try:
+        fh.seek(0)
+        inner_head = bytearray()
+        unpacked_size = 0
+        with zstd.ZstdFile(fh, mode="rb") as zf:
+            while chunk := zf.read(_ARTIFACT_HASH_CHUNK):
+                if len(inner_head) < _MEDIA_PROBE_BYTES:
+                    inner_head.extend(chunk[: _MEDIA_PROBE_BYTES - len(inner_head)])
+                unpacked_size += len(chunk)
+                if unpacked_size > _MAX_ZST_MEDIA_INSPECT_BYTES:
+                    return (
+                        unpacked_size
+                        if _is_media_file(inner_name, bytes(inner_head), unpacked_size)
+                        else unreadable_bytes
+                    )
+    except (zstd.ZstdError, EOFError, OSError, ValueError):
+        return unreadable_bytes
+    inner_head_bytes = bytes(inner_head)
+    if inner_name.casefold().endswith(".zst") or inner_head_bytes.startswith(_ZSTD_MAGIC):
+        return max(unpacked_size, unreadable_bytes)
+    return unpacked_size if _is_media_file(inner_name, inner_head_bytes, unpacked_size) else 0
+
+
 def dir_tree_digest(dir_fd: int, *, device: int, mount_id: int) -> DirTreeDigest:
     """Compute canonical ``lu.dir_tree_sha256.v1`` digest and media size via descriptor-safe walk."""
     from lu_machinery.common.task_scratch import fd_mount_id
@@ -1249,17 +1282,17 @@ def dir_tree_digest(dir_fd: int, *, device: int, mount_id: int) -> DirTreeDigest
                         raise ValueError("unsafe_artifact_entry")
                     file_hash, size, head = hashlib.sha256(), 0, b""
                     while chunk := fh.read(_ARTIFACT_HASH_CHUNK):
-                        if not head:
-                            head = chunk[:_MEDIA_PROBE_BYTES]
+                        if len(head) < _MEDIA_PROBE_BYTES:
+                            head += chunk[: _MEDIA_PROBE_BYTES - len(head)]
                         size += len(chunk)
                         file_hash.update(chunk)
+                    file_media_bytes = _media_bytes_for_file(name, fh, head, size)
                     if _file_identity(os.fstat(fh.fileno())) != _file_identity(before) or size != before.st_size:
                         raise ValueError("artifact_changed_during_hash")
                 newest_change = max(newest_change, before.st_mtime, before.st_ctime)
                 files += 1
                 total_bytes += size
-                if _is_media_file(name, head, size):
-                    media_bytes += size
+                media_bytes += file_media_bytes
                 entries.append((
                     rel_bytes,
                     b"file\x00" + rel_bytes + b"\x00" + str(size).encode("ascii") + b"\x00" + file_hash.hexdigest().encode("ascii") + b"\x00",

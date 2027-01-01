@@ -742,3 +742,118 @@ def test_media_classifier_signatures_extensions_and_unknown_binaries():
     assert not patterns._is_media_file("archive.gz", b"\x1f\x8b\x08\x00" + b"\x00" * 16, 6_000_000)
     assert not patterns._is_media_file("index.sqlite", b"SQLite format 3\x00" + b"\x00" * 16, 6_000_000)
     assert not patterns._is_media_file("repo.bundle", b"# v2 git bundle\n\x00\xff", 6_000_000)
+
+
+def test_dir_tree_digest_and_backup_proof_look_through_zst_media(tmp_path):
+    """Defect class (F5): packing >5 MB WAV/media/unknown binary into .zst or corrupt .zst disarms media_lead_approval_required."""
+    from compression import zstd
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    base_day = (datetime.now(UTC) + timedelta(days=1)).date()
+    snap_date = base_day + timedelta(days=(6 - base_day.weekday()) % 7)
+    snap_started = datetime(snap_date.year, snap_date.month, snap_date.day, 1, 0, 0, tzinfo=UTC)  # Sunday > st_ctime
+    as_of = snap_started + timedelta(days=2)
+    kept_until = snap_date + timedelta(days=42)
+    finished = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    old_ts = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC).timestamp()
+
+    def prove_folder(folder: Path, *, releases: patterns.MediaReleaseList | None = None):
+        for node in [*folder.rglob("*"), folder]:
+            os.utime(node, (old_ts, old_ts))
+        parent_fd = os.open(folder.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            dev = os.fstat(parent_fd).st_dev
+            mount = fd_mount_id(parent_fd)
+            assert mount is not None
+            child_fd = os.open(folder.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                digest = patterns.dir_tree_digest(child_fd, device=dev, mount_id=mount)
+            finally:
+                os.close(child_fd)
+            rel_key = folder.name
+            manifest = patterns.BackupManifest(
+                snapshot="a" * 64,
+                snapshot_started=snap_started,
+                generated_at=snap_started,
+                kept_until=kept_until,
+                retention_policy=patterns.BackupRetentionPolicy(keep_daily=7, keep_weekly=7, prune_weekday=0),
+                folders={
+                    rel_key: patterns.BackupFolderEntry(
+                        snapshot="a" * 64,
+                        snapshot_started=snap_started,
+                        kept_until=kept_until,
+                        weekly=True,
+                        files=digest.files,
+                        bytes=digest.total_bytes,
+                        sha256=digest.sha256,
+                    ),
+                },
+            )
+            proof = patterns.prove_backed_up_artifacts(
+                parent_fd,
+                folder.name,
+                rel_key,
+                task_id="worker-1",
+                manifest=manifest,
+                media_releases=releases or patterns.MediaReleaseList(),
+                as_of=as_of,
+                newest_finished=finished,
+                earliest_finished=finished,
+                expected_dev=dev,
+                expected_mount=mount,
+            )
+            return digest, proof
+        finally:
+            os.close(parent_fd)
+
+    # 1. Packed 6 MB WAV shrinks well below 5 MB on disk yet still triggers media_lead_approval_required.
+    wav_raw = b"RIFF\x00\x00\x00\x00WAVEfmt " + (b"\x00\x01\x02\x03" * 1_500_000)
+    wav_dir = tmp_path / "wav.artifacts"
+    wav_dir.mkdir()
+    with zstd.ZstdFile(wav_dir / "take.wav.zst", mode="wb") as zf:
+        zf.write(wav_raw)
+    assert (wav_dir / "take.wav.zst").stat().st_size < patterns.MEDIA_HOLD_THRESHOLD_BYTES
+    wav_digest, wav_proof = prove_folder(wav_dir)
+    assert wav_digest.total_bytes == (wav_dir / "take.wav.zst").stat().st_size
+    assert wav_digest.media_bytes == len(wav_raw)
+    assert (wav_proof.reclaimable, wav_proof.reason) == (False, "media_lead_approval_required")
+    _, wav_approved = prove_folder(wav_dir, releases=patterns.MediaReleaseList(approved=frozenset({"worker-1"})))
+    assert (wav_approved.reclaimable, wav_approved.reason) == (True, "backed_up_weekly")
+
+    # 2. Renamed PDF, SVG (suffix-only media), and unknown binary packed as .zst all count by unpacked size.
+    for label, fname, payload in [
+        ("pdf", "notes.txt.zst", b"%PDF-1.7\n" + b"0123456789\n" * 550_000),
+        ("svg", "diagram.svg.zst", b"<svg>" + b"<g/>" * 1_400_000 + b"</svg>"),
+        ("bin", "opaque.bin.zst", b"\x00\xff\xfe\x01" + b"\x00\x01\x02\x03" * 1_400_000),
+    ]:
+        d = tmp_path / f"{label}.artifacts"
+        d.mkdir()
+        (d / fname).write_bytes(zstd.compress(payload))
+        dg, pr = prove_folder(d)
+        assert dg.media_bytes == len(payload), label
+        assert (pr.reclaimable, pr.reason) == (False, "media_lead_approval_required"), label
+
+    # 3. Packed plain UTF-8 text and known non-media binary (SQLite) do NOT trigger the media hold.
+    text_dir = tmp_path / "text.artifacts"
+    text_dir.mkdir()
+    (text_dir / "report.log.zst").write_bytes(zstd.compress(("hello українська\n" * 300_000).encode("utf-8")))
+    (text_dir / "index.sqlite.zst").write_bytes(zstd.compress(b"SQLite format 3\x00" + b"\x00" * 6_000_000))
+    text_dg, text_pr = prove_folder(text_dir)
+    assert text_dg.media_bytes == 0
+    assert (text_pr.reclaimable, text_pr.reason) == (True, "backed_up_weekly")
+
+    # 4. Unreadable / corrupt / truncated / nested .zst fails closed as media regardless of small compressed size.
+    for label, fname, raw_bytes in [
+        ("corrupt", "bad.wav.zst", b"not a valid zstd stream at all"),
+        ("trunc", "trunc.zst", zstd.compress(wav_raw)[:12]),
+        ("nested", "nested.wav.zst.zst", zstd.compress(zstd.compress(wav_raw))),
+    ]:
+        d = tmp_path / f"{label}.artifacts"
+        d.mkdir()
+        (d / fname).write_bytes(raw_bytes)
+        dg, pr = prove_folder(d)
+        assert dg.media_bytes > patterns.MEDIA_HOLD_THRESHOLD_BYTES, label
+        assert (pr.reclaimable, pr.reason) == (False, "media_lead_approval_required"), label

@@ -1243,12 +1243,18 @@ every hour while files age by whole days.
   `sha256`), and only then unlinked. Incompressible files stay plain and are
   recorded by identity in `<batch_state>/task_folder_pack_skip.tsv` so later
   runs do not retry them unless modified. Readers needing transparent `.zst`
-  fallback can call
-  `lu_machinery.maintenance.task_folder_pack.read_artifact_bytes`.
+  fallback (such as `lu_machinery.ops.page_proof`, which reads packed order
+  attachments via `read_artifact_bytes` and `PACKED.tsv`) can call
+  `lu_machinery.maintenance.task_folder_pack.read_artifact_bytes`. Backup-expiry
+  media detection (`lu_machinery.fleet.regenerable_output.dir_tree_digest`)
+  inspects `.zst` files by their inner name, unpacked header bytes, and unpacked
+  size (failing closed as media if a `.zst` cannot be read), so the pre-rule
+  >5 MB media hold remains active on packed WAV/media files.
 - **Hard-link deduplication.** Byte-identical regular files over 1 MiB across
   eligible ended `.artifacts` folders (same device, owner, group and mode) are
   read and compared byte-for-byte a second time under per-task locks and
-  exclusive leases before atomically hard-linking to one staying copy.
+  exclusive leases before atomically hard-linking to one staying copy (sharing
+  the kept copy's inode and modification time).
 - **Self-stopping and priority.** Runs count the 10-minute cap from program
   start (including preparation), do not run during the 23:15–01:00 UTC backup
   window, and lower themselves to nice 19 and Linux idle I/O priority.

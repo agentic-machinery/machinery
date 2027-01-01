@@ -893,3 +893,91 @@ def test_seat_classification_packs_core_reviewer_research_worker_and_holds_coord
         assert not pf.exists() and zstd.decompress(pf.with_name("out.log.zst").read_bytes()) == payload
     for lf in lead_files:
         assert lf.read_bytes() == payload and not lf.with_name("out.log.zst").exists()
+
+
+def test_packed_wav_preserves_backup_media_hold_and_torn_manifest_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F5 + torn PACKED.tsv): packing >5 MB WAV disarms media_lead_approval_required, or torn PACKED.tsv row merges next row."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+    from lu_machinery.fleet import regenerable_output
+
+    tasks, _archive, _holds, now, _old = _setup_store(tmp_path, monkeypatch)
+    pre_rule_finished = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    _write_record(tasks, "job-wav", finished=pre_rule_finished)
+
+    # Plant a torn prior PACKED.tsv lacking a trailing newline to prove append starts on a fresh line.
+    art = tasks / "job-wav.artifacts"
+    art.mkdir(parents=True, exist_ok=True)
+    (art / pack.PACKED_MANIFEST_NAME).write_bytes(
+        f"{pack.PACKED_MANIFEST_USAGE}\nname\tsize\tsha256\ntorn.log\t123".encode()
+    )
+
+    wav_raw = b"RIFF\x00\x00\x00\x00WAVEfmt " + (b"\x00\x01\x02\x03" * 1_500_000)
+    wav_path = _write_artifact(tasks, "job-wav", "take.wav", wav_raw, mtime=pre_rule_finished)
+
+    res = pack.sweep(tasks, apply=True, as_of=now)
+    assert res.errors == 0 and res.packed_files == 1
+    assert not wav_path.exists()
+    packed_wav = wav_path.with_name("take.wav.zst")
+    assert packed_wav.stat().st_size < regenerable_output.MEDIA_HOLD_THRESHOLD_BYTES
+    assert pack.read_artifact_bytes(wav_path) == wav_raw
+    manifest_map = pack.read_packed_manifest(art)
+    assert manifest_map["take.wav"] == (len(wav_raw), hashlib.sha256(wav_raw).hexdigest())
+
+    # Use a Sunday snapshot after file st_ctime and prove backup holds on media_lead_approval_required.
+    base_day = (datetime.now(UTC) + timedelta(days=1)).date()
+    snap_date = base_day + timedelta(days=(6 - base_day.weekday()) % 7)
+    snap_started = datetime(snap_date.year, snap_date.month, snap_date.day, 1, 0, 0, tzinfo=UTC)
+    as_of = snap_started + timedelta(days=2)
+    kept_until = snap_date + timedelta(days=42)
+    old_ts = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC).timestamp()
+    for node in [*art.rglob("*"), art]:
+        os.utime(node, (old_ts, old_ts))
+
+    parent_fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dev = os.fstat(parent_fd).st_dev
+        mount = fd_mount_id(parent_fd)
+        assert mount is not None
+        child_fd = os.open(art.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            digest = regenerable_output.dir_tree_digest(child_fd, device=dev, mount_id=mount)
+        finally:
+            os.close(child_fd)
+        assert digest.media_bytes == len(wav_raw)
+        backup_manifest = regenerable_output.BackupManifest(
+            snapshot="b" * 64,
+            snapshot_started=snap_started,
+            generated_at=snap_started,
+            kept_until=kept_until,
+            retention_policy=regenerable_output.BackupRetentionPolicy(keep_daily=7, keep_weekly=7, prune_weekday=0),
+            folders={
+                art.name: regenerable_output.BackupFolderEntry(
+                    snapshot="b" * 64,
+                    snapshot_started=snap_started,
+                    kept_until=kept_until,
+                    weekly=True,
+                    files=digest.files,
+                    bytes=digest.total_bytes,
+                    sha256=digest.sha256,
+                ),
+            },
+        )
+        proof = regenerable_output.prove_backed_up_artifacts(
+            parent_fd,
+            art.name,
+            art.name,
+            task_id="job-wav",
+            manifest=backup_manifest,
+            media_releases=regenerable_output.MediaReleaseList(),
+            as_of=as_of,
+            newest_finished=pre_rule_finished,
+            earliest_finished=pre_rule_finished,
+            expected_dev=dev,
+            expected_mount=mount,
+        )
+        assert (proof.reclaimable, proof.reason) == (False, "media_lead_approval_required")
+    finally:
+        os.close(parent_fd)
