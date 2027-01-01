@@ -27,8 +27,9 @@ wrapper, checklist or ritual for a single slip. Record the landed fix with
 
 ## 3. On a repeat
 
-Add a `lu-driver-state note <id> <text>` with the recurrence count to the same item, reopen it with `status` and fix the
-cause again. Report the repeat to the operator with its fix. There is no escalation ladder.
+Reopen the same item with `status` and add a `lu-driver-state note <id> <text>` with the recurrence count. That note only
+counts. Close the repeat only with a check in code, a test or a lint rule, or by removing the text that contradicts the rule.
+Another memory note or rule line never closes it. Report the repeat to the operator with its fix. There is no escalation ladder.
 
 ## 4. Read it
 
