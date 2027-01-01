@@ -936,32 +936,64 @@ def _cached_idle_pr_section(
     return None, meta
 
 
-def reset_detached_orient_state_for_tests(ctx: MonitorContext | None = None) -> None:
+def reset_detached_orient_state_for_tests(
+    ctx: MonitorContext | None = None,
+    *,
+    timeout_s: float = 2.0,  # not-a-parameter: test-only thread join bound
+) -> None:
     """Drain and clear the test context, defaulting to the shared app if built."""
+    deadline = time.monotonic() + timeout_s
+    current = threading.current_thread()
+    alive: list[str] = []
+
     with _idle_pr_refresh_lock:
-        idle_threads = list(_idle_pr_refresh_threads.values())
+        idle_threads = [thread for thread in _idle_pr_refresh_threads.values() if thread is not current]
     for thread in idle_threads:
-        thread.join(timeout=2.0)  # not-a-parameter: test-only thread join bound
+        remaining = max(0.0, deadline - time.monotonic())
+        if thread.is_alive():
+            thread.join(timeout=remaining)
     with _idle_pr_refresh_lock:
-        _idle_pr_refresh_threads.clear()
+        for scope, thread in list(_idle_pr_refresh_threads.items()):
+            if thread is not current and thread.is_alive():
+                alive.append(thread.name)
+            else:
+                _idle_pr_refresh_threads.pop(scope, None)
+
     if ctx is None:
         shared_app = globals().get("app")
-        if shared_app is None:
-            return
-        ctx = shared_app.state.ctx
-    state = _orient_state(ctx)
-    with state.lock:
-        threads = [*state.refresh_threads.values(), *state.fresh_threads.values()]
-    for thread in threads:
-        thread.join(timeout=2.0)
-    with state.lock:
-        state.refresh_threads.clear()
-        state.fresh_threads.clear()
-        state.values.clear()
-        state.errors.clear()
-        state.pending.clear()
-        state.demand.clear()
-    _integrity_verdicts.clear()
+        if shared_app is not None:
+            ctx = shared_app.state.ctx
+    if ctx is not None:
+        state = _orient_state(ctx)
+        with state.lock:
+            threads = [
+                thread
+                for thread in (*state.refresh_threads.values(), *state.fresh_threads.values())
+                if thread is not current
+            ]
+        for thread in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            if thread.is_alive():
+                thread.join(timeout=remaining)
+        with state.lock:
+            for key, thread in list(state.refresh_threads.items()):
+                if thread is not current and thread.is_alive():
+                    alive.append(thread.name)
+                else:
+                    state.refresh_threads.pop(key, None)
+            for key, thread in list(state.fresh_threads.items()):
+                if thread is not current and thread.is_alive():
+                    alive.append(thread.name)
+                else:
+                    state.fresh_threads.pop(key, None)
+            state.values.clear()
+            state.errors.clear()
+            state.pending.clear()
+            state.demand.clear()
+        _integrity_verdicts.clear()
+
+    if alive:
+        raise RuntimeError(f"detached orient worker(s) still alive after drain: {', '.join(alive)}")
 
 
 def _collect_orient_section(

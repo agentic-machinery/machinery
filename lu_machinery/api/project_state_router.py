@@ -137,26 +137,29 @@ def _peek_local_document_snapshot(host_id: str) -> LocalDocumentSnapshot | None:
 
 def _refresh_local_document(host_id: str, generation: int) -> None:
     document: dict[str, Any] | None = None
-    try:
-        collected = collect_local_document(host_id)
-        if isinstance(collected, dict):
-            document = collected
-    except Exception:
-        # A failed refresh must not take down a read that has a last-good
-        # snapshot. The caller will expose its age and stale/unknown state.
-        document = None
-
     current_thread = threading.current_thread()
-    with _LOCAL_DOCUMENT_LOCK:
-        if generation != _LOCAL_DOCUMENT_GENERATION:
-            return
-        if document is not None:
-            _LOCAL_DOCUMENT_CACHE[host_id] = _LocalDocumentCacheEntry(document, time.monotonic())
-            _LOCAL_DOCUMENT_REFRESH_BACKOFF_UNTIL.pop(host_id, None)
-        else:
-            _LOCAL_DOCUMENT_REFRESH_BACKOFF_UNTIL[host_id] = time.monotonic() + LOCAL_DOCUMENT_REFRESH_BACKOFF_S
-        if _LOCAL_DOCUMENT_REFRESH_THREADS.get(host_id) is current_thread:
-            _LOCAL_DOCUMENT_REFRESH_THREADS.pop(host_id, None)
+    try:
+        try:
+            collected = collect_local_document(host_id)
+            if isinstance(collected, dict):
+                document = collected
+        except Exception:
+            # A failed refresh must not take down a read that has a last-good
+            # snapshot. The caller will expose its age and stale/unknown state.
+            document = None
+
+        with _LOCAL_DOCUMENT_LOCK:
+            if generation != _LOCAL_DOCUMENT_GENERATION:
+                return
+            if document is not None:
+                _LOCAL_DOCUMENT_CACHE[host_id] = _LocalDocumentCacheEntry(document, time.monotonic())
+                _LOCAL_DOCUMENT_REFRESH_BACKOFF_UNTIL.pop(host_id, None)
+            else:
+                _LOCAL_DOCUMENT_REFRESH_BACKOFF_UNTIL[host_id] = time.monotonic() + LOCAL_DOCUMENT_REFRESH_BACKOFF_S
+    finally:
+        with _LOCAL_DOCUMENT_LOCK:
+            if _LOCAL_DOCUMENT_REFRESH_THREADS.get(host_id) is current_thread:
+                _LOCAL_DOCUMENT_REFRESH_THREADS.pop(host_id, None)
 
 
 def _schedule_local_document_refresh(host_id: str) -> None:
@@ -175,7 +178,12 @@ def _schedule_local_document_refresh(host_id: str) -> None:
             name=f"project-state-refresh-{host_id}",
         )
         _LOCAL_DOCUMENT_REFRESH_THREADS[host_id] = thread
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            if _LOCAL_DOCUMENT_REFRESH_THREADS.get(host_id) is thread:
+                _LOCAL_DOCUMENT_REFRESH_THREADS.pop(host_id, None)
+            raise
 
 
 def _collect_missing_local_document(host_id: str) -> LocalDocumentSnapshot:
@@ -227,18 +235,30 @@ def get_cached_local_document(host_id: str) -> LocalDocumentSnapshot:
     return snapshot
 
 
-def reset_local_document_cache() -> None:
+def reset_local_document_cache(*, timeout_s: float = 2.0) -> None:  # not-a-parameter: test-only thread join bound
     """Clear cached self-reports and wait briefly for test refreshes to finish."""
     global _LOCAL_DOCUMENT_GENERATION
+    deadline = time.monotonic() + timeout_s
+    current = threading.current_thread()
     with _LOCAL_DOCUMENT_LOCK:
         _LOCAL_DOCUMENT_GENERATION += 1
-        threads = list(_LOCAL_DOCUMENT_REFRESH_THREADS.values())
+        threads = [thread for thread in _LOCAL_DOCUMENT_REFRESH_THREADS.values() if thread is not current]
         _LOCAL_DOCUMENT_CACHE.clear()
-        _LOCAL_DOCUMENT_REFRESH_THREADS.clear()
         _LOCAL_DOCUMENT_REFRESH_BACKOFF_UNTIL.clear()
         _LOCAL_DOCUMENT_MISS_EVENTS.clear()
     for thread in threads:
-        thread.join(timeout=2.0)
+        remaining = max(0.0, deadline - time.monotonic())
+        if thread.is_alive():
+            thread.join(timeout=remaining)
+    with _LOCAL_DOCUMENT_LOCK:
+        alive: list[str] = []
+        for host_id, thread in list(_LOCAL_DOCUMENT_REFRESH_THREADS.items()):
+            if thread is not current and thread.is_alive():
+                alive.append(thread.name)
+            else:
+                _LOCAL_DOCUMENT_REFRESH_THREADS.pop(host_id, None)
+    if alive:
+        raise RuntimeError(f"project-state refresh worker(s) still alive after drain: {', '.join(alive)}")
 
 
 def allowed_reporter_host_ids(ctx: MonitorContext | None = None) -> frozenset[str]:

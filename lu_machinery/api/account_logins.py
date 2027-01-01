@@ -838,6 +838,8 @@ def drain_refresh_for_tests(timeout_s: float = 10.0) -> None:  # not-a-parameter
         thread = _refresh_thread
     if thread is not None and thread is not threading.current_thread() and thread.is_alive():
         thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            raise RuntimeError(f"account-logins refresh worker still alive after drain: {thread.name}")
 
 
 def logins_snapshot() -> dict[str, Any]:

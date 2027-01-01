@@ -1009,11 +1009,18 @@ def drain_pr_index_fills_for_tests(timeout_s: float = 10.0) -> None:  # not-a-pa
             threads = [thread for thread in _pr_fill_threads if thread is not current and thread.is_alive()]
         if not threads:
             return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         for thread in threads:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                break
             thread.join(timeout=remaining)
+    with _pr_indexes_lock:
+        alive = [thread.name for thread in _pr_fill_threads if thread is not current and thread.is_alive()]
+    if alive:
+        raise RuntimeError(f"git PR-index fill worker(s) still alive after drain: {', '.join(alive)}")
 
 
 def _pr_view(slug: str, cwd: Path, ctx: MonitorContext | None = None) -> dict[str, Any]:

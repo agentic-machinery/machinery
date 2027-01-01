@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,26 +195,41 @@ def _no_provider(directory: int, account: str) -> None:
 
 def _drain_api_background_threads() -> None:
     """Wait for detached Monitor refresh threads before cache invalidation or the next test."""
+    failures: list[str] = []
+
+    def _run(drain) -> None:
+        try:
+            drain()
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
     state_helpers = sys.modules.get("lu_machinery.api.state_helpers")
     if state_helpers is not None:
-        state_helpers.drain_background_refreshes_for_tests()
+        _run(state_helpers.drain_background_refreshes_for_tests)
     main = sys.modules.get("lu_machinery.api.main")
     if main is not None:
-        main.reset_detached_orient_state_for_tests()
+        _run(main.reset_detached_orient_state_for_tests)
+    project_state_router = sys.modules.get("lu_machinery.api.project_state_router")
+    if project_state_router is not None:
+        _run(project_state_router.reset_local_document_cache)
     git_hygiene = sys.modules.get("lu_machinery.api.git_hygiene_router")
     if git_hygiene is not None:
-        git_hygiene.drain_pr_index_fills_for_tests()
+        _run(git_hygiene.drain_pr_index_fills_for_tests)
     account_logins = sys.modules.get("lu_machinery.api.account_logins")
     if account_logins is not None:
-        account_logins.drain_refresh_for_tests()
+        _run(account_logins.drain_refresh_for_tests)
     model_stats = sys.modules.get("lu_machinery.api.model_stats_router")
     if model_stats is not None:
-        model_stats.drain_flights_for_tests()
+        _run(model_stats.drain_flights_for_tests)
     state_router = sys.modules.get("lu_machinery.api.state_router")
     if state_router is not None:
         warm = getattr(state_router, "_state_scan_warm_thread", None)
-        if warm is not None and warm.is_alive():
+        if warm is not None and warm is not threading.current_thread() and warm.is_alive():
             warm.join(timeout=10.0)
+            if warm.is_alive():
+                failures.append(f"state-scan warmup worker still alive after drain: {warm.name}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
 
 
 @pytest.fixture(autouse=True)
@@ -229,9 +245,11 @@ def _isolate_status_ttl_cache(monkeypatch):
         claude_account_usage, "_private_usage", lambda: SimpleNamespace(prove_claude_owner=_no_provider)
     )
     yield
-    _drain_api_background_threads()
-    cache_invalidate()
-    claude_account_usage._reset_for_tests()
+    try:
+        _drain_api_background_threads()
+    finally:
+        cache_invalidate()
+        claude_account_usage._reset_for_tests()
 
 
 @pytest.fixture
