@@ -904,6 +904,7 @@ tests/api/test_docs_router.py
 tests/api/test_repository_authority.py
 tests/api/test_worktrees_router.py
 tests/dispatcher/test_advisory.py
+tests/dispatcher/test_shared_checkout.py
 tests/dispatcher/test_site_deps_store.py
 tests/orchestration/test_agent_ledger.py
 tests/orchestration/test_closeout_run_evidence.py
