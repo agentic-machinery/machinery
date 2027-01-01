@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from html.parser import HTMLParser
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 from time import monotonic
 from typing import Any, NamedTuple
@@ -952,7 +952,71 @@ def at_checkout(target_sha):
     ).stdout.strip() == target_sha
 
 
-def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, record=None, final_on_head=False, authors=None):
+def _story_source_path(page: str, read: Reader) -> str | None:
+    kind, slug = page.split("/")
+    if kind in SWITCH:
+        return SWITCH[kind].format(slug)
+    if page == "a1/index":
+        return "site/src/pages/a1/index.astro"
+    if kind == "a1":
+        return f"site/src/data/a1/lessons/{slug}/lesson.ts"
+    suffix, _ = doc_source(page, read)
+    return f"site/src/content/docs/{page}{suffix}" if suffix else None
+
+
+def _public_link_repair_only(page, reviewed_sha, paths, read, base, get, target_sha) -> bool:
+    """True only when an already-public page changed solely in listed outside links since the reviewed commit."""
+    if read is None or base is None or not SHA.fullmatch(reviewed_sha):
+        return False
+    kind, slug = page.split("/")
+    story = _story_source_path(page, read)
+    if not story or {p for p in paths if page in changed_paths([p])} != {story}:
+        return False
+    link_path = LINK_REPAIRS.format(kind=kind, slug=slug)
+    text_path = TEXT_REPAIRS.format(kind=kind, slug=slug)
+    link_raw, story_raw = read.raw(link_path), read.raw(story)
+    if link_raw is None or story_raw is None or base.raw(link_path) != link_raw or base.raw(story) != story_raw:
+        return False
+    try:
+        if kind in SWITCH:
+            base_story = base(story)
+            if not isinstance(base_story, dict) or base_story.get("published") is not True:
+                return False
+        elif kind != "a1" and not mdx_published(story_raw.decode("utf-8")):
+            return False
+        repairs = parse_link_repairs(page, link_raw, read.raw(text_path))
+        if not repairs:
+            return False
+        reviewed = _renewal_reader(get, reviewed_sha)
+        reviewed_inputs = _page_inputs_list(page, reviewed, get, reviewed_sha)
+        target_inputs = _page_inputs_list(page, read, get, target_sha)
+        if sorted(reviewed_inputs) != sorted(target_inputs) or story not in reviewed_inputs:
+            return False
+        if any(reviewed.raw(rel) != read.raw(rel) for rel in reviewed_inputs if rel != story):
+            return False
+        reviewed_digest = page_state.fingerprint(page, reviewed_inputs, reviewed.raw)
+        target_digest = page_state.fingerprint(page, target_inputs, read.raw)
+        if reviewed_digest == target_digest:
+            return False
+        start = next((i for i, row in enumerate(repairs) if row["before_sha256"] == reviewed_digest), None)
+        if start is None or repairs[-1]["after_sha256"] != target_digest:
+            return False
+        chain = repairs[start:]
+        if any(nxt["before_sha256"] != cur["after_sha256"] for cur, nxt in pairwise(chain)):
+            return False
+        expected_pairs = _composed_link_changes(chain)
+        if not expected_pairs:
+            return False
+        _verify_source_inputs_link_only(reviewed, read, reviewed_inputs, target_inputs, expected_pairs)
+    except (page_state.Invalid, UnicodeDecodeError):
+        return False
+    return True
+
+
+def head_review(
+    page, runs, get, path, pr, target_sha, review_data=None, *,
+    record=None, final_on_head=False, authors=None, read=None, base=None,
+):
     """Prove the review of record of this head. ``authors`` collects the companies that it names as writers."""
     step = "ukrainian_review"
     if pr is None:
@@ -981,7 +1045,10 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, reco
                 paths = [p for f in diff["files"] for p in (f["filename"], f.get("previous_filename")) if p]
         else:
             paths = local_changes(sha, target_sha)
-        if path in paths or page in changed_paths(paths):
+        if path in paths or (
+            page in changed_paths(paths)
+            and not _public_link_repair_only(page, sha, paths, read, base, get, target_sha)
+        ):
             return [Step(page, step, 1, "changed since review")]
         pr = pull["number"], pull["head"]["sha"]
     number, head = pr
@@ -2828,7 +2895,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources)
         step = "final_read" if final_on_head else "ukrainian_review"
         reviews = head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data,
-                              record=rec if kind in NEW_WORKFLOWS else None, final_on_head=final_on_head)
+                              record=rec if kind in NEW_WORKFLOWS else None, final_on_head=final_on_head,
+                              read=read, base=base)
         head_time = max((row.approved_at for row in reviews if row.approved_at), default=None)
         if head_time:
             times["final_read"] = page_state.timestamp(head_time)
@@ -3449,14 +3517,16 @@ def _renew_link(page, saved, base, read, get, head, files):
     return _with_link_steps(result, saved)
 
 
-def _renewal_reader(get, commit, deadline):
+def _renewal_reader(get, commit, deadline=None):
     """Use immutable local Git objects when available. Never consult worktree bytes or treat a failed read as absence."""
     root = product_root()
     if not SHA.fullmatch(commit):
         raise ValueError
+    if not (root / ".git").exists():
+        return contents(get, commit)
 
     def git(*args):
-        left = deadline - monotonic()
+        left = _remaining(page_life._GIT_TIMEOUT_S) if deadline is None else deadline - monotonic()
         if left <= 0:
             raise TimeoutError
         return subprocess.check_output(
