@@ -4202,7 +4202,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
 
 _COORD_HARNESSES = [
     ("codex", "gpt-6.2-sol", 460_000, 470_000),
-    ("claude", "claude-opus-5-5", 600_000, 660_000),
+    ("claude", "claude-opus-5-5", 380_000, 390_000),
     ("agy", "gemini-4-neon-high", 400_000, 460_000),
 ]
 _HANDOFF_THREAD = "019b2f00-1111-7222-8333-444455556666"
@@ -4373,7 +4373,7 @@ def test_watchdog_proactively_enforces_profile_handoff_and_backstop_without_touc
     plane_root = tmp_path / "plane-wd"
     plane_root.mkdir()
     parent_id, parent_nonce = "turn-watchdog-2952", "f" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 605_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 385_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         log_paths={"stdout": str(stdout)},
@@ -4516,7 +4516,7 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
     parent_id, parent_nonce = "turn-spawning-gate", "e" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 605_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 385_000)
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
         session_handoff_agent="claude-infra",
@@ -4712,6 +4712,60 @@ def test_codex_coordinator_passes_profile_auto_compact_limit_and_ordinary_worker
     )
     worker_argv = codex.build(worker_spec, {}).argv
     assert not any("model_auto_compact_token_limit=" in arg for arg in worker_argv), worker_argv
+
+
+def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_worker_does_not(
+    tmp_path, monkeypatch
+):
+    """Defect class: Claude coordinator omits modelSettings.<model>.autoCompactWindow on default or labelled accounts, or ordinary workers inherit it (#4272)."""
+    from lu_machinery.dispatcher import providers
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("Drive stream", encoding="utf-8")
+    final_file = tmp_path / "final"
+    monkeypatch.setattr(claude, "_sources_mcp_config", lambda *_a, **_k: '{"mcpServers":{}}')
+    monkeypatch.setattr(claude, "sources_tool_sets", lambda: ((), ()))
+    monkeypatch.setattr(providers, "load_product_sources_server", lambda *_a, **_k: None)
+
+    for account in (None, "b"):
+        coord_spec = TaskSpec(
+            task_id=f"turn-claude-{account or 'a'}",
+            agent="claude",
+            model="claude-opus-5-6",
+            effort="high",
+            mode="workspace-write",
+            worktree=tmp_path,
+            prompt_file=prompt_file,
+            final_file=final_file,
+            claude_account=account,
+            options={"orchestrator_stream": STREAM, "dry_run": "True"},
+        )
+        coord_argv = claude.build(coord_spec, {}).argv
+        assert coord_argv.count("--settings") == 1, coord_argv
+        settings = json.loads(coord_argv[coord_argv.index("--settings") + 1])
+        assert settings["modelSettings"] == {"claude-opus-5-6": {"autoCompactWindow": 400_000}}
+        if account == "b":
+            assert "permissions" in settings and "--setting-sources" in coord_argv
+        else:
+            assert "--setting-sources" not in coord_argv
+
+        worker_spec = TaskSpec(
+            task_id=f"worker-claude-{account or 'a'}",
+            agent="claude",
+            model="claude-opus-5-6",
+            effort="high",
+            mode="workspace-write",
+            worktree=tmp_path,
+            prompt_file=prompt_file,
+            final_file=final_file,
+            claude_account=account,
+            options={"dry_run": "True"},
+        )
+        worker_argv = claude.build(worker_spec, {}).argv
+        worker_settings = json.loads(worker_argv[worker_argv.index("--settings") + 1])
+        assert "modelSettings" not in worker_settings
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")

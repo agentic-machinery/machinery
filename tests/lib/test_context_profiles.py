@@ -411,7 +411,7 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
 
 @pytest.mark.parametrize(("agent", "model", "profile_id", "expected_boundary", "expected_hard", "expected_compactions"), [
     ("codex", CURRENT_SOL, "native_codex", 460_000, 470_000, 4),
-    ("claude", "claude-opus-5-5", "native_claude", 600_000, 660_000, 4),
+    ("claude", "claude-opus-5-5", "native_claude", 380_000, 390_000, 4),
     ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000, None),
 ])
 def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
@@ -467,7 +467,7 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
     ("native_codex", "coordinator_handoff_hard_tokens", True),
     ("native_codex", "coordinator_handoff_hard_tokens", "470000"),
     ("native_claude", "coordinator_handoff_hard_tokens", 260_000),
-    ("native_claude", "coordinator_handoff_hard_tokens", 600_000),
+    ("native_claude", "coordinator_handoff_hard_tokens", 380_000),
     ("native_claude", "coordinator_handoff_hard_tokens", 1_000_000),
     ("native_agy", "coordinator_handoff_hard_tokens", 260_000),
     ("native_agy", "coordinator_handoff_hard_tokens", 400_000),
@@ -544,9 +544,9 @@ def test_registry_rejects_invalid_coordinator_auto_compact_tokens(
     ("native_codex", "coordinator_post_compact_hard_tokens", 450_000),
     ("native_codex", "coordinator_post_compact_hard_tokens", True),
     ("native_claude", "coordinator_post_compact_handoff_tokens", 0),
-    ("native_claude", "coordinator_post_compact_handoff_tokens", 600_000),
+    ("native_claude", "coordinator_post_compact_handoff_tokens", 380_000),
     ("native_claude", "coordinator_post_compact_hard_tokens", 330_000),
-    ("native_claude", "coordinator_post_compact_hard_tokens", 600_000),
+    ("native_claude", "coordinator_post_compact_hard_tokens", 380_000),
     ("native_agy", "coordinator_post_compact_handoff_tokens", 300_000),
     ("native_agy", "coordinator_post_compact_hard_tokens", 320_000),
 ])

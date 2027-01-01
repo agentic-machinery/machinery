@@ -282,6 +282,17 @@ def schema_argument(options: dict) -> str | None:
     return argument
 
 
+def _coordinator_compact_window(spec: TaskSpec) -> int | None:
+    """Return the per-turn autoCompactWindow for a dispatched Claude coordinator turn, else None."""
+    if not spec.options.get("orchestrator_stream"):
+        return None
+    from lu_machinery.lib.context_profiles import resolve_coordinator_profile
+
+    profile = resolve_coordinator_profile(spec.agent, spec.model)
+    window = profile.get("coordinator_auto_compact_tokens") if profile else None
+    return window if type(window) is int and window > 0 else None
+
+
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT, resolve_claude_budget_usd
 
@@ -348,8 +359,23 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             argv += ["--add-dir", str(artifacts)]
     else:
         argv += ["--add-dir", str(artifacts)]
+    compact_window = _coordinator_compact_window(spec)
     if spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
-        argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
+        settings = _LABELLED_SETTINGS
+        if compact_window is not None:
+            settings = json.dumps(
+                {
+                    "modelSettings": {spec.model: {"autoCompactWindow": compact_window}},
+                    "permissions": {"deny": _BACKGROUND_DENIES.split(",")},
+                },
+                separators=(",", ":"),
+            )
+        argv += ["--settings", settings, "--setting-sources", _LABELLED_SETTING_SOURCES]
+    elif compact_window is not None:
+        argv += [
+            "--settings",
+            json.dumps({"modelSettings": {spec.model: {"autoCompactWindow": compact_window}}}, separators=(",", ":")),
+        ]
     elif slim_start:
         argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
     env = {key: value for key, value in env.items() if key != PLACED_BOUNDARY_KEY_ENV}
