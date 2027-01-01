@@ -4,6 +4,7 @@
 #
 # Active catalog models intentionally omitted (not paid per token by use):
 #   - grok-4.7: subscription-only (and currently refused for dispatch, modes: []).
+#   - xai-grok5: subscription-only.
 #   - google-ais/gemma-4-31b-it: open-weight hramatka-only route, no paid per-token rate.
 schema_version: model-prices.v1
 

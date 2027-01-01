@@ -41,7 +41,7 @@ def spec_at(tmp_path, provider):
     checkout.mkdir(parents=True)
     brief = tmp_path / "brief"
     brief.write_bytes(b"Original brief\r\n")
-    model = "grok-4.7" if provider == "grok" else "stub"  # the native Grok CLI runs only its admitted model
+    model = "xai-grok5" if provider == "grok" else "stub"  # the native Grok CLI runs only its admitted model
     return TaskSpec("delivery", provider, model, "high", "workspace-write", checkout, brief, tmp_path / "result")
 
 

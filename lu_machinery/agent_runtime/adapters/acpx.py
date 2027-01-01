@@ -234,7 +234,7 @@ CURSOR_ACP_MODELS = frozenset({CURSOR_ACP_MODEL})
 # claude-agent-acp 0.117.1 needs 2.1.328+: it sends MCP servers and settings
 # over stdin, and an older executable fails the session at startup.
 CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS = LiveMapping(_claude_cli_floors)
-# Cursor accepts only the CLI selector at admission but executes a bare ID.
+# Pins whose bare ID Cursor would execute over ACP: its fast variant, so the adapter refuses them (#3980).
 CURSOR_ACP_ARGV_MODELS = LiveMapping(_cursor_argv_models)
 # OpenCode advertises its existing local login as ACP auth method
 # ``opencode-login``. ACPX maps that method ID deterministically to this
@@ -4016,16 +4016,15 @@ class _AcpxDiscussionAdapter:
         system_prompt = self._system_prompt(sealed_review_mcp_config)
         if system_prompt is not None:
             cmd.extend(["--system-prompt", system_prompt])
-        cursor_acp_executed: str | None = None
         if self.fixed_model is not None and self.forward_model_to_acpx:
             cmd.extend(["--model", self.acpx_model or self.fixed_model])
         elif self.allowed_models:
             cmd_model = model or self.default_model
-            if self.name == "acpx-cursor-shadow":
-                executed = CURSOR_ACP_ARGV_MODELS.get(cmd_model)
-                if executed is not None:
-                    cursor_acp_executed = executed
-                    cmd_model = executed
+            if self.name == "acpx-cursor-shadow" and cmd_model in CURSOR_ACP_ARGV_MODELS:
+                # Over ACP Cursor knows only the bare name of this pin, and that name runs the fast variant (#3980).
+                raise AcpxShadowRefusalError(
+                    f"{self.__class__.__name__}: FAST_MODEL_REFUSED: over ACP Cursor runs {cmd_model!r} as its fast "
+                    "variant, which the fleet never runs, and nothing replaces it")
             cmd.extend(["--model", cmd_model])
         # ACPX sends session/set_config_option before the prompt and fails the
         # exec when the agent rejects it.
@@ -4057,11 +4056,7 @@ class _AcpxDiscussionAdapter:
         if self.fixed_model is not None:
             metadata["model"] = self.fixed_model
         elif self.allowed_models:
-            if cursor_acp_executed is not None:
-                metadata["model"] = cursor_acp_executed
-                metadata["fast"] = True
-            else:
-                metadata["model"] = model or self.default_model
+            metadata["model"] = model or self.default_model
         if self.fixed_effort is not None:
             metadata["effort"] = self.fixed_effort
         if self.session_mode is not None:

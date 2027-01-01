@@ -65,6 +65,7 @@ from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.dispatcher import pool_pace
 from lu_machinery.fleet import credit_lane, prepaid_status
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
+from lu_machinery.review.model_catalog import grok_is_open
 
 _ORIG_API_CREDIT_CYCLE_SPENDS = api_credit_cycle_spends
 _ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
@@ -709,19 +710,27 @@ POOL_IDS = {
 }
 
 
-# The owner's own use of a subscription. Its row is shown and its early end is reported to the CTO, but no list that
-# work is chosen from names it, and its missing reading leaves no section incomplete.
-WATCH_ONLY_POOLS = frozenset({POOL_IDS["Grok bot"]})
+GROK_POOL = POOL_IDS["Grok bot"]
+
+
+def watch_only_pools() -> frozenset[str]:
+    """The pools that only the owner uses: Grok's while the catalog lets no Grok model run, else none (#3980).
+
+    Such a row is shown and its early end is reported to the CTO, but no list that work is chosen from names it, and
+    its missing reading leaves no section incomplete. Once a Grok model is open the fleet shares the pool with the
+    bot, and it is paced like the others. An unreadable catalog runs no model, so the pool is then only watched.
+    """
+    return frozenset() if grok_is_open() else frozenset({GROK_POOL})
 
 
 def is_watch_only(account: object) -> bool:
-    """Whether this account row is there for watching only (:data:`WATCH_ONLY_POOLS`)."""
-    return isinstance(account, str) and POOL_IDS.get(account) in WATCH_ONLY_POOLS
+    """Whether this account row is there for watching only (:func:`watch_only_pools`)."""
+    return isinstance(account, str) and POOL_IDS.get(account) in watch_only_pools()
 
 
 def shown_pool_ids() -> dict[str, str]:
     """:func:`active_pool_ids` without the closed and the watch-only accounts: what limit and steering lists show."""
-    hidden = closed_pools() | WATCH_ONLY_POOLS
+    hidden = closed_pools() | watch_only_pools()
     return {account: pool for account, pool in active_pool_ids().items() if pool not in hidden}
 
 

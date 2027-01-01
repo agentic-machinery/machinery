@@ -408,6 +408,8 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
     (tmp_path / "bin/grok").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 1.0.104 (c886b8920efa) [stable]'\n")
     (tmp_path / "bin/grok").chmod(0o755)
     catalog = load_model_catalog()
+    # The Grok review seat still names the closed model, which the provider no longer starts.
+    monkeypatch.setattr("lu_machinery.config_layer.agent_defaults.grok_allowed_models", lambda: frozenset({"grok-4.7"}))
     for seat_name, seat in catalog["seats"].items():
         for route_name, route in seat["routes"].items():
             if not route.get("review_profiles"):

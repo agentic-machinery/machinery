@@ -805,7 +805,9 @@ def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_oth
         "--research-task-family", "ukrainian-authoring",
     ])
     assert rc == 2
-    assert f"{agent}_sources_mcp_unavailable" in capsys.readouterr().err
+    # Cursor's only models here are Grok, which no Ukrainian task may use at all (#3980).
+    refusal = "GROK_UKRAINIAN_REFUSED" if agent == "cursor" else f"{agent}_sources_mcp_unavailable"
+    assert refusal in capsys.readouterr().err
     worker.start.assert_not_called()
 
     # Non-Ukrainian write task with absent ambient config: warns, never edits HOME, still enforces writer denies.
@@ -1224,7 +1226,7 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
 
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("review\n", encoding="utf-8")
-    spec = TaskSpec("grok-task", "grok", "grok-4.7", effort, mode, tmp_path, prompt, tmp_path / "final",
+    spec = TaskSpec("grok-task", "grok", "xai-grok5", effort, mode, tmp_path, prompt, tmp_path / "final",
                     options=options)
     env = {"PATH": str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok"))}
     if refusal is not None:
@@ -1233,7 +1235,7 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
         return
     invocation = grok.build(spec, env)
     argv = invocation.argv
-    assert argv[argv.index("--effort") + 1] == effort and argv[argv.index("-m") + 1] == "grok-4.7"
+    assert argv[argv.index("--effort") + 1] == effort and argv[argv.index("-m") + 1] == "xai-grok5"
     assert argv[argv.index("--prompt-file") + 1] == str(prompt) and invocation.stdin is None
     assert "ask_user_question" in argv[argv.index("--disallowed-tools") + 1].split(",")
     # The update channel is printed only when the user's configuration names one.
@@ -1245,8 +1247,8 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
             grok.build(spec, other)
     with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: grok is not on PATH"):
         grok.build(spec, {"PATH": str(tmp_path / "empty")})
-    with pytest.raises(ValueError, match=r"^grok_model_unsupported: 'grok-4\.7-high'"):
-        grok.build(replace(spec, model="grok-4.7-high"), env)
+    with pytest.raises(ValueError, match=r"^grok_model_unsupported: 'xai-grok5-high'"):
+        grok.build(replace(spec, model="xai-grok5-high"), env)
 
 
 @pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
@@ -1263,7 +1265,7 @@ def test_grok_launch_argv_has_no_refused_add_dir(tmp_path, monkeypatch, mode):
     assert len(runtime_context.worker_reads("grok-task")) == 2  # the shared skills and the staged inputs
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("work\n", encoding="utf-8")
-    spec = TaskSpec("grok-task", "grok", "grok-4.7", "high", mode, tmp_path, prompt, tmp_path / "final")
+    spec = TaskSpec("grok-task", "grok", "xai-grok5", "high", mode, tmp_path, prompt, tmp_path / "final")
     env = {"PATH": str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok"))}
     argv = runtime_context.build(spec, env).argv
     assert "--add-dir" not in argv and argv[argv.index("--cwd") + 1] == str(tmp_path)
@@ -1289,7 +1291,7 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
     prompt.write_text("review\n", encoding="utf-8")
     review = {"pr": "12", "branch": "claude/x", "pinned_head": "a" * 40, "require_review_verdict": "True",
               "review_mode": "cross_family", "review_author_model": "claude-opus-5-5", "risk": "low"}
-    spec = TaskSpec("grok-review", "grok", "grok-4.7", "high", "read-only", tmp_path, prompt, tmp_path / "final",
+    spec = TaskSpec("grok-review", "grok", "xai-grok5", "high", "read-only", tmp_path, prompt, tmp_path / "final",
                     options=review)
     for profile in profiles:
         argv = worker._build_invocation(replace(spec, options={**review, "review_profile": profile})).argv
@@ -1304,7 +1306,7 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
 
     refused = [
         refusal("effort", effort="medium"),
-        refusal("model", model="grok-4.7-high"),
+        refusal("model", model="xai-grok5-high"),
         refusal("mode", mode="danger"),
     ]
     with monkeypatch.context() as missing:

@@ -12,8 +12,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from lu_machinery.agent_runtime.model_pause import dispatch_roles
 from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import pool_pace
+from lu_machinery.fleet.credit_lane import reserve_held
 from lu_machinery.orchestration.dispatch_admission import is_read_only_review, meter_pool, subscription_meter
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
@@ -72,6 +74,31 @@ def _identity(agent: str, model: str, catalog: dict) -> str | None:
     return canonical_model_id(_normalize_native_claude_alias(agent, model, catalog), catalog)
 
 
+def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | None:
+    """The one effort of a Grok run that writes, advises, votes or reviews; for other reading the default (#3980).
+
+    Writing has the route's own effort under every label. A reading job with an effort of its own in the table keeps
+    it, by its label or by its facts. Another effort is refused there, never mapped. A model without a row keeps what
+    the caller gave: admission refuses it by name later.
+    """
+    table = load_table()
+    route = table["routes"].get(canonical_model_id(model) or "")
+    given = str(task["effort"]) if task.get("effort") else None
+    if route is None:
+        return given
+    writes = task.get("mode") == "workspace-write"
+    special = route.get("efforts", {})
+    # A label, a family and a role can name different jobs. Any of them that has its own effort decides.
+    roles = {"advice": "advice", "council": "council", "review": "code_review"}
+    signs = (kind, infer_kind(task, table["jobs"]), *(roles.get(role) for role in sorted(dispatch_roles(task))))
+    own = None if writes else next((special[name] for name in signs if name in special), None)
+    wanted = str(own or route["effort"])
+    if given not in (None, wanted) and (writes or own):
+        raise ValueError(f"grok_effort_refused: {'writing and coding' if writes else 'reviews, advice and council'} run "
+                         f"at --effort {wanted} on this model, not {given} (config/job_routing.yaml, #3980)")
+    return given or wanted
+
+
 def _pool(agent: str, model: str, label: str | None) -> str | None:
     meter = subscription_meter(agent, model=model, **{f"{agent}_account": label}
                                if agent in {"agy", "claude", "codex"} else {})
@@ -99,7 +126,8 @@ def _account(
             "verdict": None,
         }
     try:
-        default = default_account(agent)[0]
+        # Grok has one account: the one its pool's route names. The other agents have a default among several.
+        default = next(iter(rows)) if agent == "grok" else default_account(agent)[0]
     except (OSError, ValueError):
         return {"pool": None, "excluded": "default_unavailable"}
     preference = table["credit_preference"]
@@ -115,6 +143,9 @@ def _account(
         if (row.get("status") in ("near_cap", "unknown") or row.get("stale") is True or row.get("spend_allowed") is False
                 or (row.get("spend_down") is True and not pool_pace.funded(row))):
             return "no_capacity"
+        used = row.get("used_pct_exact")
+        if agent == "grok" and isinstance(used, (int, float)) and reserve_held(100.0 - used, row.get("owner_reserve_pct")):
+            return "owner_reserve"
         if limited and label != funded:
             deficit = pool_pace.measured_deficit(row)
             if deficit is None or deficit < 0:
@@ -182,6 +213,8 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
             excluded = None
             if model in table["never"] or model not in table["routes"] or catalog["models"][model]["lifecycle"] != "active":
                 excluded = "not_routable"
+            elif catalog["models"][model].get("modes") == []:
+                excluded = "model_not_open"
             elif job.get("pick") == "named" and model != named_model:
                 excluded = "not_named"
             elif for_review and catalog["models"][model]["family"] == catalog["models"][author]["family"]:

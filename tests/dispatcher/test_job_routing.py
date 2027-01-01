@@ -137,21 +137,21 @@ def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
 
 SOL, ASTRA, LUNA = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
 OPUS, HAIKU = "claude-opus-5-6", "claude-haiku-5-5"
-NEON, HELIUM = "gemini-4-neon", "gemini-helium"
+NEON, HELIUM, GROK = "gemini-4-neon", "gemini-helium", "xai-grok5"
 
 
 def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_choice():
     """Exercise all 18 rows and each equal model, including fallback tiers and externally chosen seats."""
     rows = {
-        "coordinator": [[SOL, OPUS, NEON]], "hard_code": [[ASTRA, OPUS, NEON]],
-        "machinery_security_code": [[ASTRA]], "security_code": [[ASTRA, OPUS, SOL, NEON]],
-        "everyday_code": [[SOL, ASTRA, OPUS, NEON]], "bounded_code": [[LUNA, "claude-sonnet-5-6", SOL, HAIKU]],
-        "fact_gathering": [[HAIKU, LUNA]], "mechanical": [[HAIKU], [SOL]],
+        "coordinator": [[SOL, OPUS, NEON]], "hard_code": [[ASTRA, OPUS, NEON, GROK]],
+        "machinery_security_code": [[ASTRA]], "security_code": [[ASTRA, OPUS, SOL, NEON, GROK]],
+        "everyday_code": [[SOL, ASTRA, OPUS, NEON, GROK]], "bounded_code": [[LUNA, "claude-sonnet-5-6", SOL, HAIKU]],
+        "fact_gathering": [[HAIKU, LUNA, GROK]], "mechanical": [[HAIKU], [SOL]],
         "ukrainian_writing": [[NEON, ASTRA, SOL], [OPUS]], "ukrainian_review": [[NEON, SOL, OPUS]],
-        "advice": [[OPUS, ASTRA], [SOL]], "council": [[ASTRA, OPUS, NEON]], "code_review": [],
+        "advice": [[OPUS, ASTRA, GROK], [SOL]], "council": [[ASTRA, OPUS, NEON, GROK]], "code_review": [],
         "kubedojo_coordinator": [[OPUS]], "kubedojo_writing": [[OPUS, NEON]],
         "kubedojo_hard_writing": [[ASTRA], [OPUS, NEON]], "kubedojo_review": [[SOL, NEON, OPUS]],
-        "kubedojo_research": [[OPUS, SOL]],
+        "kubedojo_research": [[OPUS, SOL, GROK]],
     }
     table = job_routing.load_table()
     assert set(table["jobs"]) == set(rows)

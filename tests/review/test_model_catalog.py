@@ -1223,6 +1223,11 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             assert additions.keys().isdisjoint(expected["execution_routing"])
             expected["execution_routing"].update(additions)
+            # #3980 adds one model and changes no other entry.
+            assert "xai-grok5" not in expected["models"]
+            expected["models"]["xai-grok5"] = {
+                key: field for key, field in live["models"]["xai-grok5"].items()
+                if key not in {"observed_name", "routing_wire_ids"}}
             for seat in ("google_api_credit", "openai_frontier"):
                 model = live["seats"][seat]["model_id"]
                 assert "opencode_api" not in expected["models"][model]

@@ -437,7 +437,7 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
     """C-2916 P6 removed the lexical refusal; read-only is now held by each CLI's own write lock or refused."""
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("Fix the bug in X.\n")
-    model = "grok-4.7" if agent == "grok" else "vendor/model"  # the native CLI runs only its allowed model
+    model = "xai-grok5" if agent == "grok" else "vendor/model"  # the native CLI runs only its allowed model
     spec = TaskSpec("ro", agent, model, None, "read-only", tmp_path, prompt, tmp_path / "final", "a")
     if agent == "muse":
         workspace = sandbox.repo / ".worktrees/dispatch/muse/ro"

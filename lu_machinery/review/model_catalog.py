@@ -131,6 +131,11 @@ CURSOR_NO_APPROVED_PIN_CODE = "cursor_no_approved_model_pin"
 CURSOR_FORMAL_REVIEW_EXCLUDED_FAMILIES = frozenset({"moonshot", "google", "deepseek", "anthropic"})
 
 
+# The model families and CLI programs whose fast variants the fleet never runs (#3980).
+_FAST_LOCKED_AGENTS = frozenset({"grok", "grok-build", "cursor"})
+OBSERVED_NAME_KEYS = frozenset({"selector", "reported"})
+
+
 class ModelCatalogError(ValueError):
     """The model catalog is missing or violates its structural contract."""
 
@@ -816,6 +821,51 @@ def narrow_overridden_ukrainian_seats(
             )
 
 
+def _apply_observed_names(catalog: dict[str, Any]) -> None:
+    """Give a model with ``observed_name`` its provider's spelling, or close it while nobody has seen that spelling.
+
+    ``observed_name: null`` means that the account does not offer the model yet: the entry gets no mode, so every
+    start refuses it by name. Once it is ``{selector, reported}`` (the id the provider's CLI lists, and the model a
+    real run's record names) this is the only place the two spellings come from: wire id, aliases and runtime ids
+    are filled here. The caller's rows are not changed, and a second pass over the result changes nothing.
+    """
+    models = catalog.get("models")
+    if not isinstance(models, dict):
+        return
+    rows = dict(models)
+    for model_id, raw in models.items():
+        if not isinstance(raw, dict) or "observed_name" not in raw:
+            continue
+        observed = raw["observed_name"]
+        if observed is None:
+            rows[model_id] = {**raw, "modes": []}
+            continue
+        label = f"models.{model_id}.observed_name"
+        observed = _require_mapping(observed, label)
+        _require_exact_keys(observed, OBSERVED_NAME_KEYS, label)
+        selector, reported = (_require_string(observed[key], f"{label}.{key}") for key in ("selector", "reported"))
+        wires = _require_mapping(raw.get("routing_wire_ids"), f"models.{model_id}.routing_wire_ids")
+        names = [name for name in dict.fromkeys((selector, reported)) if name != model_id]
+        rows[model_id] = {
+            **raw,
+            "routing_wire_ids": dict.fromkeys(wires, selector),
+            "aliases": list(dict.fromkeys([*raw.get("aliases", []), *names])),
+            "runtime_model_ids": [reported],
+        }
+    catalog["models"] = rows
+
+
+def _validate_no_fast_xai(models: Mapping[str, Any]) -> None:
+    """No catalog spelling of an xAI model may lead to a fast variant (#3980)."""
+    for model_id, model in models.items():
+        if model["family"] != "xai":
+            continue
+        spellings = (model_id, *model.get("aliases", []), *model.get("runtime_model_ids", []),
+                     *model.get("routing_wire_ids", {}).values())
+        if fast := [name for name in spellings if "fast" in str(name).casefold()]:
+            raise ModelCatalogError(f"models.{model_id} must not name a fast variant: {fast[0]!r}")
+
+
 def validate_catalog(data: Any) -> dict[str, Any]:
     """Validate the catalog structure without enforcing wall-clock freshness."""
     # Normalize the top-level date without mutating the caller's object. This
@@ -827,6 +877,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             f"schema_version must be one of {sorted(SUPPORTED_SCHEMA_VERSIONS)!r}, got {catalog.get('schema_version')!r}"
         )
 
+    _apply_observed_names(catalog)
     from lu_machinery.review.role_resolution import expand_routing_references, validate_role_catalog
 
     # A standalone launcher can reject an unknown routing version before it needs agent_defaults.
@@ -947,6 +998,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                 raise ModelCatalogError(
                     f"models.{model_id}.glm_routes.glmcc_alias must be model id or listed in models.{model_id}.aliases"
                 )
+    _validate_no_fast_xai(models)
     for model_id, model in models.items():
         if "replaced_by" in model:
             # Successor identity is metadata, not dispatch/review admission.
@@ -1311,6 +1363,8 @@ def apply_cursor_model_pins(model: str | None, catalog: dict[str, Any] | None = 
 
     text = str(model).strip()
     text_lower = text.casefold()
+    if refusal := fast_variant_refusal("cursor", text):
+        raise ModelCatalogError(f"CURSOR_MODEL_NOT_APPROVED: {refusal}")
 
     if is_cursor_auto_selector(text):
         return text
@@ -1643,10 +1697,54 @@ def mode_refusal(model: Any, mode: Any, catalog: dict[str, Any] | None = None) -
     allowed = catalog["models"].get(model_id, {}).get("modes") if model_id else None
     if allowed is None or mode in allowed:
         return None
+    if not allowed and "observed_name" in catalog["models"][model_id]:
+        return (f"model {model_id} is not open yet: nobody has seen its name in the provider's own list. Enter it at "
+                f"models.{model_id}.observed_name in the model catalog (docs/runbooks/grok-5.md)")
     if not allowed:
         return f"model {model_id} is closed: the model catalog allows it no mode (models.{model_id}.modes)"
     return (f"model {model_id} does not run in mode {mode!r}; allowed: {', '.join(allowed)} "
             f"(model catalog models.{model_id}.modes)")
+
+
+def fast_variant_refusal(agent: Any, model: Any) -> str | None:
+    """Refuse every fast variant on the Grok program and on Cursor, and of any Grok model elsewhere (#3980).
+
+    It reads the requested spelling, before any identity lookup: ``canonical_model_id`` drops a bracket
+    (``<id>[fast=true]``), which the Grok program accepts as a request for the fast variant.
+    """
+    text = str(model or "").strip()
+    folded = text.casefold()
+    if "fast" not in folded or not (str(agent or "").strip().casefold() in _FAST_LOCKED_AGENTS or "grok" in folded):
+        return None
+    return (f"FAST_MODEL_REFUSED: {text!r} is a fast variant. The fleet never runs a fast variant on the Grok program "
+            "or on Cursor, and nothing replaces it. Name the standard model (decision of 2027-01-01, #3980)")
+
+
+def grok_wire_model(model: Any, catalog: dict[str, Any] | None = None) -> str | None:
+    """The id ``grok --model`` takes for an exact catalog id, listed id or reported id; else None.
+
+    Only whole spellings count: an effort suffix or a bracket is not dropped here, so none is lost on the way.
+    """
+    text = str(model or "").strip()
+    catalog = catalog or load_model_catalog()
+    for model_id, spec in catalog["models"].items():
+        wire = spec.get("routing_wire_ids", {}).get("native_grok")
+        if wire and text in (model_id, wire, *spec.get("runtime_model_ids", [])):
+            return str(wire)
+    return None
+
+
+def grok_is_open() -> bool:
+    """Whether the Grok program may run any catalog model now. An unreadable catalog runs none."""
+    try:
+        catalog = load_model_catalog()
+    except (OSError, ValueError):
+        return False
+    return any(
+        spec["lifecycle"] == "active" and "native_grok" in spec["transports"]
+        and any(mode_refusal(model_id, mode, catalog) is None for mode in VALID_DISPATCH_MODES)
+        for model_id, spec in catalog["models"].items()
+    )
 
 
 def retired_model_refusal(

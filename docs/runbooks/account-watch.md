@@ -146,9 +146,10 @@ role, model and share.
 | Overspend | The last hour burned at least 2 pp/h and at least 1.5 times what the pool can sustain to its refill | Once per pool per UTC day while it lasts |
 | Waste | The last hour burned nothing, no task is running on the pool, no limit above holds it, and using the rest before the refill needs at least 1 pp/h | Once per pool per refill; the 48h warning replaces it when both apply |
 
-The Grok bot account is the owner's own and is only watched (`subscriptions.WATCH_ONLY_POOLS`): no work runs on it, so
-it gets none of the notices above. `claude-cto` gets one message per weekly window when the forecast on the pages says
-that its allowance ends more than a day before the reset. An unreadable reading sends nothing.
+The Grok account serves the Grok bot and, once the catalog has the observed name of [Grok 5](grok-5.md), the fleet.
+Until then no work runs on it and it is only watched (`subscriptions.watch_only_pools`): none of the notices above, but
+one message to `claude-cto` per weekly window when the forecast on the pages says that its allowance ends more than a day
+before the reset. An unreadable reading sends nothing. After that it is a pool like the others.
 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
@@ -189,14 +190,15 @@ renewal or test against an owner's login. Use the synthetic timer and worker fix
 ## AGY and Grok sign-ins
 
 AGY is Google's app. Each server has its own sign-in for account a (`AGY` on the page) and, where the
-[binding](agy-accounts.md) names one, for account b (`AGY b`). Grok is asked on main only, because no work runs on it.
+[binding](agy-accounts.md) names one, for account b (`AGY b`). Grok is asked on main only, where its sign-in is.
 
 - **Check.** About every ten minutes each account is asked for its usage on its own home (`agy usage --json`), and Grok for
   its models. That uses no model. Neither tells when a sign-in ends, so the page shows no end.
 - **Never there.** A server without the account has no row and raises no alarm. For account a that means that AGY never
   kept anything in the home of the user, for account b that there is no binding. An account that the Monitor has seen on a
   server and that is gone is a fault.
-- **Alarm and page.** As for Codex, below. A lost Grok sign-in is told too, but is not on the Monitor's first line.
+- **Alarm and page.** As for Codex, below. A lost Grok sign-in is told too. It is on the Monitor's first line only
+  while the catalog opens a Grok model.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |

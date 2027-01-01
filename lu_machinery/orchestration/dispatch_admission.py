@@ -642,6 +642,7 @@ class MeterDefer(StrEnum):
     CREDITS_UNREADABLE = "credits_unreadable"
     CTO_RESERVE = "cto_reserve"
     CONSERVE = "conserve"
+    OWNER_RESERVE = "owner_reserve"
     AHEAD_OF_LINE = "ahead_of_line"
 
 
@@ -669,6 +670,11 @@ class MeterCheck:
             clause += (
                 f" (pool {meter_pool(self.meter)} is closed by its bound drain plan until its window resets; to reopen it,"
                 " remove conserve from its entry in the drain plan file)"
+            )
+        if self.defer == MeterDefer.OWNER_RESERVE:
+            clause += (
+                f" (what is left of pool {meter_pool(self.meter)} is kept for the bot until the weekly reset:"
+                " owner_reserve_pct in config/pool_pace.yaml)"
             )
         if self.defer == MeterDefer.AHEAD_OF_LINE and self.line is not None:
             clause += (
@@ -3203,6 +3209,7 @@ def subscription_meter(
 
 # Meters whose drain-plan closure also holds read-only dispatches (#2439): while their pool is conserved,
 # Grok and Cursor take no fleet work at all. Every other pool's closure holds write-capable dispatches only.
+# The bot draws on the same pool, so its reserve (``owner_reserve_pct``) holds the same dispatches (#3980).
 READ_ONLY_CONSERVE_METERS = frozenset({"grok+cursor"})
 
 
@@ -3217,6 +3224,29 @@ def meter_pool(meter: str) -> str:
 
 def _pool_verdict(meter: str, budget: Mapping[str, Any]) -> Mapping[str, Any]:
     return _mapping(_mapping(budget.get("pools")).get(meter_pool(meter)))
+
+
+def _owner_reserve_reached(meter: str, budget: Mapping[str, Any] | None, now: datetime) -> bool:
+    """Whether the shared Grok pool has only the bot's reserve left. No other meter is ever held here (#3980).
+
+    The last reading counts until its own weekly reset, also when it is old: use only grows within a week. No
+    reading at all holds nothing. The bot itself never asks.
+    """
+    from lu_machinery.api import subscriptions
+    from lu_machinery.fleet import credit_lane
+
+    if meter not in READ_ONLY_CONSERVE_METERS or not isinstance(budget, Mapping):
+        return False
+    row = _pool_verdict(meter, budget)
+    used, reset = row.get("used_pct_exact"), _age_s(row.get("weekly_resets_at"), now)
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or reset is None or reset >= 0:
+        return False
+    try:
+        config: Mapping[str, Any] | None = subscriptions.read_pace_config()
+    except subscriptions.PaceConfigError:
+        config = _packaged_pace_config()
+    model = _mapping(_mapping((config or {}).get("subscription_pools")).get(meter_pool(meter)))
+    return credit_lane.reserve_held(100.0 - used, model.get("owner_reserve_pct"))
 
 
 def _packaged_pace_config() -> Mapping[str, Any] | None:
@@ -3569,6 +3599,8 @@ def _meter_defer(
     pool = _pool_verdict(meter, budget) if isinstance(budget, Mapping) else {}
     if credit_lane.plan_closed({"pool_pace": pool}):
         return telemetry, MeterDefer.CONSERVE
+    if _owner_reserve_reached(meter, budget, now):
+        return telemetry, MeterDefer.OWNER_RESERVE
     return telemetry, defer
 
 
@@ -5876,7 +5908,7 @@ def _worker_meter_check(
     if telemetry != "fresh":
         cap = min(cap, limits.max_live_write_workers_per_meter_unknown)
     # A plan closure outlasts any rate-limit cooldown, so its reason is the one reported.
-    if monitor_defer is MeterDefer.CONSERVE:
+    if monitor_defer in (MeterDefer.CONSERVE, MeterDefer.OWNER_RESERVE):
         defer: MeterDefer | None = monitor_defer
     else:
         defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
@@ -5899,14 +5931,14 @@ def _read_only_meter_check(
 ) -> MeterCheck | None:
     """The meter check of a read-only dispatch, or None.
 
-    A read-only dispatch takes no write slot, so only two things hold it: a plan closure of a
-    ``READ_ONLY_CONSERVE_METERS`` meter, and for ordinary work an account ahead of its even line.
+    A read-only dispatch takes no write slot, so only two things hold it: a plan closure or the bot's reserve of
+    a ``READ_ONLY_CONSERVE_METERS`` meter, and for ordinary work an account ahead of its even line.
     """
     if meter is None or not (keeps_line or meter in READ_ONLY_CONSERVE_METERS):
         return None
     telemetry, defer = _meter_defer(meter, budget, clock, budget_error=budget_error, agent=agent)
     line = _meter_line(meter, budget, clock) if keeps_line else None
-    if defer is not MeterDefer.CONSERVE or meter not in READ_ONLY_CONSERVE_METERS:
+    if defer not in (MeterDefer.CONSERVE, MeterDefer.OWNER_RESERVE) or meter not in READ_ONLY_CONSERVE_METERS:
         if line is None:
             return None
         defer = MeterDefer.AHEAD_OF_LINE if line["starts_at"] is not None else None

@@ -4,8 +4,9 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 from urllib.parse import unquote
 
@@ -25,6 +26,7 @@ from lu_machinery.common import git_credentials, json_depth, profile
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import git, store
+from lu_machinery.dispatcher.scope import _literal_root
 from lu_machinery.dispatcher.store import RefusalError, RefusalReason
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review.model_catalog import (
@@ -38,6 +40,7 @@ from lu_machinery.review.model_catalog import (
     canonical_model_id,
     cursor_pinned_models,
     effort_refusal,
+    fast_variant_refusal,
     is_cursor_auto_selector,
     load_current_model_catalog,
     load_model_catalog,
@@ -212,6 +215,102 @@ def check_coordinator_model(agent: str, model: str) -> None:
     )
 
 
+# Path parts that hold Ukrainian lessons, articles, word data and translations in any fleet repository.
+_UKRAINIAN_PATH_PARTS = frozenset({"curriculum", "wiki", "lexicon"})
+_UK_LOCALE = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)")
+# Trees of lessons, drafts, sound, language records and translations, by repository key (``config/fleet_repos.yaml``).
+_CONTENT_TREES = {
+    "public": ("site/src/content", "site/src/data", "site/src/pages/a1", "site/src/pages/bio", "site/src/pages/hist",
+               "site/src/pages/readings", "site/page-versions", "site/public/audio", "plans", "registry", "data"),
+    "kube-dojo": ("src/content/docs/uk", "src/pages/uk"),
+}
+
+
+def _content_trees(repo: object) -> tuple[str, ...]:
+    """The Ukrainian trees of the repository that ``--repo`` (a key, an owner/name or nothing for the default) names."""
+    from lu_machinery.review.reviewer_resolver import UKRAINIAN_CONTENT_PATHS
+
+    rows = git_credentials.repository_registry(git._fleet_repos_path())
+    key = next((key for key, row in rows.items()
+                if (repo in (key, row.get("github"), row.get("alternate_github")) if repo else row.get("default"))), None)
+    trees = _CONTENT_TREES.get(str(key), ())
+    return (*UKRAINIAN_CONTENT_PATHS, *trees) if key is not None and rows[key].get("default") else trees
+
+
+def _ukrainian_path(path: str, trees: tuple[str, ...], *, folders: bool = True) -> bool:
+    """Whether ``path`` is Ukrainian content or, as a folder or a glob, reaches one of the repository's ``trees``."""
+    from lu_machinery.agent_runtime.mechanical_admission import CYRILLIC
+    from lu_machinery.fleet.claude_account_lane import no_claude_account
+    from lu_machinery.review.reviewer_resolver import ResolverInputs, is_ukrainian_content_change
+
+    literal = (_literal_root(path) or "") if folders else path
+    parts = PurePosixPath(literal).parts
+    if set(PurePosixPath(path).parts) & _UKRAINIAN_PATH_PARTS or _UK_LOCALE.search(path) or CYRILLIC.search(path):
+        return True
+    for tree in (PurePosixPath(name).parts for name in trees):
+        # A file is judged as it is, a folder by what it may hold. No literal part means the whole repository.
+        if parts[:len(tree)] == tree or (folders and tree[:len(parts)] == parts):
+            return True
+    return is_ukrainian_content_change(ResolverInputs(
+        author_model="", claude_account=no_claude_account(), owned_paths=(PurePosixPath(path).as_posix(), literal)))
+
+
+def _is_grok(model: str | None) -> bool:
+    catalog = load_model_catalog()
+    return bool(catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai")
+
+
+def check_grok_language(model: str | None, options: dict, *, kind: object = None, changed: Iterable[str] = ()) -> None:
+    """Refuse every Ukrainian task for a Grok model, in every mode (#3980).
+
+    The task's profile, lane, family, track and page, its job kind and every path it names decide. ``changed`` adds
+    the files of the commit it starts from. A brief's own words are not judged here: the rules cover those.
+    """
+    if not _is_grok(model):
+        return
+    from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+
+    named = []
+    for field in ("owned_path", "research_owned_path", "read_path", "input", "sparse_include"):
+        value = options.get(field)
+        # A provider's or a peer's second check has the lists as text; main has judged them already.
+        named += [item.strip() for item in value if isinstance(item, str)] if isinstance(value, (list, tuple)) else []
+    trees = _content_trees(options.get("repo"))
+    found = next((path for path in named if _ukrainian_path(path, trees)), None) or next(
+        (path for path in changed if _ukrainian_path(path, trees, folders=False)), None)
+    found = found or (f"--page {options['page']}" if options.get("page") else None)
+    if trees and options.get("mode") == "workspace-write" and not options.get("owned_path"):
+        found = found or "without --owned-path the run may write anywhere in this repository"
+    # The routing table takes a family for a kind of job too, with either spelling.
+    marked = any(str(name or "").strip().casefold().startswith("ukrainian") for name in (kind, options.get("research_task_family")))
+    if found is None and not marked and not is_ukrainian_content_task(options):
+        return
+    where = f" ({found})" if found is not None else ""
+    raise ValueError(f"GROK_UKRAINIAN_REFUSED: no Grok model writes, reviews or judges Ukrainian content{where}. "
+                     "Use a seat of the Ukrainian route (agents_extensions/shared/rules/model-assignment.md, #3980)")
+
+
+def check_grok_start(model: str | None, repo: Path, head: str, options: dict) -> None:
+    """Refuse a Grok run on a commit whose change against the default branch has Ukrainian content.
+
+    A borrowed tree is refused in both modes: it can stand on a landed lesson, or hold files no check of a commit sees.
+    """
+    if not _is_grok(model):
+        return
+    if options.get("cwd"):
+        raise ValueError("grok_borrowed_tree_refused: a Grok run never borrows a tree with --cwd. Name the commit with "
+                         "--pinned-head or --branch, and dispatch makes a tree of its own (#3980)")
+    from lu_machinery.review.record_cf_verdict import default_branch_review_base
+
+    _tip, base = default_branch_review_base(repo, head)
+    names = git._git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, raw=True)
+    if base == head and (options.get("pinned_head") or options.get("branch") or options.get("base") not in (None, "origin/main")):
+        # It has landed already, so the branch adds nothing. What was asked for is the commit itself.
+        names = git._git(repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "--no-renames", "--name-only", "-z",
+                         head, raw=True)
+    check_grok_language(model, options, changed=[name for name in names.split("\0") if name])
+
+
 _REPEATABLE_SELECTORS = frozenset({"subject_seat", "subject_family", "review_subject_seats", "review_subject_families"})
 
 
@@ -228,6 +327,9 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.review.language_lane import is_ukrainian_review, language_lane_enabled
 
+    # First, and on the spelling as given: identity lookup drops what asks for the fast variant.
+    if refusal := fast_variant_refusal(agent, model):
+        raise ValueError(refusal)
     catalog = load_model_catalog()
     # C-5307 restores an explicit review pin, not Cursor Auto or other catalog ids.
     if agent == "cursor" and not (cursor_pinned_models(catalog) or CURSOR_APPROVED_WIRE_PINS):
@@ -265,6 +367,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         raise ValueError(refusal)
     if refusal := mode_refusal(identity, mode, catalog):
         raise ValueError(refusal)
+    check_grok_language(identity, options)
     if not red_team_only:
         # Coordinator roles are checked at turn entry. Infer review from every review flag, --risk,
         # --review-mode, --language-lane, the subject selectors and a review research role.

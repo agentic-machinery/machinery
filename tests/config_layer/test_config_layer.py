@@ -1359,7 +1359,7 @@ def test_packaged_model_prices_covers_every_active_paid_catalog_model() -> None:
     report_rates = load_cost_rates()
 
     # Active catalog models not paid per token by use (subscription-only refused or open-weight).
-    unpriced_active = {"grok-4.7", "google-ais/gemma-4-31b-it"}
+    unpriced_active = {"grok-4.7", "xai-grok5", "google-ais/gemma-4-31b-it"}
     for model_id, entry in catalog["models"].items():
         if entry.get("lifecycle") != "active" or model_id in unpriced_active:
             continue

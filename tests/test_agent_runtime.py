@@ -1176,10 +1176,13 @@ def test_invoke_refuses_catalog_retired_model_on_every_adapter(tmp_path, agent_n
         mock_popen.assert_not_called()
 
 
-@pytest.mark.parametrize(("agent", "model"), [("grok", None), ("grok", "grok-4.7"), ("cursor", None), ("cursor", "grok-4.7-high")])
-def test_invoke_refuses_the_closed_grok_model(tmp_path, agent, model):
+@pytest.mark.parametrize(("agent", "model", "refusal"), [
+    ("grok", None, "is not open yet"), ("grok", "grok-4.7", "is closed"), ("grok", "grok-4.7-build-fast", "FAST_MODEL_REFUSED"),
+    ("cursor", None, "is closed"), ("cursor", "grok-4.7-high", "is closed"), ("cursor", "grok-4.7-high-fast", "FAST_MODEL_REFUSED"),
+])
+def test_invoke_refuses_the_closed_grok_model(tmp_path, agent, model, refusal):
     """Defect class: a closed model runs through the runtime, by name or as an adapter's default."""
-    with patch("lu_machinery.agent_runtime.runner.has_headroom") as headroom, pytest.raises(ValueError, match="is closed"):
+    with patch("lu_machinery.agent_runtime.runner.has_headroom") as headroom, pytest.raises(ValueError, match=refusal):
         invoke(agent, "hello", mode="read-only", cwd=tmp_path, model=model)
     headroom.assert_not_called()
 

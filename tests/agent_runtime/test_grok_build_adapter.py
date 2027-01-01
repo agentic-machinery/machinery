@@ -135,7 +135,7 @@ def test_grok_deny_rules_use_documented_native_permission_prefixes():
 
 def test_exact_argv_per_mode(tmp_path):
     # read-only: auto, no always-approve, fail-closed deny on write tools + Bash
-    ro_plan = _build("inspect", tmp_path, mode="read-only", model="grok-4.7", effort="high")
+    ro_plan = _build("inspect", tmp_path, mode="read-only", model="xai-grok5", effort="high")
     assert ro_plan.cmd == [
         FAKE_GROK,
         "-p",
@@ -154,7 +154,7 @@ def test_exact_argv_per_mode(tmp_path):
         "--deny",
         "Bash",
         "-m",
-        "grok-4.7",
+        "xai-grok5",
         "--effort",
         "high",
         "--disallowed-tools",
@@ -164,7 +164,7 @@ def test_exact_argv_per_mode(tmp_path):
     # workspace-write: bypassPermissions, always-approve, no default deny rules.
     # auto would leave yolo off and the classifier would refuse git push (#8965).
     # The fleet guard agent is asserted in test_grok_reviewer_tools.
-    ww_plan = _build("edit code", tmp_path, mode="workspace-write", model="grok-4.7", effort="high")
+    ww_plan = _build("edit code", tmp_path, mode="workspace-write", model="xai-grok5", effort="high")
     assert "--agent" in ww_plan.cmd
     assert _without_guard_agent(ww_plan.cmd) == [
         FAKE_GROK,
@@ -179,14 +179,14 @@ def test_exact_argv_per_mode(tmp_path):
         str(tmp_path),
         "--always-approve",
         "-m",
-        "grok-4.7",
+        "xai-grok5",
         "--effort",
         "high",
     ]
 
     # danger shares the workspace-write argv (#9008). The equality pin is
     # test_danger_argv_matches_workspace_write.
-    danger_plan = _build("danger task", tmp_path, mode="danger", model="grok-4.7", effort="high")
+    danger_plan = _build("danger task", tmp_path, mode="danger", model="xai-grok5", effort="high")
     assert "--agent" in danger_plan.cmd
     assert _without_guard_agent(danger_plan.cmd) == [
         FAKE_GROK,
@@ -201,7 +201,7 @@ def test_exact_argv_per_mode(tmp_path):
         str(tmp_path),
         "--always-approve",
         "-m",
-        "grok-4.7",
+        "xai-grok5",
         "--effort",
         "high",
     ]
@@ -215,8 +215,8 @@ def test_danger_argv_matches_workspace_write(tmp_path):
     dontAsk and auto do not let a headless worker push, so danger keeps the
     fleet guard agent instead of dropping it.
     """
-    workspace = _build("edit code", tmp_path, mode="workspace-write", model="grok-4.7", effort="high")
-    danger = _build("danger task", tmp_path, mode="danger", model="grok-4.7", effort="high")
+    workspace = _build("edit code", tmp_path, mode="workspace-write", model="xai-grok5", effort="high")
+    danger = _build("danger task", tmp_path, mode="danger", model="xai-grok5", effort="high")
     try:
         workspace_agent = Path(_val(workspace.cmd, "--agent"))
         danger_agent = Path(_val(danger.cmd, "--agent"))
@@ -246,7 +246,7 @@ def test_danger_argv_matches_workspace_write(tmp_path):
             str(tmp_path),
             "--always-approve",
             "-m",
-            "grok-4.7",
+            "xai-grok5",
             "--effort",
             "high",
         ]
@@ -448,10 +448,14 @@ def test_registry_native_grok_adapter():
     assert "grok-build" in registry.available_agents()
 
 
-@pytest.mark.parametrize("model", ["grok-4.5", "grok-4.6", "grok-4.7-build-fast"])
-def test_grok_build_rejects_retired_or_expensive_pins(tmp_path, model):
-    """Previous ids and the 2x build-fast variant are not the seat."""
-    with pytest.raises(ValueError, match=r"unsupported Grok model"):
+@pytest.mark.parametrize(("model", "refusal"), [
+    ("grok-4.5", "unsupported Grok model"), ("grok-4.6", "unsupported Grok model"),
+    ("grok-4.7", "unsupported Grok model"), ("grok-4.7-build-fast", "FAST_MODEL_REFUSED"),
+    ("xai-grok5[fast=true]", "FAST_MODEL_REFUSED"),
+])
+def test_grok_build_rejects_retired_or_expensive_pins(tmp_path, model, refusal):
+    """Previous ids and every fast variant are not the seat."""
+    with pytest.raises(ValueError, match=refusal):
         _build("x", tmp_path, model=model, effort="high")
 
 

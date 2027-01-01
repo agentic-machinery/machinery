@@ -3566,8 +3566,9 @@ _ROUTING_ENUMS = {
     "headroom_source": {"plan", "credits"},
     "verdict": {"ok", "too_fast", "too_slow", "used_up", "unknown"},
 }
-# Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
-_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb"})
+# Account labels a pool's dispatch route may name: the Claude, AGY and Codex routes and Grok's one subscription.
+# A label missing here is served as null, and then the dispatcher can rank no account of any pool.
+_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb", "bot"})
 
 
 def _public_route(raw: object) -> dict[str, str | None] | None:

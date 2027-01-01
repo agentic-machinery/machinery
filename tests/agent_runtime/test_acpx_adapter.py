@@ -2214,11 +2214,8 @@ def _cursor_acp_plan(tmp_path, monkeypatch, model):
 @pytest.mark.parametrize(
     ("model", "sent", "stand_in"),
     [
-        # C-5307 admits the exact wire pin. An omitted model uses that pin.
-        # The bare catalog id is not an alias and stays refused.
-        (None, "grok-4.7-high", False),
+        # The bare catalog id is not an alias and stays refused. An omitted model uses the pin.
         ("grok-4.7", None, False),
-        ("grok-4.7-high", "grok-4.7-high", False),
         ("composer-2.5", None, False),
         (None, CURSOR_STAND_IN_PIN, True),
         (CURSOR_STAND_IN_PIN, CURSOR_STAND_IN_PIN, True),
@@ -2234,48 +2231,18 @@ def test_cursor_acp_invocation_carries_a_concrete_pin(tmp_path, monkeypatch, mod
             _cursor_acp_plan(tmp_path, monkeypatch, model)
         return
     plan = _cursor_acp_plan(tmp_path, monkeypatch, model)
-    argv_model = acpx_module.CURSOR_ACP_ARGV_MODELS.get(sent, sent)
-    assert ("--model", argv_model) in zip(plan.cmd, plan.cmd[1:], strict=False)
+    assert ("--model", sent) in zip(plan.cmd, plan.cmd[1:], strict=False)
     assert plan.cmd.count("--model") == 1
-    assert plan.metadata["model"] == argv_model
-    if argv_model != sent:
-        assert plan.metadata["fast"] is True
-    else:
-        assert "fast" not in plan.metadata
+    assert plan.metadata["model"] == sent
 
 
 @pytest.mark.usefixtures("seats_open_over_acp")
-def test_cursor_acp_omitted_model_uses_allowlisted_wire_pin(tmp_path, monkeypatch):
-    """Defect: a Cursor ACP default outside the allowlist refuses before spawn, and the CLI slug is not an ACP model id."""
-    assert acpx_module.CURSOR_ACP_MODEL == "grok-4.7-high"
-    assert acpx_module.CURSOR_ACP_MODEL in acpx_module.CURSOR_ACP_MODELS
-    assert AcpxCursorShadowAdapter.default_model == acpx_module.CURSOR_ACP_MODEL
-    assert AcpxCursorShadowAdapter.default_model in AcpxCursorShadowAdapter.allowed_models
-    plan = _cursor_acp_plan(tmp_path, monkeypatch, None)
-    assert ("--model", "grok-4.7") in zip(plan.cmd, plan.cmd[1:], strict=False)
-    assert plan.metadata["model"] == "grok-4.7"
-    assert plan.metadata["fast"] is True
-
-
-@pytest.mark.usefixtures("seats_open_over_acp")
-def test_cursor_acp_records_executed_grok_id_and_fast_flag(tmp_path, monkeypatch):
-    """Provenance defect: an omitted-model Cursor ACP ask records grok-4.7-high while argv runs grok-4.7."""
-    from unittest.mock import patch
-
-    from lu_machinery.agent_runtime.telemetry import resolve_invocation_telemetry
-
-    plan = _cursor_acp_plan(tmp_path, monkeypatch, None)
-    assert plan.metadata["model"] == "grok-4.7"
-    assert plan.metadata["fast"] is True
-    assert plan.cmd[plan.cmd.index("--model") + 1] == "grok-4.7"
-    with patch("lu_machinery.agent_runtime.telemetry._probe_version", return_value="0.0.0-test"):
-        telemetry = resolve_invocation_telemetry(
-            agent_name="acpx-cursor-shadow",
-            plan=plan,
-            requested_model="grok-4.7-high",
-            requested_effort=None,
-        )
-    assert telemetry.model == "grok-4.7"
+@pytest.mark.parametrize("model", [None, "grok-4.7-high"])
+def test_cursor_acp_refuses_the_pin_it_would_run_as_a_fast_variant(tmp_path, monkeypatch, model):
+    """Defect (#3980): the standard name, given or by default, reached Cursor over ACP as its bare, fast variant."""
+    assert AcpxCursorShadowAdapter.default_model == acpx_module.CURSOR_ACP_MODEL == "grok-4.7-high"
+    with pytest.raises(AcpxShadowRefusalError, match="FAST_MODEL_REFUSED"):
+        _cursor_acp_plan(tmp_path, monkeypatch, model)
 
 
 @pytest.mark.parametrize(
@@ -2285,7 +2252,7 @@ def test_cursor_acp_records_executed_grok_id_and_fast_flag(tmp_path, monkeypatch
         ("Auto", "adapter_refused"),
         ("cursor:auto", "adapter_refused"),
         ("default", "adapter_refused"),
-        ("grok-4.7-fast", "CURSOR_MODEL_NOT_APPROVED"),
+        ("grok-4.7-fast", "FAST_MODEL_REFUSED"),
     ],
 )
 def test_cursor_acp_refuses_auto_and_unpinned_models(tmp_path, monkeypatch, model, code):
@@ -2306,7 +2273,7 @@ def test_cursor_acp_variant_refusal_writes_typed_usage_record(tmp_path, monkeypa
     )
     monkeypatch.setattr(runner, "write_record", records.append)
 
-    with pytest.raises(AcpxShadowRefusalError, match="CURSOR_MODEL_NOT_APPROVED"):
+    with pytest.raises(AcpxShadowRefusalError, match="FAST_MODEL_REFUSED"):
         runner._invoke_direct_only(
             "acpx-cursor-shadow",
             "ping",
