@@ -32,6 +32,7 @@ from lu_machinery.common import profile
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import StateRootError, machinery_path, state_root
 from lu_machinery.common.repo_root import primary_root as configured_checkout
+from lu_machinery.git_durability import git_durability_args
 from lu_machinery.orchestration import worktree_claims
 from lu_machinery.orchestration.execution_safe_git import LOCAL_COMMANDS, SafeGitRunner
 from lu_machinery.orchestration.execution_safe_git import run_git as safe_git
@@ -286,6 +287,7 @@ class Git:
             "protocol.ssh.allow=always",
             "-c",
             "fetch.writeCommitGraph=false",
+            *git_durability_args(),
         ]
 
     def run(self, path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:

@@ -50,6 +50,7 @@ import yaml
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.git_credentials import verification_credentials
 from lu_machinery.common.task_scratch import TaskScratchError, allocate
+from lu_machinery.git_durability import GIT_DURABILITY_CONFIG
 
 GIT = shutil.which("git", path=os.defpath) or "/usr/bin/git"
 LOCAL_COMMANDS = frozenset(
@@ -93,6 +94,7 @@ _SETTINGS = (
     "maintenance.auto=false",
     "gc.auto=0",
     "core.untrackedCache=false",
+    *(f"{key}={value}" for key, value in GIT_DURABILITY_CONFIG),
 )
 _DRIVER = re.compile(r"^(filter\..+\.(clean|smudge|process|required)|diff\..+\.(command|textconv)|pager\..+)$", re.I)
 REMOTE_COMMANDS = frozenset({"fetch", "ls-remote"})

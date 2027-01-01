@@ -813,7 +813,26 @@ def test_cli_summary_has_counts_without_names(scratch, capsys):
 
 
 def _git(cwd, *args):
-    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", *args], cwd=cwd, env=safe_git_env() | {"GIT_ALLOW_PROTOCOL": "file"}, capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.invalid",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            *args,
+        ],
+        cwd=cwd,
+        env=safe_git_env() | {"GIT_ALLOW_PROTOCOL": "file"},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip()
 def _mkrepo(path, fname, text, commit=True):
     path.mkdir(parents=True, exist_ok=True)
     _git(path, "init")
