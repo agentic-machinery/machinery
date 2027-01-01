@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import cto_safe_mode
 from lu_machinery.agent_runtime import runner
 from lu_machinery.agent_runtime.adapters.cursor import CursorAdapter
 from lu_machinery.api import runtime_router, subscriptions
 from lu_machinery.config_layer import load_config
 from lu_machinery.config_layer.agent_defaults import grok_allowed_models
-from lu_machinery.dispatcher import admission, checks, job_routing, store
+from lu_machinery.dispatcher import admission, checks, cli, job_routing, store, write_boundary
 from lu_machinery.dispatcher.providers import cursor, grok
-from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.review import model_catalog as mc
 from lu_machinery.review.role_resolution import resolve_role
@@ -390,3 +392,97 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
     run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)
     for mode in (("--mode", "read-only"), ("--mode", "workspace-write", "--owned-path", "scripts/audit")):
         assert "grok_borrowed_tree_refused" in sandbox.cli(*order, *mode, "--cwd", str(tree), expected=2).stderr
+
+
+TRIAL = {"ukrainian_trial": "AC-05 first page", "mode": "read-only", "task_id": "trial-1"}
+
+
+@pytest.mark.parametrize(("agent", "change", "from_cto", "rule"), [
+    ("grok", {"ukrainian_trial": " "}, True, "non-empty reason"),
+    ("codex", {}, True, "only for --agent grok"),
+    ("grok", {"mode": "workspace-write"}, True, "is read-only"),
+    ("grok", {"task_id": None}, True, "needs a --task-id"),
+    ("grok", {"pr": 7}, True, "never a review"),
+    ("grok", {"review_profile": "ukrainian"}, True, "never a review"),
+    *(("grok", {name: value}, True, "never a review") for name, value in (
+        ("risk", "low"), ("review_mode", "cross_family"), ("branch", "claude/x"), ("language_lane", "uk"), ("review_id", "r1"),
+        ("subject_seat", ["claude"]), ("subject_family", ["anthropic"]), ("trial_role", "review"), ("research_role", "review"))),
+    ("grok", {}, False, "only from the CTO seat"),
+])
+def test_the_ukrainian_trial_is_one_read_only_task_of_the_cto_and_no_review(agent, change, from_cto, rule):
+    """Defect class: the door of the trial also lets in writing, a review of record, another seat or an unnamed task."""
+    checks.check_ukrainian_trial("grok", TRIAL, from_cto=True)
+    checks.check_ukrainian_trial(agent, {}, from_cto=False)  # a task without the flag is none of its business
+    with pytest.raises(ValueError, match=f"ukrainian_trial_refused.*{rule}"):
+        checks.check_ukrainian_trial(agent, {**TRIAL, **change}, from_cto=from_cto)
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_only_the_trial_passes_the_language_lock_and_the_fast_lock_holds_in_it():
+    """Defect class: the door opens the lock for writing too, or the trial may run a fast variant."""
+    ukrainian = {"read_path": ["curriculum/l2-uk-en/a1/x.md"]}
+    def admission_of(model: str, options: dict) -> None:
+        checks.check_model_admission("grok", model, options["mode"], options, b"brief")
+
+    admission_of(GROK5, {**ukrainian, **TRIAL})
+    checks.check_grok_language(GROK5, {**ukrainian, **TRIAL}, kind="ukrainian_review")
+    for options in ({**ukrainian, "mode": "read-only"}, {**ukrainian, **TRIAL, "mode": "workspace-write"}):
+        with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+            admission_of(GROK5, options)
+    with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+        admission_of("made-up-fast", TRIAL)
+
+
+@pytest.mark.parametrize(("initiator", "marker", "cto"), [
+    ("claude-cto", None, True), ("claude-cto", "", False), ("claude-cto", "some-task", False), ("claude-infra", None, False),
+])
+def test_only_the_cto_seat_outside_any_task_counts_as_the_cto(monkeypatch, initiator, marker, cto):
+    """Defect class: a dispatched worker names the CTO as initiator and opens the door itself."""
+    for name in cto_safe_mode._WORKER_MARKERS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")  # the environment alone is not enough
+    if marker is not None:
+        monkeypatch.setenv(sorted(cto_safe_mode._WORKER_MARKERS)[0], marker)
+    assert cli._from_cto_seat(SimpleNamespace(initiator=initiator)) is cto
+
+
+def test_the_trial_stays_on_this_server(sandbox, grok5_open, monkeypatch, capsys):
+    """Defect class: another server gets the trial without its flag, so it reads Ukrainian there without the Sources server."""
+    from lu_machinery.dispatcher import host_admission
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    monkeypatch.setattr(cli, "_from_cto_seat", lambda _args: True)
+    eligible = []
+
+    def plan(_server, **given):
+        eligible.append(given["eligible"])
+        raise ValueError("planned")
+
+    monkeypatch.setattr(host_admission, "plan_placement", plan)
+    order = ["dispatch", "--agent", "grok", "--model", GROK5, "--mode", "read-only", "--task-id", "trial-1", "--initiator", "claude-cto",
+             "--prompt", "Read x.", "--dry-run"]
+    for extra in ([], ["--ukrainian-trial", "AC-05"]):
+        assert cli.main([*order, *extra]) == 2
+        assert "planned" in capsys.readouterr().err
+    assert eligible == [True, False]
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_dispatch_itself_refuses_the_trial_to_another_seat(capsys):
+    """Defect class: the check of the trial exists, but the dispatch command never asks it."""
+    assert cli.main(["dispatch", "--agent", "grok", "--model", GROK5, "--mode", "read-only", "--task-id", "trial-1",
+                     "--initiator", "claude-infra", "--ukrainian-trial", "AC-05", "--prompt", "Read x.", "--dry-run"]) == 2
+    assert "ukrainian_trial_refused" in capsys.readouterr().err
+
+
+def test_the_dispatcher_projects_the_sources_server_only_for_the_trial(tmp_path):
+    """Defect class: the trial reads Ukrainian without its dictionaries, or every Grok run gets the server."""
+    def argv(**options) -> list[str]:
+        spec = TaskSpec("trial-1", "grok", GROK5, "high", "read-only", tmp_path, tmp_path / "p", tmp_path / "f", options=options)
+        return write_boundary.launcher(spec, Invocation(["/bin/true"], None, {"HOME": str(tmp_path)}, None), tmp_path / "task.json")
+
+    trial, normal = argv(ukrainian_trial="AC-05"), argv()
+    assert trial[trial.index("--sources-mcp") + 1] == "grok" and "--sources-mcp" not in normal
+    (server,) = tomllib.loads(write_boundary.grok_sources_mcp_config())["mcp_servers"].values()
+    assert [server["command"], *server["args"]] == write_boundary.sources_command()

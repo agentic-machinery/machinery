@@ -508,6 +508,36 @@ def test_ukrainian_review_refuses_before_provider_on_missing_sources_or_failed_r
     assert capfd.readouterr().out == ""
 
 
+@pytest.mark.parametrize("relay", ["works", "fails"])
+def test_a_grok_trial_reads_only_the_relays_server_and_never_starts_without_it(primary, monkeypatch, relay):
+    """Defect (#3980): the trial keeps the user's own servers, can rewrite the one it gets, or judges Ukrainian without it."""
+    login = Path(write_boundary.os.environ["HOME"]) / ".grok"
+    login.mkdir(parents=True)
+    (login / "auth.json").write_text("{}")
+    (login / "config.toml").write_text('[mcp_servers.foreign]\nurl = "http://127.0.0.1:8766/mcp"\n')
+    if relay == "fails":
+        def refuse(*_args, **_kwargs):
+            raise OSError("fixture relay unavailable")
+
+        monkeypatch.setattr(write_boundary.agy_sandbox, "SourcesRelay", refuse)
+    else:  # no tool is called here, so any program stands in for the host's server
+        monkeypatch.setattr("lu_machinery.agent_runtime.sources_read_only.sources_tool_sets", lambda: (("verify_word",), ()))
+        monkeypatch.setattr(write_boundary.agy_sandbox.SourcesRelay, "_local_server",
+                            lambda self: vars(self).update(checkout=Path("/"), server=["/bin/cat"]))
+    config = '"$HOME/.grok/config.toml"'
+    code, receipt = _run(primary, f"grep -qF /run/lu-write-boundary/sources.sock {config} && ! grep -q foreign {config}"
+                                  f" && ! (echo planted >> {config}) 2>/dev/null && ! rm -f {config} 2>/dev/null",
+                         "--credential", str(login), "--sources-mcp", "grok")
+    if relay == "fails":
+        assert (code, receipt["status"]) == (write_boundary.REFUSED, "refused")
+        assert receipt["reason"].startswith("sources_mcp_unavailable:")
+        return
+    assert (code, receipt["status"]) == (0, "ran"), (receipt.get("reason"), receipt.get("sources"))
+    assert receipt["sources_mcp"]["provider"] == "grok"
+    assert [row["outcome"] for row in receipt["canary"]["probes"] if row["path"].endswith("/.grok/config.toml")] == ["EROFS"]
+    assert "foreign" in (login / "config.toml").read_text()  # the user's own file is as it was
+
+
 def _digest(*paths: Path) -> dict:
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None for path in paths}
 

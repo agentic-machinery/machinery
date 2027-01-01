@@ -183,11 +183,12 @@ PAGE_BROWSER_INSIDE = Path(_INSIDE, "page-browser")
 _SOURCES_STDIO_INSIDE = "/run/lu-write-boundary/sources-stdio.py"
 # The task-local CODEX_HOME the launcher projects into the run's private scratch, beside its TMPDIR.
 _CODEX_HOME = "codex-home"
-# Cursor reads the relay definition from a read-only file below HOME. Claude receives it in argv,
-# and Codex reads it from its task-local CODEX_HOME.
+# Cursor and Grok read the relay definition from a read-only file below HOME. Claude receives it in argv,
+# and Codex reads it from its task-local CODEX_HOME. Grok gets it only in a Ukrainian trial (#3980).
 _SOURCES_MCP = "sources-mcp.json"
 _CURSOR_MCP_HOME = ".cursor/mcp.json"
-_SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode")
+_GROK_MCP_HOME = ".grok/config.toml"
+_SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode", "grok")
 # A read-only route's egress proxy answers GET reads of the Monitor API's read routes (``agy_sandbox.MONITOR_READS``,
 # #2468) only when this says so; read-only AGY's own boundary always does. The journal covers every registered
 # project, private ones included, so only the Claude and Codex subscription logins read it: never their API-key
@@ -294,6 +295,12 @@ def cursor_sources_mcp_config() -> str:
     command, *args = sources_command()
     config = {"mcpServers": {_CURSOR_SOURCES_SERVER: {"type": "stdio", "command": command, "args": args}}}
     return json.dumps(config, indent=2) + "\n"
+
+
+def grok_sources_mcp_config() -> str:
+    """Grok's task-local ``config.toml``, which names only the Sources relay: the user's own is no layer of the run."""
+    command, *args = sources_command()
+    return f"[mcp_servers.{_CURSOR_SOURCES_SERVER}]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n"
 
 
 def _interpreter_root() -> Path:
@@ -627,6 +634,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if (spec.mode == "read-only" and not savant and (placed_agy or spec.agent in _SOURCES_MCP_ROUTES)
+            and (spec.agent != "grok" or spec.options.get("ukrainian_trial"))
             and (placement_launch is None or agy_sandbox.placed_sources_required(spec.agent, spec.options))):
         argv += ["--sources-mcp", spec.agent]
     if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
@@ -2270,7 +2278,8 @@ class _Boundary:
             ):
                 raise Refused("placement_sources_projection_invalid")
         else:
-            sources_required = is_ukrainian_content_task(record) if opencode else is_ukrainian_review(record)
+            sources_required = (is_ukrainian_content_task(record) if opencode
+                                else is_ukrainian_review(record) or self.args.sources_mcp == "grok")
             retain_sources = sources_required
         if sources_required and (self.args.sources_mcp is None or self.args.no_sources_relay
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
@@ -2421,7 +2430,7 @@ class _Boundary:
         slot_mounts, slot_env = self._test_slots(boundary) if not snapshot_only else ([], {})
         if slot_mounts:
             restores.append(test_slots._default_pool())
-        sources_mcp = self._cursor_sources_mcp(boundary, home)
+        sources_mcp = self._home_sources_mcp(boundary, home)
         if sources_mcp is not None:
             restores.append(sources_mcp)
         cursor_config = self._cursor_permissions()
@@ -2581,7 +2590,7 @@ class _Boundary:
             argv += ["--bind", str(codex_home), str(codex_home),
                      "--ro-bind", str(codex_home / "config.toml"), str(codex_home / "config.toml")]
         if sources_mcp is not None:
-            # Cursor reads it from HOME; the definition stays read-only there.
+            # Cursor and Grok read it from HOME; the definition stays read-only there.
             argv += ["--ro-bind", str(boundary / _SOURCES_MCP), str(sources_mcp)]
         # No GitHub credential is readable inside (PUBLISH-CRED-1113): the host login's known stores are empty.
         for path in _github_credential_paths(home):
@@ -3083,14 +3092,15 @@ class _Boundary:
         self.receipt["test_slots"] = {"bound": False, "reason": "canary_unproven"}
         return mounts, settings
 
-    def _cursor_sources_mcp(self, boundary: Path, home: Path) -> Path | None:
-        """Stage Cursor's read-only Sources configuration and return its mount point."""
-        if self.args.sources_mcp != "cursor":
+    def _home_sources_mcp(self, boundary: Path, home: Path) -> Path | None:
+        """Stage the read-only Sources configuration that Cursor or Grok reads from HOME and return its mount point."""
+        provider = self.args.sources_mcp
+        if provider not in ("cursor", "grok"):
             return None
-        config = cursor_sources_mcp_config().encode()
+        config = (cursor_sources_mcp_config() if provider == "cursor" else grok_sources_mcp_config()).encode()
         _write_private(boundary / _SOURCES_MCP, config, 0o600)
-        self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}  # not-a-parameter: MCP receipt format
-        return home / _CURSOR_MCP_HOME
+        self.receipt["sources_mcp"] = {"provider": provider, "config_sha256": hashlib.sha256(config).hexdigest()}  # not-a-parameter: MCP receipt format
+        return home / (_CURSOR_MCP_HOME if provider == "cursor" else _GROK_MCP_HOME)
 
     def _cursor_build(self, executable: str) -> str:
         """Identify the ``cursor-agent`` build this run starts, record it, refuse one the run may not use, and return
@@ -3322,6 +3332,8 @@ class _Boundary:
             probes.append({"op": "write_open", "path": str(home / _CURSOR_MCP_HOME), "expect_any": ["EROFS"]})
             # A read-only Cursor run's permission profile is present where Cursor reads it.
             probes.append({"op": "stat", "path": str(home / _CURSOR_CLI_CONFIG_HOME), "expect_any": ["OK"]})
+        if self.args.sources_mcp == "grok":
+            probes.append({"op": "write_open", "path": str(home / _GROK_MCP_HOME), "expect_any": ["EROFS"]})
         return probes
 
     def _report(self, descriptor: int) -> list | None:
