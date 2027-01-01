@@ -172,7 +172,7 @@ def orchestrator_identity(
     if not already_admitted:
         from lu_machinery.dispatcher.checks import check_coordinator_model
 
-        check_coordinator_model(agent, model or "")
+        check_coordinator_model(agent, model or "", area_id)
     return OrchestratorIdentity(stream=stream, lane=session_epic, session_epic=session_epic, slot=candidate_slot)
 
 # LU_SENSE_PROOF_DIR is a host path with no secret in the name; pack-verify reads the proofs inside it.

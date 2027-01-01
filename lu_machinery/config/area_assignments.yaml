@@ -128,6 +128,7 @@ assignments:
       - claude-kube-dojo
       - codex-kube-dojo
       - gemini-kube-dojo
+      - grok-kube-dojo
   videos:
     driver_agent_type: infra-orchestrator
     slots:

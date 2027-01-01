@@ -226,6 +226,7 @@ def normalize_usage(usage: object, *, harness: str | None = None) -> NormalizedU
     - Claude: ``input_tokens`` is exclusive of ``cache_creation_input_tokens`` and
       ``cache_read_input_tokens``; uncached input = ``input_tokens + cache_creation_input_tokens``;
       total input = ``uncached_input + cache_read_input_tokens``.
+    - Grok: one row of counters per model, in camel case, with the meaning of Claude's.
     - AGY: ``input_tokens`` is exclusive of ``cache_read_tokens``; total input =
       ``input_tokens + cache_read_tokens``; output = ``output_tokens + thinking_tokens``.
     """
@@ -237,6 +238,15 @@ def normalize_usage(usage: object, *, harness: str | None = None) -> NormalizedU
         reason_code = re.sub(r"[^a-z0-9_]+", "_", unknown_reason.strip().lower()).strip("_") or "unknown"
         status = "invalid" if reason_code == "malformed_cost_report" else "missing"
         return NormalizedUsage(None, None, None, None, None, "absent", status, f"claude_{reason_code}")
+
+    rows = list(usage.values())
+    if all(isinstance(row, Mapping) and "inputTokens" in row for row in rows):
+        names = {"inputTokens": "input_tokens", "cacheReadInputTokens": "cache_read_input_tokens",
+                 "cacheCreationInputTokens": "cache_creation_input_tokens", "outputTokens": "output_tokens"}
+        # A counter that one model lacks is unknown for the run. The CLI leaves out cache creation when there is none.
+        usage = {ours: sum(row[theirs] for row in rows) for theirs, ours in names.items()
+                 if all(_valid_count(row.get(theirs)) is not None for row in rows)}
+        return _normalize_claude_usage(usage)
 
     provider = _detect_usage_harness(usage, harness)
     if provider is None:
@@ -395,7 +405,7 @@ def _normalize_agy_usage(usage: Mapping[str, Any]) -> NormalizedUsage:
 
 
 def coordinator_family(model: str | None) -> str:
-    """Map a concrete coordinator model ID into the owner's Sol / Opus / Neon comparison families."""
+    """Map a concrete coordinator model ID into the owner's Sol / Opus / Neon comparison families, or Grok's (on trial, #3980)."""
     if not isinstance(model, str) or not model or model == "unknown":
         return "unknown"
     folded = model.strip().casefold()
@@ -405,6 +415,8 @@ def coordinator_family(model: str | None) -> str:
         return "opus"
     if re.search(r"(?:^|[^a-z0-9])neon(?:$|[^a-z0-9])", folded):
         return "neon"
+    if re.search(r"(?:^|[^a-z0-9])grok", folded):
+        return "grok"
     return "other"
 
 

@@ -376,6 +376,8 @@ def _validate_orchestrator_seats(raw: Any, models: dict[str, Any], catalog: dict
         if "session_models" in seat:
             for model in _require_string_list(seat["session_models"], f"orchestrator_seats.{seat_name}.session_models"):
                 _require_active_execution_model(models, model, f"orchestrator_seats.{seat_name}.session_models")
+        if "areas" in seat:
+            _require_string_list(seat["areas"], f"orchestrator_seats.{seat_name}.areas")
 
         if seat_name == "cursor":
             model_id = seat["model_id"]

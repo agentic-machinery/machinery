@@ -188,10 +188,14 @@ def _normalize_native_claude_alias(agent: str, model: str, catalog: dict[str, An
     return resolved
 
 
-def check_coordinator_model(agent: str, model: str) -> None:
+def check_coordinator_model(agent: str, model: str, area: str) -> None:
     """Authorize a new turn at stream entry, before the general workspace-write checks."""
     catalog = load_current_model_catalog()
-    seat = catalog["orchestrator_seats"].get(agent, {}).get("model_id")
+    row = catalog["orchestrator_seats"].get(agent, {})
+    seat = row.get("model_id")
+    if area not in row.get("areas", [area]):
+        raise ValueError(f"orchestrator_area_refused: {agent} coordinates only {', '.join(row['areas'])}, not {area} "
+                         f"(model catalog orchestrator_seats.{agent}.areas)")
     family = catalog["models"].get(seat, {}).get("family")
     transport = "agy" if agent == "agy" else f"native_{agent}"
     identity = canonical_model_id(_normalize_native_claude_alias(agent, model, catalog), catalog)
@@ -309,7 +313,8 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
     found = next((path for path in named if _ukrainian_path(path, trees)), None) or next(
         (path for path in changed if _ukrainian_path(path, trees, folders=False)), None)
     found = found or (f"--page {options['page']}" if options.get("page") else None)
-    if trees and options.get("mode") == "workspace-write" and not options.get("owned_path"):
+    # A coordinator turn names no path: it writes no product change, and settlement fails one that did.
+    if trees and options.get("mode") == "workspace-write" and not (options.get("owned_path") or options.get("stream")):
         found = found or "without --owned-path the run may write anywhere in this repository"
     # The routing table takes a family for a kind of job too, with either spelling.
     marked = any(str(name or "").strip().casefold().startswith("ukrainian") for name in (kind, options.get("research_task_family")))
@@ -318,6 +323,15 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
     where = f" ({found})" if found is not None else ""
     raise ValueError(f"GROK_UKRAINIAN_REFUSED: no Grok model writes, reviews or judges Ukrainian content{where}. "
                      "Use a seat of the Ukrainian route (agents_extensions/shared/rules/model-assignment.md, #3980)")
+
+
+def check_grok_order(model: str | None, repo: Path, head: str, options: dict, *, kind: object = None) -> None:
+    """Refuse a Ukrainian task that a Grok run orders, whatever model would do it: to order it is to judge it (#3980)."""
+    try:
+        check_grok_language(model, options, kind=kind)
+        check_grok_start(model, repo, head, options)
+    except ValueError as exc:
+        raise ValueError(f"{exc}. A Grok run gave this order") from None
 
 
 def check_grok_start(model: str | None, repo: Path, head: str, options: dict) -> None:

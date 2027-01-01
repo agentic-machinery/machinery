@@ -19,6 +19,7 @@ Excluded candidates can appear in a ladder; membership never grants admission.
 | agy | gemini-4-hydrogen | medium | gemini-4-hydrogen | medium |
 | claude | claude-opus-5-6 | high | gpt-6.2-sol | high |
 | codex | gpt-6.2-sol | high | gpt-6.2-sol | high |
+| grok | xai-grok5 | low | gpt-6.2-sol | high |
 
 ## Review ladders
 

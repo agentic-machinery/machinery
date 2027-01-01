@@ -771,6 +771,14 @@ def test_coordinator_shifts_distinguish_known_zero_absent_cache_and_incomplete_c
     assert (claude_interrupted.input_tokens, claude_interrupted.uncached_input_tokens,
             claude_interrupted.output_tokens, claude_interrupted.usage_status) == (None, None, None, "missing")
 
+    grok_row = {"inputTokens": 300, "outputTokens": 50, "cacheReadInputTokens": 1000, "modelCalls": 2}
+    grok_two = csr.normalize_usage({"made-up-report": grok_row, "made-up-helper": grok_row}, harness="grok")
+    assert (grok_two.input_tokens, grok_two.cache_read_tokens, grok_two.output_tokens) == (2600, 2000, 100)
+    assert grok_two.usage_status == "complete"
+    grok_unknown = csr.normalize_usage({"made-up-report": grok_row, "made-up-helper": {"inputTokens": 1}}, harness="grok")
+    assert (grok_unknown.cache_read_tokens, grok_unknown.output_tokens) == (None, None)  # unknown, not the other model's
+    assert (csr.coordinator_family("xai-grok5"), csr.coordinator_family("made-up")) == ("grok", "other")
+
     agy_zero = csr.normalize_usage({"input_tokens": 300, "cache_read_tokens": 0, "output_tokens": 50}, harness="agy")
     assert (agy_zero.input_tokens, agy_zero.uncached_input_tokens, agy_zero.cache_read_tokens,
             agy_zero.cache_attribution, agy_zero.usage_status) == (300, 300, 0, "known_zero", "complete")

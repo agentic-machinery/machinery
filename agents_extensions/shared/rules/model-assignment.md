@@ -7,6 +7,7 @@ Fable (5.1, 5.2) is not routed.
 **Grok 5 (`xai-grok5`, #3980)** does coding, second reviews of code and infrastructure, research, recon and advice,
 and sits on the council. It is refused until its name is entered in the catalog ([runbook](../../../docs/runbooks/grok-5.md)).
 It runs at `medium` for all writing and coding, hard and accountable code too, and at `high` for reviews, advice and council.
+As a coordinator it runs at `low`, on trial in KubeDojo only, for English parts ([trial](../../../docs/runbooks/grok-5.md#coordinator-on-trial)).
 It never writes, reviews or judges Ukrainian language, culture or heritage content; the one exception is the CTO's
 read-only trial in that runbook. Every model id with `fast` in it is refused, on the Grok program and on Cursor.
 Grok 4.7 and older are refused.
@@ -662,6 +663,7 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
   | **claude** | `claude-opus-5-6` @ high (#3160; `lu_machinery/config/driver_lanes.json` names each lane's model). Opus 5.6 executes hard Claude-lane coding, architecture, and deep code review where relevant | **`gpt-6.2-sol` @ high** (driver/coding execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | Escalation is CROSS-FAMILY: Claude is a target, not an escalator. Opus 5.6 and GPT-6.3 Astra take advice (#2542). Driving confers no review or approval authority; resolve Ukrainian reviews with the `ukrainian` profile, which can pick native Opus with Sources |
   | **codex** | `gpt-6.2-sol` @ high for stream drivers. Native `cto` uses `gpt-6.3-astra` @ high after trial and cutover approval (#2570). | **`gpt-6.2-sol` @ high** (driver/coding/bounded-envelope execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | GPT-6.2 Sol orchestrates, codes everyday work and handles Luna bounded envelopes (#9275); GPT-6.3 Astra @ high writes complex or accountable code and content (#2630) and takes general advice, tough problems/design and council duties (#2542; falls back to `gpt-6.2-sol` @ high when unavailable, never `gpt-6.2-astra`). Luna @ high scouts. Never co-owns a live lease |
   | **agy** | `gemini-4-hydrogen-medium` | `gemini-4-hydrogen-medium` | Certified pin through `start-gemini-driver.sh`. |
+  | **grok** | `xai-grok5` @ low, once open | **`gpt-6.2-sol` @ high** | On trial: KubeDojo only, English parts only, by turns that the CTO starts ([Grok 5](../../../docs/runbooks/grok-5.md#coordinator-on-trial)) |
 
   <!-- fleet-roster-projection:begin orchestrator_seats -->
   | seat | model_id | effort | escalate_model_id | escalate_effort |
@@ -669,6 +671,7 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
   | agy | gemini-4-hydrogen | medium | gemini-4-hydrogen | medium |
   | claude | claude-opus-5-6 | high | gpt-6.2-sol | high |
   | codex | gpt-6.2-sol | high | gpt-6.2-sol | high |
+  | grok | xai-grok5 | low | gpt-6.2-sol | high |
   <!-- fleet-roster-projection:end orchestrator_seats -->
   *The projection lists only `orchestrator_seats`.*
 

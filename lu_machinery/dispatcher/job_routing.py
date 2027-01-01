@@ -75,9 +75,9 @@ def _identity(agent: str, model: str, catalog: dict) -> str | None:
 
 
 def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | None:
-    """The one effort of a Grok run that writes, advises, votes or reviews; for other reading the default (#3980).
+    """The one effort of a Grok run that writes, coordinates, advises, votes or reviews; for other reading the default (#3980).
 
-    Writing has the route's own effort under every label. A reading job with an effort of its own in the table keeps
+    Writing has the route's own effort under every label, a coordinator turn its own low one. A reading job with an effort of its own in the table keeps
     it, by its label or by its facts. Another effort is refused there, never mapped. A model without a row keeps what
     the caller gave: admission refuses it by name later.
     """
@@ -86,15 +86,19 @@ def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | 
     given = str(task["effort"]) if task.get("effort") else None
     if route is None:
         return given
-    writes = task.get("mode") == "workspace-write"
+    turn = bool(task.get("stream"))  # dispatch runs a coordinator turn in write mode
+    writes = task.get("mode") == "workspace-write" and not turn
     special = route.get("efforts", {})
     # A label, a family and a role can name different jobs. Any of them that has its own effort decides.
     roles = {"advice": "advice", "council": "council", "review": "code_review"}
     signs = (kind, infer_kind(task, table["jobs"]), *(roles.get(role) for role in sorted(dispatch_roles(task))))
+    if turn:
+        signs = (infer_kind({**task, "mode": "orchestrator"}, table["jobs"]),)
     own = None if writes else next((special[name] for name in signs if name in special), None)
     wanted = str(own or route["effort"])
     if given not in (None, wanted) and (writes or own):
-        raise ValueError(f"grok_effort_refused: {'writing and coding' if writes else 'reviews, advice and council'} run "
+        what = "writing and coding" if writes else "coordinator turns" if turn else "reviews, advice and council"
+        raise ValueError(f"grok_effort_refused: {what} run "
                          f"at --effort {wanted} on this model, not {given} (config/job_routing.yaml, #3980)")
     return given or wanted
 

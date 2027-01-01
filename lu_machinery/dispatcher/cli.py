@@ -927,7 +927,7 @@ def _parent_linkage(task_id: str, queued_by: str | None = None, seat: Seat | Non
     it queued while it was live (``queued_by``: that run of it) still starts. A child of any other running
     task names that task's run nonce.
     """
-    from lu_machinery.dispatcher import ownership, store
+    from lu_machinery.dispatcher import checks, ownership, store
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
     if seat is not None:
@@ -948,6 +948,8 @@ def _parent_linkage(task_id: str, queued_by: str | None = None, seat: Seat | Non
                          "is an orchestrator turn is unknown") from None
     if record is None:
         return fields
+    if checks._is_grok(record.get("model")):
+        fields["parent_model"] = record["model"]  # its orders are judged too (checks.check_grok_order)
     status = record.get("status")
     running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
     if stream is not None:
@@ -1617,6 +1619,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         queued_by = None if submission is None else submission.turn
         linkage = _parent_linkage(task_id, queued_by, ordering_seat)
         author_span = linkage.pop("review_author_span", None)
+        ordering_model = linkage.pop("parent_model", None)
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
             refusal_context["review_author_span"] = author_span
         linkage.update(refusal_context)  # the hold publishes its linkage, the record copies it
@@ -2028,6 +2031,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
         if agent == "grok":
             checks.check_grok_start(args.model, repo, sha, {**vars(args), "page": page_label})
+        checks.check_grok_order(ordering_model, repo, sha, {**vars(args), "page": page_label}, kind=observation["kind"])
     push_gate = None
     if args.mode == "workspace-write" and placement_config.push_gates is not None:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
