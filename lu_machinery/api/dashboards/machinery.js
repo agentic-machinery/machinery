@@ -2020,7 +2020,7 @@
         kind: "subscription",
         pool: acct.pool || "",
         account: acct.account || acct.pool || "Unknown",
-        watchOnly: acct.watch_only === true,
+        watchOnly: acct.watch_only === true || acct.pool === "grok", // not-a-parameter: UI watch-only display flag
         reading: {
           status: readingStatus,
           ageS: baseAge,
