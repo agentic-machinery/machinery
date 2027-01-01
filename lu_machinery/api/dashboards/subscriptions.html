@@ -136,7 +136,7 @@ function accountState(row, now) {
   const side = isSidePool(row), offset = side ? 4 : 0;
   const outServers = row.signIn?.state === "ok" && Array.isArray(row.signIn.servers)
     ? row.signIn.servers.filter(s => s.loggedIn === false || Boolean(reportedDate(s.expiresAt)?.getTime() <= now)) : [];
-  if (outServers.length) return {word: "signed out", cls: "is-signed-out", tier: side ? 0.5 : 0, sortAt: 0, outServers};
+  if (outServers.length && !row.watchOnly) return {word: "signed out", cls: "is-signed-out", tier: side ? 0.5 : 0, sortAt: 0, outServers};
   if (row.exhausted || row.verdict === "used_up") return {word: "runs out", cls: "is-runs-out", tier: 1 + offset, sortAt: 0, outServers};
   if (row.verdict === "too_fast") return {word: "runs out", cls: "is-runs-out", tier: 2 + offset, sortAt: reportedDate(row.runsOutAt)?.getTime() ?? Infinity, outServers};
   if (row.verdict === "ok" || row.verdict === "too_slow") return {word: "lasts", cls: "is-lasts", tier: 4 + offset, sortAt: Infinity, outServers};
@@ -226,11 +226,12 @@ function accountDetails(row, now, boundS, receivedAt) {
     signInLines = si.servers.map(s => {
       const pre = s.server ? `${serverLabel(s.server)} · ` : "", exp = reportedDate(s.expiresAt);
       const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
-      if (exp && exp.getTime() <= now) { anyOut = true; return {text: `${pre}signed out · ended ${plainRelative(s.expiresAt, now)}`, tone: "is-signed-out"}; }
-      if (s.loggedIn === false) { anyOut = true; return {text: `${pre}signed out`, tone: "is-signed-out"}; }
+      const outTone = row.watchOnly ? "muted" : "is-signed-out", unkTone = row.watchOnly ? "muted" : "is-unknown";
+      if (exp && exp.getTime() <= now) { anyOut = true; return {text: `${pre}signed out · ended ${plainRelative(s.expiresAt, now)}`, tone: outTone}; }
+      if (s.loggedIn === false) { anyOut = true; return {text: `${pre}signed out`, tone: outTone}; }
       const ends = exp ? ` · ${plainIn((exp.getTime() - now) / 1000)}` : "";
       if (s.loggedIn !== true && s.reasonCode === "not_checked") { anyNotChecked = true; return {text: `${pre}not checked`, tone: "muted"}; }
-      if (s.loggedIn !== true) { anyUnk = true; return {text: `${pre}unknown${why}${ends}`, tone: "is-unknown"}; }
+      if (s.loggedIn !== true) { anyUnk = true; return {text: `${pre}unknown${why}${ends}`, tone: unkTone}; }
       return {text: `${pre}signed in${why}${ends}`, tone: "is-lasts"};
     });
     signInShort = anyOut ? "signed out" : anyUnk ? "unknown" : anyNotChecked ? "not checked" : "signed in";

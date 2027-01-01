@@ -4188,6 +4188,8 @@ def _pace_sign_in(
     logins_state: str,
     now: datetime,
     server_rows: list[Mapping[str, Any]] | None = None,
+    *,
+    watch_only: bool = False,
 ) -> dict[str, Any]:
     peers: list[dict[str, Any]] = []
     peer_problem = False
@@ -4214,7 +4216,7 @@ def _pace_sign_in(
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
         if peers:
             result = {**result, "servers": peers}
-            if peer_problem:
+            if peer_problem and not watch_only:
                 result["problem"] = True
         return result
 
@@ -4240,7 +4242,7 @@ def _pace_sign_in(
             "status": "signed_out",
             "logged_in": False,
             "expires_at": None,
-            "problem": True,
+            "problem": not watch_only,
             "reason": str(login_row.get("reason_code") or "signed_out"),
         })
     if logged_in is not True:
@@ -4436,7 +4438,8 @@ def compute_account_pace(
         reading_reason=reading_reason,
         now=now,
     )
-    sign_in = _pace_sign_in(account, login_row, logins_state, now, server_rows=server_login_rows)
+    watch_only = subscriptions.is_watch_only(account)
+    sign_in = _pace_sign_in(account, login_row, logins_state, now, server_rows=server_login_rows, watch_only=watch_only)
 
     weekly = panel_values.mapping(row.get("weekly"))
     verdict = panel_values.mapping(pool_state)
@@ -4694,7 +4697,7 @@ def compute_account_pace(
         "pool": pool,
         "account": account,
         "provider": provider,
-        "watch_only": subscriptions.is_watch_only(account),
+        "watch_only": watch_only,
         "verdict": acct_verdict["verdict"],
         "verdict_label": acct_verdict["verdict_label"],
         "word": word,

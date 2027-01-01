@@ -612,7 +612,7 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
         "agents_used_pct": 20.0, "bot_and_others_used_pct": 25.0,
         "estimated": True, "source": "pool_burn_attribution", "reason": None,
     }
-    # An unmeasured/live run makes the shares unknown, never zero.
+    # An unmeasured/live run or an unreadable task record (ordinary or batch scan) makes shares unknown, never zero.
     (tasks_dir / "grok-run-2.json").write_text(json.dumps({
         "task_id": "grok-run-2", "run_nonce": "n2", "agent": "grok", "model": "xai-grok5",
         "status": "running", "started_at": _iso(_NOW - timedelta(minutes=10)),
@@ -620,7 +620,20 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
     unk = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")
     assert (unk["shared_use"]["status"], unk["shared_use"]["agents_used_pct"], unk["shared_use"]["bot_and_others_used_pct"]) == (
         "unknown", None, None)
-    # Render both Home (machinery.js) and Subscriptions (subscriptions.html) for known shares, unknown shares & sign-ins.
+    from contextlib import nullcontext
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    bad_dir = tmp_path / "bad_tasks"
+    bad_dir.mkdir()
+    (bad_dir / "corrupt.json").write_text("{not json", encoding="utf-8")
+    for ctx_mgr in (nullcontext(), CollectorTaskBatch(CollectorTaskIndex(bad_dir, lambda r: r)).use()):
+        with ctx_mgr:
+            bad = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=bad_dir)["accounts"] if r["pool"] == "grok")
+            assert (bad["shared_use"]["status"], bad["shared_use"]["agents_used_pct"], bad["shared_use"]["bot_and_others_used_pct"]) == ("unknown", None, None)
+    signed_out = {"state": "ok", "accounts": [{"account": "Grok", "logged_in": False, "reason_code": "grok_not_logged_in"}], "servers": []}
+    assert next(r for r in state_router.build_pace_snapshot(now=_NOW, logins=signed_out, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")["sign_in"]["problem"] is True
+    monkeypatch.setattr(subscriptions, "grok_is_open", lambda: False)
+    assert next(r for r in state_router.build_pace_snapshot(now=_NOW, logins=signed_out, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")["sign_in"]["problem"] is False
+    # Render both Home (machinery.js) and Subscriptions (subscriptions.html) for shares, stale rows, reserve=0 & sign-ins.
     script = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
 const Machinery = require(process.argv[1]), subsHtml = fs.readFileSync(process.argv[2], "utf8");
@@ -640,15 +653,26 @@ for (const html of [Machinery.renderPaceTable(unkPace, rd, at), renderAccounts(u
   assert.match(html, /Grok bot and others.*unknown/);
   assert.doesNotMatch(html, /Our agents: 0\s*%|Grok bot and others.*~0\s*%/);
 }
-// With owner_reserve_pct 0, omit the reserve text cleanly with no trailing separator gap.
+const staleRow = {...pace.accounts[0], reading: {status: "stale", read_at: now, age_s: 3600}};
+const staleHome = Machinery.renderPaceTable({...pace, accounts: [staleRow]}, rd, at);
+assert.match(staleHome, /Our agents: unknown/);
+assert.match(staleHome, /Grok bot and others: unknown \(estimate\)/);
+assert.match(staleHome, /15% reserved for Grok bot/);
 const zeroRes = {...pace.accounts[0], owner_reserve_pct: 0, shared_use: {...pace.accounts[0].shared_use, owner_reserve_pct: 0}};
 for (const html of [Machinery.renderPaceTable({...pace, accounts: [zeroRes]}, rd, at), renderAccounts({...pace, accounts: [zeroRes]}, rd, at)]) {
   assert.doesNotMatch(html, /reserve|·\s*</i);
 }
-// Sign-in counts Grok once watch_only is false, and renders not_checked without flagging an error.
-const outLogins = {accounts: [{account: "Grok", logged_in: false}]};
-assert.equal(Machinery.summarizeSubscriptions({providers: [{accounts: [{account: "Grok bot", watch_only: true}]}]}, outLogins).signedOut, 0);
-assert.equal(Machinery.summarizeSubscriptions({providers: [{accounts: [{account: "Grok bot", watch_only: false}]}]}, outLogins).signedOut, 1);
+// Live sign-out rendering: problem only when watch_only is explicitly false (not true or absent), and not_checked is muted.
+const outSi = {status: "signed_out", logged_in: false, reason: "grok_not_logged_in", problem: true};
+const openOut = {...pace.accounts[0], watch_only: false, sign_in: outSi};
+const closedOut = {...pace.accounts[0], watch_only: true, shared_use: null, sign_in: {...outSi, problem: false}};
+const {watch_only: _drop, ...absentOut} = closedOut;
+assert.match(Machinery.renderPaceTable({...pace, accounts: [openOut]}, rd, at), /⚠ SIGNED OUT/);
+assert.match(renderAccounts({...pace, accounts: [openOut]}, rd, at), /is-signed-out/);
+for (const nonOpen of [closedOut, absentOut]) {
+  assert.doesNotMatch(Machinery.renderPaceTable({...pace, accounts: [nonOpen]}, rd, at), /⚠|class="acct-signin-line bad"/);
+  assert.doesNotMatch(renderAccounts({...pace, accounts: [nonOpen]}, rd, at), /is-signed-out/);
+}
 const ncRow = {...pace.accounts[0], sign_in: {status: "not_checked", logged_in: null, reason: "not_checked"}};
 assert.match(Machinery.renderPaceTable({...pace, accounts: [ncRow]}, rd, at), /not checked/);
 assert.match(renderAccounts({...pace, accounts: [ncRow]}, rd, at), /not checked/);

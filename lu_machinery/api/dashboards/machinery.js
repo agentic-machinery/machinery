@@ -2039,7 +2039,7 @@
         kind: "subscription",
         pool: acct.pool || "",
         account: acct.account || acct.pool || "Unknown",
-        watchOnly: acct.watch_only === true,
+        watchOnly: acct.watch_only === true || (acct.account === "Grok bot" && acct.watch_only !== false),
         ownerReservePct,
         sharedUse,
         reading: {
@@ -2102,13 +2102,6 @@
   function renderAccountWeeklyCell(row) {
     if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") return text("credit only", "muted");
-    if (row.reading.status === "stale") return text("stale", "warn");
-    if (row.reading.status === "missing") return text("no reading", "bad");
-    if (row.resetPassed) return text("awaiting reading", "warn");
-    if (!validPct(row.leftPct)) return text("unknown", "warn");
-    const leftText = row.leftPct > 0 && row.leftPct < 1 ? "under 1% left" : `${Math.round(row.leftPct)}% left`;
-    const shouldText = validPct(row.shouldBeLeftPct) ? `should be ${Math.round(row.shouldBeLeftPct)}%` : "target unknown";
-    const behind = validPct(row.shouldBeLeftPct) && row.leftPct < row.shouldBeLeftPct - 1;
     let sharedHtml = "";
     if (row.sharedUse) {
       const su = row.sharedUse;
@@ -2120,6 +2113,14 @@
       sharedHtml = `<div class="acct-sub muted">${escapeHtml(topParts.join(" · "))}</div>`
         + `<div class="acct-sub muted">${escapeHtml(`${agentsTxt} · ${botTxt}`)}</div>`;
     }
+    const statusCell = (label, cls) => sharedHtml ? td(`<div class="acct-main ${cls}">${escapeHtml(label)}</div>${sharedHtml}`, "num") : text(label, cls);
+    if (row.reading.status === "stale") return statusCell("stale", "warn");
+    if (row.reading.status === "missing") return statusCell("no reading", "bad");
+    if (row.resetPassed) return statusCell("awaiting reading", "warn");
+    if (!validPct(row.leftPct)) return statusCell("unknown", "warn");
+    const leftText = row.leftPct > 0 && row.leftPct < 1 ? "under 1% left" : `${Math.round(row.leftPct)}% left`;
+    const shouldText = validPct(row.shouldBeLeftPct) ? `should be ${Math.round(row.shouldBeLeftPct)}%` : "target unknown";
+    const behind = validPct(row.shouldBeLeftPct) && row.leftPct < row.shouldBeLeftPct - 1;
     return td(`<div class="acct-main${behind ? " warn" : ""}">${escapeHtml(leftText)}</div>`
       + `<div class="acct-sub muted">${escapeHtml(shouldText)}</div>${sharedHtml}`, "num");
   }
@@ -2257,11 +2258,12 @@
       const exp = accountReportedDate(s.expiresAt);
       const ended = Boolean(exp && exp.getTime() <= now);
       const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
-      if (ended) return [`⚠ ${prefix}SIGNED OUT · ended ${relative(s.expiresAt)}`, "bad"];
-      if (s.loggedIn === false) return [`⚠ ${prefix}SIGNED OUT`, "bad"];
+      const warn = !row.watchOnly, badCls = warn ? "bad" : "muted", warnMark = warn ? "⚠ " : "";
+      if (ended) return [`${warnMark}${prefix}SIGNED OUT · ended ${relative(s.expiresAt)}`, badCls];
+      if (s.loggedIn === false) return [`${warnMark}${prefix}SIGNED OUT`, badCls];
       const ends = exp ? ` · ${formatAccountTimeLeft((exp.getTime() - now) / 1000)}` : "";
       if (s.loggedIn !== true && s.reasonCode === "not_checked") return [`${prefix}not checked`, "muted"];
-      if (s.loggedIn !== true) return [`⚠ ${prefix}unknown${why}${ends}`, "bad"];
+      if (s.loggedIn !== true) return [`${warnMark}${prefix}unknown${why}${ends}`, badCls];
       const daysLeft = exp ? (exp.getTime() - now) / 86400000 : Infinity;
       const cls = daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok";
       const mark = daysLeft < 7 ? "⚠ " : "";

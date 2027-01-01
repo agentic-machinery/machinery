@@ -745,14 +745,43 @@ def grok_shared_use(
         return _result("unknown", None, None, None, "stale_reading" if reading.get("status") == "stale" else "no_reading")
     window_start = _moment((pool_state or {}).get("window_started_at")) or (
         reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
-    if tasks_dir is None or not tasks_dir.is_dir():
-        return _result("unknown", used, None, None, "tasks_unavailable")
     from lu_machinery.agent_identity import normalize_seat  # noqa: PLC0415
 
-    from . import pool_burn_attribution  # noqa: PLC0415  # lazy-ok: avoid import cycle
+    from . import pool_burn_attribution as pba  # noqa: PLC0415  # lazy-ok: avoid import cycle
 
     try:
-        records = pool_burn_attribution.window_records(tasks_dir, window_start, read_at)
+        if tasks_dir is None or not tasks_dir.is_dir():
+            return _result("unknown", used, None, None, "tasks_unavailable")
+        batch = pba.collector_task_batch(tasks_dir)
+        paths: list[Path] = []
+        if batch is not None:
+            for listing in batch.directories().values():
+                if listing.failures or listing.moving or listing.stranded or any(
+                        isinstance(v.data, str) for v in listing.files.values()):
+                    return _result("unknown", used, None, None, "tasks_unreadable")
+                paths.extend(p for p, v in listing.files.items()
+                             if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
+        else:
+            scan_errors: list[OSError] = []
+            for path in pba.iter_task_records(tasks_dir, include_archive=True,
+                                              on_error=lambda _p, exc: scan_errors.append(exc), report_non_regular=True):
+                if path.parent.name == pba.ARCHIVE_DIR_NAME and path.stat().st_mtime < window_start.timestamp():
+                    continue
+                listed = pba.read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
+                if listed is not None and pba._in_window(listed, window_start, read_at):
+                    paths.append(path)
+            if scan_errors:
+                return _result("unknown", used, None, None, "tasks_unreadable")
+        found: dict[tuple[str, str], dict[str, Any]] = {}
+        for path in paths:
+            record = pba.read_listed_task_record(path, tasks_dir=tasks_dir)
+            if record is None:
+                return _result("unknown", used, None, None, "tasks_unreadable")
+            st = record.get("status")
+            if pba._in_window(record, window_start, read_at) and (
+                    pba._run(record) not in found or not (isinstance(st, str) and st in pba._ACTIVE)):
+                found[pba._run(record)] = record
+        records = list(found.values())
     except (OSError, ValueError, RuntimeError):
         return _result("unknown", used, None, None, "tasks_unreadable")
     runs: dict[str, dict[str, Any]] = {}
@@ -761,11 +790,11 @@ def grok_shared_use(
             continue
         started = _moment(record.get("started_at"))
         status = record.get("status")
-        active = isinstance(status, str) and status in pool_burn_attribution._ACTIVE
+        active = isinstance(status, str) and status in pba._ACTIVE
         finished = None if active else _moment(record.get("finished_at"))
         if started is None or started > read_at or (finished is not None and finished <= window_start):
             continue
-        counts = pool_burn_attribution.usage_counts(record.get("usage"), pool_burn_attribution._harness(record))
+        counts = pba.usage_counts(record.get("usage"), pba._harness(record))
         tokens = counts.total if counts is not None and counts.output is not None and (counts.total or 0) > 0 else None
         runs[f"{record.get('task_id')}:{record.get('run_nonce')}"] = {
             "start": started.timestamp(), "end": None if active or finished is None else finished.timestamp(), "tokens": tokens,
@@ -779,7 +808,7 @@ def grok_shared_use(
     by_ts = {pt_at.timestamp(): max(0.0, 100.0 - float(pt_used)) for pt_used, pt_reset, pt_at in raw_points
              if window_start <= pt_at <= read_at and abs((pt_reset - reset).total_seconds()) <= _RESET_JITTER_S}
     by_ts.setdefault(read_at.timestamp(), max(0.0, 100.0 - used))
-    costs = pool_burn_attribution.attributed_costs([(ts, rem, reset_ts) for ts, rem in sorted(by_ts.items())], runs)
+    costs = pba.attributed_costs([(ts, rem, reset_ts) for ts, rem in sorted(by_ts.items())], runs)
     if set(costs) != set(runs):
         return _result("unknown", used, None, None, "attribution_incomplete")
     agents_pct = round(min(used, max(0.0, sum(costs.values()))), 1)

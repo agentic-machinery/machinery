@@ -395,14 +395,7 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
 @pytest.mark.usefixtures("grok5_open")
 def test_every_monitor_list_shows_an_open_grok5_run_with_model_and_effort(tmp_path):
     """Defect class (#3980): an open Grok 5 run loses its canonical model, effort or shared account label on a page."""
-    from lu_machinery.api import (
-        ai_accounts,
-        delegate_router,
-        fleet_workers_collect,
-        model_stats_rows,
-        pool_burn_attribution,
-        state_router,
-    )
+    from lu_machinery.api import ai_accounts, delegate_router, fleet_workers_collect, model_stats_rows, pool_burn_attribution, state_router
 
     rec = {
         "task_id": "grok5-run-1", "run_nonce": "a" * 32, "schema_version": 2,
