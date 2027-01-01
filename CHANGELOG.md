@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.192"></a>
+## [0.1.192] - 2027-01-01
+
+### Added
+
+- Open the seat for Grok 5, closed until its name is observed (#3980) ([#4259](https://github.com/agentic-machinery/machinery/pull/4259))
+
+### Fixed
+
+- Show a pool as watch only when its row says so (#3980) ([#4260](https://github.com/agentic-machinery/machinery/pull/4260))
+- Preserve incomplete partial clones without failing hourly sweep ([#4256](https://github.com/agentic-machinery/machinery/pull/4256))
+- Stop telling the CTO seat to start work nobody ordered ([#4269](https://github.com/agentic-machinery/machinery/pull/4269))
+
 <a id="v0.1.191"></a>
 ## [0.1.191] - 2027-01-01
 
@@ -4754,7 +4767,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...HEAD
+[0.1.192]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...v0.1.192
 [0.1.191]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...v0.1.191
 [0.1.190]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...v0.1.190
 [0.1.189]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...v0.1.189
