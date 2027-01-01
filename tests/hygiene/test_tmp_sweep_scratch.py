@@ -973,6 +973,276 @@ def test_damaged_bare_metadata_cannot_hide_local_work_from_discovery(scratch, ba
     assert (f.repo / refs / "heads/topic").is_file()
 
 
+@pytest.fixture
+def pruned_bare_partial(scratch, tmp_path, monkeypatch):
+    source, witness = tmp_path / "source", tmp_path / "witness"
+    _mkrepo(source, "base", "published\n")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    default_branch = _git(source, "symbolic-ref", "--short", "HEAD")
+    _git(source, "checkout", "-b", "deleted-upstream")
+    (source / "ephemeral").write_text("remote branch work\n")
+    _git(source, "add", "ephemeral")
+    _git(source, "commit", "-m", "remote branch")
+    deleted_blob = _git(source, "rev-parse", "HEAD:ephemeral")
+    _git(source, "checkout", default_branch)
+    _git(tmp_path, "clone", source.as_uri(), str(witness))
+    folder = scratch.root / "ended-partial"
+    repo = folder / "partial.git"
+    _git(tmp_path, "clone", "--bare", "--filter=blob:none", source.as_uri(), str(repo))
+    assert f"?{deleted_blob}" in _git(repo, "rev-list", "--objects", "--missing=print", "--all")
+    _git(source, "branch", "-D", "deleted-upstream")
+    _git(witness, "fetch", "--prune", "origin")
+    _git(witness, "-c", "repack.writeBitmaps=false", "gc", "--prune=now")
+    assert "deleted-upstream" not in _git(witness, "for-each-ref")
+    source.rename(tmp_path / "offline")
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [witness])
+    return SimpleNamespace(repo=repo, folder=folder, witness=witness, recovery=tmp_path / "saved")
+
+
+@pytest.mark.parametrize(("flt", "payload_bytes", "expected"), [
+    ("blob:none", 16, "held"),
+    ("blob:limit=1m", 16, "saved"),
+    ("blob:limit=1m", 1_100_000, "held"),
+])
+def test_local_path_partial_clone_unpushed_commit_never_dropped(scratch, tmp_path, monkeypatch, flt, payload_bytes, expected):
+    """Review P1 (#3170): a local-path partial clone with an unpushed commit must be held or saved, never dropped."""
+    source, witness, recovery = tmp_path / "source", tmp_path / "witness", tmp_path / "saved"
+    _mkrepo(source, "base", "published\n")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    _git(tmp_path, "clone", source.as_uri(), str(witness))
+    (source / "secret.bin").write_bytes(b"u" * payload_bytes)
+    _git(source, "add", "secret.bin")
+    _git(source, "commit", "-m", "unpushed local commit")
+    unpushed_tip = _git(source, "rev-parse", "HEAD")
+    folder = scratch.root / "ended-local-partial"
+    repo = folder / "partial.git"
+    _git(tmp_path, "clone", "--bare", f"--filter={flt}", source.as_uri(), str(repo))
+    source.rename(tmp_path / "offline")
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [witness])
+    _age(folder)
+    report = scratch.run(apply=True, recovery_dir=recovery)
+    if expected == "held":
+        row = scratch.row(report, folder.name)
+        assert (report["errors"], report["quarantined_entries"], folder.exists()) == (0, 0, True)
+        assert (row["decision"], row["reason"]) == ("preserve", "partial_clone_incomplete")
+        assert _git(repo, "rev-parse", "HEAD") == unpushed_tip
+        assert not list(recovery.rglob("manifest.json"))
+    else:
+        assert (report["errors"], report["quarantined_entries"], folder.exists()) == (0, 1, False)
+        (manifest,) = recovery.rglob("manifest.json")
+        (bundle,) = manifest.parent.glob("*-partial.git.bundle")
+        _git(witness, "bundle", "verify", str(bundle))
+        _git(witness, "fetch", str(bundle), "HEAD:refs/heads/recovered-local")
+        assert _git(witness, "rev-parse", "refs/heads/recovered-local") == unpushed_tip
+        assert _git(witness, "show", "refs/heads/recovered-local:secret.bin") == "u" * payload_bytes
+
+
+@pytest.mark.parametrize(("config_mode", "flt"), [
+    ("promisor_remote", "blob:none"),
+    ("extensions_partialclone", "blob:none"),
+    ("promisor_remote", "tree:0"),
+])
+def test_bare_partial_pruned_remote_branch_preserves_without_error(scratch, pruned_bare_partial, tmp_path, config_mode, flt):
+    """Defect class (#3170): a pruned remote branch in a partial clone preserves without failing the hourly run."""
+    f = pruned_bare_partial
+    if flt == "tree:0":
+        shutil.rmtree(f.repo)
+        offline = tmp_path / "offline"
+        _git(offline, "checkout", "-b", "deleted-upstream-tree")
+        (offline / "tree-only").write_text("tree filter work\n")
+        _git(offline, "add", "tree-only")
+        _git(offline, "commit", "-m", "tree branch")
+        _git(tmp_path, "clone", "--bare", "--filter=tree:0", offline.as_uri(), str(f.repo))
+        offline.rename(tmp_path / "offline2")
+    if config_mode == "extensions_partialclone":
+        _git(f.repo, "config", "--unset", "remote.origin.promisor")
+        _git(f.repo, "config", "extensions.partialclone", "origin")
+    _age(f.folder)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    row = scratch.row(report, f.folder.name)
+    summary = sweep.summarize(report)
+    info = f.folder.stat()
+    assert (report["errors"], report["quarantined_entries"], f.folder.exists()) == (0, 0, True)
+    assert (row["decision"], row["reason"]) == ("preserve", "partial_clone_incomplete")
+    assert summary["by_decision"]["preserve"] == 1
+    assert summary["by_reason"] == {"partial_clone_incomplete": 1}
+    assert summary["bytes_by_reason"] == {"partial_clone_incomplete": row["bytes"]}
+    assert summary["partial_clone_incomplete"] == [{"device": info.st_dev, "inode": info.st_ino, "bytes": row["bytes"]}]
+    assert "git_save_failures" not in summary
+    assert not any(word in json.dumps(summary) for word in (f.folder.name, "partial.git", "deleted-upstream"))
+
+
+def test_partial_clone_incomplete_becomes_error_after_14_days(scratch, pruned_bare_partial, monkeypatch):
+    """A kept incomplete partial clone must surface as an error once older than 14 days so it cannot hide forever."""
+    f = pruned_bare_partial
+    _age(f.folder)
+    newest_change = sweep.tree_facts(f.folder)[2]
+    clock = SimpleNamespace(now=newest_change + 14 * DAY)
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: clock.now))
+    at_limit = scratch.run(apply=True, recovery_dir=f.recovery)
+    assert (at_limit["errors"], scratch.row(at_limit, f.folder.name)["reason"], f.folder.exists()) == (0, "partial_clone_incomplete", True)
+    assert "overdue" not in sweep.summarize(at_limit)["partial_clone_incomplete"][0]
+    clock.now = newest_change + 14 * DAY + 1
+    overdue = scratch.run(apply=True, recovery_dir=f.recovery)
+    info = f.folder.stat()
+    row = scratch.row(overdue, f.folder.name)
+    assert (overdue["errors"], row["decision"], row["reason"], f.folder.exists()) == (1, "preserve", "partial_clone_incomplete", True)
+    assert sweep.summarize(overdue)["partial_clone_incomplete"] == [
+        {"device": info.st_dev, "inode": info.st_ino, "bytes": row["bytes"], "overdue": True}
+    ]
+
+
+@pytest.mark.parametrize("damage", ["corrupt_tree_only", "corrupt_payload", "truncated_pack", "corrupt_idx"])
+def test_partial_clone_damaged_pack_stays_git_save_failed(scratch, pruned_bare_partial, damage):
+    """Point 2 (#3170): a damaged pack in a partial clone must remain git_save_failed and count as an error."""
+    f = pruned_bare_partial
+    if damage == "corrupt_idx":
+        target = next((f.repo / "objects/pack").glob("*.idx"))
+        target.chmod(0o644)
+        buf = bytearray(target.read_bytes())
+        buf[16] ^= 0xFF
+        target.write_bytes(bytes(buf))
+    else:
+        target = next((f.repo / "objects/pack").glob("*.pack"))
+        target.chmod(0o644)
+        raw = target.read_bytes()
+        if damage == "truncated_pack":
+            target.write_bytes(raw[:20])
+        elif damage == "corrupt_tree_only":
+            tree_oid = _git(f.repo, "rev-parse", "deleted-upstream^{tree}")
+            vp = _git(f.repo, "verify-pack", "-v", str(target))
+            offset = next(int(ln.split()[4]) for ln in vp.splitlines() if ln.startswith(tree_oid))
+            buf = bytearray(raw)
+            buf[offset + 2] ^= 0xFF
+            target.write_bytes(bytes(buf))
+        else:
+            buf = bytearray(raw)
+            buf[len(buf) // 2] ^= 0xFF
+            target.write_bytes(bytes(buf))
+    _age(f.folder)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    row = scratch.row(report, f.folder.name)
+    assert (report["errors"], report["quarantined_entries"], f.folder.exists()) == (1, 0, True)
+    assert (row["decision"], row["reason"]) == ("preserve", "git_save_failed")
+    if damage == "corrupt_tree_only":
+        assert row["git_save_stage"] == "objects"
+
+
+@pytest.mark.parametrize("unreadable_rel", ["objects/pack", "loose_dir"])
+def test_partial_clone_unreadable_folder_stays_git_save_failed(scratch, pruned_bare_partial, monkeypatch, unreadable_rel):
+    """Point 2 (#3170): an unreadable object directory during save must remain git_save_failed and count as an error."""
+    f = pruned_bare_partial
+    if unreadable_rel == "loose_dir":
+        _, blob = _local_tip(f.repo)
+        target = f.repo / "objects" / blob[:2]
+    else:
+        target = f.repo / unreadable_rel
+    _age(f.folder)
+    real_run = sweep._git_run
+    locked = False
+
+    def lock_at_objects(repo, *args, **kwargs):
+        nonlocal locked
+        if not locked and repo == f.repo and args[:3] == ("rev-list", "--objects", "--filter=blob:none"):
+            target.chmod(0o000)
+            locked = True
+        return real_run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git_run", lock_at_objects)
+    try:
+        report = scratch.run(apply=True, recovery_dir=f.recovery)
+    finally:
+        target.chmod(0o755)
+    row = scratch.row(report, f.folder.name)
+    assert locked
+    assert (report["errors"], report["quarantined_entries"], f.folder.exists()) == (1, 0, True)
+    assert (row["decision"], row["reason"], row["git_save_stage"]) == ("preserve", "git_save_failed", "objects")
+
+
+@pytest.mark.parametrize("stray_promisor", [False, True])
+def test_full_clone_with_missing_objects_stays_git_save_failed(scratch, tmp_path, monkeypatch, stray_promisor):
+    """Point 2 (#3170): a full clone with missing objects must remain git_save_failed even with a stray .promisor file."""
+    source, witness, recovery = tmp_path / "source", tmp_path / "witness", tmp_path / "saved"
+    _mkrepo(source, "base", "published\n")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    _git(tmp_path, "clone", source.as_uri(), str(witness))
+    folder = scratch.root / "ended-full"
+    repo = folder / "full.git"
+    if stray_promisor:
+        (source / "extra").write_text("omitted without partial config\n")
+        _git(source, "add", "extra")
+        _git(source, "commit", "-m", "extra")
+        _git(tmp_path, "clone", "--bare", "--filter=blob:none", source.as_uri(), str(repo))
+        for key in ("remote.origin.promisor", "remote.origin.partialclonefilter"):
+            _git(repo, "config", "--unset", key)
+        tip = _git(repo, "rev-parse", "HEAD")
+    else:
+        _git(tmp_path, "clone", "--bare", source.as_uri(), str(repo))
+        tip, blob = _local_tip(repo)
+        (repo / "objects" / blob[:2] / blob[2:]).unlink()
+    source.rename(tmp_path / "offline")
+    monkeypatch.setattr(sweep, "local_git_clones", lambda: [witness])
+    _age(folder)
+    report = scratch.run(apply=True, recovery_dir=recovery)
+    row = scratch.row(report, folder.name)
+    assert (report["errors"], report["quarantined_entries"], folder.exists()) == (1, 0, True)
+    assert (row["decision"], row["reason"]) == ("preserve", "git_save_failed")
+    if stray_promisor:
+        assert row["git_save_stage"] == "objects"
+        assert _git(repo, "rev-parse", "HEAD") == tip
+    else:
+        assert _git(repo, "rev-parse", "refs/heads/topic") == tip
+
+
+def test_partial_clone_refs_changed_during_look_stays_git_save_failed(scratch, pruned_bare_partial, monkeypatch):
+    """Point 2 (#3170): refs changing during inspection of an incomplete partial clone must remain git_save_failed."""
+    f = pruned_bare_partial
+    head = _git(f.repo, "rev-parse", "HEAD")
+    _age(f.folder)
+    real_run = sweep._git_run
+    mutated = False
+
+    def mutate_ref_at_objects(repo, *args, **kwargs):
+        nonlocal mutated
+        result = real_run(repo, *args, **kwargs)
+        if not mutated and repo == f.repo and args[:3] == ("rev-list", "--objects", "--no-object-names"):
+            _git(f.repo, "update-ref", "refs/heads/late", head)
+            mutated = True
+        return result
+
+    monkeypatch.setattr(sweep, "_git_run", mutate_ref_at_objects)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    row = scratch.row(report, f.folder.name)
+    assert mutated
+    assert (report["errors"], report["quarantined_entries"], f.folder.exists()) == (1, 0, True)
+    assert (row["decision"], row["reason"], row["git_save_stage"]) == ("preserve", "git_save_failed", "refs_changed")
+
+
+@pytest.mark.parametrize(("sibling_name", "sibling_broken"), [
+    ("00-sibling", False),
+    ("00-sibling", True),
+    ("zz-sibling", True),
+])
+def test_partial_clone_incomplete_with_sibling_repo_preserves_and_cleans_staging(
+    scratch, pruned_bare_partial, sibling_name, sibling_broken,
+):
+    """A sibling repo beside an incomplete partial clone never leaves staging behind and still reports sibling errors."""
+    f = pruned_bare_partial
+    sibling = f.folder / sibling_name
+    _mkrepo(sibling, "draft.txt", "unpublished sibling\n")
+    if sibling_broken:
+        blob = _git(sibling, "rev-parse", "HEAD:draft.txt")
+        (sibling / ".git/objects" / blob[:2] / blob[2:]).unlink()
+    _age(f.folder)
+    report = scratch.run(apply=True, recovery_dir=f.recovery)
+    row = scratch.row(report, f.folder.name)
+    assert f.folder.exists() and not list(f.recovery.rglob(".staging-*")) and not list(f.recovery.rglob("manifest.json"))
+    if sibling_broken:
+        assert (report["errors"], row["decision"], row["reason"]) == (1, "preserve", "git_save_failed")
+    else:
+        assert (report["errors"], row["decision"], row["reason"]) == (0, "preserve", "partial_clone_incomplete")
+
+
 def test_unpublished_git_work_saved_recovered_and_purged_within_24h(scratch, tmp_path, monkeypatch):
     """Defect class (#3198): legacy/peer worker scratch with Git repos, stashes, filters, nested clones or hardlinks stayed forever or lost work."""
     root, recovery, origin, clock = Path(tempfile.mkdtemp(prefix="heldout-3198-", dir="/var/tmp")), tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "origin.git", SimpleNamespace(now=time.time() + 3 * DAY)

@@ -529,6 +529,19 @@ means the sweep found no matching task record. `git_metadata` and
 `live_socket` and `special_file` protect held or unclear socket/FIFO trees and device nodes. Use the ownership table to route those entries. See
 [Persistent temp ownership](#persistent-temp-ownership).
 
+**`partial_clone_incomplete`.** A bare partial Git copy (`--filter`) in
+scratch has commits that no local clone of ours can prove as published, and
+whose promised objects were never downloaded. The folder is kept untouched,
+nothing is deleted, and the run stays green. After 14 days without a change,
+`tmp_sweep` marks it `overdue` and counts it as an error so the alarm rings.
+To handle it, find the folder by the `device` and `inode` in the summary's
+`partial_clone_incomplete` list (`find /var/tmp -maxdepth 1 -xdev -inum INODE`),
+and ask the listed `task` whether it is needed. To let the clean-up finish by
+itself, fetch the missing objects in that copy once: `git -C COPY rev-list
+--objects --missing=print --all | sed -n 's/^?//p' | git -C COPY cat-file
+--batch-check` (`git -C COPY fetch` alone does not bring them). The next run
+then saves the commits as a bundle and clears the folder (31 December 2026).
+
 ### Task coverage
 
 The sweep reads every `*.json` record in the task directory. Superseded
