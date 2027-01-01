@@ -356,7 +356,15 @@ def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
                     runs.add((row["task_id"], nonce))
     # Both modes plan from the same existing evidence. Rows repaired by an
     # apply run can qualify their families on the following pass.
-    counts = model_stats_rows.backfill(task_root, batch_root, dry_run=not apply)
+    if apply:
+        counts: Mapping[str, int] = model_stats_rows.backfill(task_root, batch_root)
+    else:
+        # A report writes no rows. It needs only the count of unreadable records, so it reads the same records
+        # as the backfill but does not build a row from each answer.
+        unread: Counter[str] = Counter()
+        for _ in model_stats_rows._settled_records(task_root, unread):
+            pass
+        counts = unread
     if counts.get("unreadable"):
         raise ValueError("model stats backfill incomplete")
     return runs
@@ -665,8 +673,70 @@ def _artifact_refs_in_text(text: str, owner: str) -> set[str]:
     return {match[1] for match in _ARTIFACT_REF_RE.finditer(text) if match[1] != owner}
 
 
-def _scan_hot_living_handoffs(tasks_fd: int) -> tuple[bool, set[str]]:
+@dataclass(frozen=True)
+class _HotRecord:
+    """What one version of a hot task record says about living handoffs."""
+
+    task_id: str
+    unsettled: dict | None  # Kept while it is unsettled, so every scan asks again. None once it is settled.
+    refs: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class _HotPrompt:
+    """What one version of a hot order says."""
+
+    digest: str
+    refs: frozenset[str]
+
+
+@dataclass
+class _HotFacts:
+    """Facts of unchanged hot files, kept for one sweep so each scan reads only files that are new or changed.
+
+    Every scan still lists the directory and checks every file's identity. A settled record stays settled for the
+    same bytes: its worker and its scope have ended, and a new run writes a new record before it starts.
+    """
+
+    by_name: dict[str, tuple[tuple[int, ...], _HotRecord | _HotPrompt | None]] = field(default_factory=dict)
+
+    def get(self, name: str, info: os.stat_result) -> tuple[bool, _HotRecord | _HotPrompt | None]:
+        known = self.by_name.get(name)
+        return (True, known[1]) if known is not None and known[0] == _hot_identity(info) else (False, None)
+
+    def put(self, name: str, tasks_fd: int, before: os.stat_result, fact: _HotRecord | _HotPrompt | None) -> None:
+        """Keep a fact only if the file held still around the read and is too old for a second write in one clock tick."""
+        self.by_name.pop(name, None)
+        with contextlib.suppress(OSError):  # A file that went away after its read is read again if it returns.
+            after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            if (_hot_identity(after) == _hot_identity(before)
+                    and after.st_ctime_ns < time.time_ns() - _HOT_FACT_MIN_AGE_NS):
+                self.by_name[name] = _hot_identity(after), fact
+
+
+_HOT_FACT_MIN_AGE_NS = 2_000_000_000  # not-a-parameter: far above any file system's time resolution
+
+
+def _hot_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (*_entry_identity(info), info.st_mtime_ns)
+
+
+def _read_hot_record(tasks_fd: int, name: str) -> _HotRecord | None:
+    """One record's facts, or None for another kind of file. Raises ValueError when the file proves no identity."""
+    record, _ = _read_record(tasks_fd, name)
+    if record is None:
+        return None
+    task_id = record.get("task_id")
+    if not (_task_id(task_id) and task_id in _record_ids(name)):
+        raise ValueError("unbound task record")
+    if _record_settlement(record, float("inf"))[0] is None:
+        return _HotRecord(task_id, None)
+    return _HotRecord(task_id, record, frozenset(_artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id)))
+
+
+def _scan_hot_living_handoffs(tasks_fd: int, facts: _HotFacts | None = None) -> tuple[bool, set[str]]:
     """Freshly scan hot task records and orders for living-task .artifacts references; fail closed if unreadable."""
+    facts = _HotFacts() if facts is None else facts
     try:
         names = sorted(os.listdir(tasks_fd))
     except OSError:
@@ -679,25 +749,24 @@ def _scan_hot_living_handoffs(tasks_fd: int) -> tuple[bool, set[str]]:
     for name in names:
         if not name.endswith(".json"):
             continue
-        known_non_record = any(name.endswith(suffix) for suffix in _SUFFIXES) or _routine_kind(name) is not None
         try:
-            record, _ = _read_record(tasks_fd, name)
+            info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            known, fact = facts.get(name, info)
+            if not known:
+                fact = _read_hot_record(tasks_fd, name)
+                facts.put(name, tasks_fd, info, fact)
         except (OSError, ValueError):
-            if not known_non_record:
+            if not any(name.endswith(suffix) for suffix in _SUFFIXES) and _routine_kind(name) is None:
                 return False, set()
             continue
-        if record is None:
+        if not isinstance(fact, _HotRecord):
             continue
-        task_id = record.get("task_id")
-        if not (_task_id(task_id) and task_id in _record_ids(name)):
-            if not known_non_record:
-                return False, set()
-            continue
-        settled = _record_settlement(record, float("inf"))[0] is None
+        task_id, record = fact.task_id, fact.unsettled
+        settled = record is None or (known and _record_settlement(record, float("inf"))[0] is None)
         hot_settled[task_id] = hot_settled.get(task_id, True) and settled
-        if not settled:
-            if refs := _artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id):
-                hot_refs.setdefault(task_id, set()).update(refs)
+        if record is not None and not settled:
+            if fact.refs:
+                hot_refs.setdefault(task_id, set()).update(fact.refs)
             if record.get("prompt_file"):
                 spawning_with_prompt.add(task_id)
             prompt_sha = record.get("prompt_sha256")
@@ -714,14 +783,21 @@ def _scan_hot_living_handoffs(tasks_fd: int) -> tuple[bool, set[str]]:
             info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 return False, set()
-            text = scratch.artifact_reference(tasks_fd, name, digest=expected_prompt_sha.get(task_id))
-            after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
-            if _entry_identity(after) != _entry_identity(info):
-                return False, set()
+            known, prompt = facts.get(name, info)
+            if not known:
+                text = scratch.artifact_reference(tasks_fd, name)
+                prompt = _HotPrompt(store.digest(text.encode()), frozenset(_artifact_refs_in_text(text, task_id)))
+                after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+                if _entry_identity(after) != _entry_identity(info):
+                    return False, set()
+                facts.put(name, tasks_fd, info, prompt)
         except (OSError, ValueError, RecursionError):
             return False, set()
-        if refs := _artifact_refs_in_text(text, task_id):
-            hot_refs.setdefault(task_id, set()).update(refs)
+        # A living task's order must be the one that its record names.
+        if not isinstance(prompt, _HotPrompt) or expected_prompt_sha.get(task_id, prompt.digest) != prompt.digest:
+            return False, set()
+        if prompt.refs:
+            hot_refs.setdefault(task_id, set()).update(prompt.refs)
     # Fail closed if a living task's record names a prompt file that has not finished publishing yet.
     if spawning_with_prompt - present_prompts:
         return False, set()
@@ -1178,6 +1254,7 @@ def _reconcile_backup_staging(task_root: Path, fds: dict[str, int]) -> int:
 
 def _finalize_staged_backup(
     staged: _StagedBackup, task_root: Path, fds: dict[str, int], deletion_log: Path, result: SweepResult,
+    hot_facts: _HotFacts,
 ) -> None:
     """Re-verify living handoffs outside the lock, restore on conflict, else delete from staging."""
     entry, fd, proof = staged.entry, fds[staged.entry.parent], staged.proof
@@ -1200,7 +1277,7 @@ def _finalize_staged_backup(
     if entry.state != "eligible":
         _abort(restore=True, log_failed=False)
         return
-    ok2, refs2 = _scan_hot_living_handoffs(fds[""])
+    ok2, refs2 = _scan_hot_living_handoffs(fds[""], hot_facts)
     if not ok2 or staged.task_id in refs2:
         _abort(restore=True, log_failed=False, reason="named_meanwhile" if ok2 else "handoff_unreadable")
         return
@@ -1211,7 +1288,7 @@ def _finalize_staged_backup(
     except (OSError, ValueError):
         _abort(restore=True, log_failed=False)
         return
-    ok3, refs3 = _scan_hot_living_handoffs(fds[""])
+    ok3, refs3 = _scan_hot_living_handoffs(fds[""], hot_facts)
     if not ok3 or staged.task_id in refs3:
         _abort(restore=True, log_failed=True, reason="named_meanwhile" if ok3 else "handoff_unreadable")
         return
@@ -1273,6 +1350,7 @@ def _apply_family(
     *, check_orphan: Callable[[Entry], str | None] | None = None,
     deletion_log: Path | None = None,
     staged_backups: list[_StagedBackup] | None = None,
+    hot_facts: _HotFacts | None = None,
 ) -> tuple[int, int]:
     deleted = unlinked = 0
     staged_any = False
@@ -1310,7 +1388,7 @@ def _apply_family(
                                 or live.sha256 != proof.sha256 or live.newest_change >= proof.snapshot_started.timestamp()
                                 or regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint):
                             raise ValueError("backed-up artifact tree changed under lock")
-                        live_handoffs_ok, live_refs = _scan_hot_living_handoffs(fds[""])
+                        live_handoffs_ok, live_refs = _scan_hot_living_handoffs(fds[""], hot_facts)
                         if not live_handoffs_ok or entry.task_id in live_refs:
                             raise ValueError("living handoff appeared under lock")
                         staged_name = f".backup-retire.{entry.name}.{uuid.uuid4().hex[:12]}"
@@ -1572,7 +1650,7 @@ def sweep(
             return _orphan_entry_reason(entry, fds, task_root, mounts, compress_floor)
 
         reconcile_errors = _reconcile_backup_staging(task_root, fds) if (backup_artifacts and apply) else 0
-        handoffs = _Handoffs()
+        handoffs, hot_facts = _Handoffs(), _HotFacts()
         entries = _inventory(task_root, fds, mounts, handoffs)
         result = SweepResult(
             entries,
@@ -1619,7 +1697,7 @@ def sweep(
                     result.withheld, result.errors = "task_inventory_changed", result.errors + 1
                     return result
                 if backup_artifacts:
-                    fresh_ok, fresh_refs = _scan_hot_living_handoffs(tasks_fd)
+                    fresh_ok, fresh_refs = _scan_hot_living_handoffs(tasks_fd, hot_facts)
                     handoffs_readable = handoffs.complete and handoffs.living_complete and fresh_ok
                     living_refs = handoffs.living_artifact_refs() | fresh_refs
                 parents = [(parent, fd, sorted(os.listdir(fd))) for parent, fd in fds.items() if parent != "logs"]
@@ -1784,6 +1862,7 @@ def sweep(
                             check_orphan=None if records else check_orphan,
                             deletion_log=deletion_log_path,
                             staged_backups=batch_staged,
+                            hot_facts=hot_facts,
                         )
                         result.deleted += deleted
                         result.unlinked += unlinked
@@ -1817,7 +1896,7 @@ def sweep(
                                 result.errors += 1
             if deletion_log_path is not None:
                 for staged in batch_staged:
-                    _finalize_staged_backup(staged, task_root, fds, deletion_log_path, result)
+                    _finalize_staged_backup(staged, task_root, fds, deletion_log_path, result, hot_facts)
             for task_id in batch:
                 for entry in families[task_id]:
                     entry.artifact_fingerprint = None
