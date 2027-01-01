@@ -35,6 +35,17 @@ Mount points below the filesystem path (from ``/proc/self/mountinfo``) are prune
 their directory entry, so a bind mount of the same filesystem is not walked twice, and
 a category path reached through another mount is counted as unreadable.
 
+Shared blocks: on XFS and Btrfs a copy can share its blocks with the original
+(``FICLONE``), and every copy's ``st_blocks`` counts them in full. There the categories
+may add up to more than ``df`` used bytes; the census stays complete and reports the sum
+minus used as ``shared_excess_bytes``. It is a lower bound: used bytes no walk could read
+hide as many shared ones. On any other filesystem such a sum is a double count and the
+census is incomplete (``categories_exceed_used``).
+
+The session scratch folders of Antigravity are added to ``worker_scratch`` by this program,
+on the filesystem whose device holds them. A configured path on another device still fails
+the filesystem's census (``category_path_off_filesystem``).
+
 Unreadable service-owned directories can optionally be supplemented by an existing
 root-owned state-root Prometheus textfile (``state_root_prom`` and per-category
 ``state_roots`` in settings), without granting the census new privileges. The textfile
@@ -105,6 +116,9 @@ REASONS = (REASON_NONE, REASON_BUDGET, REASON_UNMEASURED, REASON_OVERCOUNT, REAS
            REASON_OFF_FILESYSTEM, REASON_WALK, REASON_MOUNTS)
 # How often (in entries) a walk checks its deadline.
 _DEADLINE_STRIDE = 2048
+# Filesystem types whose files can share blocks, so the sum of st_blocks may pass the used bytes.
+_BLOCK_SHARING_TYPES = frozenset({"xfs", "btrfs"})
+_MOUNTINFO = Path("/proc/self/mountinfo")
 
 
 class SettingsError(ValueError):
@@ -165,6 +179,7 @@ class FilesystemResult:
     name: str
     size_bytes: int | None = None
     used_bytes: int | None = None
+    shared_excess_bytes: int | None = None  # None: the filesystem cannot share blocks, or not every walk finished
     categories: list[CategoryResult] = field(default_factory=list)
     unreadable_dirs: int = 0
     complete: bool = False
@@ -554,6 +569,28 @@ class _Walker:
         return total
 
 
+def _filesystem_type(mount_id: int) -> str | None:
+    """The type of a mount from the kernel's mount table, or ``None`` when unknown."""
+    try:
+        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.split(" ", 1)[0] == str(mount_id):
+            return line.partition(" - ")[2].split(" ", 1)[0] or None
+    return None
+
+
+def _device(path: Path) -> int:
+    """Device of ``path`` itself (a link is not followed), else of its nearest parent that can be read."""
+    for node in (path, *path.parents):
+        try:
+            return os.lstat(node).st_dev
+        except OSError:
+            continue
+    raise FileNotFoundError(path.name)
+
+
 def _prune_mount_points(fs: FilesystemSettings, root_fd: int, root_mount: int, walker: _Walker) -> str:
     """Prune every mount point below the filesystem root by its entry, so no walk enters a mount.
 
@@ -592,7 +629,8 @@ def _resolve_roots(
 ) -> tuple[list[_Root], str]:
     """Open every category path from the filesystem root's descriptor, following no symlink on the way.
 
-    A path on another device is a settings error for the whole filesystem (checked first). A path
+    A configured path on another device is a settings error for the whole filesystem (checked first);
+    an Antigravity scratch folder on another device belongs to that filesystem and is left out. A path
     that is a symlink, reached through or at another mount of this filesystem (a bind mount), or
     whose directory is already a root, is counted as unreadable and not walked, so no directory is
     walked twice.
@@ -612,7 +650,8 @@ def _resolve_roots(
         if category.name == "worker_scratch":
             from lu_machinery.hygiene.tmp_sweep import agy_brains, agy_scratch_paths
             try:
-                paths += tuple(str(p) for brain in agy_brains() if _inside(str(brain), fs.path) for p in agy_scratch_paths(brain))
+                paths += tuple(str(p) for brain in agy_brains() if _inside(str(brain), fs.path)
+                               for p in agy_scratch_paths(brain) if _device(p) == root_info.st_dev)
             except (OSError, ValueError):
                 categories[index].unreadable_paths += 1
         for configured in paths:
@@ -707,12 +746,14 @@ def _census_filesystem(
         result.reason = REASON_ROOT
         return result
     roots: list[_Root] = []
+    shares_blocks = False
     try:
         root_info = os.fstat(root_fd)
         walker = _Walker(root_info.st_dev, deadline, clock)
         root_mount = fd_mount_id(root_fd)
         reason = REASON_MOUNTS if root_mount is None else _prune_mount_points(fs, root_fd, root_mount, walker)
         if reason == REASON_NONE and root_mount is not None:
+            shares_blocks = _filesystem_type(root_mount) in _BLOCK_SHARING_TYPES
             roots, reason = _resolve_roots(
                 fs, root_fd, root_info, root_mount, categories, walker, state_root_usage=state_root_usage
             )
@@ -771,7 +812,9 @@ def _census_filesystem(
     if result.reason != REASON_NONE:
         return result
     unmeasured = round(result.used_bytes - result.measured_bytes())  # the whole bytes the summary publishes
-    if unmeasured < -TOLERANCE * result.used_bytes:
+    if shares_blocks:
+        result.shared_excess_bytes = max(0, -unmeasured)
+    if unmeasured < -TOLERANCE * result.used_bytes and not shares_blocks:
         result.reason = REASON_OVERCOUNT
     elif unmeasured > TOLERANCE * result.used_bytes:
         result.reason = REASON_UNMEASURED
@@ -848,6 +891,7 @@ def summary(settings: Settings, results: list[FilesystemResult], *, now: float, 
             "size_bytes": fs.size_bytes,
             "used_bytes": used,
             "unmeasured_bytes": None if unmeasured is None else round(unmeasured),
+            "shared_excess_bytes": fs.shared_excess_bytes,
             "unmeasured_share": None if unmeasured is None or not used else round(unmeasured / used, 4),
             "unreadable_dirs": fs.unreadable_dirs,
             "complete": fs.complete,
@@ -879,10 +923,14 @@ def render_prometheus(document: dict[str, Any]) -> str:
     fs_used = gauge("lu_disk_census_filesystem_used_bytes", "Filesystem used bytes (df).", fs_labels)
     fs_unmeasured = gauge("lu_disk_census_filesystem_unmeasured_bytes",
                           "Used bytes no walk could attribute (unreadable, metadata, open deleted files).", fs_labels)
+    fs_shared = gauge("lu_disk_census_filesystem_shared_excess_bytes",
+                      "Bytes counted more than once in copies that share blocks, at least: categories minus used. "
+                      "Omitted where files cannot share blocks.", fs_labels)
     fs_unreadable = gauge("lu_disk_census_filesystem_unreadable_dirs", "Directories the census could not list.",
                           fs_labels)
     fs_complete = gauge("lu_disk_census_filesystem_complete",
-                        "1 when categories plus unclassified reach used bytes within the tolerance.",
+                        "1 when categories plus unclassified reach used bytes within the tolerance "
+                        "(or pass them where files can share blocks).",
                         [*fs_labels, "reason"])
     duration = gauge("lu_disk_census_run_duration_seconds", "Duration of the last census run.", ["server"])
     last_run = gauge("lu_disk_census_last_run_timestamp_seconds", "Unix time of the last census run.", ["server"])
@@ -892,7 +940,7 @@ def render_prometheus(document: dict[str, Any]) -> str:
     for fs in document["filesystems"]:
         fs_key = {"server": server, "filesystem": fs["filesystem"]}
         for metric, field_name in ((fs_size, "size_bytes"), (fs_used, "used_bytes"),
-                                   (fs_unmeasured, "unmeasured_bytes")):
+                                   (fs_unmeasured, "unmeasured_bytes"), (fs_shared, "shared_excess_bytes")):
             if fs[field_name] is not None:
                 metric.labels(**fs_key).set(fs[field_name])
         fs_unreadable.labels(**fs_key).set(fs["unreadable_dirs"])

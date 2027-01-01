@@ -6,12 +6,20 @@ Defect classes (approved by claude-cto for this file):
 - unreadable service-owned directories stay unmeasured despite a valid root state-root textfile, or are double-counted;
 - stale, failed, symlinked, writable, malformed or incomplete state-root inputs mask unreadable space as complete;
 - invalid, duplicate or nested state-root settings allow double-counting or unsafe reads.
+
+Added with the second server's own /home disk (ordered in #3170):
+- a session scratch folder on another disk gives up a filesystem's census, or is counted on both disks or on none;
+- copies that share blocks make a census incomplete, or a double count passes where blocks cannot be shared;
+- one series of a newer census hides every server's disk reading.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import stat
+import subprocess
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +28,7 @@ import pytest
 from prometheus_client.parser import text_string_to_metric_families
 
 from lu_machinery.api import ops_router
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.hygiene import disk_census
 
 MiB = 1024 * 1024
@@ -59,6 +68,18 @@ def _allocated(fs: Path) -> int:
     return total
 
 
+def _replace_stat(monkeypatch: pytest.MonkeyPatch, change: Callable[[os.stat_result], dict[str, int]]) -> None:
+    """Every stat answers with the fields of ``change`` replaced: a second device, or folders of another size."""
+    def replaced(real: Callable[..., os.stat_result]) -> Callable[..., SimpleNamespace]:
+        def read(*args: object, **kwargs: object) -> SimpleNamespace:
+            info = real(*args, **kwargs)
+            fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            return SimpleNamespace(**(fields | change(info)))
+        return read
+    for name in ("stat", "lstat", "fstat"):
+        monkeypatch.setattr(os, name, replaced(getattr(os, name)))
+
+
 def _settings(fs: Path, prom_out: Path, *, budget: float = 60.0) -> disk_census.Settings:
     return disk_census.parse_settings({
         "schema": disk_census.SETTINGS_SCHEMA,
@@ -80,13 +101,26 @@ def _by_name(result: disk_census.FilesystemResult) -> dict[str, disk_census.Cate
     return {category.name: category for category in result.categories}
 
 
+@pytest.fixture(autouse=True)
+def _blocks_cannot_be_shared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads the disk type of the test machine: without a mount table the strict rule applies, as on ext4.
+
+    On XFS or Btrfs a sum above the used bytes is complete, so a double count would pass unseen.
+    """
+    monkeypatch.setattr(disk_census, "_MOUNTINFO", tmp_path / "no-mountinfo")
+
+
 @pytest.fixture
 def fs(tmp_path: Path) -> Path:
     return _tree(tmp_path)
 
 
-def test_census_adds_up_and_reports_complete_only_within_tolerance(fs: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder_blocks", [0, 8])  # a small folder: XFS 0 bytes, ext4 4096
+def test_census_adds_up_and_reports_complete_only_within_tolerance(
+    fs: Path, tmp_path: Path, monkeypatch, folder_blocks: int
+) -> None:
     """Defect class: categories that do not add up to used bytes are reported as complete."""
+    _replace_stat(monkeypatch, lambda info: {"st_blocks": folder_blocks} if stat.S_ISDIR(info.st_mode) else {})
     exact = _allocated(fs)
     settings = _settings(fs, tmp_path / "out.prom")
     [result] = disk_census.run_census(settings, statvfs=_statvfs(exact))
@@ -94,9 +128,9 @@ def test_census_adds_up_and_reports_complete_only_within_tolerance(fs: Path, tmp
     assert result.complete and result.reason == disk_census.REASON_NONE
     # Every byte is attributed exactly once: the hard link splits its file's blocks, nothing is counted twice.
     assert abs(result.measured_bytes() - exact) < 1
-    # The nested category wins its path; the link from the outer category carries half the shared file.
+    # The nested category wins its path: its folder and half the shared file; the outer category's link carries the rest.
     shared = os.lstat(fs / "records" / "cache" / "c.bin").st_blocks * 512
-    assert categories["download_caches"].bytes > shared / 2
+    assert categories["download_caches"].bytes == os.lstat(fs / "records" / "cache").st_blocks * 512 + shared / 2
     assert categories["download_caches"].missing_paths == 1
     assert categories["unclassified"].bytes >= os.lstat(fs / "rest" / "d.bin").st_blocks * 512
     # Retention: only the 30-day-old item is over the 7-day limit.
@@ -108,7 +142,7 @@ def test_census_adds_up_and_reports_complete_only_within_tolerance(fs: Path, tmp
     # More used than measured (unreadable data, metadata): incomplete, never silently complete.
     [short] = disk_census.run_census(settings, statvfs=_statvfs(int(exact * 1.05)))
     assert not short.complete and short.reason == disk_census.REASON_UNMEASURED
-    # More measured than used means double counting: incomplete as well.
+    # More measured than used means double counting where blocks cannot be shared: incomplete as well.
     [over] = disk_census.run_census(settings, statvfs=_statvfs(int(exact * 0.95)))
     assert not over.complete and over.reason == disk_census.REASON_OVERCOUNT
 
@@ -651,3 +685,143 @@ def test_worker_scratch_does_not_charge_transcripts(tmp_path, monkeypatch):
     [result] = disk_census.run_census(settings, statvfs=_statvfs(_allocated(tmp_path)))
     row = disk_census._category_summary(_by_name(result)["worker_scratch"], None, 0)
     assert row["bytes"] == _allocated(work) and row["program"] == "lu_machinery.hygiene.tmp_sweep"
+
+
+@pytest.mark.parametrize("own_disk", [False, True])
+def test_added_session_scratch_counts_once_on_the_disk_that_holds_it(tmp_path, monkeypatch, own_disk) -> None:
+    """Defect class: a session scratch folder on another disk gives up the census, or is counted on both or on none."""
+    from lu_machinery.hygiene import tmp_sweep
+    root, home = tmp_path / "root", tmp_path / "root" / "home"
+    _write(root / "tmp" / "a.bin", MiB)
+    _write(home / "var-tmp" / "b.bin", 2 * MiB)
+    brain = home / "agy" / "brain"
+    scratch = brain / "session" / "scratch"
+    _write(scratch / "copy.bin", 3 * MiB)
+    _write(scratch.parent / "transcript", MiB)
+    monkeypatch.setattr(tmp_sweep, "agy_brains", lambda: [brain])
+    size = {path: _allocated(path) for path in (root, home, root / "tmp", home / "var-tmp", scratch)}
+    if own_disk:
+        inodes = {os.lstat(path).st_ino for path in (home, *home.rglob("*"))}
+        _replace_stat(monkeypatch, lambda info: {"st_dev": info.st_dev + 1} if info.st_ino in inodes else {})
+
+    def census(path: Path, scratch_path: Path, used: int) -> disk_census.FilesystemResult:
+        [result] = disk_census.run_census(disk_census.parse_settings({
+            "schema": disk_census.SETTINGS_SCHEMA, "server": "host-peer", "prom_out": str(tmp_path / "out.prom"),
+            "filesystems": [{"name": "disk", "path": str(path), "categories": [
+                {"name": "worker_scratch", "paths": [str(scratch_path)], "retention_days": 1}]}],
+        }), statvfs=_statvfs(used))
+        return result
+
+    if not own_disk:
+        whole = census(root, root / "tmp", size[root])
+        assert whole.complete
+        assert _by_name(whole)["worker_scratch"].bytes == size[root / "tmp"] + size[scratch]
+        return
+    outer = census(root, root / "tmp", size[root] - size[home])
+    assert outer.complete, outer.reason
+    assert _by_name(outer)["worker_scratch"].bytes == size[root / "tmp"]
+    inner = census(home, home / "var-tmp", size[home])
+    assert inner.complete, inner.reason
+    assert _by_name(inner)["worker_scratch"].bytes == size[home / "var-tmp"] + size[scratch]
+    # A path the settings name is not moved silently: on another disk it still gives up the census.
+    strict = census(root, home / "var-tmp", size[root])
+    assert not strict.complete and strict.reason == disk_census.REASON_OFF_FILESYSTEM
+
+
+def _reading(monkeypatch: pytest.MonkeyPatch, current: list[dict]) -> dict:
+    answers = {ops_router._DISK_CURRENT_QUERY: current, ops_router._DISK_WEEK_AGO_QUERY: [],
+               ops_router._DISK_UNREPORTED_QUERY: []}
+    monkeypatch.setattr(ops_router, "_prometheus_vector", lambda query: answers[query])
+    return ops_router._disk_reading()
+
+
+@pytest.mark.parametrize("kind", ["ext4", "xfs"])
+def test_sum_above_used_is_shared_copies_only_where_blocks_can_be_shared(
+    fs: Path, tmp_path: Path, monkeypatch, kind: str
+) -> None:
+    """Defect class: shared copies make a census incomplete, or a double count passes where blocks cannot be shared."""
+    root_fd = os.open(fs, os.O_RDONLY)
+    try:
+        mount_id = disk_census.fd_mount_id(root_fd)
+    finally:
+        os.close(root_fd)
+    other = "xfs" if kind == "ext4" else "ext4"
+    table = tmp_path / "mountinfo"
+    table.write_text(f"{mount_id}0 1 8:2 / /other rw shared:2 - {other} /dev/b rw\n"
+                     f"{mount_id} 1 8:1 / / rw,relatime shared:1 - {kind} /dev/a rw\n", encoding="utf-8")
+    monkeypatch.setattr(disk_census, "_MOUNTINFO", table)
+    settings = _settings(fs, tmp_path / "out.prom")
+    counted = _allocated(fs)
+    used = counted // 2
+
+    def served(result: disk_census.FilesystemResult) -> tuple[list[dict], dict]:
+        document = disk_census.summary(settings, [result], now=time.time(), duration_s=1.0)
+        assert document["filesystems"][0]["shared_excess_bytes"] == result.shared_excess_bytes
+        current = _vector(disk_census.render_prometheus(document))
+        reading = _reading(monkeypatch, current)
+        assert reading["status"] == "ok"
+        [server] = [row for row in reading["servers"] if row["server"] == "host-teacher"]
+        return current, server["filesystems"][0]
+
+    [over] = disk_census.run_census(settings, statvfs=_statvfs(used))
+    current, row = served(over)
+    assert row["complete"] is over.complete and row["shared_excess_bytes"] == over.shared_excess_bytes
+    if kind == "ext4":
+        assert not over.complete and over.reason == disk_census.REASON_OVERCOUNT
+        assert over.shared_excess_bytes is None
+        return
+    assert over.complete and over.reason == disk_census.REASON_NONE
+    assert over.shared_excess_bytes == counted - used
+    # The reader takes such a sum only with the census's own word for it.
+    unexplained = [item for item in current if not item["metric"]["__name__"].endswith("shared_excess_bytes")]
+    assert _reading(monkeypatch, unexplained)["reason_code"] == "invalid_series"
+    # Bytes no walk could read stay an incomplete census on a disk that can share blocks too.
+    [short] = disk_census.run_census(settings, statvfs=_statvfs(counted * 2))
+    _, row = served(short)
+    assert row["incomplete_reason"] == short.reason == disk_census.REASON_UNMEASURED
+    assert row["shared_excess_bytes"] == 0
+
+
+def test_unknown_series_makes_only_its_filesystem_unknown(fs: Path, tmp_path: Path, monkeypatch) -> None:
+    """Defect class: one series of a newer census hides every server's disk reading."""
+    settings = _settings(fs, tmp_path / "out.prom")
+    [result] = disk_census.run_census(settings, statvfs=_statvfs(_allocated(fs)))
+    document = disk_census.summary(settings, [result], now=time.time(), duration_s=1.0)
+    newer = {**document, "server": "host-peer"}
+    newer["filesystems"] = [*document["filesystems"], {**document["filesystems"][0], "filesystem": "agents"}]
+    current = [*_vector(disk_census.render_prometheus(document)), *_vector(disk_census.render_prometheus(newer)),
+               {"metric": {"__name__": "lu_disk_census_filesystem_later_bytes", "server": "host-peer",
+                           "filesystem": "agents"}, "value": [1.0, "1"]}]
+    reading = _reading(monkeypatch, current)
+    assert reading["status"] == "ok"
+    rows = {(server["server"], row["filesystem"]): row for server in reading["servers"] for row in server["filesystems"]}
+    assert rows["host-teacher", "root"]["complete"] and rows["host-peer", "root"]["complete"]
+    unknown = rows["host-peer", "agents"]
+    assert not unknown["complete"] and unknown["incomplete_reason"] == "unknown_series"
+    assert unknown["used_bytes"] is None and unknown["categories"] == []
+
+
+def test_first_page_names_shared_copies_instead_of_a_negative_gap(tmp_path: Path) -> None:
+    """Defect class: shared copies read as a negative 'unmeasured' figure that adds up within the tolerance."""
+    dashboards = machinery_path("api/dashboards")
+    page = (dashboards / "index.html").read_text(encoding="utf-8").split('<script src="/machinery.js"></script>', 1)[1]
+    functions = page.split("<script>", 1)[1].split("\nconst FOLD_PANELS = {", 1)[0]
+    script = tmp_path / "page.cjs"
+    script.write_text(f"""const assert = require('node:assert/strict');
+const Machinery = globalThis.Machinery = require({json.dumps(str(dashboards / "machinery.js"))});
+const document = {{querySelectorAll: () => [], getElementById: () => ({{setAttribute() {{}}}})}};
+""" + functions + r"""
+{
+  const row = {filesystem: 'agents', used_bytes: 4 * GIB, size_bytes: 9 * GIB, tolerance: 0.02, complete: true, categories: []};
+  const shown = fs => diskFilesystem({server: 'server-b', status: 'ok'}, fs).replace(/<[^>]+>/g, '');
+  const shared = shown({...row, unmeasured_bytes: -3 * GIB, unmeasured_share: -0.75, shared_excess_bytes: 3 * GIB});
+  assert.match(shared, /at least 3\.0 GiB counted more than once/);
+  assert.doesNotMatch(shared, /-3\.0|unmeasured|add up/);
+  for (const shared_excess_bytes of [null, 0]) {
+    const plain = shown({...row, unmeasured_bytes: 0, unmeasured_share: 0, shared_excess_bytes});
+    assert.match(plain, /0\.0 GiB \(0\.0%\) unmeasured; categories add up within 2\.0%/);
+  }
+}
+""", encoding="utf-8")
+    result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr

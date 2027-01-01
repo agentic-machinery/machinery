@@ -350,6 +350,20 @@ def test_unfinished_unclassified_walk_is_unknown_even_when_configured_sizes_are_
     assert "unknown for unclassified" in text
 
 
+def test_fewer_shared_copies_are_not_growth_of_unmeasured_space(tmp_path, monkeypatch):
+    """Defect class: deleting a copy that shares blocks is reported as growth of unmeasured space."""
+    publish = _Recorder()
+    for hour, (scratch, remainder) in enumerate(((20, -10), (15, -5))):
+        _census(tmp_path, monkeypatch, 1_000_000 + hour * 3600, {"records": 10 + hour, "scratch": scratch}, extra_lines=(
+            'lu_disk_census_filesystem_complete{filesystem="root",reason="none"} 1\n'
+            f'lu_disk_census_filesystem_unmeasured_bytes{{filesystem="root"}} {remainder * _GIB}\n'
+        ))
+        _run(tmp_path, 77 if hour else 70, publish, "t")
+    text = publish.calls[0][0]
+    assert "- records +1.0 GiB" in text
+    assert "unmeasured space" not in text
+
+
 @pytest.mark.parametrize("reason", ["unmeasured_over_tolerance", "time_budget_exceeded"])
 def test_unmeasured_jump_outranks_logs_only_after_finished_walks(tmp_path, monkeypatch, reason):
     publish = _Recorder()

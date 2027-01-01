@@ -290,6 +290,11 @@ Allow 12 quiet hours after settled work, 24 without attribution. Conversation an
 activity protects the session. Their seven-day rule stays unchanged. Loose and Git-ignored
 files join the verified 14-day recovery above with a member list. Purge follows next run.
 For disk census add `{"name":"worker_scratch","paths":[],"retention_days":1}` on the homes' filesystem.
+The census adds these folders itself, on the disk that holds them: a `worker_scratch` category on
+another disk does not count them, also when its path contains theirs by name (`/` and `/home`).
+On XFS and Btrfs copies can share blocks, so the categories can add up to more than the disk has in
+use. The census then stays complete and reports the difference as `shared_excess_bytes`; on ext4 the
+same sum is an error (`categories_exceed_used`).
 
 ### Other scratch
 

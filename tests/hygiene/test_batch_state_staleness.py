@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import time
 from datetime import UTC, datetime
@@ -46,7 +47,16 @@ def batch(tmp_path):
     return root
 
 
-def test_stale_fresh_excluded_and_held(batch, tmp_path):
+@pytest.mark.parametrize("folder_blocks", [0, 8])  # a small folder: XFS 0 bytes, ext4 4096
+def test_stale_fresh_excluded_and_held(batch, tmp_path, monkeypatch, folder_blocks):
+    lstat = Path.lstat
+
+    def lstat_with_folder_blocks(path):
+        info = lstat(path)
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        return SimpleNamespace(**(fields | ({"st_blocks": folder_blocks} if stat.S_ISDIR(info.st_mode) else {})))
+
+    monkeypatch.setattr(Path, "lstat", lstat_with_folder_blocks)
     make(batch, "old-run", 10)
     make(batch, "busy-run", 10)
     os.utime(batch / "busy-run" / "deep" / "file")  # one recent deep write keeps it fresh
@@ -62,7 +72,10 @@ def test_stale_fresh_excluded_and_held(batch, tmp_path):
     result = retention.report(batch, holds=holds)
     rows = {row["path"]: row for row in result["rows"]}
     assert set(rows) == {"batch_state/old-run/", "batch_state/codex-atlas/"}
-    assert rows["batch_state/old-run/"]["status"] == "stale" and rows["batch_state/old-run/"]["bytes"] > 8192
+    assert rows["batch_state/old-run/"]["status"] == "stale"
+    # The folders' own blocks count too, on a filesystem where a small folder has any.
+    old_run = [batch / "old-run", *(batch / "old-run").rglob("*")]
+    assert rows["batch_state/old-run/"]["bytes"] == sum(node.lstat().st_blocks * 512 for node in old_run)
     assert rows["batch_state/codex-atlas/"]["status"] == "held"
     assert rows["batch_state/codex-atlas/"]["holds"] == [
         {"path": "batch_state/codex-atlas/session-20260929-resume/", "reason": "#9250"}

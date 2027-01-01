@@ -1271,7 +1271,7 @@ _DISK_SERVER_METRICS = frozenset({"lu_disk_census_run_duration_seconds", "lu_dis
 _DISK_FILESYSTEM_METRICS = frozenset({
     "lu_disk_census_filesystem_size_bytes", "lu_disk_census_filesystem_used_bytes",
     "lu_disk_census_filesystem_unmeasured_bytes", "lu_disk_census_filesystem_unreadable_dirs",
-    "lu_disk_census_filesystem_complete",
+    "lu_disk_census_filesystem_complete", "lu_disk_census_filesystem_shared_excess_bytes",
 })
 _DISK_CATEGORY_METRICS = frozenset({
     "lu_disk_census_category_bytes", "lu_disk_census_category_items",
@@ -1289,6 +1289,8 @@ _DISK_BINARY_METRICS = frozenset({"lu_disk_census_category_complete", "lu_disk_c
 _DISK_SIGNED_METRICS = frozenset({"lu_disk_census_filesystem_unmeasured_bytes"})
 # No census figure exceeds 2^64 (bytes, items, seconds); byte figures are whole, so every share stays finite.
 _DISK_MAX_FIGURE = float(2**64)
+# incomplete_reason of a filesystem with a series this reader does not know (a newer census on that server).
+_DISK_UNKNOWN_SERIES = "unknown_series"
 
 
 class _InvalidSeries(ValueError):
@@ -1383,6 +1385,10 @@ def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> d
         elif name in _DISK_CATEGORY_METRICS and "filesystem" in labels and "category" in labels:
             fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
             fs["categories"].setdefault(labels["category"], {})[name] = value
+        elif "filesystem" in labels and name not in _DISK_SERVER_METRICS | _DISK_FILESYSTEM_METRICS | _DISK_CATEGORY_METRICS:
+            # Its meaning is not known here, so this filesystem's figures are not served; the others are.
+            servers[labels["server"]]["filesystems"].setdefault(
+                labels["filesystem"], {"values": {}, "categories": {}})["unknown_series"] = True
         else:
             raise _InvalidSeries("unexpected series")
     previous: dict[tuple[str, str, str], float] = {}
@@ -1407,12 +1413,15 @@ def _check_snapshot(row: dict) -> None:
     The census always writes its run time and duration, and per filesystem its flag, the unreadable
     count and every category's flag, ``unclassified`` included; a complete category adds its bytes and
     items. A complete filesystem was measured: its sizes are present, every category is complete and
-    the remainder is within the tolerance.
+    the remainder is within the tolerance. Only where files can share blocks may the categories pass
+    used bytes, and then the census names the same excess. A filesystem with an unknown series is not checked.
     """
     run = row["run"]
     if set(run) != _DISK_SERVER_METRICS or not row["filesystems"]:
         raise _InvalidSeries("run without its always-written series")
     for fs in row["filesystems"].values():
+        if fs.get("unknown_series"):
+            continue
         values, categories = fs["values"], fs["categories"]
         if {"lu_disk_census_filesystem_complete", "lu_disk_census_filesystem_unreadable_dirs"} - set(values):
             raise _InvalidSeries("filesystem without its always-written series")
@@ -1430,7 +1439,10 @@ def _check_snapshot(row: dict) -> None:
             unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
             if size is None or used is None or unmeasured is None or used > size:
                 raise _InvalidSeries("complete filesystem without consistent sizes")
-            if abs(unmeasured) > disk_census.TOLERANCE * used:
+            shared = values.get("lu_disk_census_filesystem_shared_excess_bytes")
+            if shared is not None and shared != max(0.0, -unmeasured):
+                raise _InvalidSeries("shared excess and remainder disagree")
+            if unmeasured > disk_census.TOLERANCE * used or (shared is None and -unmeasured > disk_census.TOLERANCE * used):
                 raise _InvalidSeries("complete filesystem outside the tolerance")
             if any(cat["lu_disk_census_category_complete"] != 1 for cat in categories.values()):
                 raise _InvalidSeries("complete filesystem with an incomplete category")
@@ -1441,7 +1453,9 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
     last_run = row["run"]["lu_disk_census_last_run_timestamp_seconds"]
     age = max(0.0, now - last_run)
     filesystems = []
-    for fs_name, fs in sorted(row["filesystems"].items()):
+    unknown: dict[str, Any] = {"values": {"lu_disk_census_filesystem_complete": 0.0}, "categories": {}, "reason": _DISK_UNKNOWN_SERIES}
+    for fs_name, read in sorted(row["filesystems"].items()):
+        fs = unknown if read.get("unknown_series") else read
         values = fs["values"]
         used = values.get("lu_disk_census_filesystem_used_bytes")
         unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
@@ -1471,6 +1485,7 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
             "used_bytes": _int(used),
             "unmeasured_bytes": _int(unmeasured),
             "unmeasured_share": None if unmeasured is None or not used else round(unmeasured / used, 4),
+            "shared_excess_bytes": _int(values.get("lu_disk_census_filesystem_shared_excess_bytes")),
             "unreadable_dirs": _int(values.get("lu_disk_census_filesystem_unreadable_dirs")),
             "tolerance": disk_census.TOLERANCE,
             "complete": complete == 1,
@@ -1502,7 +1517,8 @@ def _disk_reading() -> dict:
 
     Only names validated by the census's own rules and numbers pass; ``instance``, ``job``
     and every other scrape label stay here. A malformed or duplicate series makes the whole
-    reading unknown rather than a partial one that reads as complete.
+    reading unknown rather than a partial one that reads as complete; a well-formed series of an
+    unknown name makes only its filesystem unknown (``incomplete_reason`` ``unknown_series``).
     """
     observed_at = panel_values.isoformat_z(datetime.now(UTC))
     base = {"schema": DISK_SCHEMA, "observed_at": observed_at, "census_stale_after_s": DISK_CENSUS_STALE_AFTER_S}
