@@ -2983,3 +2983,535 @@ def test_receipt_keeps_deleted_branch_when_origin_changes_mid_pass(tmp_path, mon
     assert deleted == ["codex/first"]
     assert [(row["branch"], row["action"]) for row in result["branches"]] == [("codex/first", "deleted")]
     assert receipt["summary"]["branches_deleted"] == sum(result["classes"].values()) == 1
+
+
+def test_kept_runs_report_falls_back_to_cto_when_no_hygiene_owner_active(tmp_path, monkeypatch):
+    """Defect class (#3170): overdue kept runs fail hourly cleanup instead of notifying the fallback owner once."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "1" * 24
+    journal = index._path("peer", "kept-fallback", "a" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-fallback",
+                "nonce": "a" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 2500,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fallback = cleanup.disk_watermark_alert.OwnerRoute(
+        recipient="claude-cto",
+        active_hygiene_owner=False,
+        reason="no_active_hygiene_lease",
+    )
+    sent: list[tuple[str, str, tuple[str, ...]]] = []
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: fallback)
+    monkeypatch.setattr(
+        cleanup.disk_watermark_alert,
+        "fleet_comms_publisher",
+        lambda _root: lambda body, key, recipients: sent.append((body, key, recipients)),
+    )
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first == {"count": 1, "gb": pytest.approx(2500 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert len(sent) == 1
+    body, key, recipients = sent[0]
+    assert recipients == ("claude-cto",)
+    assert key == f"lu-kept-run-{run_hash}"
+    assert "kept-fallback" in body and "2500" in body and "digest_mismatch" in body
+    assert "claude-cto" in body and "no_active_hygiene_lease" in body
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second == {"count": 1, "gb": pytest.approx(2500 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert len(sent) == 1
+
+
+def test_kept_runs_report_counts_publish_error_without_marking_sent(tmp_path, monkeypatch):
+    """Defect class (#3170): failed delivery marks a kept run sent or silently clears the error."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "2" * 24
+    journal = index._path("peer", "kept-retry", "b" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-retry",
+                "nonce": "b" * 32,
+                "h": run_hash,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fallback = cleanup.disk_watermark_alert.OwnerRoute(
+        recipient="claude-cto",
+        active_hygiene_owner=False,
+        reason="no_active_hygiene_lease",
+    )
+    attempts: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def flaky_publish(body: str, key: str, recipients: tuple[str, ...]) -> None:
+        attempts.append((body, key, recipients))
+        if len(attempts) == 1:
+            raise cleanup.backup_failure_alert.AlertError("fleet_comms delivery failed")
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: fallback)
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: flaky_publish)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert len(attempts) == 1
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert len(attempts) == 2
+    assert attempts[0][0] == attempts[1][0]
+    assert attempts[0][1] == attempts[1][1] == f"lu-kept-run-{run_hash}"
+    assert attempts[0][2] == attempts[1][2] == ("claude-cto",)
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0 and len(attempts) == 2
+
+
+def _idempotent_kept_publisher() -> tuple[
+    cleanup.disk_watermark_alert.RecipientPublisher,
+    list[tuple[tuple[str, ...], str, str]],
+]:
+    committed: dict[str, tuple[str, tuple[str, ...]]] = {}
+    deliveries: list[tuple[tuple[str, ...], str, str]] = []
+
+    def publish(body: str, key: str, recipients: tuple[str, ...]) -> None:
+        payload = (body, recipients)
+        if key in committed:
+            if committed[key] != payload:
+                raise cleanup.backup_failure_alert.IdempotencyConflictError("fleet_comms delivery exited 3")
+            return
+        committed[key] = payload
+        deliveries.append((recipients, body, key))
+
+    return publish, deliveries
+
+
+def _install_isolated_kept_fleet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    state_root_dir: Path,
+    stderr_sink: list[str] | None = None,
+    stderr_prefix: str = "",
+) -> Path:
+    """Redirect Fleet Comms CLI calls from both publishers to an isolated AuthorityService under ``tmp_path``."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    state_root_dir.mkdir(parents=True, exist_ok=True)
+    state_root_dir.chmod(0o700)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
+    authority_root = tmp_path / "authority"
+    with AuthorityService(root=authority_root) as service:
+        service.create_channel("cto")
+    sandbox_ctx = tmp_path / "sandbox-state.v1.json"
+    sandbox_ctx.write_text(
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_root_dir.resolve())}),
+        encoding="utf-8",
+    )
+    sandbox_ctx.chmod(0o600)
+    real_run = subprocess.run
+
+    def isolated_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[0] == sys.executable
+        assert command[1:4] == ["-I", "-m", "lu_machinery.fleet_comms"]
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_CONFIG_DIR": str(config_dir),
+            "LU_HOST_CONTEXT": str(sandbox_ctx),
+        }
+        completed = real_run(
+            [sys.executable, *command[1:], "--root", str(authority_root)],
+            **{**kwargs, "cwd": state_root_dir, "env": env},
+        )
+        if stderr_prefix and completed.returncode != 0:
+            completed = subprocess.CompletedProcess(
+                completed.args,
+                completed.returncode,
+                stdout=completed.stdout,
+                stderr=stderr_prefix + (completed.stderr or ""),
+            )
+        if stderr_sink is not None:
+            stderr_sink.append(completed.stderr or "")
+        return completed
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert.subprocess, "run", isolated_run)
+    monkeypatch.setattr(cleanup.backup_failure_alert.subprocess, "run", isolated_run)
+    monkeypatch.setattr(cleanup, "state_root", lambda: state_root_dir)
+    return authority_root
+
+
+@pytest.mark.parametrize("mutation", ["placement_reason", "size", "fallback_reason", "owner"])
+def test_kept_runs_report_recovers_after_sent_write_failure_across_mutations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """Defect class (#3170): any field changing between Fleet commit and sent write conflicts or duplicates notices."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "3" * 24
+    journal = index._path("peer", f"kept-{mutation}", "c" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    initial_row: dict[str, object] = {
+        "task": f"kept-{mutation}",
+        "nonce": "c" * 32,
+        "h": run_hash,
+        "reason": "placement_import_refused:digest_mismatch",
+        "since": 1000.0,
+    }
+    if mutation != "size":
+        initial_row["bytes"] = 2500
+    journal.write_text(json.dumps(initial_row), encoding="utf-8")
+
+    initial_route = cleanup.disk_watermark_alert.OwnerRoute(
+        recipient="claude-cto",
+        active_hygiene_owner=False,
+        reason="session_streams_unavailable",
+    )
+    next_route = (
+        cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="no_active_hygiene_lease",
+        )
+        if mutation == "fallback_reason"
+        else cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="turn-ops-lead11",
+            active_hygiene_owner=True,
+            reason="active_hygiene_turn",
+        )
+        if mutation == "owner"
+        else initial_route
+    )
+    routes = iter([initial_route, next_route, next_route])
+    publish, deliveries = _idempotent_kept_publisher()
+    real_write_json = placement._write_json
+    write_attempts = 0
+
+    def fail_first_write(*args, **kwargs):
+        nonlocal write_attempts
+        write_attempts += 1
+        if write_attempts == 1:
+            raise OSError("simulated failure before sent is persisted")
+        return real_write_json(*args, **kwargs)
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: next(routes))
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: publish)
+    monkeypatch.setattr(placement, "_write_json", fail_first_write)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert len(deliveries) == 1
+    assert deliveries[0][2] == f"lu-kept-run-{run_hash}"
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    if mutation == "placement_reason":
+        updated = json.loads(journal.read_text(encoding="utf-8"))
+        updated["reason"] = "placement_unreachable"
+        journal.write_text(json.dumps(updated), encoding="utf-8")
+    elif mutation == "size":
+        updated = json.loads(journal.read_text(encoding="utf-8"))
+        updated["bytes"] = 2500
+        journal.write_text(json.dumps(updated), encoding="utf-8")
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert second["errors"] == 0 and second["count"] == 1
+    assert len(deliveries) == 1
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0 and len(deliveries) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "main_same_owner",
+        "main_fallback_owner",
+        "reason_changed",
+        "size_changed",
+        "owner_changed",
+        "incomplete_roster_owner_changed",
+        "other_fleet_error",
+        "earlier_line_conflict_then_other_error",
+    ],
+)
+def test_kept_runs_report_with_real_fleet_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Defect class (#3170): duplicate deliveries on upgrade or owner change, stuck conflict retries
+    after a Fleet roster warning or payload change, and false sent markers on non-conflict errors.
+    """
+    from lu_machinery.dispatcher import placement
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.orchestration.validate_fleet_taxonomy import load_validated_assignments
+
+    state_dir = tmp_path / "state"
+    tasks = state_dir / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    stderr_sink: list[str] = []
+    stderr_prefix = (
+        f"{cleanup.backup_failure_alert.IDEMPOTENCY_CONFLICT_CODE}\n"
+        if scenario == "earlier_line_conflict_then_other_error"
+        else ""
+    )
+    authority_root = _install_isolated_kept_fleet(
+        tmp_path,
+        monkeypatch,
+        state_root_dir=state_dir,
+        stderr_sink=stderr_sink,
+        stderr_prefix=stderr_prefix,
+    )
+
+    def write_turn(task_id: str, *, status: str = "running") -> None:
+        (tasks / f"{task_id}.json").write_text(
+            json.dumps(
+                {
+                    "task_id": task_id,
+                    "run_nonce": "f" * 32,
+                    "status": status,
+                    "agent": "codex",
+                    "mode": "workspace-write",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    write_turn("turn-hygiene-a")
+    write_turn("turn-hygiene-b")
+
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    run_hash = "7" * 24
+    journal = index._path("peer", f"kept-real-{scenario}", "d" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    row: dict[str, object] = {
+        "task": f"kept-real-{scenario}",
+        "nonce": "d" * 32,
+        "h": run_hash,
+        "reason": "placement_import_refused:digest_mismatch",
+        "since": 1000.0,
+    }
+    if scenario != "size_changed":
+        row["bytes"] = 4096
+    journal.write_text(json.dumps(row), encoding="utf-8")
+
+    if scenario in {"other_fleet_error", "earlier_line_conflict_then_other_error"}:
+        monkeypatch.setattr(
+            cleanup.disk_watermark_alert,
+            "resolve_hygiene_owner",
+            lambda _root: cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="no_active_hygiene_lease",
+            ),
+        )
+        # Drop the cto channel so real Fleet rejects channel publish with a non-conflict error.
+        with AuthorityService(root=authority_root) as service:
+            service._conn.execute("DELETE FROM authority_channels WHERE name = 'cto'")
+            service._conn.commit()
+        report = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+        assert report["errors"] == 1 and report["count"] == 1
+        assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+        if scenario == "earlier_line_conflict_then_other_error":
+            lines = [line for line in stderr_sink[-1].splitlines() if line.strip()]
+            assert len(lines) >= 2
+            assert lines[0] == "idempotency_key_reused_with_different_payload"
+            assert lines[-1] != "idempotency_key_reused_with_different_payload"
+        with AuthorityService(root=authority_root) as service:
+            assert service._conn.execute("SELECT COUNT(*) FROM authority_deliveries").fetchone()[0] == 0
+        return
+
+    if scenario in {"main_same_owner", "main_fallback_owner"}:
+        # Simulate main's publisher committing under lu-kept-run-<h> before crashing prior to writing sent=True.
+        main_body = (
+            f"Placed run {row['task']} retained over 24 hours, "
+            f"{row.get('bytes', 'unknown')} bytes, reason {row['reason']}."
+        )
+        cleanup.disk_watermark_alert.fleet_comms_publisher(state_dir)(
+            main_body,
+            f"lu-kept-run-{run_hash}",
+            ("turn-hygiene-a",),
+        )
+        next_route = (
+            cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="turn-hygiene-a",
+                active_hygiene_owner=True,
+                reason="active_hygiene_turn",
+            )
+            if scenario == "main_same_owner"
+            else cleanup.disk_watermark_alert.OwnerRoute(
+                recipient="claude-cto",
+                active_hygiene_owner=False,
+                reason="no_active_hygiene_lease",
+            )
+        )
+        monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: next_route)
+        report = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+        assert report["errors"] == 0 and report["count"] == 1
+        assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+        with AuthorityService(root=authority_root) as service:
+            rows = service._conn.execute("SELECT message_id, recipient FROM authority_deliveries").fetchall()
+            assert len(rows) == 1 and rows[0]["recipient"] == "turn-hygiene-a"
+        return
+
+    first_route = (
+        cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="turn-hygiene-a",
+            active_hygiene_owner=True,
+            reason="active_hygiene_turn",
+        )
+        if scenario in {"size_changed", "incomplete_roster_owner_changed"}
+        else cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="session_streams_unavailable",
+        )
+    )
+    second_route = (
+        cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="turn-hygiene-b",
+            active_hygiene_owner=True,
+            reason="active_hygiene_turn",
+        )
+        if scenario == "owner_changed"
+        else cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="hygiene_turn_inactive",
+        )
+        if scenario == "incomplete_roster_owner_changed"
+        else first_route
+    )
+    routes = iter([first_route, second_route, second_route])
+    real_write_json = placement._write_json
+    write_attempts = 0
+
+    def fail_first_write(*args, **kwargs):
+        nonlocal write_attempts
+        write_attempts += 1
+        if write_attempts == 1:
+            raise OSError("simulated failure before sent is persisted")
+        return real_write_json(*args, **kwargs)
+
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda _root: next(routes))
+    monkeypatch.setattr(placement, "_write_json", fail_first_write)
+
+    first = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
+    assert first["errors"] == 1 and first["count"] == 1
+    assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+
+    if scenario == "reason_changed":
+        updated = json.loads(journal.read_text(encoding="utf-8"))
+        updated["reason"] = "placement_unreachable"
+        journal.write_text(json.dumps(updated), encoding="utf-8")
+    elif scenario == "size_changed":
+        updated = json.loads(journal.read_text(encoding="utf-8"))
+        updated["bytes"] = 2500
+        journal.write_text(json.dumps(updated), encoding="utf-8")
+    elif scenario == "incomplete_roster_owner_changed":
+        write_turn("turn-hygiene-a", status="done")
+        profile_dir = state_dir / ".lu-machinery"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        assignments_path = profile_dir / "area_assignments.yaml"
+        assignments_path.write_text(
+            "schema_version: 1\nassignments: {}\n",
+            encoding="utf-8",
+        )
+        assert load_validated_assignments(assignments_path) == {"schema_version": 1, "assignments": {}}
+        (profile_dir / "profile.v1.json").write_text(
+            json.dumps(
+                {
+                    "schema": "lu-machinery.profile",
+                    "version": 1,
+                    "profile_id": "test-empty-roster",
+                    "github_slug": "agentic-machinery/machinery",
+                    "config": {"area_assignments": ".lu-machinery/area_assignments.yaml"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    if scenario == "incomplete_roster_owner_changed":
+        retry_lines = [line for line in stderr_sink[-1].splitlines() if line.strip()]
+        assert len(retry_lines) >= 2
+        assert retry_lines[-1] == "idempotency_key_reused_with_different_payload"
+    assert second["errors"] == 0 and second["count"] == 1
+    assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
+
+    third = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 93600.0)
+    assert third["errors"] == 0
+
+    with AuthorityService(root=authority_root) as service:
+        rows = service._conn.execute("SELECT message_id, recipient FROM authority_deliveries").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["recipient"] == first_route.recipient
+
+
+def test_kept_runs_report_skips_preexisting_sent_journal(tmp_path, monkeypatch):
+    """Defect class (#3170): kept runs already marked sent are re-notified under a new key format."""
+    from lu_machinery.dispatcher import placement
+
+    tasks = tmp_path / "tasks"
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    journal = index._path("peer", "kept-already-sent", "e" * 32).with_suffix(".kept")
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "task": "kept-already-sent",
+                "nonce": "e" * 32,
+                "h": "5" * 24,
+                "reason": "placement_import_refused:digest_mismatch",
+                "since": 1000.0,
+                "bytes": 1024,
+                "sent": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    publish, deliveries = _idempotent_kept_publisher()
+    monkeypatch.setattr(
+        cleanup.disk_watermark_alert,
+        "resolve_hygiene_owner",
+        lambda _root: cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="no_active_hygiene_lease",
+        ),
+    )
+    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _root: publish)
+
+    report = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    assert report == {"count": 1, "gb": pytest.approx(1024 / 1e9), "unknown_sizes": 0, "errors": 0}
+    assert deliveries == []
+

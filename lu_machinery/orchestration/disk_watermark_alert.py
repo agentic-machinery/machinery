@@ -246,6 +246,12 @@ def fleet_comms_publisher(project_root: Path) -> RecipientPublisher:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise alerts.AlertError("fleet_comms delivery could not run") from error
         if result.returncode != 0:
+            if (
+                arguments[:2] == ["channel", "publish"]
+                and result.returncode == 3
+                and alerts.last_nonempty_stderr_line(result.stderr) == alerts.IDEMPOTENCY_CONFLICT_CODE
+            ):
+                raise alerts.IdempotencyConflictError(f"fleet_comms delivery exited {result.returncode}")
             if any(token in (result.stderr or "") for token in _RECIPIENT_REFUSED_TOKENS):
                 raise _RecipientRefusedError("fleet_comms refused alert recipient")
             raise alerts.AlertError(f"fleet_comms delivery exited {result.returncode}")
