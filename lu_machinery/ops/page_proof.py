@@ -965,7 +965,10 @@ def _story_source_path(page: str, read: Reader) -> str | None:
 
 
 def _public_link_repair_only(page, reviewed_sha, paths, read, base, get, target_sha) -> bool:
-    """True only when an already-public page changed solely in listed outside links since the reviewed commit."""
+    """True only when an already-public page changed solely in listed outside links since the reviewed commit.
+
+    Relies on deployment to ``base`` having been gated by ``link_only_repair`` and on the strict source-level comparator.
+    """
     if read is None or base is None or not SHA.fullmatch(reviewed_sha):
         return False
     kind, slug = page.split("/")
@@ -3518,7 +3521,7 @@ def _renew_link(page, saved, base, read, get, head, files):
 
 
 def _renewal_reader(get, commit, deadline=None):
-    """Use immutable local Git objects when available. Never consult worktree bytes or treat a failed read as absence."""
+    """Use immutable local Git objects when available; fall back to the GitHub contents API if ``.git`` or the commit is absent."""
     root = product_root()
     if not SHA.fullmatch(commit):
         raise ValueError
