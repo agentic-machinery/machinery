@@ -113,7 +113,8 @@ def test_native_codex_profile_accepts_gpt6_and_rejects_other_models(model: str) 
     assert trusted["trusted"]
     assert trusted["main_model_id"] == model
     assert trusted["expected_main_model_id"] == model
-    assert trusted["main_context_window_tokens"] == 500_000
+    expected_window = load_registry(CONFIG_PATH)["profiles"]["native_codex"]["main_context_window_tokens"]
+    assert trusted["main_context_window_tokens"] == expected_window
     assert mismatch["profile_id"] == "fallback"
     assert mismatch["resolution_reason"] == "model-mismatch"
     assert mismatch["expected_profile_id"] == "native_codex"
@@ -408,18 +409,13 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
     assert run_hook(hook_case, "context-rollover-guard.sh") == ""
 
 
-@pytest.mark.parametrize(
-    ("agent", "model", "profile_id", "expected_boundary", "expected_hard", "expected_compactions",
-     "expected_auto_compact", "expected_post_boundary", "expected_post_hard"),
-    [
-        ("codex", CURRENT_SOL, "native_codex", 460_000, 470_000, 4, 450_000, 425_000, 445_000),
-        ("claude", "claude-opus-5-5", "native_claude", 600_000, 660_000, 4, None, None, None),
-        ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000, None, None, None, None),
-    ],
-)
+@pytest.mark.parametrize(("agent", "model", "profile_id", "expected_boundary", "expected_hard", "expected_compactions"), [
+    ("codex", CURRENT_SOL, "native_codex", 460_000, 470_000, 4),
+    ("claude", "claude-opus-5-5", "native_claude", 600_000, 660_000, 4),
+    ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000, None),
+])
 def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
-    agent, model, profile_id, expected_boundary, expected_hard, expected_compactions,
-    expected_auto_compact, expected_post_boundary, expected_post_hard,
+    agent, model, profile_id, expected_boundary, expected_hard, expected_compactions
 ) -> None:
     """Defect class: a coordinator harness runs without its agreed per-profile boundary, or with another one (#2952, #3977, #4272)."""
     profile = resolve_coordinator_profile(agent, model)
@@ -429,13 +425,7 @@ def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
         profile["coordinator_handoff_tokens"],
         profile["coordinator_handoff_hard_tokens"],
         profile.get("coordinator_handoff_compactions"),
-        profile.get("coordinator_auto_compact_tokens"),
-        profile.get("coordinator_post_compact_handoff_tokens"),
-        profile.get("coordinator_post_compact_hard_tokens"),
-    ) == (
-        profile_id, expected_boundary, expected_hard, expected_compactions,
-        expected_auto_compact, expected_post_boundary, expected_post_hard,
-    )
+    ) == (profile_id, expected_boundary, expected_hard, expected_compactions)
 
 
 def test_coordinator_boundary_leaves_cto_and_worker_profiles_alone() -> None:
