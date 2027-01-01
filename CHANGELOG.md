@@ -9,6 +9,14 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.191"></a>
+## [0.1.191] - 2027-01-01
+
+### Fixed
+
+- Give the prompt page test a whole fixed clock (#3980) ([#4262](https://github.com/agentic-machinery/machinery/pull/4262))
+- Allow already-public link repairs in head_review ([#4266](https://github.com/agentic-machinery/machinery/pull/4266))
+
 <a id="v0.1.190"></a>
 ## [0.1.190] - 2027-01-01
 
@@ -4746,7 +4754,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...HEAD
+[0.1.191]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...v0.1.191
 [0.1.190]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...v0.1.190
 [0.1.189]: https://github.com/agentic-machinery/machinery/compare/v0.1.188...v0.1.189
 [0.1.188]: https://github.com/agentic-machinery/machinery/compare/v0.1.187...v0.1.188
