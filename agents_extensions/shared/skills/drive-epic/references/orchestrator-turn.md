@@ -51,8 +51,10 @@ silence.
 
 `lu_machinery/config/context_profiles.yaml` sets the boundary per harness: native Claude hands off after the 4th
 compaction, with a token safety net at 600,000 tokens (hard ceiling 660,000) for a session that does not compact;
-native AGY hands off at 400,000 tokens (hard ceiling 460,000); and native Codex hands off at 200,000 tokens (hard
-ceiling 260,000). Each has 600 s of grace. The supervisor enforces them.
+native Codex sets `model_auto_compact_token_limit=450000`, works through its 4th compaction and hands off at
+425,000 tokens in that last stretch (hard ceiling 445,000; a 5th compaction hands off at once), with a token
+safety net at 460,000 tokens (hard ceiling 470,000) for a session that does not compact; and native AGY hands off
+at 400,000 tokens (hard ceiling 460,000). Each has 600 s of grace. The supervisor enforces them.
 
 1. **At the boundary** the watchdog publishes one `context-handoff-<nonce>.json` with `active_children` wait handles,
    `settled_children` evidence and `unproven_children`, and sends one urgent message to your task ID

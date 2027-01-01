@@ -4201,7 +4201,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
 # --- active per-profile coordinator handoff enforcement (#2952) -----------------------------------------------------
 
 _COORD_HARNESSES = [
-    ("codex", "gpt-6.2-sol", 200_000, 260_000),
+    ("codex", "gpt-6.2-sol", 460_000, 470_000),
     ("claude", "claude-opus-5-5", 600_000, 660_000),
     ("agy", "gemini-4-neon-high", 400_000, 460_000),
 ]
@@ -4310,7 +4310,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     ]) == 0
     capsys.readouterr()
 
-    # Below threshold (including 399K for Claude/AGY and 199,999 for Codex) and unverified never refuse.
+    # Below threshold (including 205K and boundary - 1 for all harnesses) and unverified never refuse.
     req_path.unlink()
     _write(_orchestrator_record(
         parent_id, run_nonce=parent_nonce, agent=agent, model=model, log_paths={"stdout": str(stdout)},
@@ -4558,6 +4558,160 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
         {"task_id": "child-spawning-1", "run_nonce": "1" * 32, "status": "spawning", "reason": "not_started"}
     ]
     assert not store.read("child-new-blocked", missing_ok=True)
+
+
+def test_codex_coordinator_refuses_child_dispatch_at_fourth_compaction_and_allows_three(
+    task_store, tmp_path, monkeypatch, capsys
+):
+    """Defect class: Sol coordinator refuses before 4 compactions or still dispatches children after its 4th (#4272)."""
+    from lu_machinery.dispatcher import agy_sandbox, checks, cli, headroom, providers
+    from lu_machinery.orchestration import coordinator_handoff
+
+    home_dir = tmp_path / "home-codex-compact"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    parent_id, parent_nonce = "turn-codex-compact4", "c" * 32
+    at = datetime.now(UTC).isoformat()
+    stdout = task_store / "logs" / f"{parent_id}.stdout.log"
+    stdout.parent.mkdir(parents=True, exist_ok=True)
+    stdout.write_text(json.dumps({"type": "thread.started", "thread_id": _HANDOFF_THREAD}) + "\n", encoding="utf-8")
+    rollout = home_dir / ".codex/sessions/2026/12/19" / f"rollout-2026-12-19T00-00-00-{_HANDOFF_THREAD}.jsonl"
+    rollout.parent.mkdir(parents=True, exist_ok=True)
+
+    def write_rollout(compactions: int, tokens: int | None) -> None:
+        rows: list[dict] = [{"type": "session_meta", "payload": {"id": _HANDOFF_THREAD}}]
+        for _ in range(compactions):
+            rows.append({
+                "type": "event_msg", "timestamp": at,
+                "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 449_000}, "model_context_window": 475_000,
+                }},
+            })
+            rows.append({"type": "compacted", "payload": {"message": ""}})
+        if tokens is not None:
+            rows.append({
+                "type": "event_msg", "timestamp": at,
+                "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens}, "model_context_window": 475_000,
+                }},
+            })
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    _write(_orchestrator_record(
+        parent_id, run_nonce=parent_nonce, agent="codex", model="gpt-6.2-sol",
+        log_paths={"stdout": str(stdout)},
+    ))
+
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".git").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
+    monkeypatch.setenv(TASK_ENV, parent_id)
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (repo_dir, {"key": "public", "github": "example/public"}))
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt-child", "codex/child", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, preview=False, **_k: (
+        preview or pytest.fail("refused dispatch must not create worktree")))
+    monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("refused dispatch must not start worker"))
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(coordinator_handoff, "notify_handoff", lambda *_a, **_k: {"delivered": True})
+
+    # 3 compactions even above the post-4th threshold (455K): no handoff request, child dispatch allowed.
+    write_rollout(3, 455_000)
+    assert cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "--task-id", "child-after-3", "--prompt", "Inspect", "--dry-run",
+    ]) == 0
+    capsys.readouterr()
+    assert not coordinator_handoff.request_path(parent_id, parent_nonce).exists()
+
+    # 4 compactions below 425K (right after compaction and at 424,999): still allowed, no handoff request.
+    for below_tokens in (None, 424_999):
+        write_rollout(4, below_tokens)
+        assert cli.main([
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "--task-id", "child-after-4-below", "--prompt", "Inspect", "--dry-run",
+        ]) == 0
+        capsys.readouterr()
+        assert not coordinator_handoff.request_path(parent_id, parent_nonce).exists()
+
+    # 4 compactions at 425K: refuses child dispatch and publishes one handoff request with 445K hard limit.
+    write_rollout(4, 425_000)
+    rc = cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "--task-id", "child-after-4", "--prompt", "Inspect",
+    ])
+    err = capsys.readouterr().err
+    req_path = coordinator_handoff.request_path(parent_id, parent_nonce)
+    assert rc == 2
+    assert "coordinator_handoff_required" in err and "4-compaction" in err
+    assert req_path.is_file()
+    published = json.loads(req_path.read_text(encoding="utf-8"))
+    assert (
+        published["trigger"], published["boundary_compactions"], published["compaction_count"],
+        published["boundary_tokens"], published["hard_tokens"],
+    ) == ("compactions", 4, 4, 425_000, 445_000)
+    assert not store.read("child-after-4", missing_ok=True)
+
+    # 5th compaction (even before next token_count): refuses immediately.
+    req_path.unlink()
+    write_rollout(5, None)
+    rc5 = cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "--task-id", "child-after-5", "--prompt", "Inspect", "--dry-run",
+    ])
+    err5 = capsys.readouterr().err
+    assert rc5 == 2 and "coordinator_handoff_required" in err5 and "5 compactions" in err5
+
+
+def test_codex_coordinator_passes_profile_auto_compact_limit_and_ordinary_worker_does_not(
+    tmp_path, monkeypatch
+):
+    """Defect class: Sol coordinator relies on host account config instead of context_profiles.yaml, or ordinary Codex workers inherit the coordinator limit (#4272)."""
+    from lu_machinery.dispatcher import checks, providers
+    from lu_machinery.dispatcher.providers import codex
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("Drive stream", encoding="utf-8")
+    final_file = tmp_path / "final"
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(codex, "load_product_sources_server", lambda *_a, **_k: None)
+    monkeypatch.setattr(codex, "_sources_read_only_flags", lambda *_a, **_k: [])
+    monkeypatch.setattr(providers, "load_product_sources_server", lambda *_a, **_k: None)
+
+    coordinator_spec = TaskSpec(
+        task_id="turn-sol-compact",
+        agent="codex",
+        model="gpt-6.2-sol",
+        effort="high",
+        mode="workspace-write",
+        worktree=tmp_path,
+        prompt_file=prompt_file,
+        final_file=final_file,
+        options={"orchestrator_stream": STREAM},
+    )
+    coordinator_argv = codex.build(coordinator_spec, {}).argv
+    assert any(
+        coordinator_argv[i] == "-c" and coordinator_argv[i + 1] == "model_auto_compact_token_limit=450000"
+        for i in range(len(coordinator_argv) - 1)
+    ), coordinator_argv
+
+    worker_spec = TaskSpec(
+        task_id="worker-sol-plain",
+        agent="codex",
+        model="gpt-6.2-sol",
+        effort="high",
+        mode="workspace-write",
+        worktree=tmp_path,
+        prompt_file=prompt_file,
+        final_file=final_file,
+        options={},
+    )
+    worker_argv = codex.build(worker_spec, {}).argv
+    assert not any("model_auto_compact_token_limit=" in arg for arg in worker_argv), worker_argv
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")

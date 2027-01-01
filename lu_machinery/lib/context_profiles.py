@@ -154,6 +154,19 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
             errors.append("coordinator_handoff_tokens needs a coordinator transport and no required_seat")
         if "coordinator_handoff_hard_tokens" not in profile:
             errors.append("coordinator_handoff_hard_tokens is required with coordinator_handoff_tokens")
+    coord_auto_compact: int | None = None
+    if "coordinator_auto_compact_tokens" in profile:
+        coord_auto_compact = _integer(
+            profile["coordinator_auto_compact_tokens"], "coordinator_auto_compact_tokens", errors
+        )
+        if "coordinator_handoff_tokens" not in profile:
+            errors.append("coordinator_auto_compact_tokens requires coordinator_handoff_tokens")
+        if coord_auto_compact is not None and (
+            coord_auto_compact <= 0 or (window is not None and coord_auto_compact >= window)
+        ):
+            errors.append(
+                "coordinator_auto_compact_tokens must be positive and below the main context window"
+            )
     if "coordinator_handoff_compactions" in profile:
         compactions = _integer(
             profile["coordinator_handoff_compactions"], "coordinator_handoff_compactions", errors
@@ -162,6 +175,48 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
             errors.append("coordinator_handoff_compactions requires coordinator_handoff_tokens")
         if compactions is not None and compactions <= 0:
             errors.append("coordinator_handoff_compactions must be positive")
+    post_compact_boundary: int | None = None
+    if "coordinator_post_compact_handoff_tokens" in profile:
+        post_compact_boundary = _integer(
+            profile["coordinator_post_compact_handoff_tokens"],
+            "coordinator_post_compact_handoff_tokens",
+            errors,
+        )
+        if "coordinator_handoff_compactions" not in profile:
+            errors.append("coordinator_post_compact_handoff_tokens requires coordinator_handoff_compactions")
+        if "coordinator_post_compact_hard_tokens" not in profile:
+            errors.append(
+                "coordinator_post_compact_hard_tokens is required with coordinator_post_compact_handoff_tokens"
+            )
+        if post_compact_boundary is not None and (
+            post_compact_boundary <= 0
+            or (boundary is not None and post_compact_boundary >= boundary)
+            or (coord_auto_compact is not None and post_compact_boundary >= coord_auto_compact)
+            or (window is not None and post_compact_boundary >= window)
+        ):
+            errors.append(
+                "coordinator_post_compact_handoff_tokens must be positive and below coordinator_handoff_tokens and coordinator_auto_compact_tokens"
+            )
+    if "coordinator_post_compact_hard_tokens" in profile:
+        post_compact_hard = _integer(
+            profile["coordinator_post_compact_hard_tokens"],
+            "coordinator_post_compact_hard_tokens",
+            errors,
+        )
+        if "coordinator_post_compact_handoff_tokens" not in profile:
+            errors.append(
+                "coordinator_post_compact_hard_tokens requires coordinator_post_compact_handoff_tokens"
+            )
+        if post_compact_hard is not None and (
+            post_compact_hard <= 0
+            or (post_compact_boundary is not None and post_compact_hard <= post_compact_boundary)
+            or (boundary is not None and post_compact_hard >= boundary)
+            or (coord_auto_compact is not None and post_compact_hard >= coord_auto_compact)
+            or (window is not None and post_compact_hard >= window)
+        ):
+            errors.append(
+                "coordinator_post_compact_hard_tokens must exceed coordinator_post_compact_handoff_tokens and stay below coordinator_handoff_tokens and coordinator_auto_compact_tokens"
+            )
     if "coordinator_handoff_grace_seconds" in profile:
         grace = _integer(profile["coordinator_handoff_grace_seconds"], "coordinator_handoff_grace_seconds", errors)
         if "coordinator_handoff_tokens" not in profile:

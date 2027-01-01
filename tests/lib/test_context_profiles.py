@@ -113,7 +113,7 @@ def test_native_codex_profile_accepts_gpt6_and_rejects_other_models(model: str) 
     assert trusted["trusted"]
     assert trusted["main_model_id"] == model
     assert trusted["expected_main_model_id"] == model
-    assert trusted["main_context_window_tokens"] == 272_000
+    assert trusted["main_context_window_tokens"] == 500_000
     assert mismatch["profile_id"] == "fallback"
     assert mismatch["resolution_reason"] == "model-mismatch"
     assert mismatch["expected_profile_id"] == "native_codex"
@@ -408,15 +408,20 @@ def test_native_warning_captures_decisions_without_triggering_restart(hook_case)
     assert run_hook(hook_case, "context-rollover-guard.sh") == ""
 
 
-@pytest.mark.parametrize(("agent", "model", "profile_id", "expected_boundary", "expected_hard", "expected_compactions"), [
-    ("codex", CURRENT_SOL, "native_codex", 200_000, 260_000, None),
-    ("claude", "claude-opus-5-5", "native_claude", 600_000, 660_000, 4),
-    ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000, None),
-])
+@pytest.mark.parametrize(
+    ("agent", "model", "profile_id", "expected_boundary", "expected_hard", "expected_compactions",
+     "expected_auto_compact", "expected_post_boundary", "expected_post_hard"),
+    [
+        ("codex", CURRENT_SOL, "native_codex", 460_000, 470_000, 4, 450_000, 425_000, 445_000),
+        ("claude", "claude-opus-5-5", "native_claude", 600_000, 660_000, 4, None, None, None),
+        ("agy", "gemini-4-neon-high", "native_agy", 400_000, 460_000, None, None, None, None),
+    ],
+)
 def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
-    agent, model, profile_id, expected_boundary, expected_hard, expected_compactions
+    agent, model, profile_id, expected_boundary, expected_hard, expected_compactions,
+    expected_auto_compact, expected_post_boundary, expected_post_hard,
 ) -> None:
-    """Defect class: a coordinator harness runs without its agreed per-profile boundary, or with another one (#2952, #3977)."""
+    """Defect class: a coordinator harness runs without its agreed per-profile boundary, or with another one (#2952, #3977, #4272)."""
     profile = resolve_coordinator_profile(agent, model)
     assert profile is not None
     assert (
@@ -424,7 +429,13 @@ def test_each_coordinator_harness_binds_its_configured_handoff_boundary(
         profile["coordinator_handoff_tokens"],
         profile["coordinator_handoff_hard_tokens"],
         profile.get("coordinator_handoff_compactions"),
-    ) == (profile_id, expected_boundary, expected_hard, expected_compactions)
+        profile.get("coordinator_auto_compact_tokens"),
+        profile.get("coordinator_post_compact_handoff_tokens"),
+        profile.get("coordinator_post_compact_hard_tokens"),
+    ) == (
+        profile_id, expected_boundary, expected_hard, expected_compactions,
+        expected_auto_compact, expected_post_boundary, expected_post_hard,
+    )
 
 
 def test_coordinator_boundary_leaves_cto_and_worker_profiles_alone() -> None:
@@ -442,7 +453,7 @@ def test_coordinator_boundary_leaves_cto_and_worker_profiles_alone() -> None:
 
 
 @pytest.mark.parametrize(("profile_id", "value"), [
-    ("native_codex", 0), ("native_codex", True), ("native_codex", 272_000), ("native_codex", "200000"),
+    ("native_codex", 0), ("native_codex", True), ("native_codex", 500_000), ("native_codex", "460000"),
     ("native_codex_cto", 200_000), ("sol_lead", 200_000), ("fallback", 200_000),
 ])
 def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profile_id, value) -> None:
@@ -460,11 +471,11 @@ def test_registry_rejects_an_unusable_coordinator_boundary(tmp_path: Path, profi
     ("native_codex", "coordinator_handoff_grace_seconds", "600"),
     ("native_codex_cto", "coordinator_handoff_grace_seconds", 600),
     ("fallback", "coordinator_handoff_grace_seconds", 600),
-    ("native_codex", "coordinator_handoff_hard_tokens", 200_000),
-    ("native_codex", "coordinator_handoff_hard_tokens", 199_999),
-    ("native_codex", "coordinator_handoff_hard_tokens", 272_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", 460_000),
+    ("native_codex", "coordinator_handoff_hard_tokens", 459_999),
+    ("native_codex", "coordinator_handoff_hard_tokens", 500_000),
     ("native_codex", "coordinator_handoff_hard_tokens", True),
-    ("native_codex", "coordinator_handoff_hard_tokens", "260000"),
+    ("native_codex", "coordinator_handoff_hard_tokens", "470000"),
     ("native_claude", "coordinator_handoff_hard_tokens", 260_000),
     ("native_claude", "coordinator_handoff_hard_tokens", 600_000),
     ("native_claude", "coordinator_handoff_hard_tokens", 1_000_000),
@@ -500,6 +511,7 @@ def test_registry_requires_hard_ceiling_for_every_coordinator_profile(
     ("native_claude", -1),
     ("native_claude", True),
     ("native_claude", "4"),
+    ("native_codex", 0),
     ("native_codex_cto", 4),
 ])
 def test_registry_rejects_invalid_coordinator_handoff_compactions(
@@ -509,6 +521,52 @@ def test_registry_rejects_invalid_coordinator_handoff_compactions(
     profiles = load_registry(CONFIG_PATH)["profiles"]
     profiles[profile_id]["coordinator_handoff_compactions"] = value
     with pytest.raises(ContextProfileError, match="coordinator_handoff_compactions"):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
+@pytest.mark.parametrize(("profile_id", "value"), [
+    ("native_codex", 0),
+    ("native_codex", -1),
+    ("native_codex", True),
+    ("native_codex", "450000"),
+    ("native_codex", 500_000),
+    ("native_claude", 0),
+    ("native_claude", 1_000_000),
+    ("native_codex_cto", 450_000),
+    ("sol_lead", 250_000),
+])
+def test_registry_rejects_invalid_coordinator_auto_compact_tokens(
+    tmp_path: Path, profile_id: str, value: object
+) -> None:
+    """Defect class: malformed, out-of-bounds, or non-coordinator coordinator_auto_compact_tokens loads silently (#4272)."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id]["coordinator_auto_compact_tokens"] = value
+    with pytest.raises(ContextProfileError, match="coordinator_auto_compact_tokens"):
+        load_registry(_write_registry(tmp_path, profiles))
+
+
+@pytest.mark.parametrize(("profile_id", "field", "value"), [
+    ("native_codex", "coordinator_post_compact_handoff_tokens", 0),
+    ("native_codex", "coordinator_post_compact_handoff_tokens", True),
+    ("native_codex", "coordinator_post_compact_handoff_tokens", 450_000),
+    ("native_codex", "coordinator_post_compact_handoff_tokens", 460_000),
+    ("native_codex", "coordinator_post_compact_hard_tokens", 425_000),
+    ("native_codex", "coordinator_post_compact_hard_tokens", 450_000),
+    ("native_codex", "coordinator_post_compact_hard_tokens", True),
+    ("native_claude", "coordinator_post_compact_handoff_tokens", 0),
+    ("native_claude", "coordinator_post_compact_handoff_tokens", 600_000),
+    ("native_claude", "coordinator_post_compact_hard_tokens", 330_000),
+    ("native_claude", "coordinator_post_compact_hard_tokens", 600_000),
+    ("native_agy", "coordinator_post_compact_handoff_tokens", 300_000),
+    ("native_agy", "coordinator_post_compact_hard_tokens", 320_000),
+])
+def test_registry_rejects_invalid_coordinator_post_compact_limits(
+    tmp_path: Path, profile_id: str, field: str, value: object
+) -> None:
+    """Defect class: malformed, out-of-order, or non-compacting post-compaction handoff limits load silently (#4272)."""
+    profiles = load_registry(CONFIG_PATH)["profiles"]
+    profiles[profile_id][field] = value
+    with pytest.raises(ContextProfileError, match=field):
         load_registry(_write_registry(tmp_path, profiles))
 
 
