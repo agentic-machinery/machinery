@@ -132,9 +132,10 @@ def _verification_git(path: Path, *args: str, strip: bool = True, git_dir: Path 
                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     credentials = verification_credentials(credential_remote) if credential_remote else []
     try:
-        output = subprocess.run(
+        output = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [GIT_BINARY, "--no-replace-objects", "-c", "core.alternateRefsCommand=",
              "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+             "-c", "maintenance.auto=false", "-c", "gc.auto=0",
              *(arg for setting in credentials for arg in ("-c", setting)),
              *([f"--git-dir={git_dir}"] if git_dir else []), "-C", str(path), *args],
             capture_output=True, text=True, check=True, timeout=timeout, env=env,
