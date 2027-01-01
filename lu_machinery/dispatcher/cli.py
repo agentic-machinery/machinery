@@ -1793,6 +1793,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                      and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and (orchestrator is None or (agent == "agy" and args.agy_account == "b"))
                      and not binding and not args.cwd
+                     and not getattr(args, "ukrainian_trial", None)  # a peer's launch carries no trial and no server for it
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
                                                        or main_only_endpoint(args.provider))))

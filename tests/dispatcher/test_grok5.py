@@ -404,6 +404,9 @@ TRIAL = {"ukrainian_trial": "AC-05 first page", "mode": "read-only", "task_id": 
     ("grok", {"task_id": None}, True, "needs a --task-id"),
     ("grok", {"pr": 7}, True, "never a review"),
     ("grok", {"review_profile": "ukrainian"}, True, "never a review"),
+    *(("grok", {name: value}, True, "never a review") for name, value in (
+        ("risk", "low"), ("review_mode", "cross_family"), ("branch", "claude/x"), ("language_lane", "uk"), ("review_id", "r1"),
+        ("subject_seat", ["claude"]), ("subject_family", ["anthropic"]), ("trial_role", "review"), ("research_role", "review"))),
     ("grok", {}, False, "only from the CTO seat"),
 ])
 def test_the_ukrainian_trial_is_one_read_only_task_of_the_cto_and_no_review(agent, change, from_cto, rule):
@@ -441,6 +444,28 @@ def test_only_the_cto_seat_outside_any_task_counts_as_the_cto(monkeypatch, initi
     if marker is not None:
         monkeypatch.setenv(sorted(cto_safe_mode._WORKER_MARKERS)[0], marker)
     assert cli._from_cto_seat(SimpleNamespace(initiator=initiator)) is cto
+
+
+def test_the_trial_stays_on_this_server(sandbox, grok5_open, monkeypatch, capsys):
+    """Defect class: another server gets the trial without its flag, so it reads Ukrainian there without the Sources server."""
+    from lu_machinery.dispatcher import host_admission
+    from tests.dispatcher.conftest import in_process_repo
+
+    in_process_repo(sandbox, monkeypatch)
+    monkeypatch.setattr(cli, "_from_cto_seat", lambda _args: True)
+    eligible = []
+
+    def plan(_server, **given):
+        eligible.append(given["eligible"])
+        raise ValueError("planned")
+
+    monkeypatch.setattr(host_admission, "plan_placement", plan)
+    order = ["dispatch", "--agent", "grok", "--model", GROK5, "--mode", "read-only", "--task-id", "trial-1", "--initiator", "claude-cto",
+             "--prompt", "Read x.", "--dry-run"]
+    for extra in ([], ["--ukrainian-trial", "AC-05"]):
+        assert cli.main([*order, *extra]) == 2
+        assert "planned" in capsys.readouterr().err
+    assert eligible == [True, False]
 
 
 @pytest.mark.usefixtures("grok5_open")

@@ -260,18 +260,25 @@ def _is_grok(model: str | None) -> bool:
     return bool(catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai")
 
 
+# What makes a run a review, or ties it to one, under the names of the command line; the record has other names.
+_TRIAL_REFUSED = ("branch", "risk", "review_mode", "language_lane", "subject_seat", "subject_family", "review_id", "attempt_id",
+                  "review_access", "trial_role", "trial_qualified_task")
+
+
 def check_ukrainian_trial(agent: str, options: dict, *, from_cto: bool) -> None:
     """Refuse ``--ukrainian-trial`` unless it is a read-only, named Grok task of the CTO seat and no review (#3980)."""
+    from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.dispatcher.admission import review_typed
 
     if options.get("ukrainian_trial") is None:
         return
+    review = review_typed(options) or any(options.get(name) for name in _TRIAL_REFUSED) or "review" in dispatch_roles(options)
     for failed, rule in (
         (not str(options["ukrainian_trial"]).strip(), "needs a non-empty reason"),
         (agent != "grok", "is only for --agent grok"),
         (options.get("mode") != "read-only", "is read-only"),
         (not options.get("task_id"), "needs a --task-id"),
-        (review_typed(options), "is never a review: give no --pr, --risk or other review flag"),
+        (review, "is never a review: give no --pr, --risk or other review flag"),
         (not from_cto, "starts only from the CTO seat (--initiator claude-cto, from outside any dispatched task)"),
     ):
         if failed:

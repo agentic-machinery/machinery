@@ -89,7 +89,8 @@ Grok 5 gets no Ukrainian work. To find out how well it reads, the CTO seat can o
 
 - It is read-only, needs a task ID and a reason, and the reason is in the task record as `ukrainian_trial`.
 - It starts only from the CTO seat and outside any task. With a review flag (`--pr`, `--risk`, `--review-profile` and the
-  like) it is refused, so it can never become a review of record. The router never offers it.
+  like, or `--branch`) it is refused, so it can never become a review of record. The router never offers it.
+- It runs on the main server only, never on another one.
 - The Sources server is there under the name `sources-relay`, for reading only. Without it the run does not start. Other
   Grok runs do not get the server.
 - It runs at high. For a text to be compared, give `--effort medium`: the text comes back as the reply, not as a file.
