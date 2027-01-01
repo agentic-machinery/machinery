@@ -16,7 +16,7 @@ import subprocess
 import time
 import uuid
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -362,8 +362,7 @@ def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
         # A report writes no rows. It needs only the count of unreadable records, so it reads the same records
         # as the backfill but does not build a row from each answer.
         unread: Counter[str] = Counter()
-        for _ in model_stats_rows._settled_records(task_root, unread):
-            pass
+        deque(model_stats_rows._settled_records(task_root, unread), maxlen=0)
         counts = unread
     if counts.get("unreadable"):
         raise ValueError("model stats backfill incomplete")
