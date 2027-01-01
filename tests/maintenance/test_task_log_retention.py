@@ -3786,6 +3786,12 @@ def test_repeated_handoff_scan_answers_like_a_first_scan_after_every_change(
         assert scan() == (False, set())
         (tasks / "late.prompt").write_bytes(b"whole order")
         assert scan() == (True, {"ten-src"})
+        # Two records of one living task name different orders: the last one by file name counts.
+        other = {"old": now, "status": "running", "prompt_sha256": "0" * 64}
+        _write_record(tasks, "late", name="late.20260101T000000Z.archived.json", **other)
+        assert scan() == (True, {"ten-src"})
+        _write_record(tasks, "again", name="again.json", old=old, note="ten-src.artifacts")
+        assert scan() == (True, set())
         # A damaged record that was readable before.
         (tasks / "again.json").write_text("{", encoding="utf-8")
         assert scan() == (False, set())
