@@ -9,7 +9,32 @@ owned-path check, the Git hooks and the pre-push secret scan, `X-Agent` trailers
 and the merge queue. The shell-command write guard stays as an accident tripwire
 (decision GUARD-TRIPWIRE-1113).
 
-The operating-system boundary below now contains read-only review dispatches only.
+## Workers that test lessons
+
+Add one fleet key and its lowercase GitHub slug to
+[`no_admin_repositories.json`](../../lu_machinery/config/no_admin_repositories.json) per lesson repository.
+Both hosts use the list shipped with their dispatcher. A missing or invalid list stops worker startup.
+Orchestrator turns are exempt. Existing processes keep their original privileges until they exit.
+
+The supervisor and the peer unit each set and verify Linux
+[`no_new_privs`](https://docs.kernel.org/userspace-api/no_new_privs.html) before launching a provider.
+Children inherit it through fork and exec, so sudo cannot acquire root and setgid helpers such as
+crontab cannot acquire their spool group. The dispatcher refuses a failed check. An older peer
+rejects the new request field. A current peer checks its registered origin even for older requests.
+Upgrade both dispatchers before relying on this protection.
+
+The provider receives no user bus or SSH agent address. Writers get a task-local tmux socket
+directory and AGY runs its own embedded server. The supervisor retains access to manage its scope.
+An independent service starts a separate process tree. Reconstructed bus addresses, an explicit
+tmux socket, another running server, a writable scheduled job, or SSH with a separate login to
+either host can still run commands outside this protection. This guards against accidental sudo.
+
+On the first Claude, Codex and AGY workers on each host, check that a tool shell reports
+`NoNewPrivs: 1` in `/proc/self/status` and that `sudo -n true` fails because of that flag.
+Check the normal sandbox, a project test, commit and branch push, then confirm scope accounting
+and cleanup. Stop lesson testing if any tool shell lacks the flag.
+
+The filesystem boundary below covers read-only review dispatches.
 
 For a workspace-write task, put the absolute project interpreter path in the brief. The dispatcher
 exports the configured path as `LEARN_UKRAINIAN_PYTHON` to the provider. Run tests from the worktree

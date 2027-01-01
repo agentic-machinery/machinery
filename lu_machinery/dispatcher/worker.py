@@ -96,7 +96,7 @@ from lu_machinery.dispatcher.watchdog import (
     deadlines,
 )
 from lu_machinery.fleet import claude_account_lane
-from lu_machinery.orchestration import task_record_causes
+from lu_machinery.orchestration import dispatch_isolation, task_record_causes
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, same_repository
 from lu_machinery.orchestration.task_record_store import iter_task_records, read_listed_task_record
 from lu_machinery.review.model_catalog import advisory_role_policy
@@ -3774,6 +3774,14 @@ def _build_invocation(spec: TaskSpec, *, placed_boundary_key: str | None = None,
     if placed_boundary_key is not None:
         env = {**env, PLACED_BOUNDARY_KEY_ENV: placed_boundary_key}
     invocation: Invocation = runtime_context.build(spec, env, **options)
+    if spec.options.get("no_admin") == "True":
+        # AGY's shared server and a default tmux socket can predate this process tree.
+        if spec.agent == "agy":
+            invocation.argv.append("--no-server")
+        for name in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "TMUX", "TMUX_PANE"):
+            invocation.env.pop(name, None)
+        if spec.mode == "workspace-write":
+            invocation.env["TMUX_TMPDIR"] = invocation.env["TMPDIR"]
     return invocation
 
 
@@ -3874,11 +3882,14 @@ def _collected_artifacts(record: dict, own: Path, peer_state: Path) -> Iterator[
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
                         peer_state: Path, blobs: Mapping[str, bytes],
+                        no_admin: bool = False,
                         put_quota_bytes: int = placement.PlacementSettings.upload_budget_bytes) -> int:
     """Peer unit entry point. Build the provider launch from the verified upload."""
     from lu_machinery.dispatcher import checks, hands_serve, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce, put_quota_bytes=put_quota_bytes)
+    if request.get("no_admin") and not no_admin:
+        raise dispatch_isolation.NoAdminRefused("Cannot start the worker without the required sudo protection.")
     needs_sources = agy_sandbox.placed_sources_required(request["agent"], request["options"], prompt=blobs["prompt"])
     # A queued launch can outlive its hello. Never start the provider on a stale capability.
     if needs_sources and not hands_serve.sources_available():
@@ -3901,6 +3912,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             agy_sandbox._write_private(destination, blobs[f"staged-input-{entry['index']}"], mode=0o400)
     options = request.pop("options")
+    if no_admin:
+        options["no_admin"] = "True"
     if needs_sources and request["mode"] == "read-only":
         _placed_sources_product()
     github_networks = tuple(options.pop("placement_github_networks").split())
@@ -5369,6 +5382,13 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         record["dispatcher_code_start"] = _dispatcher_code()
     spec = _spec(record, options or {})
     options = spec.options
+    # prctl affects the calling thread. Set it before creating any supervisor threads.
+    protection_error = None
+    try:
+        if dispatch_isolation.restrict_worker(record):
+            options["no_admin"] = "True"
+    except dispatch_isolation.NoAdminRefused as exc:
+        protection_error = str(exc)
     # Start allowance telemetry concurrently with pre-launch checks; collected before first persist/launch.
     allowance_pool = ThreadPoolExecutor(max_workers=1)
     allowance_fut = allowance_pool.submit(_allowance, dict(record), "start")
@@ -5491,6 +5511,9 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         if queue.cancelled(spec.task_id, str(record.get("run_nonce"))) or _client_cancel_marked():
             cancel_requested = True  # only ever set: a signal may set it during the look
         checkpoint()
+        if protection_error:
+            status, error, start_refusal = "failed", protection_error, StartRefusal.BOUNDARY
+            return
         try:
             git.pin_settlement_registry()
         except (OSError, ValueError) as exc:
