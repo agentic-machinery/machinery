@@ -44,6 +44,7 @@ from lu_machinery.common.task_scratch import TaskScratchError, allocate, ensure_
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import scope, shared_checkout, site_deps
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.git_durability import apply_git_durability_env, preserve_git_durability_env
 from lu_machinery.orchestration.execution_safe_git import GIT as EXECUTION_SAFE_GIT
 from lu_machinery.orchestration.execution_safe_git import run_git as execution_safe_git
 from lu_machinery.orchestration.execution_safe_git import safe_git_env
@@ -130,6 +131,7 @@ def _verification_git(path: Path, *args: str, strip: bool = True, git_dir: Path 
            if key in os.environ}
     env.update(PATH=os.defpath, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    apply_git_durability_env(env)
     credentials = verification_credentials(credential_remote) if credential_remote else []
     try:
         output = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -421,14 +423,17 @@ def _lesson_patterns(run_git, path: Path, sha: str, excluded: list[str], pages, 
 def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env: dict | None = None,
          raw: bool = False, stdin: str | None = None) -> str:
     """Git's output as text. ``raw`` keeps every byte of file names: text mode folds CR and CRLF into LF."""
+    run_env = {**(sanitized_git_env(strip_config_injection=True) if isolate else os.environ), "GIT_TERMINAL_PROMPT": "0",
+               **(env or {})}
+    if isolate:
+        preserve_git_durability_env(run_env)
     output: str | bytes = subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
         text=not raw, input=stdin,
         check=True,
         timeout=30,
-        env={**(sanitized_git_env(strip_config_injection=True) if isolate else os.environ), "GIT_TERMINAL_PROMPT": "0",
-             **(env or {})},
+        env=run_env,
     ).stdout
     if isinstance(output, bytes):
         return os.fsdecode(output)
@@ -2788,9 +2793,10 @@ def bundle_placed_work(
     try:
         if to_stage:
             with tempfile.TemporaryDirectory(prefix="lu-placed-recovery-") as idx_dir:
-                idx_env = {
+                idx_env = apply_git_durability_env({
                     **sanitized_git_env(strip_config_injection=True),
                     "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_INDEX_FILE": str(Path(idx_dir) / "index"),
                     "GIT_AUTHOR_NAME": "Placed Recovery",
@@ -2799,7 +2805,7 @@ def bundle_placed_work(
                     "GIT_COMMITTER_NAME": "Placed Recovery",
                     "GIT_COMMITTER_EMAIL": "placed-recovery@local.invalid",  # not-a-parameter: synthetic commit committer for unfinished recovery bundle
                     "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
-                }
+                })
                 git_bin = GIT_BINARY or "git"
 
                 def idx_git(*args: str, stdin_bytes: bytes | None = None) -> bytes:

@@ -60,6 +60,7 @@ from lu_machinery.dispatcher.environment import (
     write_boundary_scratch_tmp,
 )
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+from lu_machinery.git_durability import apply_git_durability_env
 from lu_machinery.ops.page_browser import HostBrowser, PageBrowserError
 from lu_machinery.review.language_lane import is_ukrainian_review
 
@@ -780,8 +781,10 @@ def _git(cwd: Path, *args: str, git_dir: Path | None = None, network: bool = Fal
     ``network`` admits HTTPS for host settlement and branch cleanup; their credential is the scoped helper of
     ``git_credentials.verification_credentials``, the only credential configuration Git then has.
     """
-    env = {"PATH": os.defpath, "HOME": os.environ.get("HOME", "/"), "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    env = apply_git_durability_env({
+        "PATH": os.defpath, "HOME": os.environ.get("HOME", "/"), "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+    })
     if network:  # gh, behind the scoped helper, finds the host login through its own configuration
         env.update({name: os.environ[name] for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME") if os.environ.get(name)})
     command = list(args)

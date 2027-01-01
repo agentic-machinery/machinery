@@ -50,6 +50,7 @@ import yaml
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.git_credentials import verification_credentials
 from lu_machinery.common.task_scratch import TaskScratchError, allocate
+from lu_machinery.git_durability import apply_git_durability_env
 
 GIT = shutil.which("git", path=os.defpath) or "/usr/bin/git"
 LOCAL_COMMANDS = frozenset(
@@ -233,7 +234,7 @@ def safe_git_env(env: dict[str, str] | None = None) -> dict[str, str]:
             "GIT_PROTOCOL_FROM_USER": "0",
         }
     )
-    return result
+    return apply_git_durability_env(result)
 
 
 @dataclass(frozen=True)

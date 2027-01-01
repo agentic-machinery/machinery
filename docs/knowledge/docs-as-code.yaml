@@ -33,5 +33,6 @@ mappings:
   lu_machinery/fleet_comms/t3_waker.py: [docs/t3-code/cto-guide.md, docs/t3-code/coordinator-guide.md, docs/t3-code/build-on-it.md]
   lu_machinery/fleet_comms/seat_wait.py: [docs/t3-code/coordinator-guide.md]
   lu_machinery/config/fleet_communications.yaml: [docs/t3-code/coordinator-guide.md]
+  lu_machinery/git_durability.py: [docs/runbooks/git-durability.md]
 tables: {}
 exclusions: []

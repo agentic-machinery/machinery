@@ -568,6 +568,8 @@ def _isolated_git_env(
     ``subprocess.TimeoutExpired`` instead: an agent without credential
     isolation is not launched.
     """
+    from lu_machinery.git_durability import apply_git_durability_env
+
     sandbox_dir: Path | None = None
     try:
         sandbox_dir = Path(tempfile.mkdtemp(prefix="lu-agent-runtime-git-"))
@@ -637,7 +639,7 @@ def _isolated_git_env(
             )
             if host_gh_config_dir:
                 env["GH_CONFIG_DIR"] = host_gh_config_dir
-        return env
+        return apply_git_durability_env(env)
     except (OSError, subprocess.TimeoutExpired):
         if no_credentials:
             if sandbox_dir is not None:
@@ -646,11 +648,13 @@ def _isolated_git_env(
         # Isolation failure must not re-open the operator's global Git config.
         # Losing the copied commit identity is safer than falling back to an
         # interactive credential helper.
-        return {
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_TERMINAL_PROMPT": "0",
-        }
+        return apply_git_durability_env(
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
 
 
 def child_credential_env(

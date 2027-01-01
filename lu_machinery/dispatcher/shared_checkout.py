@@ -22,6 +22,7 @@ from typing import Any
 from lu_machinery.common import json_depth
 from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.git_durability import preserve_git_durability_env
 
 LOGGER = logging.getLogger(__name__)
 _FICLONE = 0x40049409  # Linux <linux/fs.h> _IOW(0x94, 9, int)
@@ -60,7 +61,9 @@ def can_share(seed_root: Path, target_parent: Path) -> bool:
 
 
 def _git_raw(args: list[str], *, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
-    run_env = {**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    run_env = preserve_git_durability_env(
+        {**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    )
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             ["git", "--no-lazy-fetch", "--no-replace-objects", *args],

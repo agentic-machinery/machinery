@@ -2191,8 +2191,12 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
     # credentials, URL rewrites, hooks or other remotes that could affect the transfer.
     try:
         with tempfile.TemporaryDirectory(prefix="hands-fetch-") as temp:
-            env = {"PATH": os.defpath, "HOME": temp, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0", **login}
+            from lu_machinery.git_durability import apply_git_durability_env
+
+            env = apply_git_durability_env({
+                "PATH": os.defpath, "HOME": temp, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0", **login,
+            })
             subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 ["git", "init", "--quiet", "--bare", "--template="], cwd=temp, env=env, check=True,
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
