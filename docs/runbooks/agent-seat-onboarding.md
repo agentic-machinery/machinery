@@ -372,8 +372,9 @@ the accountable driver. Independent review still applies.
 
 ### Grok
 
-Grok is closed for the fleet: never dispatch it, in any role ([model assignment](../../agents_extensions/shared/rules/model-assignment.md)). The Grok
-adapter sections below describe the code, not an open route.
+Grok 5 runs through `dispatch --agent grok` once the catalog has its observed name ([Grok 5](grok-5.md)). Until then, and
+for Grok 4.7 and older always, every start is refused. So are its fast variants and all Ukrainian work. The Grok adapter
+sections below describe older code, not an open route.
 Use `cursor-agent` only on the designated primary host.
 
 ### ACPX — structured transport boundary
@@ -685,8 +686,8 @@ independence. Sealed review commands remain retired.
 The pilot (`lu_machinery.agent_runtime.acpx_pilot`) has no open target today, so
 there is no command to run. `--target codex` is refused before the native call,
 because that ACP seat [cannot be started without tools](acp-capability-refusals.md#codex-adapter).
-Grok is closed for the fleet. The rest of this section describes the contract for
-a later target.
+The Grok shadow seat names a closed model. The rest of this section describes the
+contract for a later target.
 
 The pilot runs only from a dispatch or registered worktree and takes the prompt
 on stdin rather than argv.

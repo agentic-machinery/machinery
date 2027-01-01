@@ -1734,13 +1734,16 @@ def grok_wire_model(model: Any, catalog: dict[str, Any] | None = None) -> str | 
     return None
 
 
-def grok_open_models(catalog: dict[str, Any] | None = None) -> frozenset[str]:
-    """The catalog's models that the Grok program may run now; empty while Grok takes no fleet work."""
-    catalog = catalog or load_model_catalog()
-    return frozenset(
-        model_id for model_id, spec in catalog["models"].items()
-        if spec["lifecycle"] == "active" and "native_grok" in spec["transports"]
+def grok_is_open() -> bool:
+    """Whether the Grok program may run any catalog model now. An unreadable catalog runs none."""
+    try:
+        catalog = load_model_catalog()
+    except (OSError, ValueError):
+        return False
+    return any(
+        spec["lifecycle"] == "active" and "native_grok" in spec["transports"]
         and any(mode_refusal(model_id, mode, catalog) is None for mode in VALID_DISPATCH_MODES)
+        for model_id, spec in catalog["models"].items()
     )
 
 

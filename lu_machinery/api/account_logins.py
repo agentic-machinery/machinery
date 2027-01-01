@@ -105,6 +105,7 @@ from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 from lu_machinery.host_context import SandboxStateContext
+from lu_machinery.review.model_catalog import grok_is_open
 
 from .claude_account_usage import _CREDENTIALS, Facts, _await_exit, _facts, _ProbeFailed, child_env
 
@@ -137,9 +138,7 @@ _NATIVE_SIGNED_OUT = AGY_SIGNED_OUT_CODES | {"grok_not_logged_in"}
 
 def _sign_in_codes() -> set[str]:
     """What the first line names: Grok's sign-in only while the catalog lets a Grok model run (#3980)."""
-    from lu_machinery.api import subscriptions
-
-    return set(_SIGN_IN) | (set() if subscriptions.watch_only_pools() else {"grok_not_logged_in"})
+    return set(_SIGN_IN) | ({"grok_not_logged_in"} if grok_is_open() else set())
 
 
 _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing", "grok_unbound"}

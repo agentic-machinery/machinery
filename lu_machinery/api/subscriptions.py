@@ -65,6 +65,7 @@ from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.dispatcher import pool_pace
 from lu_machinery.fleet import credit_lane, prepaid_status
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
+from lu_machinery.review.model_catalog import grok_is_open
 
 _ORIG_API_CREDIT_CYCLE_SPENDS = api_credit_cycle_spends
 _ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
@@ -719,12 +720,7 @@ def watch_only_pools() -> frozenset[str]:
     its missing reading leaves no section incomplete. Once a Grok model is open the fleet shares the pool with the
     bot, and it is paced like the others. An unreadable catalog runs no model, so the pool is then only watched.
     """
-    from lu_machinery.review.model_catalog import grok_open_models
-
-    try:
-        return frozenset() if grok_open_models() else frozenset({GROK_POOL})
-    except (OSError, ValueError):
-        return frozenset({GROK_POOL})
+    return frozenset() if grok_is_open() else frozenset({GROK_POOL})
 
 
 def is_watch_only(account: object) -> bool:
