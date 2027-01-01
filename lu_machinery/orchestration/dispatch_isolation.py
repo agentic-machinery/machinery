@@ -131,11 +131,6 @@ def no_admin_required(record: Mapping[str, Any], *, origin: str = "") -> bool:
         return False
     try:
         repos = load_packaged_config(_NO_ADMIN_REPOSITORIES).data
-        if not isinstance(repos, dict) or not repos or not all(
-            re.fullmatch(r"[a-z0-9._-]+", key) and isinstance(slug, str)
-            and re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+", slug) for key, slug in repos.items()
-        ):
-            raise ValueError
     except (OSError, ValueError, RecursionError):
         raise NoAdminRefused("Cannot start the worker because the sudo restriction list is unreadable.") from None
     if origin:
