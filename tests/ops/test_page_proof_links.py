@@ -14,7 +14,7 @@ import pytest
 from lu_machinery.api import page_history
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_state
-from tests.ops.test_page_proof import PERSON, READER, SOURCES
+from tests.ops.test_page_proof import LIFE, PERSON, READER, SOURCES, stamp
 from tests.ops.test_page_proof import life as life
 from tests.ops.test_page_proof import site as site
 
@@ -906,3 +906,320 @@ def test_renewal_carries_only_proved_steps_across_an_exact_link_repair(deployed_
     assert proof.publication(None, root, {}) == (current, None)
     assert page_history.read(root, PERSON)["publication"] == {
         "head": current, "verdict": "proved", "steps": {**steps, "link_repair": "proved"}}
+
+
+def _promoted_public_link_repair(life, monkeypatch, *, final_on_head: bool = True, remote: bool = False):
+    """Build a life whose reviewed commit precedes an already-public link repair, now promoted to 1.0."""
+    root, record, api, sources, _, _, _ = life
+    reviewed_sha, deployed_sha, target_sha = "a" * 40, "b" * 40, "e" * 40
+    receipt_path = proof.LINK_REPAIRS.format(kind="bio", slug=PERSON.split("/")[1])
+    teacher_path = f"plans/teacher-reads/{PERSON}.json"
+    index_path = f"site/page-versions/{PERSON}/index.json"
+    plan_path = "plans/workflow/life.json"
+    img_path = f"site/src/data/bio/entries/{PERSON.split('/')[1]}/portrait.webp"
+
+    if final_on_head:
+        record["verdicts"].pop("final_read", None)
+        record["step_timestamps"].pop("final_read", None)
+    api["pulls/42"]["merged_at"] = stamp(12)
+    api["pulls/42"]["merge_commit_sha"] = reviewed_sha
+    api[f"commits/{reviewed_sha}/pulls"] = [api["pulls/42"]]
+    api["deployments?environment=github-pages&per_page=100"] = [{"id": 1, "sha": deployed_sha}]
+    api["deployments/1/statuses?per_page=100"] = [{"state": "success"}]
+
+    def build_state(
+        *,
+        reviewed_story: dict[str, Any] | None = None,
+        current_story: dict[str, Any] | None = None,
+        base_story: dict[str, Any] | None = None,
+        extra_reviewed: dict[str, bytes] | None = None,
+        extra_current: dict[str, bytes] | None = None,
+        extra_base: dict[str, bytes] | None = None,
+        repairs: list[dict[str, Any]] | None = None,
+        receipt_bytes: bytes | None = None,
+        base_receipt_bytes: bytes | None = ...,  # type: ignore[assignment]
+        changed_paths_override: list[str] | None = None,
+    ):
+        old_story = reviewed_story or {
+            "published": True,
+            "whats_new": {"published": "2026-12-25T12:00:00Z"},
+            "visit": [f'<p>Музей у Ковраї: <a href="{OLD_LINK}">Коврай</a>. Інше речення.</p>'],
+        }
+        new_story = current_story or {
+            "published": True,
+            "whats_new": {"published": "2026-12-25T12:00:00Z"},
+            "visit": [f'<p>Музей у Ковраї: <a href="{NEW_LIVE}">Коврай</a>. Інше речення.</p>'],
+        }
+        pub_story = base_story if base_story is not None else new_story
+        old_raw = json.dumps(old_story, ensure_ascii=False).encode("utf-8")
+        new_raw = json.dumps(new_story, ensure_ascii=False).encode("utf-8")
+        pub_raw = json.dumps(pub_story, ensure_ascii=False).encode("utf-8")
+
+        reviewed_inputs = {LIFE: old_raw, img_path: b"WEBP-ORIG", **(extra_reviewed or {})}
+        current_inputs = {LIFE: new_raw, img_path: b"WEBP-ORIG", **(extra_current or {})}
+        base_inputs = {LIFE: pub_raw, img_path: b"WEBP-ORIG", **(extra_base or {})}
+        reviewed_digest = _digest(PERSON, reviewed_inputs)
+        current_digest = _digest(PERSON, current_inputs)
+
+        if receipt_bytes is None:
+            entries = repairs if repairs is not None else [{
+                "date": "2026-12-30",
+                "before_sha256": reviewed_digest,
+                "after_sha256": current_digest,
+                "links": [{"old": OLD_LINK, "new": NEW_LIVE, "reason": REASON}],
+            }]
+            receipt_raw: bytes | None = json.dumps({
+                "schema": "link-repairs.v1",
+                "page": PERSON,
+                "repairs": entries,
+            }, ensure_ascii=False).encode("utf-8")
+        else:
+            receipt_raw = receipt_bytes or None
+
+        base_receipt_raw = receipt_raw if base_receipt_bytes is ... else base_receipt_bytes
+
+        for rel, data in current_inputs.items():
+            target_file = root / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(data)
+        if receipt_raw is not None:
+            (root / receipt_path).parent.mkdir(parents=True, exist_ok=True)
+            (root / receipt_path).write_bytes(receipt_raw)
+        elif (root / receipt_path).exists():
+            (root / receipt_path).unlink()
+        (root / SOURCES).parent.mkdir(parents=True, exist_ok=True)
+        (root / SOURCES).write_text(json.dumps(sources), encoding="utf-8")
+        (root / teacher_path).parent.mkdir(parents=True, exist_ok=True)
+        (root / teacher_path).write_text(json.dumps(record), encoding="utf-8")
+
+        index_data = {
+            "schema": "page-versions.v1",
+            "page": PERSON,
+            "selected": {"date": "2026-12-30", "version": "1.0", "sha256": current_digest, "change": "Оновили посилання."},
+            "kept": [],
+        }
+        (root / index_path).parent.mkdir(parents=True, exist_ok=True)
+        (root / index_path).write_text(json.dumps(index_data), encoding="utf-8")
+
+        diff_paths = changed_paths_override if changed_paths_override is not None else [
+            LIFE,
+            index_path,
+            *([] if receipt_raw is None else [receipt_path]),
+            *(rel for rel in current_inputs if rel != LIFE and current_inputs[rel] != reviewed_inputs.get(rel)),
+        ]
+        monkeypatch.setattr(proof.page_life, "collect_git_file_index", lambda _, files: (
+            True, {files[0]: {"pr_number": 42, "sha": reviewed_sha}}, {}))
+        monkeypatch.setattr(proof, "local_changes", lambda *_: list(diff_paths))
+
+        shared_files = {
+            teacher_path: (root / teacher_path).read_bytes(),
+            SOURCES: (root / SOURCES).read_bytes(),
+            plan_path: (root / plan_path).read_bytes(),
+            index_path: (root / index_path).read_bytes(),
+        }
+        _setup_tree(api, reviewed_sha, {**shared_files, **reviewed_inputs})
+        base_tree = {**shared_files, **base_inputs}
+        if base_receipt_raw is not None:
+            base_tree[receipt_path] = base_receipt_raw
+        else:
+            api.pop(f"contents/{receipt_path}?ref={deployed_sha}", None)
+        _setup_tree(api, deployed_sha, base_tree)
+        target_tree = {**shared_files, **current_inputs}
+        if receipt_raw is not None:
+            target_tree[receipt_path] = receipt_raw
+        else:
+            api.pop(f"contents/{receipt_path}?ref={target_sha}", None)
+        _setup_tree(api, target_sha, target_tree)
+
+        if remote:
+            monkeypatch.setattr(proof, "at_checkout", lambda _sha: False)
+            api[f"commits?sha={target_sha}&path={teacher_path}&per_page=1"] = [{"sha": reviewed_sha}]
+            api[f"compare/{reviewed_sha}...{target_sha}?per_page=1"] = {
+                "status": "ahead",
+                "files": [{"filename": p, "status": "modified"} for p in diff_paths],
+            }
+        return reviewed_digest, current_digest, target_sha, deployed_sha
+
+    return root, api, build_state
+
+
+@pytest.mark.parametrize("final_on_head", [True, False])
+def test_head_review_accepts_already_public_link_repair_for_final_read_and_ukrainian_review(
+    life, monkeypatch, capsys, final_on_head,
+):
+    """Defect class (AC-01, AC-04): an already-public exact outside-link repair is wrongly refused for final_read or ukrainian_review."""
+    _, _, build_state = _promoted_public_link_repair(life, monkeypatch, final_on_head=final_on_head)
+    build_state()
+
+    assert proof.main(["--page", PERSON]) == 0
+    out = capsys.readouterr().out
+    assert f"{PERSON}  final_read  proved" in out, out
+    assert f"{PERSON}  ukrainian_review  proved" in out, out
+    assert f"{PERSON}  version  proved  1.0" in out, out
+
+
+def test_head_review_accepts_chained_public_link_repairs_and_remote_target(life, monkeypatch):
+    """Defect class (AC-01, AC-04): chained public link repairs (including entries predating the review) or remote GitHub comparison are refused."""
+    _, api, build_state = _promoted_public_link_repair(life, monkeypatch, final_on_head=True, remote=True)
+    mid_link = "https://archive.example.org/mid"
+    old_story = {
+        "published": True,
+        "whats_new": {"published": "2026-12-25T12:00:00Z"},
+        "visit": [f'<p>Музей у Ковраї: <a href="{OLD_LINK}">Коврай</a>. Інше речення.</p>'],
+    }
+    mid_story = {
+        "published": True,
+        "whats_new": {"published": "2026-12-25T12:00:00Z"},
+        "visit": [f'<p>Музей у Ковраї: <a href="{mid_link}">Коврай</a>. Інше речення.</p>'],
+    }
+    new_story = {
+        "published": True,
+        "whats_new": {"published": "2026-12-25T12:00:00Z"},
+        "visit": [f'<p>Музей у Ковраї: <a href="{NEW_LIVE}">Коврай</a>. Інше речення.</p>'],
+    }
+    img_path = f"site/src/data/bio/entries/{PERSON.split('/')[1]}/portrait.webp"
+    reviewed_digest = _digest(PERSON, {LIFE: json.dumps(old_story, ensure_ascii=False).encode(), img_path: b"WEBP-ORIG"})
+    mid_digest = _digest(PERSON, {LIFE: json.dumps(mid_story, ensure_ascii=False).encode(), img_path: b"WEBP-ORIG"})
+    current_digest = _digest(PERSON, {LIFE: json.dumps(new_story, ensure_ascii=False).encode(), img_path: b"WEBP-ORIG"})
+    repairs = [
+        {
+            "date": "2026-12-20",
+            "before_sha256": "9" * 64,
+            "after_sha256": reviewed_digest,
+            "links": [{"old": "https://ancient.example.org/a", "new": OLD_LINK, "reason": "Earlier pre-review fix."}],
+        },
+        {
+            "date": "2026-12-29",
+            "before_sha256": reviewed_digest,
+            "after_sha256": mid_digest,
+            "links": [{"old": OLD_LINK, "new": mid_link, "reason": "First post-review fix."}],
+        },
+        {
+            "date": "2026-12-30",
+            "before_sha256": mid_digest,
+            "after_sha256": current_digest,
+            "links": [{"old": mid_link, "new": NEW_LIVE, "reason": "Second post-review fix."}],
+        },
+    ]
+    _, _, target_sha, deployed_sha = build_state(reviewed_story=old_story, current_story=new_story, repairs=repairs)
+
+    rows = list(proof.prove(
+        PERSON, proof.contents(api.get, target_sha), api.get,
+        target_sha=target_sha, public=proof.contents(api.get, deployed_sha),
+    ))
+    assert rows and all(r.code == 0 for r in rows), [str(r) for r in rows]
+    assert any(r.step == "final_read" and r.code == 0 for r in rows)
+    assert any(r.step == "ukrainian_review" and r.code == 0 for r in rows)
+
+
+@pytest.mark.parametrize("fault", [
+    "changed letter beside link",
+    "changed sentence",
+    "unlisted link",
+    "link not in file",
+    "second changed file",
+    "damaged repair file",
+    "invalid repair schema",
+    "missing repair file",
+    "made-up unpublished repair",
+    "wrong receipt digest",
+    "hidden on base",
+    "teacher record changed",
+])
+def test_head_review_refuses_non_link_or_untrusted_changes_after_review(life, monkeypatch, capsys, fault):
+    """Defect class (AC-02, AC-04): a non-link edit, extra file, damaged/missing/unpublished receipt or hidden base bypasses head_review."""
+    _, _, build_state = _promoted_public_link_repair(life, monkeypatch, final_on_head=True)
+    img_path = f"site/src/data/bio/entries/{PERSON.split('/')[1]}/portrait.webp"
+    teacher_path = f"plans/teacher-reads/{PERSON}.json"
+    old_story = {
+        "published": True,
+        "whats_new": {"published": "2026-12-25T12:00:00Z"},
+        "visit": [
+            f'<p>Музей у Ковраї: <a href="{OLD_LINK}">Коврай</a>. '
+            '<a href="https://keep.example.org/one">Інший</a>. Інше речення.</p>'
+        ],
+    }
+    base_good_story = {
+        "published": True,
+        "whats_new": {"published": "2026-12-25T12:00:00Z"},
+        "visit": [
+            f'<p>Музей у Ковраї: <a href="{NEW_LIVE}">Коврай</a>. '
+            '<a href="https://keep.example.org/one">Інший</a>. Інше речення.</p>'
+        ],
+    }
+
+    if fault == "changed letter beside link":
+        tampered = {**base_good_story, "visit": [base_good_story["visit"][0].replace("Коврай</a>", "Ковраї</a>")]}
+        build_state(reviewed_story=old_story, current_story=tampered)
+    elif fault == "changed sentence":
+        tampered = {**base_good_story, "visit": [base_good_story["visit"][0].replace("Інше речення.", "Нове речення.")]}
+        build_state(reviewed_story=old_story, current_story=tampered)
+    elif fault == "unlisted link":
+        tampered = {
+            **base_good_story,
+            "visit": [base_good_story["visit"][0].replace("https://keep.example.org/one", "https://sneak.example.org/two")],
+        }
+        build_state(reviewed_story=old_story, current_story=tampered)
+    elif fault == "link not in file":
+        reviewed_digest = _digest(PERSON, {LIFE: json.dumps(old_story, ensure_ascii=False).encode(), img_path: b"WEBP-ORIG"})
+        current_digest = _digest(PERSON, {LIFE: json.dumps(base_good_story, ensure_ascii=False).encode(), img_path: b"WEBP-ORIG"})
+        build_state(
+            reviewed_story=old_story,
+            current_story=base_good_story,
+            repairs=[{
+                "date": "2026-12-30",
+                "before_sha256": reviewed_digest,
+                "after_sha256": current_digest,
+                "links": [
+                    {"old": OLD_LINK, "new": NEW_LIVE, "reason": REASON},
+                    {"old": "https://absent.example.org/old", "new": "https://absent.example.org/new", "reason": REASON},
+                ],
+            }],
+        )
+    elif fault == "second changed file":
+        build_state(
+            reviewed_story=old_story,
+            current_story=base_good_story,
+            extra_current={img_path: b"WEBP-TAMPERED"},
+            extra_base={img_path: b"WEBP-TAMPERED"},
+        )
+    elif fault == "damaged repair file":
+        build_state(reviewed_story=old_story, current_story=base_good_story, receipt_bytes=b"{not json")
+    elif fault == "invalid repair schema":
+        bad = json.dumps({"schema": "wrong.v1", "page": PERSON, "repairs": []}).encode()
+        build_state(reviewed_story=old_story, current_story=base_good_story, receipt_bytes=bad)
+    elif fault == "missing repair file":
+        build_state(reviewed_story=old_story, current_story=base_good_story, receipt_bytes=b"")
+    elif fault == "made-up unpublished repair":
+        # Valid receipt and link-only diff on read, but NOT on deployed base; dead link also fails link_only_repair.
+        monkeypatch.setattr(proof, "_check_link_answers", lambda *_a, **_k: (False, "HTTP 404"))
+        build_state(reviewed_story=old_story, current_story=base_good_story, base_story=old_story, base_receipt_bytes=None)
+    elif fault == "wrong receipt digest":
+        build_state(
+            reviewed_story=old_story,
+            current_story=base_good_story,
+            repairs=[{
+                "date": "2026-12-30",
+                "before_sha256": "0" * 64,
+                "after_sha256": "1" * 64,
+                "links": [{"old": OLD_LINK, "new": NEW_LIVE, "reason": REASON}],
+            }],
+        )
+    elif fault == "hidden on base":
+        hidden_old = {**old_story, "published": False}
+        hidden_new = {**base_good_story, "published": False}
+        build_state(reviewed_story=hidden_old, current_story=hidden_new, base_story=hidden_new)
+    elif fault == "teacher record changed":
+        build_state(
+            reviewed_story=old_story,
+            current_story=base_good_story,
+            changed_paths_override=[LIFE, teacher_path],
+        )
+
+    assert proof.main(["--page", PERSON]) == 1, fault
+    out = capsys.readouterr().out
+    if fault == "made-up unpublished repair":
+        assert f"{PERSON}  link_repair  missing" in out, out
+    else:
+        assert f"{PERSON}  final_read  missing  changed since review" in out, out
+        assert f"{PERSON}  ukrainian_review  missing  changed since review" in out, out
