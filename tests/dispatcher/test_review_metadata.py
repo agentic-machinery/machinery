@@ -307,7 +307,33 @@ def test_verdict_requirement_in_write_mode_refused_before_launch(dispatch, capsy
 def test_review_metadata_defaults_do_not_leak_into_non_review_records(dispatch, mode):
     record = dispatch("--mode", mode)
     assert not (set(record) & {"review_risk", "review_profile", "review_author_model", "review_mode", "language_lane",
-                               "pr", "require_review_verdict", "review_subject_seats", "review_subject_families"})
+                               "pr", "require_review_verdict", "review_subject_seats", "review_subject_families",
+                               "review_required_capabilities"})
+
+
+def test_required_capability_persisted_and_deduplicated_at_dispatch(dispatch):
+    record = dispatch("--review-profile", "code", "--required-capability", "browser", "--required-capability", "browser")
+    assert record["review_required_capabilities"] == ["browser"]
+    assert cf._task_required_capabilities(record) == frozenset({"browser"})
+
+
+@pytest.mark.parametrize("agent,model,capability", [
+    ("agy", "gemini-4-neon-high", "browser"),
+    ("sol", CURRENT_SOL, "made-up-capability"),
+])
+def test_required_capability_missing_on_seat_refused_before_launch(dispatch, capsys, agent, model, capability):
+    dispatch("--review-profile", "code", "--required-capability", capability,
+             agent=agent, model=model, expected=2, refusal="review_setup_refusal")
+    assert "missing required capabilities" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flags,expected_err", [
+    (("--required-capability", "browser", "--mode", "workspace-write"), "requires --mode read-only"),
+    (("--review-profile", "code", "--required-capability", " "), "non-empty capability"),
+])
+def test_required_capability_invalid_options_refused_before_launch(dispatch, capsys, flags, expected_err):
+    dispatch(*flags, expected=2)
+    assert expected_err in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("lane", [(), ("--language-lane", "uk")])
@@ -350,6 +376,7 @@ def test_missing_review_metadata_legacy_readers_do_not_rewrite_records(tmp_path,
     before = path.read_bytes()
     record = store.read("legacy")
     assert cf._task_flag_values(record, "review_subject_seats") == ()
+    assert cf._task_required_capabilities(record) == frozenset()
     cf._require_sources_mcp_calls(record)
     assert not cf.is_ukrainian_review(record)
     assert path.read_bytes() == before

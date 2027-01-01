@@ -288,6 +288,7 @@ def resolve_and_admit(
     review_subject_seats: frozenset[str] = frozenset(),
     review_subject_families: frozenset[str] = frozenset(),
     review_safety_refused_families: frozenset[str] = frozenset(),
+    review_required_capabilities: frozenset[str] = frozenset(),
     review_facts: Any = None,
     review_mode: str = "cross_family",
     review_task_id: str | None = None,
@@ -480,6 +481,7 @@ def resolve_and_admit(
                 subject_seats=review_subject_seats,
                 subject_families=review_subject_families,
                 safety_refused_families=review_safety_refused_families,
+                required_capabilities=review_required_capabilities,
                 facts=review_facts,
                 review_mode=review_mode,
                 reviewer_task_id=review_task_id,
@@ -684,6 +686,7 @@ def _resolve_review_target(
     subject_seats: frozenset[str] = frozenset(),
     subject_families: frozenset[str] = frozenset(),
     safety_refused_families: frozenset[str] = frozenset(),
+    required_capabilities: frozenset[str] = frozenset(),
     facts: Any = None,
     review_mode: str = "cross_family",
     reviewer_task_id: str | None = None,
@@ -798,6 +801,12 @@ def _resolve_review_target(
     if subject.fail_closed_reason:
         raise ReviewAdmissionRefused(f"REVIEW_ROUTE_REFUSED: {subject.fail_closed_reason}")
     ukrainian_review = ukrainian_review or profile == "ukrainian"
+    cleaned_capabilities: set[str] = set()
+    for item in required_capabilities:
+        if not isinstance(item, str) or not item.strip():
+            raise ReviewAdmissionRefused("REVIEW_ROUTE_REFUSED: required capability must be a non-empty string")
+        cleaned_capabilities.add(item.strip())
+    required_capabilities = frozenset(cleaned_capabilities)
     if facts is not None:
         # The shared calculation already holds the declared owned paths and
         # explicit subjects it was collected with, plus every changed path.
@@ -807,6 +816,7 @@ def _resolve_review_target(
             author_model=author_model or "",
             routing_snapshot=snapshot,
             language_lane=ukrainian_review,
+            required_capabilities=required_capabilities,
             safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
@@ -823,6 +833,7 @@ def _resolve_review_target(
             risk=effective_review_risk(risk or "medium", changed_paths, owned_paths, profile=profile),
             routing_snapshot=snapshot,
             language_lane=ukrainian_review,
+            required_capabilities=required_capabilities,
             owned_paths=owned_paths,
             changed_paths=changed_paths,
             subject_seats=subject.seats,
@@ -877,6 +888,7 @@ def _resolve_review_target(
 
     if ukrainian_review and not any(
         "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)
+        and required_capabilities <= candidate.capabilities
         for candidate in REVIEW_CANDIDATES.values()
     ):
         code = "REVIEW_ATTEMPT_IDENTITY_REFUSED" if attempt else "REVIEW_ROUTE_REFUSED"

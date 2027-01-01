@@ -2288,6 +2288,16 @@ def _task_flag_values(task: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _task_required_capabilities(task: Mapping[str, Any]) -> frozenset[str]:
+    """Required capabilities declared on a review task (empty for older records without the field)."""
+    raw = task.get("review_required_capabilities")
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise RecordError("review task review_required_capabilities malformed")
+    return frozenset(item.strip() for item in raw)
+
+
 def _superseded_seat(agent: str, model: str | None) -> list[Any]:
     """The family's current seat, standing in for the model it replaced on the route that model ran on (#3160).
 
@@ -2393,6 +2403,7 @@ def _qualification_inputs(
         # Lane flags and task families make this a Ukrainian review whatever the profile field says, so Ukrainian
         # seat rules apply and no code/infra author exclusion does (C-10094).
         language_lane=is_ukrainian_review(task),
+        required_capabilities=_task_required_capabilities(task),
         safety_refused_families=safety_refused_families,
     )
 
@@ -2425,6 +2436,10 @@ def _require_qualified_reviewer(
     if profile == "ukrainian":
         if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
+        required = _task_required_capabilities(task)
+        if required and not any(required <= candidate.capabilities for candidate in candidates):
+            missing = min((sorted(required - candidate.capabilities) for candidate in candidates), key=len)
+            raise RecordError(f"reviewer not qualified for this branch: missing required capabilities: {missing}")
         return
     inputs = _qualification_inputs(
         facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused_families,

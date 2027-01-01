@@ -253,10 +253,13 @@ def _check_dispatch(
     pr: int | None = 42,
     language_lane: bool = False,
     subject_families: tuple[str, ...] = (),
+    required_capabilities: tuple[str, ...] = (),
+    require_review_verdict: bool = True,
 ):
     from lu_machinery.dispatcher import store as dispatch_store
 
     monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks_dir)
+    extra = {"required_capability": list(required_capabilities)} if required_capabilities else {}
     args = SimpleNamespace(
         agent=agent,
         task_id=task_id,
@@ -272,8 +275,9 @@ def _check_dispatch(
         owned_path=[],
         subject_seat=[],
         subject_family=list(subject_families),
-        require_review_verdict=True,
+        require_review_verdict=require_review_verdict,
         claude_account=None,
+        **extra,
     )
     return dispatch_checks.check_branch_author_families(
         args, repo_root, {"key": "unit", "github": REPOSITORY}, head_sha, model, low_tier=low_tier,
@@ -728,3 +732,167 @@ def test_old_recorded_approvals_still_count_on_mixed_family_heads() -> None:
     assert lookup_verdict([pair_a, pair_o], head, "fleet", low_tier=False).state == "APPROVED"
     # A single half of the pair without an outsider still stays NEEDS_SEAT.
     assert lookup_verdict([pair_a], head, "fleet", low_tier=False).state == NEEDS_SEAT
+
+
+@pytest.mark.usefixtures("neon_code_review_on")
+def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 (#4282): browser requirement excludes browserless Google across resolver, admission, checks, and recorder."""
+    repo, (anthropic_sha, openai_sha), facts, _tasks = _make_branch_repo(
+        tmp_path, monkeypatch, (_OPUS_TRAILER, "lu_machinery/a.py"), (_sol_trailer(), "lu_machinery/b.py"),
+    )
+    browser = frozenset({"browser"})
+    google_cap = frozenset({"code_review"})
+    bogus_cap = frozenset({"made-up-capability"})
+    base_inputs = facts.resolver_inputs(risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True)
+
+    # 1. With browser required: resolver plans the Anthropic+OpenAI pair (Google lacks browser).
+    browser_res = resolve_reviewer(replace(base_inputs, required_capabilities=browser))
+    assert browser_res.selected is None and browser_res.fail_closed_reason is None
+    assert {seat.family for seat in browser_res.quorum} == {"anthropic", "openai"}
+    assert {scope.reviewer_family: scope.commits for scope in browser_res.review_scopes} == {
+        "anthropic": (openai_sha,), "openai": (anthropic_sha,),
+    }
+
+    # Target admission admits both planned pair seats and refuses browserless Google.
+    (admitted_claude,) = resolve_and_admit(
+        ("claude",), model="claude-opus-5-6", mode="read-only", review_dispatch=True,
+        review_profile="code", review_risk="medium", review_facts=facts,
+        review_required_capabilities=browser, claude_account=HOST_ACCOUNT,
+    )
+    (admitted_sol,) = resolve_and_admit(
+        ("codex",), model=current_sol(), mode="read-only", review_dispatch=True,
+        review_profile="code", review_risk="medium", review_facts=facts,
+        review_required_capabilities=browser, claude_account=HOST_ACCOUNT,
+    )
+    assert (admitted_claude.recipient, admitted_sol.recipient) == ("claude", "codex")
+    with pytest.raises(ReviewAdmissionRefused):
+        resolve_and_admit(
+            ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True, review_attempt=True,
+            review_profile="code", review_risk="medium", review_facts=facts,
+            review_required_capabilities=browser, claude_account=HOST_ACCOUNT,
+        )
+
+    # Dispatch checks admit both pair seats and refuse browserless Google.
+    tasks, comments, statuses = _bind_record_and_gate(monkeypatch, tmp_path, facts=facts)
+    _check_dispatch(
+        monkeypatch, repo.root, tasks, openai_sha,
+        agent="claude", model="claude-opus-5-6", task_id="r-browser-claude",
+        review_profile="code", risk="medium", required_capabilities=("browser",),
+    )
+    _check_dispatch(
+        monkeypatch, repo.root, tasks, openai_sha,
+        agent="codex", model=current_sol(), task_id="r-browser-sol",
+        review_profile="code", risk="medium", required_capabilities=("browser",),
+    )
+    with pytest.raises(dispatch_checks.RefusalError) as agy_refused:
+        _check_dispatch(
+            monkeypatch, repo.root, tasks, openai_sha,
+            agent="agy", model="gemini-4-neon-high", task_id="r-browser-agy",
+            review_profile="code", risk="medium", required_capabilities=("browser",),
+        )
+    assert agy_refused.value.refusal_reason == dispatch_checks.RefusalReason.REVIEW_REVIEWER_INELIGIBLE
+
+    # Recording both pair verdicts approves the head.
+    write_task(
+        tasks, task_id="r-browser-claude", agent="claude", model="claude-opus-5-6",
+        worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
+        reply=APPROVAL_REPLY, review_required_capabilities=["browser"],
+    )
+    recorder.record("r-browser-claude", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert statuses == ["pending"]
+    assert lookup_verdict(comments, openai_sha, "fleet", low_tier=False).state == NEEDS_SEAT
+
+    write_task(
+        tasks, task_id="r-browser-sol", agent="codex", model=current_sol(),
+        worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
+        reply=APPROVAL_REPLY, review_required_capabilities=["browser"],
+    )
+    recorder.record("r-browser-sol", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert statuses == ["pending", "success"]
+    verdict = lookup_verdict(comments, openai_sha, "fleet", low_tier=False)
+    assert verdict.state == "APPROVED"
+    publish_github._refuse_incomplete_seats(REPOSITORY, 42, openai_sha, None, tmp_path, {})
+    publish_github._verify_open_pr_cross_family_approval(comments, openai_sha, "fleet")
+
+    # 2. Opposite: without required capabilities, the same branch selects Google outsider and refuses the pair.
+    plain_res = resolve_reviewer(base_inputs)
+    assert plain_res.selected is not None and plain_res.selected.family == "google" and not plain_res.quorum
+    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+        with pytest.raises(ReviewAdmissionRefused):
+            resolve_and_admit(
+                (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
+                review_profile="code", review_risk="medium", review_facts=facts, claude_account=HOST_ACCOUNT,
+            )
+        with pytest.raises(dispatch_checks.RefusalError, match=r"not outside the branch's author families|same family"):
+            _check_dispatch(
+                monkeypatch, repo.root, tasks, openai_sha,
+                agent=agent, model=model, task_id=f"r-plain-{agent}", review_profile="code", risk="medium",
+            )
+        write_task(
+            tasks, task_id=f"r-plain-{agent}", agent=agent, model=model,
+            worktree_base_sha=openai_sha, review_profile="code", review_risk="medium", reply=APPROVAL_REPLY,
+        )
+        with pytest.raises(recorder.RecordError, match="reviewer family equals an author family"):
+            recorder.record(f"r-plain-{agent}", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+
+    # 3. A capability Google DOES have (code_review) does not open the pair anywhere.
+    cap_res = resolve_reviewer(replace(base_inputs, required_capabilities=google_cap))
+    assert cap_res.selected is not None and cap_res.selected.family == "google" and not cap_res.quorum
+    (admitted_google_cap,) = resolve_and_admit(
+        ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True,
+        review_profile="code", review_risk="medium", review_facts=facts,
+        review_required_capabilities=google_cap, claude_account=HOST_ACCOUNT,
+    )
+    assert admitted_google_cap.recipient == "agy"
+    _check_dispatch(
+        monkeypatch, repo.root, tasks, openai_sha,
+        agent="agy", model="gemini-4-neon-high", task_id="r-cap-agy",
+        review_profile="code", risk="medium", required_capabilities=("code_review",),
+    )
+    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+        with pytest.raises(ReviewAdmissionRefused):
+            resolve_and_admit(
+                (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
+                review_profile="code", review_risk="medium", review_facts=facts,
+                review_required_capabilities=google_cap, claude_account=HOST_ACCOUNT,
+            )
+        with pytest.raises(dispatch_checks.RefusalError, match=r"not outside the branch's author families|same family"):
+            _check_dispatch(
+                monkeypatch, repo.root, tasks, openai_sha,
+                agent=agent, model=model, task_id=f"r-cap-{agent}",
+                review_profile="code", risk="medium", required_capabilities=("code_review",),
+            )
+        write_task(
+            tasks, task_id=f"r-cap-{agent}", agent=agent, model=model,
+            worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
+            reply=APPROVAL_REPLY, review_required_capabilities=["code_review"],
+        )
+        with pytest.raises(recorder.RecordError, match="reviewer family equals an author family"):
+            recorder.record(f"r-cap-{agent}", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+
+    # 4. Claiming a capability no seat advertises cannot sneak an author-family seat through.
+    bogus_res = resolve_reviewer(replace(base_inputs, required_capabilities=bogus_cap))
+    assert bogus_res.selected is None and not bogus_res.quorum
+    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+        with pytest.raises(ReviewAdmissionRefused):
+            resolve_and_admit(
+                (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
+                review_profile="code", review_risk="medium", review_facts=facts,
+                review_required_capabilities=bogus_cap, claude_account=HOST_ACCOUNT,
+            )
+        with pytest.raises(dispatch_checks.RefusalError, match="missing required capabilities"):
+            _check_dispatch(
+                monkeypatch, repo.root, tasks, openai_sha,
+                agent=agent, model=model, task_id=f"r-bogus-{agent}",
+                review_profile="code", risk="medium", required_capabilities=("made-up-capability",),
+                require_review_verdict=False,
+            )
+        write_task(
+            tasks, task_id=f"r-bogus-{agent}", agent=agent, model=model,
+            worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
+            reply=APPROVAL_REPLY, review_required_capabilities=["made-up-capability"],
+        )
+        with pytest.raises(recorder.RecordError, match="missing required capabilities"):
+            recorder.record(f"r-bogus-{agent}", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")

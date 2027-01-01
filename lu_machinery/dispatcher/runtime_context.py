@@ -296,10 +296,10 @@ def short_rules_block(agent: str, model: str, mode: str, provider: str | None, o
         raise _refuse(RefusalReason.SHORT_LANGUAGE)
     # Repeatable empty CLI selectors become "[]" in a supervisor's string-valued options.
     typed = {key: value for key, value in options.items()
-             if key not in {"subject_seat", "subject_family"} or value != "[]"}
+             if key not in {"subject_seat", "subject_family", "required_capability"} or value != "[]"}
     if "review" in dispatch_roles(typed) or any(options.get(key) is not None for key in (
         "review_id", "attempt_id", "review_attempt", "review_access", "trial_role", "trial_qualified_task",
-    )):
+    )) or typed.get("required_capability") is not None:
         raise _refuse(RefusalReason.SHORT_REVIEW)
     if any(options.get(key) is not None for key in ("advisor", "advisory_role", "advisory_binding", "advisory_task")) or (
         options.get("print_advisory_binding") in (True, "True")

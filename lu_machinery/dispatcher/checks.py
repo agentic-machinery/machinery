@@ -119,6 +119,8 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
     if role == "review":
         from lu_machinery.fleet.claude_account_lane import account_from_record
         from lu_machinery.review.record_cf_verdict import (
+            RecordError,
+            _task_required_capabilities,
             collect_branch_review_facts,
             default_branch_review_base,
         )
@@ -127,6 +129,16 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
         for key in ("review_author_model", "review_profile", "review_mode"):
             if qualified.get(key) != record.get(key):
                 refuse()
+        try:
+            qualified_caps = _task_required_capabilities(qualified)
+            record_caps = _task_required_capabilities(
+                record if "review_required_capabilities" in record
+                else {"review_required_capabilities": record.get("required_capability")}
+            )
+        except RecordError:
+            refuse()
+        if qualified_caps != record_caps:
+            refuse()
         risk = record.get("review_risk") or record.get("risk")
         if not risk or qualified.get("review_risk") != risk:
             refuse()
@@ -142,6 +154,7 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
         inputs = facts.resolver_inputs(
             author_model=qualified.get("review_author_model") or "", risk=risk,
             review_profile=qualified.get("review_profile") or "code", structural=True,
+            required_capabilities=qualified_caps,
             claude_account=account_from_record(qualified, agent=qualified["agent"]),
         )
         if not any(candidate.route == qualified["agent"]
@@ -311,7 +324,10 @@ def check_grok_start(model: str | None, repo: Path, head: str, options: dict) ->
     check_grok_language(model, options, changed=[name for name in names.split("\0") if name])
 
 
-_REPEATABLE_SELECTORS = frozenset({"subject_seat", "subject_family", "review_subject_seats", "review_subject_families"})
+_REPEATABLE_SELECTORS = frozenset({
+    "subject_seat", "subject_family", "review_subject_seats", "review_subject_families",
+    "required_capability", "review_required_capabilities",
+})
 
 
 def check_model_admission(agent: str, model: str, mode: str, options: dict, prompt: bytes) -> None:
@@ -380,6 +396,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         typed["language_lane"] = language_lane_enabled(typed.get("language_lane"))
         reviewed = identity is not None and (
             "review" in dispatch_roles(typed) or (mode == "read-only" and bool(typed.get("branch")))
+            or bool(typed.get("required_capability") or typed.get("review_required_capabilities"))
         )
         role_model = model if agent == "agy" else identity
         if reviewed and (refusal := activity_role_refusal(role_model, REVIEW_ACTIVITY, catalog)):
@@ -919,13 +936,17 @@ def check_branch_author_families(
             f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
             "choose a reviewer from another family",
         )
-    if (args.branch or args.pr) and not args.trial_role and (protected or low_tier or args.require_review_verdict):
+    required_capabilities = list(getattr(args, "required_capability", None) or ())
+    task_extra = {"review_required_capabilities": required_capabilities} if required_capabilities else {}
+    if (args.branch or args.pr) and not args.trial_role and (
+        protected or low_tier or args.require_review_verdict or required_capabilities
+    ):
         from lu_machinery.dispatcher.cli import ALIASES
         from lu_machinery.review.record_cf_verdict import _require_qualified_reviewer
 
         if not reviewer:
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "review admission: reviewer family is unknown")
-        task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk}
+        task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk, **task_extra}
         mode = "red_team" if red_team else "cross_family"
         try:
             _require_qualified_reviewer(
@@ -952,6 +973,7 @@ def check_branch_author_families(
             inputs = facts.resolver_inputs(
                 risk=args.risk, review_profile=args.review_profile, author_model=args.review_author_model,
                 routing_snapshot=credit_lane.read_routing_budget(),
+                required_capabilities=frozenset(required_capabilities),
                 claude_account=claude_account_lane.account_from_record(vars(args), agent=args.agent),
             )
             from dataclasses import replace
@@ -978,7 +1000,7 @@ def check_branch_author_families(
             from lu_machinery.review.record_cf_verdict import _qualification_inputs
             from lu_machinery.review.reviewer_resolver import mixed_family_review
 
-            task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk}
+            task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk, **task_extra}
             inputs = _qualification_inputs(facts, task=task, safety_refused_families=refused)
             try:
                 if facts.shared_commit or mixed_family_review(inputs):
@@ -1415,6 +1437,30 @@ def check_review_subjects(agent, model, seats, families, owned_paths, *, review=
         if reason:
             raise RefusalError(RefusalReason.REVIEW_SUBJECT_EXCLUDED, reason)
     return exclusion
+
+
+def check_review_required_capabilities(agent: str, model: str, capabilities: Iterable[str], *, options: dict[str, Any]) -> list[str]:
+    """Validate required review capabilities and refuse any seat that does not advertise all of them."""
+    cleaned = [item.strip() if isinstance(item, str) else "" for item in capabilities]
+    if not all(cleaned):
+        raise ValueError("--required-capability requires a non-empty capability name")
+    normalized = sorted(set(cleaned))
+    if not normalized:
+        return []
+    from lu_machinery.review.record_cf_verdict import _review_candidates
+
+    required = frozenset(normalized)
+    candidates = _review_candidates({**options, "agent": agent}, _normalize_native_claude_alias(agent, model))
+    if not candidates or not any(required <= candidate.capabilities for candidate in candidates):
+        missing = (
+            min((sorted(required - candidate.capabilities) for candidate in candidates), key=len)
+            if candidates else sorted(required)
+        )
+        raise RefusalError(
+            RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+            f"review admission: missing required capabilities: {missing}",
+        )
+    return normalized
 
 
 def check_resources(paths) -> None:

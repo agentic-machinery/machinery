@@ -144,7 +144,10 @@ def _is_review_task(task: Mapping[str, Any]) -> bool:
     role = normalize_role(raw_role) if isinstance(raw_role, str) else None
     # A verification run that is not excluded requires a review verdict or binds a review attempt.
     return role in {"review", "verification"} or review_typed(dict(task)) or task.get("type") == "review" or any(
-        task.get(name) for name in ("review_mode", "language_lane", "review_subject_seats", "review_subject_families")
+        task.get(name) for name in (
+            "review_mode", "language_lane", "review_subject_seats", "review_subject_families",
+            "review_required_capabilities",
+        )
     )
 
 

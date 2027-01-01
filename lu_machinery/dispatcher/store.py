@@ -230,6 +230,7 @@ def new_record(
         ("review_author_model", "review_author_model"), ("review_mode", "review_mode"),
         ("language_lane", "language_lane"), ("pr", "pr"),
         ("subject_seat", "review_subject_seats"), ("subject_family", "review_subject_families"),
+        ("required_capability", "review_required_capabilities"),
         ("require_review_verdict", "require_review_verdict"),
     ):
         if metadata.get(source) is not None and metadata[source] != []:
