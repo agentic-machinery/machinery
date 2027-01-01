@@ -468,7 +468,7 @@ class KeepSet:
                     or any(isinstance(b, str) and b in self.branches[key] for b in branches)) for key in known)
 
 
-def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
+def _keep_set(task_root: Path, *, apply: bool, include_stats: bool = True) -> KeepSet:
     keep = KeepSet()
     source = "open_prs"
     try:
@@ -508,8 +508,9 @@ def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
         keep.receipts = _review_receipts(task_root)
         source = "retention_list"
         keep.holds = [entry["parts"][1:] for entry in load_holds(RETENTION_LIST) if entry["parts"][0] == "tasks"]
-        source = "model_stats"
-        keep.stats = _stats_runs(task_root, apply=apply)
+        if include_stats:
+            source = "model_stats"
+            keep.stats = _stats_runs(task_root, apply=apply)
         keep.published_roots = regenerable_output.PublishedArtifactRoots.discover(repos, state_anchor=task_root.parent.parent)
     except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError, release_pause.ReleasePauseError,
             task_lifecycle.LifecycleError) as error:
@@ -2104,9 +2105,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         pack_apply = apply_value == "1" and pack_value == "1"
         if as_of.hour != hour:
-            from lu_machinery.maintenance import task_folder_pack
-
-            return task_folder_pack.scheduled_main(apply=pack_apply, now_fn=lambda: datetime.now(UTC))
+            return 0
         apply = apply_value == "1"
         compress = apply and compress_value == "1"
         backup_artifacts = apply and backup_value == "1"

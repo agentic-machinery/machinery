@@ -1,6 +1,6 @@
 """Pack cold files and deduplicate large duplicates inside settled task ``.artifacts`` folders.
 
-Reuses the settlement, keep, hold, lock and living-handoff rules from
+Reuses the settlement, keep, hold and lock rules from
 :mod:`lu_machinery.maintenance.task_log_retention`. Default mode is a read-only
 report; ``--apply`` packs eligible files beside themselves as ``NAME.zst`` with a
 per-folder ``PACKED.tsv`` manifest and hard-links byte-identical files over 1 MiB.
@@ -64,7 +64,7 @@ MIN_HARDLINK_BYTES = 1024 * 1024  # not-a-parameter: infra #2484 fixed 1 MiB har
 MAX_PACKED_RATIO_PCT = 85  # not-a-parameter: infra #2484 fixed 85% maximum packed size ratio
 _BACKUP_START_MINUTES_UTC = 23 * 60 + 15  # not-a-parameter: infra #2484 fixed 23:15 UTC backup window start
 _BACKUP_END_MINUTES_UTC = 60  # not-a-parameter: infra #2484 fixed 01:00 UTC backup window end
-_ZSTD_COMPRESS_LEVEL = 6  # not-a-parameter: balanced single-thread zstd level for hourly packing
+_ZSTD_COMPRESS_LEVEL = 6  # not-a-parameter: balanced single-thread zstd level for artifact packing
 _CHUNK_BYTES = 64 * 1024  # not-a-parameter: streaming I/O buffer size
 _MAX_HARDLINKS = 1000  # not-a-parameter: conservative per-inode link safety cap below ext4/xfs limits
 _LOCK_BATCH_SIZE = 64  # not-a-parameter: batch size matching task_log_retention lock bounds
@@ -1452,6 +1452,7 @@ def sweep(
     as_of: datetime | None = None,
     now_fn: Callable[[], datetime] | None = None,
     monotonic_fn: Callable[[], float] | None = None,
+    started_monotonic: float | None = None,
 ) -> PackResult:
     """Report or apply lossless zstd packing and >1 MiB hardlink dedup on settled ``.artifacts`` folders."""
     if not task_root.is_absolute():
@@ -1463,15 +1464,15 @@ def sweep(
 
     clock_utc = now_fn if now_fn is not None else ((lambda: as_of) if as_of is not None else (lambda: datetime.now(UTC)))
     clock_mono = monotonic_fn if monotonic_fn is not None else time.monotonic
-    started_mono = clock_mono()
+    started_mono = clock_mono() if started_monotonic is None else started_monotonic
     deadline = started_mono + max_seconds
     started_utc = clock_utc()
     if started_utc.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
 
     result = PackResult(mode="apply" if apply else "report")
-    if in_backup_window(started_utc):
-        result.stopped_reason = "backup_window"
+    if stop := _stop_reason(deadline, clock_utc, clock_mono):
+        result.stopped_reason = stop
         result.duration_s = max(0.0, clock_mono() - started_mono)
         return result
 
@@ -1497,23 +1498,25 @@ def sweep(
         if (arch_fd := retention._open_child(tasks_fd, ARCHIVE_DIR_NAME, roots)) is not None:
             fds[ARCHIVE_DIR_NAME] = arch_fd
 
-        keep = retention._keep_set(task_root, apply=False)
+        keep = retention._keep_set(task_root, apply=False, include_stats=False)
         if keep.withheld != "none":
             result.withheld = keep.withheld
             result.withheld_error = keep.withheld_error
             result.errors = 1
             result.duration_s = max(0.0, clock_mono() - started_mono)
             return result
-
-        handoffs_ok, living_refs = retention._scan_hot_living_handoffs(tasks_fd)
-        if not handoffs_ok:
-            result.withheld, result.errors = "living_handoffs", 1
+        if stop := _stop_reason(deadline, clock_utc, clock_mono):
+            result.stopped_reason = stop
             result.duration_s = max(0.0, clock_mono() - started_mono)
             return result
 
         folders = _discover_artifact_folders(fds, root_dev=root_dev, mounts=mounts, task_root=task_root)
         result.folders_scanned = len(folders)
         if not folders:
+            result.duration_s = max(0.0, clock_mono() - started_mono)
+            return result
+        if stop := _stop_reason(deadline, clock_utc, clock_mono):
+            result.stopped_reason = stop
             result.duration_s = max(0.0, clock_mono() - started_mono)
             return result
 
@@ -1545,20 +1548,11 @@ def sweep(
                 ):
                     result.withheld, result.errors = "task_inventory_changed", result.errors + 1
                     break
-                fresh_ok, fresh_refs = retention._scan_hot_living_handoffs(tasks_fd)
-                if not fresh_ok:
-                    result.withheld, result.errors = "living_handoffs", result.errors + 1
-                    break
-                living_refs = living_refs | fresh_refs
                 parents = [(p, fd, sorted(os.listdir(fd))) for p, fd in fds.items()]
                 for parent, folder_name, task_id, folder_info in batch:
                     if task_id.startswith(_COORDINATOR_PREFIX):
                         result.folders_held += 1
                         result.held_by_reason["coordinator"] += 1
-                        continue
-                    if task_id in living_refs:
-                        result.folders_held += 1
-                        result.held_by_reason["living_task_reference"] += 1
                         continue
                     with ExitStack() as task_lock:
                         lock_reason = retention._lock_task(tasks_fd, task_id, apply=apply, stack=task_lock)
@@ -1677,11 +1671,11 @@ def scheduled_main(
     as_of: datetime | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> int:
-    """Entry point invoked hourly from ``task_log_retention --scheduled``."""
-    lower_process_priority()
+    """Entry point invoked daily from ``task_log_retention --scheduled``."""
     started = time.monotonic()
+    lower_process_priority()
     try:
-        result = sweep(tasks_dir(), apply=apply, as_of=as_of, now_fn=now_fn)
+        result = sweep(tasks_dir(), apply=apply, as_of=as_of, now_fn=now_fn, started_monotonic=started)
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = PackResult(
             mode="apply" if apply else "report",
@@ -1695,6 +1689,7 @@ def scheduled_main(
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(
         description=(
             "Report or pack cold files (>=32 KiB) and hard-link large duplicates (>1 MiB) "
@@ -1732,7 +1727,6 @@ def main(argv: list[str] | None = None) -> int:
     if not math.isfinite(args.max_seconds) or not (0 < args.max_seconds <= DEFAULT_MAX_SECONDS):
         parser.error(f"--max-seconds must be finite, positive, and at most {DEFAULT_MAX_SECONDS}")
     lower_process_priority()
-    started = time.monotonic()
     target = args.tasks_dir.resolve() if args.tasks_dir is not None else tasks_dir()
     try:
         result = sweep(
@@ -1740,6 +1734,7 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
             min_age_days=args.min_age_days,
             max_seconds=args.max_seconds,
+            started_monotonic=started,
         )
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = PackResult(

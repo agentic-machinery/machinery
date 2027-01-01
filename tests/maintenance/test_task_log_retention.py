@@ -1522,13 +1522,11 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     assert default_apply["compressed_entries"] == "0"
     assert raw_out.is_file() and raw_err.is_file()
 
-    # Scheduled mode skips nightly retention outside its configured hour while running the hourly folder packer,
-    # and keeps log compression OFF by default when matched.
+    # Scheduled mode skips outside its configured hour and keeps compression OFF by default when matched.
     monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
     monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
     assert task_log_retention.main(["--scheduled"]) == 0
-    off_hour_lines = capsys.readouterr().out.splitlines()
-    assert len(off_hour_lines) == 1 and off_hour_lines[0].startswith("task-folder-pack ")
+    assert capsys.readouterr().out == ""
     assert raw_out.is_file()
 
     monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))

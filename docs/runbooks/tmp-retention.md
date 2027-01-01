@@ -1200,13 +1200,16 @@ task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
 read only from repository directories. A link or another file type in either
 root still withholds the run.
 
-#### Hourly packing and deduplication of settled `.artifacts` folders (infra #2484)
+#### Daily packing and deduplication of settled `.artifacts` folders (infra #2484)
 
-Every hour when `learn-ukrainian-tmp-sweep.service` invokes
-`lu_machinery.maintenance.task_log_retention --scheduled`, it also runs
-`lu_machinery.maintenance.task_folder_pack` (applying when
-`LU_TASK_RETENTION_APPLY=1` unless `LU_TASK_FOLDER_PACK=0`; default manual runs
-are read-only reports, pass `--apply` to pack).
+Once a day, at the configured nightly UTC hour when
+`learn-ukrainian-tmp-sweep.service` invokes
+`lu_machinery.maintenance.task_log_retention --scheduled`, it runs
+`lu_machinery.maintenance.task_folder_pack` after the retention sweep
+(applying when `LU_TASK_RETENTION_APPLY=1` unless `LU_TASK_FOLDER_PACK=0`;
+default manual runs are read-only reports, pass `--apply` to pack). Daily
+scheduling avoids repeating the ~615 MiB issue-lifecycle keep-set preparation
+every hour while files age by whole days.
 
 ```bash
 .venv/bin/python -m lu_machinery.maintenance.task_folder_pack
@@ -1220,12 +1223,13 @@ are read-only reports, pass `--apply` to pack).
   `"coordinator"`, `mode: "orchestrator"`, or any lead marker in
   `task_log_retention`'s `_LEAD_PRESENCE_KEYS`, `_LEAD_VALUE_KEYS`,
   `_LEAD_OPTION_KEYS`, `_LEAD_ROLES`), live or unsettled jobs, orphan
-  folders, living-task handoff targets, published-duplicate folders proven
-  reclaimable by `regenerable_output.prove_reclaimable_artifacts` (left intact
-  for nightly retention expiry), and held or kept families
-  (`worktree_retention_hold`, `batch_state_retention.json`, open PRs,
-  `driver_state`, open issue lifecycles, active release pauses) stay untouched
-  using `task_log_retention`'s existing keep and hold rules.
+  folders, published-duplicate folders proven reclaimable by
+  `regenerable_output.prove_reclaimable_artifacts` (left intact for nightly
+  retention expiry), and held or kept families (`worktree_retention_hold`,
+  `batch_state_retention.json`, open PRs, `driver_state`, open issue
+  lifecycles, active release pauses) stay untouched using
+  `task_log_retention._keep_set(..., include_stats=False)` (skipping
+  `model_stats` backfill because packing deletes no records).
 - **File packing.** Only own-user regular files with valid UTF-8 names of at
   least 32 KiB, single-linked, non-executable, not open (proven via Linux
   `F_SETLEASE`), outside `.git` and bare repositories, unchanged for 2 days,
@@ -1238,16 +1242,16 @@ are read-only reports, pass `--apply` to pack).
   the folder's `PACKED.tsv` (`zstd -d NAME.zst` on line 1, then `name`, `size`,
   `sha256`), and only then unlinked. Incompressible files stay plain and are
   recorded by identity in `<batch_state>/task_folder_pack_skip.tsv` so later
-  hourly runs do not retry them unless modified. Readers needing transparent
-  `.zst` fallback can call
+  runs do not retry them unless modified. Readers needing transparent `.zst`
+  fallback can call
   `lu_machinery.maintenance.task_folder_pack.read_artifact_bytes`.
 - **Hard-link deduplication.** Byte-identical regular files over 1 MiB across
   eligible ended `.artifacts` folders (same device, owner, group and mode) are
   read and compared byte-for-byte a second time under per-task locks and
   exclusive leases before atomically hard-linking to one staying copy.
-- **Self-stopping and priority.** Runs stop after at most 10 minutes, do not
-  run during the 23:15–01:00 UTC backup window, and lower themselves to nice 19
-  and Linux idle I/O priority.
+- **Self-stopping and priority.** Runs count the 10-minute cap from program
+  start (including preparation), do not run during the 23:15–01:00 UTC backup
+  window, and lower themselves to nice 19 and Linux idle I/O priority.
 
 ## Claude worker transcripts (#3198)
 

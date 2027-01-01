@@ -422,15 +422,11 @@ def test_held_live_young_and_coordinator_families_untouched(
     # Young job (<2d) and old job with young file (<2d).
     _write_record(tasks, "young-job", finished=young)
     _write_record(tasks, "young-file-job", finished=old)
-    # Held/kept families: retention hold, batch_state hold, open PR, driver_state tracker, living handoff, orphan.
+    # Held/kept families: retention hold, batch_state hold, open PR, driver_state tracker, orphan.
     _write_record(tasks, "held-record", finished=old, worktree_retention_hold=True)
     _write_record(tasks, "held-batch", finished=old)
     _write_record(tasks, "held-pr", finished=old, pr=77)
     _write_record(tasks, "held-tracker", finished=old)
-    _write_record(tasks, "held-handoff", finished=old)
-    # Living task whose prompt references held-handoff.artifacts.
-    _write_record(tasks, "living-reader", finished=old, status="running")
-    (tasks / "living-reader.prompt").write_text("Read held-handoff.artifacts/out.log\n", encoding="utf-8")
     # Eligible control job.
     _write_record(tasks, "eligible-job", finished=old)
 
@@ -446,7 +442,7 @@ def test_held_live_young_and_coordinator_families_untouched(
     protected_ids = [
         "turn-ops-lead9", "coord-by-mode", "lead-handoff", "lead-successor", "lead-role",
         "running-job", "live-worker", "young-job",
-        "held-record", "held-batch", "held-pr", "held-tracker", "held-handoff", "orphan-dir",
+        "held-record", "held-batch", "held-pr", "held-tracker", "orphan-dir",
     ]
     protected_files = [_write_artifact(tasks, tid, "out.log", payload, mtime=old) for tid in protected_ids]
     young_file = _write_artifact(tasks, "young-file-job", "fresh.log", payload, mtime=young)
@@ -467,7 +463,6 @@ def test_held_live_young_and_coordinator_families_untouched(
     assert res.held_by_reason["batch_state_hold"] == 1
     assert res.held_by_reason["open_pr"] == 1
     assert res.held_by_reason["driver_state"] == 1
-    assert res.held_by_reason["living_task_reference"] == 1
     assert res.held_by_reason["task_record_missing"] == 1
 
 
@@ -600,7 +595,7 @@ def test_scheduled_hook_cli_and_withheld_keep_source(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Defect class: hourly --scheduled hook skips packing, ignores switches, or fails open on withheld keep set."""
+    """Defect class: daily --scheduled hook runs off-hour, skips packing, ignores switches, or fails open on withheld keep set."""
     tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
     _write_record(tasks, "job-sched", finished=old)
     raw = _compressible_payload("sched", 64 * 1024)
@@ -612,22 +607,28 @@ def test_scheduled_hook_cli_and_withheld_keep_source(
             return now if tz is None else now.astimezone(tz)
 
     monkeypatch.setattr(retention, "datetime", _FrozenDateTime)
-    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
 
-    # Invalid LU_TASK_FOLDER_PACK fails closed.
+    # Off-hour scheduled run skips both cleaner and packer (once-a-day schedule).
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    assert retention.main(["--scheduled"]) == 0
+    assert capsys.readouterr().out == ""
+    assert p.exists()
+
+    # On-hour scheduled run validates LU_TASK_FOLDER_PACK and runs the packer.
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
     monkeypatch.setenv("LU_TASK_FOLDER_PACK", "yes")
     assert retention.main(["--scheduled"]) == 1
     capsys.readouterr()
 
     # LU_TASK_FOLDER_PACK=0 keeps scheduled run report-only even with LU_TASK_RETENTION_APPLY=1.
-    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
     monkeypatch.setenv("LU_TASK_FOLDER_PACK", "0")
     assert retention.main(["--scheduled"]) == 0
     out_off = capsys.readouterr().out
     assert "task-folder-pack mode=report " in out_off and "would_pack_files=1" in out_off
     assert p.exists()
 
-    # Default LU_TASK_FOLDER_PACK (unset -> "1") with LU_TASK_RETENTION_APPLY=1 packs on the hourly run.
+    # Default LU_TASK_FOLDER_PACK (unset -> "1") with LU_TASK_RETENTION_APPLY=1 packs on the daily scheduled run.
     monkeypatch.delenv("LU_TASK_FOLDER_PACK", raising=False)
     assert retention.main(["--scheduled"]) == 0
     out_on = capsys.readouterr().out
@@ -644,11 +645,56 @@ def test_scheduled_hook_cli_and_withheld_keep_source(
     monkeypatch.setattr(
         retention,
         "_keep_set",
-        lambda _root, *, apply: retention.KeepSet(withheld="driver_state", withheld_error="OperationalError"),
+        lambda _root, *, apply, include_stats=True: retention.KeepSet(
+            withheld="driver_state", withheld_error="OperationalError",
+        ),
     )
     withheld = pack.sweep(tasks, apply=True, as_of=now)
     assert withheld.errors == 1 and withheld.withheld == "driver_state" and withheld.packed_files == 0
     assert p2.exists() and not p2.with_name("second.log.zst").exists()
+
+
+def test_unreadable_model_stats_stops_cleaner_but_not_packer_and_prep_counts_toward_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unreadable model_stats withholds packer, fails to withhold cleaner, or prep bypasses max_seconds."""
+    tasks, _archive, _holds, now, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "job-stats", finished=old)
+    raw = _compressible_payload("stats", 64 * 1024)
+    p = _write_artifact(tasks, "job-stats", "out.log", raw, mtime=old)
+    # Plant a corrupt task record that makes model_stats_rows.backfill report unreadable=1.
+    (tasks / "broken-stats-record.json").write_text("{not valid json", encoding="utf-8")
+
+    # Cleaner MUST still withhold on model_stats.
+    cleaner_res = retention.sweep(
+        tasks,
+        cutoff=(now - timedelta(days=7)).timestamp(),
+        apply=False,
+        as_of=now.timestamp(),
+    )
+    assert cleaner_res.withheld == "model_stats"
+    assert cleaner_res.errors == 1
+
+    # Preparation exceeding max_seconds stops immediately before packing any folder.
+    mono = [0.0]
+    real_keep_set = retention._keep_set
+
+    def slow_keep_set(*args, **kwargs):
+        out = real_keep_set(*args, **kwargs)
+        mono[0] = 25.0
+        return out
+
+    monkeypatch.setattr(retention, "_keep_set", slow_keep_set)
+    prep_stopped = pack.sweep(tasks, apply=True, max_seconds=10.0, as_of=now, monotonic_fn=lambda: mono[0])
+    assert prep_stopped.stopped_reason == "time_limit" and prep_stopped.errors == 0 and prep_stopped.packed_files == 0
+    assert p.exists()
+
+    # With normal budget, packer ignores model_stats and packs cleanly.
+    monkeypatch.setattr(retention, "_keep_set", real_keep_set)
+    pack_res = pack.sweep(tasks, apply=True, as_of=now)
+    assert pack_res.withheld == "none" and pack_res.errors == 0 and pack_res.packed_files == 1
+    assert not p.exists() and zstd.decompress(p.with_name("out.log.zst").read_bytes()) == raw
 
 
 def test_lower_process_priority_sets_nice_19_in_subprocess() -> None:
@@ -685,8 +731,8 @@ def test_published_duplicate_folder_left_unpacked_for_retention_reclaim(
     pub_roots = regenerable_output.PublishedArtifactRoots(repos=(("fixture", repo),))
     orig_keep_set = retention._keep_set
 
-    def keep_with_published(root: Path, *, apply: bool) -> retention.KeepSet:
-        ks = orig_keep_set(root, apply=apply)
+    def keep_with_published(root: Path, *, apply: bool, include_stats: bool = True) -> retention.KeepSet:
+        ks = orig_keep_set(root, apply=apply, include_stats=include_stats)
         ks.published_roots = pub_roots
         return ks
 
