@@ -10,8 +10,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat as stat_mod
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 HEADER = "Runtime limits (live at start):"
@@ -290,26 +291,76 @@ def _resolve_tmp_dir(env: Mapping[str, str] | None) -> Path | None:
         return None
 
 
-def _find_tools(names: tuple[str, ...], search_path: str) -> str:
+def _dir_access(path: Path) -> str:
+    """Classify directory usability: 'ok', 'missing' (absent or non-dir), or 'unreadable'."""
     try:
-        found = [name for name in names if shutil.which(name, path=search_path) is not None]
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    if not stat_mod.S_ISDIR(info.st_mode):
+        return "missing"
+    return "ok" if os.access(path, os.X_OK) else "unreadable"
+
+
+def _find_tools(
+    names: tuple[str, ...],
+    search_path: str,
+    *,
+    extra_found: Iterable[str] = (),
+    unreadable: bool = False,
+) -> str:
+    path_unreadable = unreadable
+    for entry in search_path.split(os.pathsep):
+        if entry and _dir_access(Path(entry)) == "unreadable":
+            path_unreadable = True
+            break
+    if path_unreadable:
+        return "unknown"
+    extra = set(extra_found)
+    try:
+        found = [
+            name for name in names
+            if name in extra or shutil.which(name, path=search_path) is not None
+        ]
     except (OSError, ValueError, TypeError):
         return "unknown"
     return ", ".join(found) if found else "none"
 
 
-def _tools_summary(worktree: Path | str | None, env: Mapping[str, str] | None) -> str:
+def _tools_summary(
+    worktree: Path | str | None,
+    env: Mapping[str, str] | None,
+    *,
+    extra_venv_bin: Path | str | None = None,
+    extra_tools: Iterable[str] = (),
+) -> str:
     base_path = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
     project_path = base_path
+    project_unreadable = False
+    used_worktree_venv = False
     if worktree is not None and str(worktree) != "":
-        try:
-            venv_bin = Path(worktree) / ".venv" / "bin"
-            if venv_bin.is_dir():
+        venv_root = Path(worktree) / ".venv"
+        venv_root_state = _dir_access(venv_root)
+        if venv_root_state == "unreadable":
+            project_unreadable = True
+        elif venv_root_state == "ok":
+            venv_bin = venv_root / "bin"
+            venv_bin_state = _dir_access(venv_bin)
+            if venv_bin_state == "unreadable":
+                project_unreadable = True
+            elif venv_bin_state == "ok":
                 project_path = f"{venv_bin}{os.pathsep}{base_path}" if base_path else str(venv_bin)
-        except OSError:
-            pass
-    tests = _find_tools(_TEST_RUNNERS, project_path)
-    formatters = _find_tools(_FORMATTERS, project_path)
+                used_worktree_venv = True
+    if not used_worktree_venv and not project_unreadable and extra_venv_bin is not None and str(extra_venv_bin) != "":
+        extra_state = _dir_access(Path(extra_venv_bin))
+        if extra_state == "unreadable":
+            project_unreadable = True
+        elif extra_state == "ok":
+            project_path = f"{extra_venv_bin}{os.pathsep}{base_path}" if base_path else str(extra_venv_bin)
+    tests = _find_tools(_TEST_RUNNERS, project_path, extra_found=extra_tools, unreadable=project_unreadable)
+    formatters = _find_tools(_FORMATTERS, project_path, extra_found=extra_tools, unreadable=project_unreadable)
     containers = _find_tools(_CONTAINERS, base_path)
     return f"test={tests}; formatter={formatters}; container={containers}"
 
@@ -319,6 +370,8 @@ def format_limits(
     env: Mapping[str, str] | None = None,
     *,
     tmp_dir: Path | str | None = None,
+    extra_venv_bin: Path | str | None = None,
+    extra_tools: Iterable[str] = (),
     cgroup_mount: Path | None = None,
     proc_cgroup: Path | None = None,
     meminfo: Path | None = None,
@@ -338,7 +391,7 @@ def format_limits(
             f"- Processors: {_processors_summary(cgroup_dir, mount)}",
             f"- Worktree disk: {_disk_summary(worktree, mountinfo_path)}",
             f"- Temp disk: {_disk_summary(resolved_tmp, mountinfo_path)}",
-            f"- Tools: {_tools_summary(worktree, env)}",
+            f"- Tools: {_tools_summary(worktree, env, extra_venv_bin=extra_venv_bin, extra_tools=extra_tools)}",
         )
         return "\n".join(lines[:MAX_LINES])
     except (OSError, ValueError, TypeError, RuntimeError, LookupError, ArithmeticError):

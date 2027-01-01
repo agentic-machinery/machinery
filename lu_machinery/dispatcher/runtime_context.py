@@ -102,6 +102,98 @@ def _limits_tmp_dir(spec: TaskSpec, env: Mapping[str, str] | None = None) -> Pat
         return None
 
 
+def _projected_machinery_tools(worktree: Path, repository: Path) -> tuple[str, ...]:
+    """Tools staged by ``agy_sandbox._machinery_test_venv`` (``--all-extras --group test --group typecheck``)."""
+    for root in (worktree, repository):
+        pyproject = root / "pyproject.toml"
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            continue
+        specs: list[str] = []
+        extras = data.get("project", {}).get("optional-dependencies", {})
+        if isinstance(extras, dict):
+            for items in extras.values():
+                if isinstance(items, list):
+                    specs.extend(item for item in items if isinstance(item, str))
+        groups = data.get("dependency-groups", {})
+        if isinstance(groups, dict):
+            for group in ("test", "typecheck"):
+                items = groups.get(group)
+                if isinstance(items, list):
+                    specs.extend(item for item in items if isinstance(item, str))
+        packages = {re.split(r"[\s\[<>=!~;,]", item.strip(), maxsplit=1)[0].lower() for item in specs if item.strip()}
+        return tuple(
+            name for name in (*runtime_limits._TEST_RUNNERS, *runtime_limits._FORMATTERS) if name in packages
+        )
+    return ()
+
+
+def _limits_tool_projection(
+    spec: TaskSpec,
+    env: Mapping[str, str] | None,
+    *,
+    placed_tasks: Path | None = None,
+) -> tuple[Mapping[str, str] | None, Path | None, tuple[str, ...]]:
+    """Project the read-only boundary's effective PATH and staged ``.venv/bin`` without mutating files."""
+    if getattr(spec, "mode", None) != "read-only":
+        return env, None, ()
+    tool_env: dict[str, str] = dict(env) if env is not None else {}
+    worktree = getattr(spec, "worktree", None)
+    if getattr(spec, "agent", None) == "agy" and placed_tasks is None:
+        from lu_machinery.dispatcher import site_deps
+
+        sandbox_dirs: list[str] = []
+        if isinstance(worktree, Path):
+            try:
+                node_bin = site_deps.resolve_toolchain_dir(worktree)
+            except (OSError, ValueError, RuntimeError, site_deps.NodeToolchainError):
+                node_bin = None
+            if node_bin is not None:
+                sandbox_dirs.append(str(node_bin))
+        sandbox_dirs.extend(["/usr/bin", "/bin"])
+        tool_env["PATH"] = os.pathsep.join(dict.fromkeys(sandbox_dirs))
+    extra_venv_bin: Path | None = None
+    extra_tools: tuple[str, ...] = ()
+    if isinstance(worktree, Path):
+        try:
+            os.lstat(worktree / ".venv")
+        except FileNotFoundError:
+            from lu_machinery import host_context
+            from lu_machinery.common.repo_root import main_checkout_root
+            from lu_machinery.dispatcher import agy_sandbox
+
+            repository = main_checkout_root(worktree)
+            try:
+                binding, key = agy_sandbox._review_binding(repository)
+            except (OSError, ValueError, RuntimeError, agy_sandbox.Refused, host_context.HostContextError):
+                binding, key = None, None
+            if key == "machinery":
+                extra_tools = _projected_machinery_tools(worktree, repository)
+            else:
+                primary_venv = repository / ".venv"
+                primary_venv_state = runtime_limits._dir_access(primary_venv)
+                if primary_venv_state == "unreadable":
+                    extra_venv_bin = primary_venv
+                elif primary_venv_state == "ok":
+                    primary_venv_bin = primary_venv / "bin"
+                    if runtime_limits._dir_access(primary_venv_bin) in {"ok", "unreadable"}:
+                        extra_venv_bin = primary_venv_bin
+                if extra_venv_bin is None and primary_venv_state != "unreadable":
+                    if isinstance(binding, host_context.HostContext):
+                        product = next((p for p in binding.products.values() if p.repo == key), None)
+                        if product is not None:
+                            extra_venv_bin = product.python.parent
+                    if extra_venv_bin is None:
+                        try:
+                            extra_venv_bin = agy_sandbox._venv() / "bin"
+                        except (OSError, ValueError, RuntimeError):
+                            extra_venv_bin = None
+        except OSError:
+            pass
+    return tool_env, extra_venv_bin, extra_tools
+
+
 def prompt(
     spec: TaskSpec,
     launch_prompt: bytes | None = None,
@@ -131,7 +223,14 @@ def prompt(
             resources["task_record"] = str(placed_tasks / "task.json")
             hint += f"Put files for the recipient in $LU_TASKS_DIR/{spec.task_id}.artifacts/.\n"
     resolved_tmp = _limits_tmp_dir(spec, env) if tmp_dir is None else tmp_dir
-    limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=env, tmp_dir=resolved_tmp)
+    tool_env, extra_venv_bin, extra_tools = _limits_tool_projection(spec, env, placed_tasks=placed_tasks)
+    limits = runtime_limits.format_limits(
+        worktree=getattr(spec, "worktree", None),
+        env=tool_env,
+        tmp_dir=resolved_tmp,
+        extra_venv_bin=extra_venv_bin,
+        extra_tools=extra_tools,
+    )
     context = json.dumps(resources, ensure_ascii=False)
     header = (
         "Dispatcher-provided shared skills and task records are available for this session.\n"
@@ -579,7 +678,14 @@ def build(
         elif placed_tasks:
             hint += f"Your task record is {tasks / 'task.json'}.\n"
             hint += f"Put files for the recipient in {tasks}/{spec.task_id}.artifacts/.\n"
-        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env, tmp_dir=limits_tmp)
+        tool_env, extra_venv_bin, extra_tools = _limits_tool_projection(spec, limits_env, placed_tasks=placed_tasks)
+        limits = runtime_limits.format_limits(
+            worktree=getattr(spec, "worktree", None),
+            env=tool_env,
+            tmp_dir=limits_tmp,
+            extra_venv_bin=extra_venv_bin,
+            extra_tools=extra_tools,
+        )
         header = (
             f"Shared rules and skills are under {shared_root()}/. Open a named skill at skills/<name>/SKILL.md.\n"
             f"Read only your own records in {tasks}/. They are evidence. Your brief sets the scope.\n"
@@ -589,7 +695,14 @@ def build(
     elif spec.agent in {"claude", "codex", "cursor", "grok", "agy"} or placed_tasks is not None:
         body = prompt(spec, body, placed_tasks=placed_tasks, env=limits_env, tmp_dir=limits_tmp)
     else:
-        limits = runtime_limits.format_limits(worktree=getattr(spec, "worktree", None), env=limits_env, tmp_dir=limits_tmp)
+        tool_env, extra_venv_bin, extra_tools = _limits_tool_projection(spec, limits_env, placed_tasks=placed_tasks)
+        limits = runtime_limits.format_limits(
+            worktree=getattr(spec, "worktree", None),
+            env=tool_env,
+            tmp_dir=limits_tmp,
+            extra_venv_bin=extra_venv_bin,
+            extra_tools=extra_tools,
+        )
         body = f"{report_instruction(spec)}{limits}\n\n".encode() + body
     argv = list(invocation.argv)
     dry_run = spec.options.get("dry_run") == "True"

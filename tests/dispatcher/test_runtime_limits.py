@@ -469,6 +469,96 @@ def test_readonly_launch_probes_boundary_scratch_backing_root(
     assert not uncreated_task_scratch.exists() and not uncreated_codex_lease.exists()
 
 
+def test_unreadable_venv_directory_reports_unknown_tools_without_stopping_launch(
+    tmp_path: Path,
+) -> None:
+    """Defect class (AC-02): denying traversal of .venv or a PATH dir reports 'none' instead of 'unknown'."""
+    spec = _spec(tmp_path, "codex", model="gpt-6.3-astra")
+    _write_executable(spec.worktree / ".venv" / "bin", "pytest")
+    _write_executable(spec.worktree / ".venv" / "bin", "ruff")
+
+    readable_text = _decoded_launch_text(runtime_context.build(spec, {"PATH": "", "TMPDIR": str(tmp_path)}), "codex")
+    readable_tools = next(line for line in _extract_limits_block(readable_text) if line.startswith("- Tools:"))
+    assert "test=pytest" in readable_tools and "formatter=ruff" in readable_tools
+
+    venv_dir = spec.worktree / ".venv"
+    venv_dir.chmod(0o000)
+    try:
+        denied_text = _decoded_launch_text(runtime_context.build(spec, {"PATH": "", "TMPDIR": str(tmp_path)}), "codex")
+    finally:
+        venv_dir.chmod(stat.S_IRWXU)
+
+    lines = _extract_limits_block(denied_text)
+    tools_line = next(line for line in lines if line.startswith("- Tools:"))
+    assert tools_line == "- Tools: test=unknown; formatter=unknown; container=none"
+    assert any(line.startswith("- Worktree disk:") and "free (" in line for line in lines)
+    assert denied_text.endswith("Do the assigned task.\n")
+
+    denied_path_dir = tmp_path / "denied-bin"
+    denied_path_dir.mkdir()
+    denied_path_dir.chmod(0o000)
+    try:
+        path_denied = runtime_limits.format_limits(
+            worktree=tmp_path,
+            tmp_dir=tmp_path,
+            env={"PATH": str(denied_path_dir)},
+        )
+    finally:
+        denied_path_dir.chmod(stat.S_IRWXU)
+    assert "- Tools: test=unknown; formatter=unknown; container=unknown" in path_denied
+
+
+def test_readonly_agy_launch_projects_sandbox_path_and_boundary_venv_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: read-only Gemini launches list host-only PATH tools and omit boundary-linked pytest."""
+    from lu_machinery.dispatcher import agy_sandbox
+
+    primary = tmp_path / "primary-repo"
+    (primary / ".git" / "worktrees" / "review-wt").mkdir(parents=True)
+    _write_executable(primary / ".venv" / "bin", "pytest")
+    worktree = tmp_path / "review-wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {primary / '.git' / 'worktrees' / 'review-wt'}\n", encoding="utf-8")
+
+    host_only_bin = tmp_path / "host-only-bin"
+    _write_executable(host_only_bin, "uv")
+
+    monkeypatch.setattr(agy_sandbox, "_review_binding", lambda _repo: (None, "product-demo"))
+    spec = replace(_spec(tmp_path, "agy", model="gemini-4-neon-high"), mode="read-only", worktree=worktree)
+    text = _decoded_launch_text(
+        runtime_context.build(spec, {"PATH": str(host_only_bin), "TMPDIR": str(tmp_path)}),
+        "agy",
+    )
+    tools_line = next(line for line in _extract_limits_block(text) if line.startswith("- Tools:"))
+    test_part = tools_line.split("test=", 1)[1].split(";", 1)[0]
+    found_tests = {item.strip() for item in test_part.split(",")}
+    assert "pytest" in found_tests
+    assert "uv" not in found_tests
+    assert not (worktree / ".venv").exists()
+
+    # Machinery read-only launches stage --all-extras --group test --group typecheck (pytest, not lint-only ruff).
+    machinery_wt = tmp_path / "machinery-wt"
+    machinery_wt.mkdir()
+    (machinery_wt / "pyproject.toml").write_text(
+        '[project.optional-dependencies]\npytest = ["pytest>=9.0"]\n'
+        '[dependency-groups]\ntest = ["pip==26.3"]\ntypecheck = ["mypy==2.4"]\nlint = ["ruff==0.15"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agy_sandbox, "_review_binding", lambda _repo: (None, "machinery"))
+    mach_spec = replace(_spec(tmp_path, "agy", model="gemini-4-neon-high"), mode="read-only", worktree=machinery_wt)
+    mach_text = _decoded_launch_text(
+        runtime_context.build(mach_spec, {"PATH": str(host_only_bin), "TMPDIR": str(tmp_path)}),
+        "agy",
+    )
+    mach_tools = next(line for line in _extract_limits_block(mach_text) if line.startswith("- Tools:"))
+    mach_tests = {item.strip() for item in mach_tools.split("test=", 1)[1].split(";", 1)[0].split(",")}
+    mach_fmts = {item.strip() for item in mach_tools.split("formatter=", 1)[1].split(";", 1)[0].split(",")}
+    assert "pytest" in mach_tests and "uv" not in mach_tests
+    assert "ruff" not in mach_fmts
+
+
 def test_savant_sealed_packet_and_standalone_prompt_reader_stay_intact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
