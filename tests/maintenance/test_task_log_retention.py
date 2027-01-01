@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import threading
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from lu_machinery.api import delegate_router, model_stats_rows
 from lu_machinery.common import task_log_io
 from lu_machinery.config_layer import CONFIG_DIR_ENV
 from lu_machinery.control_plane import driver_tracker
-from lu_machinery.dispatcher import cli, store, worker
+from lu_machinery.dispatcher import cli, scratch, store, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.maintenance import task_log_retention
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
@@ -3615,3 +3616,195 @@ def test_backup_rule_r2_option_b_staging_races_and_crash_recovery(
         assert task_log_retention._scan_hot_living_handoffs(tfd) == (False, set())
     finally:
         os.close(tfd)
+
+
+def _keep_facts_of_new_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fixture files are younger than the guard against a second write in one clock tick."""
+    monkeypatch.setattr(task_log_retention, "_HOT_FACT_MIN_AGE_NS", -3600 * 10**9)
+
+
+def _replace(path: Path, text: str) -> None:
+    """Publish a new version as the store does: a new inode under the old name, here with the old mtime."""
+    before = path.stat()
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(text, encoding="utf-8")
+    os.utime(fresh, ns=(before.st_atime_ns, before.st_mtime_ns))
+    fresh.replace(path)
+
+
+def test_backup_report_reads_each_file_as_often_in_a_large_store_as_in_a_small_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class (#3198): every lock batch read the whole hot store again, so the work grew with its square."""
+    _keep_facts_of_new_files(monkeypatch)
+    monkeypatch.setattr(task_log_retention, "_LOCK_BATCH_SIZE", 1)
+    as_of, sunday_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    reads: Counter[str] = Counter()
+    real_record, real_text = task_log_retention._read_record, scratch.artifact_reference
+
+    def read_record(fd: int, name: str):
+        reads[name] += 1
+        return real_record(fd, name)
+
+    def read_text(fd: int, name: str, **kwargs):
+        reads[name] += 1
+        return real_text(fd, name, **kwargs)
+
+    monkeypatch.setattr(task_log_retention, "_read_record", read_record)
+    monkeypatch.setattr(scratch, "artifact_reference", read_text)
+    most = {}
+    for count in (3, 12):
+        root = tmp_path / str(count)
+        root.mkdir()
+        tasks, *_ = _setup_store(root, monkeypatch)
+        folders = {}
+        for index in range(count):
+            _, folder = _write_worker_family(tasks, f"task-{index}", as_of - timedelta(days=40), {"out.txt": b"x"})
+            folders[folder.name] = _folder_manifest_entry(folder)
+        _seed_stats(tasks)
+        manifest = _write_backup_manifest(root / "manifest.json", tasks, folders, top_snap=sunday_snap)
+        reads.clear()
+        receipt = root / "receipt.json"
+        assert task_log_retention.main([
+            "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+            "--receipt", str(receipt), "--code-sha", "c" * 40,
+        ]) == 0
+        assert json.loads(receipt.read_text())["backup_artifacts"]["eligible_folders"] == count
+        assert {f"task-{index}.{kind}" for index in range(count) for kind in ("json", "prompt")} <= reads.keys()
+        most[count] = max(reads.values())
+    capsys.readouterr()
+    assert most[12] == most[3]
+
+
+def test_repeated_handoff_scan_answers_like_a_first_scan_after_every_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a fact kept from an earlier scan hides a living task that names a folder now."""
+    _keep_facts_of_new_files(monkeypatch)
+    living_workers: set[str] = {"ending"}
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch, live_workers=living_workers)
+    fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    facts = task_log_retention._HotFacts()
+
+    def scan() -> tuple[bool, set[str]]:
+        answer = task_log_retention._scan_hot_living_handoffs(fd, facts)
+        assert answer == task_log_retention._scan_hot_living_handoffs(fd)
+        return answer
+
+    try:
+        _write_record(tasks, "reader", old=now, status="running")
+        order = tasks / "reader.prompt"
+        order.write_text("Read one-src.artifacts first.", encoding="utf-8")
+        _write_record(tasks, "ending", old=old, pid=7, launch_mode="scope", note="two-src.artifacts")
+        assert scan() == (True, {"one-src", "two-src"})
+        # The same size and modification time, another folder.
+        _replace(order, "Read six-src.artifacts first.")
+        assert scan() == (True, {"six-src", "two-src"})
+        # A worker ends without a new record.
+        living_workers.clear()
+        assert scan() == (True, {"six-src"})
+        # A finished task starts again under its name, and a new task appears.
+        _write_record(tasks, "again", old=old, note="ten-src.artifacts")
+        assert scan() == (True, {"six-src"})
+        _replace(tasks / "again.json", (tasks / "again.json").read_text().replace('"done"', '"running"'))
+        _write_record(tasks, "late", old=now, status="spawning", note="new-src.artifacts")
+        assert scan() == (True, {"six-src", "ten-src", "new-src"})
+        # The reader ends.
+        _write_record(tasks, "reader", old=old)
+        assert scan() == (True, {"ten-src", "new-src"})
+        # An order that is not the one its living task's record names, then a missing one.
+        wanted = hashlib.sha256(b"whole order").hexdigest()
+        _write_record(tasks, "late", old=now, status="spawning", prompt_file="late.prompt", prompt_sha256=wanted)
+        (tasks / "late.prompt").write_bytes(b"whole")
+        assert scan() == (False, set())
+        (tasks / "late.prompt").write_bytes(b"whole order")
+        assert scan() == (True, {"ten-src"})
+        (tasks / "late.prompt").unlink()
+        assert scan() == (False, set())
+        (tasks / "late.prompt").write_bytes(b"whole order")
+        assert scan() == (True, {"ten-src"})
+        # A damaged record that was readable before.
+        (tasks / "again.json").write_text("{", encoding="utf-8")
+        assert scan() == (False, set())
+    finally:
+        os.close(fd)
+
+
+def test_handoff_scan_reads_a_just_written_file_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a second write in the clock tick of the first leaves the same file identity and is never seen."""
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "reader", old=now, status="running")
+    order = tasks / "reader.prompt"
+    order.write_text("Read one-src.artifacts first.", encoding="utf-8")
+    monkeypatch.setattr(task_log_retention, "_hot_identity", lambda _info: (0,))  # both writes look the same
+    facts = task_log_retention._HotFacts()
+    fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert task_log_retention._scan_hot_living_handoffs(fd, facts) == (True, {"one-src"})
+        order.write_text("Read two-src.artifacts first.", encoding="utf-8")
+        assert task_log_retention._scan_hot_living_handoffs(fd, facts) == (True, {"two-src"})
+    finally:
+        os.close(fd)
+
+
+def test_kept_facts_decide_every_entry_like_a_full_read_for_each_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: the faster scan changes the state or reason of an entry."""
+    _keep_facts_of_new_files(monkeypatch)
+    monkeypatch.setattr(task_log_retention, "_LOCK_BATCH_SIZE", 1)
+    tasks, *_ = _setup_store(tmp_path, monkeypatch, live_workers={"unproven"})
+    as_of, sunday_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    folders = {}
+    for task_id, days in {"free": 40, "young": 3, "named": 40, "recorded": 40, "unproven": 40, "old-named": 40}.items():
+        extra = {"pid": 9, "launch_mode": "scope"} if task_id == "unproven" else {}
+        _, folder = _write_worker_family(tasks, task_id, as_of - timedelta(days=days), {"out.txt": task_id.encode()}, **extra)
+        folders[folder.name] = _folder_manifest_entry(folder)
+    _write_record(tasks, "reader", old=as_of, status="running", options={"input": "recorded.artifacts/out.txt"})
+    (tasks / "reader.prompt").write_text("Read named.artifacts.", encoding="utf-8")
+    _write_record(tasks, "past-reader", old=as_of - timedelta(days=40))
+    (tasks / "past-reader.prompt").write_text("Read old-named.artifacts.", encoding="utf-8")
+    _seed_stats(tasks)
+    manifest = _write_backup_manifest(tmp_path / "manifest.json", tasks, folders, top_snap=sunday_snap)
+
+    def report(name: str) -> dict:
+        receipt = tmp_path / name
+        assert task_log_retention.main([
+            "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+            "--receipt", str(receipt), "--code-sha", "c" * 40,
+        ]) == 0
+        return json.loads(receipt.read_text())
+
+    kept = report("kept.json")
+    monkeypatch.setattr(task_log_retention._HotFacts, "get", lambda *_args: (False, None))
+    assert kept == report("read-again.json")
+    capsys.readouterr()
+    reasons = {row["task_id"]: row["reason"] for row in kept["entries"] if row["kind"] == ".artifacts"}
+    assert reasons == {
+        "free": "backed_up_weekly", "old-named": "backed_up_weekly", "young": "task_too_recent",
+        "named": "living_task_reference", "recorded": "living_task_reference", "unproven": "task_liveness_unproven",
+    }
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_report_counts_unreadable_records_without_building_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], apply: bool,
+) -> None:
+    """Defect class: the report parses every answer for rows that it never writes, or no longer sees a damaged record."""
+    tasks, _, _, _, _, old = _setup_store(tmp_path, monkeypatch)
+    _family(tasks, "ended", old)
+    _seed_stats(tasks)
+    built = []
+    real_row = model_stats_rows.summary_row
+    monkeypatch.setattr(model_stats_rows, "summary_row", lambda *args: (built.append(args[0].name), real_row(*args))[1])
+    arguments = ["--apply"] if apply else []
+    (tasks / "damaged.json").write_text("{", encoding="utf-8")
+    assert task_log_retention.main(arguments) == 1
+    summary = _summary(capsys)
+    assert summary["withheld_source"] == "model_stats" and summary["deleted_entries"] == "0"
+    assert built == (["ended.json"] if apply else [])
+    (tasks / "damaged.json").unlink()
+    assert task_log_retention.main(arguments) == 0
+    assert _summary(capsys)["withheld_source"] == "none"
