@@ -403,6 +403,17 @@ def test_anthropic_google_falls_back_to_pair_end_to_end(tmp_path: Path, monkeypa
         assert {
             seat.family for seat in resolve_reviewer(replace(plain, safety_refused_families=frozenset({"openai"}))).quorum
         } == {"anthropic", "google"}
+        (admitted_c_sr,) = resolve_and_admit(
+            ("claude",), model="claude-opus-5-6", mode="read-only", review_dispatch=True,
+            review_profile="code", review_risk="high", review_facts=facts,
+            review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
+        )
+        (admitted_g_sr,) = resolve_and_admit(
+            ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True,
+            review_profile="code", review_risk="high", review_facts=facts,
+            review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
+        )
+        assert (admitted_c_sr.recipient, admitted_g_sr.recipient) == ("claude", "agy")
         _check_dispatch(
             no_c10093, repo.root, tasks, google_sha,
             agent="claude", model="claude-opus-5-6", task_id="r-claude-sr", review_profile="infra", risk="high",

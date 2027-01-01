@@ -891,7 +891,6 @@ def check_branch_author_families(
         facts = collect_branch_review_facts(
             repository=repository["github"], repo_root=repo, base_tip_sha=base, head_sha=head_sha,
             task_root=store.tasks_dir(), authorship_exclude_sha=tip, unknown_history=history,
-            owned_paths=tuple(getattr(args, "owned_path", None) or ()),
             subject_seats=getattr(args, "subject_seat", None) or (),
             subject_families=getattr(args, "subject_family", None) or (),
         )

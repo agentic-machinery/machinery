@@ -287,6 +287,7 @@ def resolve_and_admit(
     review_changed_paths: tuple[str, ...] | Callable[[], tuple[str, ...]] = (),
     review_subject_seats: frozenset[str] = frozenset(),
     review_subject_families: frozenset[str] = frozenset(),
+    review_safety_refused_families: frozenset[str] = frozenset(),
     review_facts: Any = None,
     review_mode: str = "cross_family",
     review_task_id: str | None = None,
@@ -478,6 +479,7 @@ def resolve_and_admit(
                 changed_paths=review_changed_paths,
                 subject_seats=review_subject_seats,
                 subject_families=review_subject_families,
+                safety_refused_families=review_safety_refused_families,
                 facts=review_facts,
                 review_mode=review_mode,
                 reviewer_task_id=review_task_id,
@@ -681,6 +683,7 @@ def _resolve_review_target(
     changed_paths: tuple[str, ...] = (),
     subject_seats: frozenset[str] = frozenset(),
     subject_families: frozenset[str] = frozenset(),
+    safety_refused_families: frozenset[str] = frozenset(),
     facts: Any = None,
     review_mode: str = "cross_family",
     reviewer_task_id: str | None = None,
@@ -804,6 +807,7 @@ def _resolve_review_target(
             author_model=author_model or "",
             routing_snapshot=snapshot,
             language_lane=ukrainian_review,
+            safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
         if subject.seats or subject.families:
@@ -824,6 +828,7 @@ def _resolve_review_target(
             subject_seats=subject.seats,
             subject_families=subject.families,
             subject_evidence=subject.evidence,
+            safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
     if (
