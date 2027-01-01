@@ -17,7 +17,7 @@ attach tool-backed breadth evidence on handoff; missing card is a process defect
 only, PATH/tool outage already substituted) is allowed; silent single-seat
 marathons are not.
 
-**Escape:** The operator, or designated approval by the Opus 5.6, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12), may waive breadth for one named
+**Escape:** The operator, or designated approval by the council (`operator-expectations.md` item 12), may waive breadth for one named
 session with a written NOTE on the issue/handoff. Cannot become the default.
 
 **Review trigger:** when breadth report shows median driver breadth ≥3 agents
@@ -30,7 +30,7 @@ and ≥2 tiers for 14 consecutive days. A review does not expire the standing ru
 | Operator name | Catalog tier | Role | Examples (confirm live ids in `model_catalog.yaml`) |
 | --- | --- | --- | --- |
 | **Big brain / advisor** | `frontier_authority` | One-shot judgment, **briefs**, contested design; high-stakes CF of record only on an eligible route, never from an advisory turn | **claude-opus-5-6** (Opus 5.6) / **gpt-6.3-astra** (GPT-6.3 Astra @ high, #2542); bounded envelopes use Sol 6.2 only (§2) |
-| **Hard implement / practical** | `frontier_practical` and qualified frontier seats | Autonomous multi-file when scope is clear; standard CF | **GPT-6.3 Astra @ high** for complex or accountable Codex work, **GPT-6.2 Sol** for everyday Codex coding and review, Claude Opus 5.6 for hard Claude-lane coding, Gemini 4 Hydrogen for well-defined work |
+| **Hard implement / practical** | `frontier_practical` and qualified frontier seats | Autonomous multi-file when scope is clear; standard CF | **GPT-6.3 Astra @ high** for complex or accountable Codex work, **GPT-6.2 Sol** for everyday Codex coding and review, Claude Opus 5.6 for hard Claude-lane coding, **Grok 5 @ medium** once open, Gemini 4 Hydrogen for well-defined work |
 | **Heap / volume** | `economical` / strong_efficient | Bounded routine implementation, scouting, and recon | **GPT-6 Luna @ high**, Flash-class, other volume seats |
 
 **Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) handles everyday coding,
@@ -45,7 +45,7 @@ from ordinary advice; do not spend advisory turns on ordinary implementation or 
 
 **Standing routing preference (#9583, #2542):** advice and design input use Opus 5.6 / GPT-6.3 Astra;
 formal review stays on the review rotation (Opus 5.6 / Sol 6.2 / Neon High). Designated approval is given by the operator, or by
-the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12) (#9616, #2391, #2542). Fable, retired `gpt-6-astra` and pin-only `gpt-6.2-astra` are not a last resort for any of these.
+the council (`operator-expectations.md` item 12). Fable, retired `gpt-6-astra` and pin-only `gpt-6.2-astra` are not a last resort for any of these.
 
 Do **not** use an advisory seat on lockfiles, pointer publishes, rsync gates, or smoke
 `--limit 5` jobs.
@@ -264,7 +264,7 @@ Trivial one-shot (typo, single-file comment) is exempt if labeled
 | VPS launcher scripts, health probes, rsync gates | practical |
 | Residual lemma EN strategy, morphology policy | **authority brief** → heap fill |
 | Routine formal CF | practical cross-family |
-| Contested CF / architecture / process | Opus 5.6 / GPT-6.3 Astra; designated approval is the Opus 5.6, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542); operator escalation unchanged; formal CF remains independent and task-qualified |
+| Contested CF / architecture / process | Opus 5.6 / GPT-6.3 Astra; designated approval is the council's (`operator-expectations.md` item 12); operator escalation unchanged; formal CF remains independent and task-qualified |
 | UK content authoring | language-lane only (existing model-assignment) |
 
 ---

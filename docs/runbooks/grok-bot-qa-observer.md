@@ -27,7 +27,8 @@ It is not a second Grok orchestrator and not a substitute for cross-family PR re
 
 ## Grok dispatch and Eggbot
 
-Grok is closed for the fleet: never dispatch it, in any role.
+[Grok 5](grok-5.md) is a separate seat and runs only through `dispatch --agent grok`. Both use one weekly allowance, and the
+last 15 percent is kept for Eggbot.
 
 Eggbot uses the tasked observer workflow below.
 

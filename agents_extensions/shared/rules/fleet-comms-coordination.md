@@ -40,7 +40,7 @@ at the **onboarding contract** for ownership and experimental ACPX scope; this r
 | Caveman | Optional output-style compression (lite default); never persisted GitHub/curriculum text |
 
 - ACP / ACPX are **toolless**. Use them only for inter-agent communication (state transfer). Do **not** use `ask-*` ACP/ACPX for plan, create, review, or design tasks.
-- Use toolful native or dispatch seats for planning, implementation, review and design. Grok is closed for the fleet: never dispatch or ask it. For AGY, use bounded task-level work and eligible review (operator decision 2026-10-03, #9584). Kimi is retired (OO-58, #11327).
+- Use toolful native or dispatch seats for planning, implementation, review and design. Grok 5 runs only through `dispatch --agent grok`, never `ask-*`. For AGY, use bounded task-level work and eligible review (operator decision 2026-10-03, #9584). Kimi is retired (OO-58, #11327).
 - Explicit: `ask-* --type review` over ACP is **not** the review-of-record path when the reviewer needs to read the tree. Review of record = the `review-loop` skill (qualified toolful exact-head approval, bound with `record_cf_verdict.py`, then same-head CI).
 - Caveman is **style**, not transport. Default intensity: **lite** (drop filler/hedging, keep articles and full sentences). Never use it as a substitute for fleet-comms durable state, and never caveman persisted artifacts (commits, PR/issue bodies, curriculum, runbooks, review-of-record text posted on GitHub).
 
@@ -255,7 +255,7 @@ Never auto-reset branches for review thrash. Do not reintroduce sealed formal CF
 For normal **read-only inter-agent communication**, ACP is the only provider
 transport. Fleet launchers make ordinary (non-review) `ask-*` and `discuss`
 calls that name **2 to 4 distinct enabled seats** use the durable ACP controller:
-Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. The runtime refuses Codex and AGY over ACP: those seats cannot be started without tools ([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)). Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
+Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. The runtime refuses Codex and AGY over ACP: those seats cannot be started without tools ([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)). Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them), and neither are Grok seats: Grok 5 runs only through dispatch. See [model assignment](model-assignment.md) for eligible review routes.
 Any other participant count is rejected before a conversation begins. Operators
 can inspect the direct command with
 `.venv/bin/python -I -m lu_machinery.fleet_comms acp-discuss --help`.

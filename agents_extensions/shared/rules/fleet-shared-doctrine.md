@@ -35,7 +35,7 @@ If a scorecard row conflicts with LANGUAGE-LANES, egress, or review-gate rules �
 | **Egress** | Where prompt/code data may leave (Western lab, China-route, local-only). |
 | **CF review** | Cross-**family** formal review of a change; discussion/panel alone does **not** satisfy the gate. |
 | **Consequential** | Work that can merge to `main`, change learner-facing Atlas/curriculum, alter security/CI gates, or spend non-trivial quota on multi-agent implementation. |
-| **Ceiling model** | Opus 5.6 (`claude-opus-5-6`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
+| **Ceiling model** | Opus 5.6 (`claude-opus-5-6`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council (`operator-expectations.md` item 12). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
 | **Provisional / validated / deprecated** | Scorecard assignment confidence (see scorecard § evidence). |
 
 ---
@@ -71,7 +71,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 ## 4. Cost discipline (Opus / Astra 6.3 advisors; future xAI ceiling)
 
 - **Cursor Auto.** Run it only for a well-defined coding task with `--research-role implementation`, write access, owned paths and a PASS DoR card (operator decision 2026-09-30). Use `cursor-agent` only on the designated primary host.
-- **Grok is closed for the fleet:** never dispatch it, in any role ([model assignment](model-assignment.md)).
+- **Grok:** Grok 5 only, once it is open, through `dispatch --agent grok` ([model assignment](model-assignment.md)).
 - **Utilize, do not trim (operator 2026-08-08 / #6468):** free/behind seats (Cursor, AGY, Claude routine) with open in-scope work must be pulled before feeding Codex near_cap mechanical jobs. Pool and Z.AI/GLM are retired (operator 2026-10-23). Kimi is retired (OO-58, #11327). Cutting subscriptions is a last resort after sustained measured zero use, not a response to multi-driver complexity. Concurrent drivers share free pools; coordinate via `/api/delegate/active`.
 - **DeepSeek:** latest V4.1 Flash coding through opencode is allowed on the direct DeepSeek API or OpenRouter with a named US provider allow-list. Never send private-repository content or secrets. Review-of-record and Ukrainian work need measured evidence first; Pro and older ids stay retired. `ask-deepseek` is consult-only for non-language work. Budget substitution never selects DeepSeek. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until that allow-list exists.
 - **OpenRouter:** harness for DeepSeek and other routed models. Pool is retired. Gemma is live for hramatka only, through OpenCode, and is not a review, consultation or Ukrainian-language seat. Not a general multi-model bus.
@@ -88,8 +88,9 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 
 | Model | Effort |
 |---|---|
-| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.6 and Neon High, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
+| GPT-6.3 Astra (OpenAI advisor and designated-approval council member, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
 | GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, everyday coding, adversarial review and Luna bounded envelopes |
+| Grok 5 (coding, second reviews, advice and council, once open) | **`medium`** for all writing and coding, **`high`** for reviews, advice and council; dispatch sets it from the kind of job |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
 | **Opus 5.6** (default Claude model + driver seat, #3160) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default). See subsection below. |
 | Opus 5.6 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |

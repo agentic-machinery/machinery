@@ -5,7 +5,8 @@ Parent epic: [#6952](https://github.com/learn-ukrainian/learn-ukrainian.github.i
 ## Current routing
 
 Use `cursor-agent` only on the designated primary host. Cursor pins no
-formal reviewer. Grok is closed for the fleet, through Cursor too.
+formal reviewer. No Grok model runs through Cursor, and every model id with `fast` in it is refused
+([Grok 5](grok-5.md)).
 
 Cursor Auto applies only to well-defined write implementation dispatches with
 `--research-role implementation`, `--owned-path` and a PASS DoR issue card.

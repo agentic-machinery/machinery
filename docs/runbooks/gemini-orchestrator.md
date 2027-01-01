@@ -66,4 +66,4 @@ Use `lu_machinery.fleet.usage show` to verify credits, quota windows, and availa
 
 ## Designated Approval Gate
 
-All architecture, file layout, and process decisions require designated approval: the operator, or the designated council (**Opus 5.6** `claude-opus-5-6`, **Astra 6.3** `gpt-6.3-astra` and **Neon High** `gemini-4-neon-high`): the member from the author's family is excluded and both remaining members approve, so a Gemini-authored proposal needs Opus and Astra; an author from no member's family needs two members; a split goes to the operator (`operator-expectations.md` item 12). When Gemini is the driver of record, it owns task breakdown and fleet routing for its stream; architecture, layout and process changes still need designated approval.
+All architecture, file layout, and process decisions require designated approval: the operator, or the designated council (`operator-expectations.md` item 12). A Gemini-authored proposal needs every member but Neon. When Gemini is the driver of record, it owns task breakdown and fleet routing for its stream; architecture, layout and process changes still need designated approval.
