@@ -1087,7 +1087,13 @@ A folder leaves as `backed_up_weekly` only when:
   deletion, restoring the folder on conflict (`named_meanwhile` /
   `handoff_unreadable`, never overwriting if the original name was taken again
   meanwhile). Leftover staged folders after a crash are restored before
-  inventory and re-judged like new candidates, never deleted unseen. A
+  inventory and re-judged like new candidates, never deleted unseen. Every scan
+  reads every hot record and order again and asks again whether each worker that
+  names the folder has ended; it remembers only what the same bytes said. An
+  ended record whose order has already expired holds every folder if its worker
+  is no longer proven gone. The last scan before a deletion asks about each such
+  record; the earlier scans ask about one. On 2027-01-01 (45,000 files) a scan
+  took about 2 s and the last one about 12 s, so plan about 17 s per folder. A
   retained record with compacted file rows inside `.artifacts/` also holds the
   folder (`record_evidence_in_artifacts`).
 - The trusted writer checks the closed week's Restic slot and refuses ties.
