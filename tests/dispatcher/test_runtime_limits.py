@@ -93,7 +93,7 @@ def test_live_cgroup_memory_matches_own_cgroup(tmp_path: Path) -> None:
 
 
 def test_unreadable_sources_degrade_to_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class (AC-02): unreadable cgroup/disk/PATH or unexpected errors stop launch, fake values, or read mountinfo."""
+    """Defect class (AC-02): unreadable/missing cgroup/disk/PATH or unexpected errors stop launch, fake values, or read mountinfo."""
     denied_dir, denied_file = tmp_path / "denied-bin", tmp_path / "denied-cg"
     denied_dir.mkdir()
     denied_file.write_text("0::/blocked\n", encoding="utf-8")
@@ -108,6 +108,16 @@ def test_unreadable_sources_degrade_to_unknown(tmp_path: Path, monkeypatch: pyte
     lines = _block(text)
     assert {"- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Tools: unknown"} <= set(lines)
     assert any(ln.startswith("- Temp disk:") and ln.endswith(" free") and "(" not in ln for ln in lines) and not hasattr(runtime_limits, "DEFAULT_MOUNTINFO") and text.endswith("Do the assigned task.\n")
+    no_cpu, proc_nocpu = tmp_path / "cg-nocpu/lu.slice/worker.scope", tmp_path / "proc_nocpu"
+    no_cpu.mkdir(parents=True)
+    for name, body in (("memory.max", f"{512 * 1024 * 1024}\n"), ("memory.current", f"{128 * 1024 * 1024}\n")):
+        (no_cpu / name).write_text(body, encoding="ascii")
+    proc_nocpu.write_text("0::/lu.slice/worker.scope\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_limits, "DEFAULT_CGROUP_MOUNT", tmp_path / "cg-nocpu")
+    monkeypatch.setattr(runtime_limits, "DEFAULT_PROC_CGROUP", proc_nocpu)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
+    nocpu_text = _decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {"TMPDIR": str(tmp_path), "PATH": ""}), "codex")
+    assert {"- Memory: 512 MiB scope limit, 384 MiB free now", "- Processors: unknown"} <= set(_block(nocpu_text)) and nocpu_text.endswith("Do the assigned task.\n")
     monkeypatch.setattr(runtime_limits, "own_cgroup_path", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     assert "- Memory: unknown scope limit, unknown free now" in _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {}), "codex"))
 

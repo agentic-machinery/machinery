@@ -73,8 +73,6 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                 valid = len(parts) == 2 and parts[1].isdecimal() and int(parts[1]) > 0
                 cpu_ok = valid and (parts[0] == "max" or (parts[0].isdecimal() and int(parts[0]) > 0))
                 quota = int(parts[0]) / int(parts[1]) if cpu_ok and parts[0] != "max" else None
-            except FileNotFoundError:
-                cpu_ok, quota = True, None
             except (OSError, UnicodeError):
                 cpu_ok, quota = False, None
             if cpu_ok:
