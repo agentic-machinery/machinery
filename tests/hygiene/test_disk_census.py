@@ -101,6 +101,15 @@ def _by_name(result: disk_census.FilesystemResult) -> dict[str, disk_census.Cate
     return {category.name: category for category in result.categories}
 
 
+@pytest.fixture(autouse=True)
+def _blocks_cannot_be_shared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads the disk type of the test machine: without a mount table the strict rule applies, as on ext4.
+
+    On XFS or Btrfs a sum above the used bytes is complete, so a double count would pass unseen.
+    """
+    monkeypatch.setattr(disk_census, "_MOUNTINFO", tmp_path / "no-mountinfo")
+
+
 @pytest.fixture
 def fs(tmp_path: Path) -> Path:
     return _tree(tmp_path)
@@ -133,7 +142,7 @@ def test_census_adds_up_and_reports_complete_only_within_tolerance(
     # More used than measured (unreadable data, metadata): incomplete, never silently complete.
     [short] = disk_census.run_census(settings, statvfs=_statvfs(int(exact * 1.05)))
     assert not short.complete and short.reason == disk_census.REASON_UNMEASURED
-    # More measured than used means double counting: incomplete as well.
+    # More measured than used means double counting where blocks cannot be shared: incomplete as well.
     [over] = disk_census.run_census(settings, statvfs=_statvfs(int(exact * 0.95)))
     assert not over.complete and over.reason == disk_census.REASON_OVERCOUNT
 
