@@ -278,7 +278,9 @@ def check_grok_language(model: str | None, options: dict, *, kind: object = None
     found = next((path for path in named if _ukrainian_path(path, product=product)), None) or next(
         (path for path in changed if _ukrainian_path(path, product=product, folders=False)), None)
     found = found or (f"--page {options['page']}" if options.get("page") else None)
-    if found is None and not is_ukrainian_content_task(options) and not str(kind or "").startswith("ukrainian"):
+    # The routing table takes a family for a kind of job too, with either spelling.
+    marked = any(str(name or "").strip().casefold().startswith("ukrainian") for name in (kind, options.get("research_task_family")))
+    if found is None and not marked and not is_ukrainian_content_task(options):
         return
     where = f" ({found})" if found is not None else ""
     raise ValueError(f"GROK_UKRAINIAN_REFUSED: no Grok model writes, reviews or judges Ukrainian content{where}. "
@@ -299,6 +301,10 @@ def check_grok_start(model: str | None, repo: Path, head: str, options: dict) ->
 
     _tip, base = default_branch_review_base(repo, head)
     names = git._git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, raw=True)
+    if base == head and (options.get("pinned_head") or options.get("branch")):
+        # It has landed already, so the branch adds nothing. What was asked for is the commit itself.
+        names = git._git(repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "--no-renames", "--name-only", "-z",
+                         head, raw=True)
     check_grok_language(model, options, changed=[name for name in names.split("\0") if name])
 
 
@@ -1056,7 +1062,7 @@ def check_worklist_job(agent: str, model: str, mode: str, kind: object, paths: o
     """Check queue metadata on both sides of the CLI boundary without selecting a route."""
     from lu_machinery.dispatcher import brief_gate, job_routing
 
-    if agent not in {"agy", "claude", "codex", "grok"} or mode not in {"read-only", "workspace-write"}:
+    if agent not in {"agy", "claude", "codex"} or mode not in {"read-only", "workspace-write"}:
         raise ValueError("invalid_worklist_route")
     if (not isinstance(paths, list) or bool(paths) != (mode == "workspace-write")
             or any(not isinstance(p, str) or not brief_gate._literal(p) or "[" in p or "]" in p for p in paths)

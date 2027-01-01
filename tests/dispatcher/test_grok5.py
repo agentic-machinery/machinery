@@ -145,7 +145,7 @@ def test_a_run_that_reports_a_fast_model_fails_whatever_it_replied_or_merged():
     {"read_path": ["site/src/lib/lexicon/a.ts"]}, {"owned_path": ["site/src/data/a1/lessons"]}, {"owned_path": ["site/src"]},
     {"owned_path": ["site/src/content/docs/a1/lesson.mdx"]}, {"owned_path": ["scripts/**"]}, {"owned_path": ["**/*.json"]},
     {"read_path": [" ./site/page-versions/a1"]}, {"sparse_include": ["curriculum/"]}, {"sparse_include": ["site/src/data"]},
-    {"page": "bio/oleksa-dovbush"},
+    {"page": "bio/oleksa-dovbush"}, {"research_task_family": "ukrainian_review"}, {"research_task_family": "Ukrainian_Writing"},
 ])
 def test_no_ukrainian_task_reaches_it_in_any_mode(options):
     """Defect class: only review-typed runs are checked, so Ukrainian writing or advice starts on it."""
@@ -194,6 +194,13 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
         for options in ({"mode": "read-only"}, {"mode": "workspace-write"}, {"mode": "workspace-write", "cwd": str(repo)}):
             with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
                 checks.check_grok_start(GROK5, repo, lesson, options)
+        # Landed: the branch adds nothing to main any more, and the order still names the lesson's commit.
+        monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, head: (head, head))
+        with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+            checks.check_grok_start(GROK5, repo, lesson, {"mode": "read-only", "pinned_head": lesson})
+        checks.check_grok_start(GROK5, repo, lesson, {"mode": "workspace-write"})  # main's tip is where new code starts
+        checks.check_grok_start(GROK5, repo, code, {"mode": "read-only", "pinned_head": code})
+        monkeypatch.setattr(record_cf_verdict, "default_branch_review_base", lambda _repo, _head: (base, base))
 
 
 @pytest.mark.parametrize(("task", "kind", "effort"), [
@@ -201,6 +208,7 @@ def test_no_run_starts_on_a_change_with_ukrainian_content(tmp_path, monkeypatch)
     ({"mode": "workspace-write", "owned_path": ["lu_machinery/dispatcher/checks.py"]}, None, "medium"),
     ({"mode": "workspace-write"}, "advice", "medium"), ({"mode": "workspace-write", "research_task_family": "advice"}, None, "medium"),
     ({"mode": "read-only", "research_role": "advisory"}, None, "high"), ({"mode": "read-only"}, "council", "high"),
+    ({"mode": "read-only", "research_role": "council"}, None, "high"),
     ({"mode": "read-only", "pr": "12", "research_role": "review"}, None, "high"), ({"mode": "read-only"}, None, "medium"),
 ])
 def test_an_omitted_effort_follows_the_kind_of_job(task, kind, effort):
@@ -211,7 +219,8 @@ def test_an_omitted_effort_follows_the_kind_of_job(task, kind, effort):
     ({"mode": "workspace-write"}, None, "high"), ({"mode": "workspace-write"}, "advice", "high"),
     ({"mode": "workspace-write"}, "hard_code", "low"), ({"mode": "read-only"}, "advice", "low"),
     ({"mode": "read-only"}, "council", "medium"), ({"mode": "read-only", "research_role": "advisory"}, "fact_gathering", "low"),
-    ({"mode": "read-only"}, "code_review", "medium"),
+    ({"mode": "read-only"}, "code_review", "medium"), ({"mode": "read-only", "research_role": "consult"}, None, "low"),
+    ({"mode": "read-only", "research_role": "advisory", "research_task_family": "fact_gathering"}, None, "low"),
 ])
 def test_a_job_with_one_effort_refuses_another(task, kind, given):
     """Defect class: a label of the caller buys high for code, or a vote is cast at low."""
@@ -222,6 +231,13 @@ def test_a_job_with_one_effort_refuses_another(task, kind, given):
 def test_other_reading_keeps_the_effort_it_was_given():
     for given in ("low", "medium", "high"):
         assert job_routing.grok_effort(GROK5, "fact_gathering", {"mode": "read-only", "effort": given}) == given
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_prepared_work_does_not_take_a_job_that_no_sweep_can_start():
+    """Defect class: a job waits for spare allowance of a pool that the sweep cannot name, until its deadline."""
+    with pytest.raises(ValueError, match="invalid_worklist_route"):
+        checks.check_worklist_job("grok", GROK5, "read-only", "fact_gathering", [])
 
 
 def grok_pool(used: float, **row) -> dict:
@@ -309,7 +325,7 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
     head = run_git(sandbox.repo, "rev-parse", "HEAD").strip()
     run_git(sandbox.repo, "reset", "-q", "--hard", base)
     order = ("dispatch", "--agent", "grok", "--model", GROK5, "--mode", "read-only", "--dry-run", "--prompt", "Read it")
-    assert "--page bio/x" in sandbox.cli(*order[:-1], "Page: bio/x\n", "--pinned-head", base, expected=2).stderr
+    assert "--page bio/x" in sandbox.cli(*order[:-1], "Page: bio/x\n", expected=2).stderr
     assert "GROK_UKRAINIAN_REFUSED" in sandbox.cli(*order, "--pinned-head", head, expected=2).stderr
     tree = sandbox.repo / ".worktrees/dispatch/grok/borrowed"
     run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)

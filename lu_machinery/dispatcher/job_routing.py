@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from lu_machinery.agent_runtime.model_pause import normalize_role
 from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import pool_pace
 from lu_machinery.fleet.credit_lane import reserve_held
@@ -87,8 +88,10 @@ def grok_effort(model: str, kind: str | None, task: Mapping[str, Any]) -> str | 
         return given
     writes = task.get("mode") == "workspace-write"
     special = route.get("efforts", {})
-    own = None if writes else next(
-        (special[name] for name in (kind, infer_kind(task, table["jobs"])) if name in special), None)
+    # A label, a family and a role can name different jobs. Any of them that has its own effort decides.
+    roles = {"advice": "advice", "council": "council", "review": "code_review"}
+    signs = (kind, infer_kind(task, table["jobs"]), roles.get(normalize_role(str(task.get("research_role") or ""))))
+    own = None if writes else next((special[name] for name in signs if name in special), None)
     wanted = str(own or route["effort"])
     if given not in (None, wanted) and (writes or own):
         raise ValueError(f"grok_effort_refused: {'writing and coding' if writes else 'reviews, advice and council'} run "
