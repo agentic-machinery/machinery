@@ -9,6 +9,14 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.193"></a>
+## [0.1.193] - 2027-01-01
+
+### Added
+
+- Unify Sol compaction handoff and pass model_auto_compact_token_limit ([#4275](https://github.com/agentic-machinery/machinery/pull/4275))
+- Set Claude coordinator autoCompactWindow to 400K and post-4th-compaction limits ([#4277](https://github.com/agentic-machinery/machinery/pull/4277))
+
 <a id="v0.1.192"></a>
 ## [0.1.192] - 2027-01-01
 
@@ -4767,7 +4775,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...HEAD
+[0.1.193]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...v0.1.193
 [0.1.192]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...v0.1.192
 [0.1.191]: https://github.com/agentic-machinery/machinery/compare/v0.1.190...v0.1.191
 [0.1.190]: https://github.com/agentic-machinery/machinery/compare/v0.1.189...v0.1.190
