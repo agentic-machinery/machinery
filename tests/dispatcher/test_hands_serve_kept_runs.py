@@ -1317,6 +1317,9 @@ def test_kept_runs_report_recovers_after_settlement_updates_reason_or_size(refus
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     state_dir.chmod(0o700)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
     authority_root = tmp_path / "authority"
     with AuthorityService(root=authority_root) as service:
         service.create_channel("cto")
@@ -1334,6 +1337,7 @@ def test_kept_runs_report_recovers_after_settlement_updates_reason_or_size(refus
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_CONFIG_DIR": str(config_dir),
             "LU_HOST_CONTEXT": str(sandbox_ctx),
         }
         return real_run(

@@ -3113,12 +3113,17 @@ def _install_isolated_kept_fleet(
     monkeypatch: pytest.MonkeyPatch,
     *,
     state_root_dir: Path,
+    stderr_sink: list[str] | None = None,
+    stderr_prefix: str = "",
 ) -> Path:
     """Redirect Fleet Comms CLI calls from both publishers to an isolated AuthorityService under ``tmp_path``."""
     from lu_machinery.fleet_comms.authority import AuthorityService
 
     state_root_dir.mkdir(parents=True, exist_ok=True)
     state_root_dir.chmod(0o700)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
     authority_root = tmp_path / "authority"
     with AuthorityService(root=authority_root) as service:
         service.create_channel("cto")
@@ -3136,12 +3141,23 @@ def _install_isolated_kept_fleet(
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_CONFIG_DIR": str(config_dir),
             "LU_HOST_CONTEXT": str(sandbox_ctx),
         }
-        return real_run(
+        completed = real_run(
             [sys.executable, *command[1:], "--root", str(authority_root)],
             **{**kwargs, "cwd": state_root_dir, "env": env},
         )
+        if stderr_prefix and completed.returncode != 0:
+            completed = subprocess.CompletedProcess(
+                completed.args,
+                completed.returncode,
+                stdout=completed.stdout,
+                stderr=stderr_prefix + (completed.stderr or ""),
+            )
+        if stderr_sink is not None:
+            stderr_sink.append(completed.stderr or "")
+        return completed
 
     monkeypatch.setattr(cleanup.disk_watermark_alert.subprocess, "run", isolated_run)
     monkeypatch.setattr(cleanup.backup_failure_alert.subprocess, "run", isolated_run)
@@ -3236,29 +3252,53 @@ def test_kept_runs_report_recovers_after_sent_write_failure_across_mutations(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["main_same_owner", "main_fallback_owner", "reason_changed", "size_changed", "owner_changed", "other_fleet_error"],
+    [
+        "main_same_owner",
+        "main_fallback_owner",
+        "reason_changed",
+        "size_changed",
+        "owner_changed",
+        "incomplete_roster_owner_changed",
+        "other_fleet_error",
+        "earlier_line_conflict_then_other_error",
+    ],
 )
 def test_kept_runs_report_with_real_fleet_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
-    """Defect class (#3170): end-to-end recovery and failure handling against a real SQLite Fleet store."""
+    """Defect class (#3170): duplicate deliveries on upgrade or owner change, stuck conflict retries
+    after a Fleet roster warning or payload change, and false sent markers on non-conflict errors.
+    """
     from lu_machinery.dispatcher import placement
     from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.orchestration.validate_fleet_taxonomy import load_validated_assignments
 
     state_dir = tmp_path / "state"
     tasks = state_dir / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
-    authority_root = _install_isolated_kept_fleet(tmp_path, monkeypatch, state_root_dir=state_dir)
+    stderr_sink: list[str] = []
+    stderr_prefix = (
+        f"{cleanup.backup_failure_alert.IDEMPOTENCY_CONFLICT_CODE}\n"
+        if scenario == "earlier_line_conflict_then_other_error"
+        else ""
+    )
+    authority_root = _install_isolated_kept_fleet(
+        tmp_path,
+        monkeypatch,
+        state_root_dir=state_dir,
+        stderr_sink=stderr_sink,
+        stderr_prefix=stderr_prefix,
+    )
 
-    def write_active_turn(task_id: str) -> None:
+    def write_turn(task_id: str, *, status: str = "running") -> None:
         (tasks / f"{task_id}.json").write_text(
             json.dumps(
                 {
                     "task_id": task_id,
                     "run_nonce": "f" * 32,
-                    "status": "running",
+                    "status": status,
                     "agent": "codex",
                     "mode": "workspace-write",
                 }
@@ -3266,8 +3306,8 @@ def test_kept_runs_report_with_real_fleet_store(
             encoding="utf-8",
         )
 
-    write_active_turn("turn-hygiene-a")
-    write_active_turn("turn-hygiene-b")
+    write_turn("turn-hygiene-a")
+    write_turn("turn-hygiene-b")
 
     index = placement.ChargeIndex(placement.state_directory(tasks))
     run_hash = "7" * 24
@@ -3284,7 +3324,7 @@ def test_kept_runs_report_with_real_fleet_store(
         row["bytes"] = 4096
     journal.write_text(json.dumps(row), encoding="utf-8")
 
-    if scenario == "other_fleet_error":
+    if scenario in {"other_fleet_error", "earlier_line_conflict_then_other_error"}:
         monkeypatch.setattr(
             cleanup.disk_watermark_alert,
             "resolve_hygiene_owner",
@@ -3301,6 +3341,11 @@ def test_kept_runs_report_with_real_fleet_store(
         report = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 86401.0)
         assert report["errors"] == 1 and report["count"] == 1
         assert not json.loads(journal.read_text(encoding="utf-8")).get("sent")
+        if scenario == "earlier_line_conflict_then_other_error":
+            lines = [line for line in stderr_sink[-1].splitlines() if line.strip()]
+            assert len(lines) >= 2
+            assert lines[0] == "idempotency_key_reused_with_different_payload"
+            assert lines[-1] != "idempotency_key_reused_with_different_payload"
         with AuthorityService(root=authority_root) as service:
             assert service._conn.execute("SELECT COUNT(*) FROM authority_deliveries").fetchone()[0] == 0
         return
@@ -3344,7 +3389,7 @@ def test_kept_runs_report_with_real_fleet_store(
             active_hygiene_owner=True,
             reason="active_hygiene_turn",
         )
-        if scenario == "size_changed"
+        if scenario in {"size_changed", "incomplete_roster_owner_changed"}
         else cleanup.disk_watermark_alert.OwnerRoute(
             recipient="claude-cto",
             active_hygiene_owner=False,
@@ -3358,6 +3403,12 @@ def test_kept_runs_report_with_real_fleet_store(
             reason="active_hygiene_turn",
         )
         if scenario == "owner_changed"
+        else cleanup.disk_watermark_alert.OwnerRoute(
+            recipient="claude-cto",
+            active_hygiene_owner=False,
+            reason="hygiene_turn_inactive",
+        )
+        if scenario == "incomplete_roster_owner_changed"
         else first_route
     )
     routes = iter([first_route, second_route, second_route])
@@ -3386,8 +3437,34 @@ def test_kept_runs_report_with_real_fleet_store(
         updated = json.loads(journal.read_text(encoding="utf-8"))
         updated["bytes"] = 2500
         journal.write_text(json.dumps(updated), encoding="utf-8")
+    elif scenario == "incomplete_roster_owner_changed":
+        write_turn("turn-hygiene-a", status="done")
+        profile_dir = state_dir / ".lu-machinery"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        assignments_path = profile_dir / "area_assignments.yaml"
+        assignments_path.write_text(
+            "schema_version: 1\nassignments: {}\n",
+            encoding="utf-8",
+        )
+        assert load_validated_assignments(assignments_path) == {"schema_version": 1, "assignments": {}}
+        (profile_dir / "profile.v1.json").write_text(
+            json.dumps(
+                {
+                    "schema": "lu-machinery.profile",
+                    "version": 1,
+                    "profile_id": "test-empty-roster",
+                    "github_slug": "agentic-machinery/machinery",
+                    "config": {"area_assignments": ".lu-machinery/area_assignments.yaml"},
+                }
+            ),
+            encoding="utf-8",
+        )
 
     second = cleanup.kept_runs_report(tasks, apply=True, now=1000.0 + 90000.0)
+    if scenario == "incomplete_roster_owner_changed":
+        retry_lines = [line for line in stderr_sink[-1].splitlines() if line.strip()]
+        assert len(retry_lines) >= 2
+        assert retry_lines[-1] == "idempotency_key_reused_with_different_payload"
     assert second["errors"] == 0 and second["count"] == 1
     assert json.loads(journal.read_text(encoding="utf-8"))["sent"] is True
 

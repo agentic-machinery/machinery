@@ -139,6 +139,9 @@ def _install_isolated_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     """Redirect Fleet Comms CLI calls to an isolated AuthorityService inside ``tmp_path``."""
     from lu_machinery.fleet_comms.authority import AuthorityService
 
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
     root = tmp_path / "authority"
     with AuthorityService(root=root) as service:
         service.create_channel("cto")
@@ -156,6 +159,7 @@ def _install_isolated_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_CONFIG_DIR": str(config_dir),
             "LU_HOST_CONTEXT": str(sandbox_ctx),
         }
         return real_run(
@@ -1214,26 +1218,43 @@ def test_recipient_publisher_classifies_exact_idempotency_conflict_without_leaki
 
     publish = watermark.fleet_comms_publisher(tmp_path)
 
-    def exact_conflict(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            command,
-            3,
-            stdout="secret-stdout-token",
-            stderr="idempotency_key_reused_with_different_payload\n",
-        )
+    conflict_cases = [
+        "idempotency_key_reused_with_different_payload\n",
+        (
+            "fleet_comms recipient roster incomplete (slots=0, lanes=1, external=available): "
+            "unregistered names are admitted and no subscription or delivery is ended\n"
+            "idempotency_key_reused_with_different_payload\n"
+        ),
+        "fleet_comms recipient roster incomplete\nidempotency_key_reused_with_different_payload\n\n",
+    ]
+    for stderr in conflict_cases:
+        def exact_conflict(
+            command: list[str],
+            *,
+            _stderr: str = stderr,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                command,
+                3,
+                stdout="secret-stdout-token",
+                stderr=_stderr,
+            )
 
-    monkeypatch.setattr(watermark.subprocess, "run", exact_conflict)
-    monkeypatch.setattr(alerts.subprocess, "run", exact_conflict)
-    with pytest.raises(alerts.IdempotencyConflictError) as exc_info:
-        publish("body", "lu-kept-run-test", recipients)
-    assert isinstance(exc_info.value, alerts.AlertError)
-    assert not isinstance(exc_info.value, watermark._RecipientRefusedError)
-    assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
-    assert "secret-stdout-token" not in str(exc_info.value)
+        monkeypatch.setattr(watermark.subprocess, "run", exact_conflict)
+        monkeypatch.setattr(alerts.subprocess, "run", exact_conflict)
+        with pytest.raises(alerts.IdempotencyConflictError) as exc_info:
+            publish("body", "lu-kept-run-test", recipients)
+        assert isinstance(exc_info.value, alerts.AlertError)
+        assert not isinstance(exc_info.value, watermark._RecipientRefusedError)
+        assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
+        assert "secret-stdout-token" not in str(exc_info.value)
 
     non_conflict_cases = [
         ("publish", 3, "error: idempotency_key_reused_with_different_payload\n"),
         ("publish", 3, "idempotency_key_reused_with_different_payload extra\n"),
+        ("publish", 3, "  idempotency_key_reused_with_different_payload\n"),
+        ("publish", 3, "idempotency_key_reused_with_different_payload\nchannel_not_found\n"),
         ("publish", 1, "idempotency_key_reused_with_different_payload\n"),
         ("publish", 3, "channel_not_found\n"),
         ("status", 3, "idempotency_key_reused_with_different_payload\n"),

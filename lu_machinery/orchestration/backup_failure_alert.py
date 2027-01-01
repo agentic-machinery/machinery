@@ -65,6 +65,15 @@ class IdempotencyConflictError(AlertError):
     """Fleet Comms already committed a different payload under this idempotency key."""
 
 
+def last_nonempty_stderr_line(stderr: str | None) -> str:
+    """Return the last non-empty line of stderr without stripping leading/trailing spaces on that line."""
+    for line in reversed((stderr or "").split("\n")):
+        candidate = line.rstrip("\r")
+        if candidate.strip():
+            return candidate
+    return ""
+
+
 def utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -233,7 +242,7 @@ def fleet_comms_publisher(project_root: Path) -> Publisher:
             if (
                 arguments[:2] == ["channel", "publish"]
                 and result.returncode == 3
-                and (result.stderr or "").strip() == IDEMPOTENCY_CONFLICT_CODE
+                and last_nonempty_stderr_line(result.stderr) == IDEMPOTENCY_CONFLICT_CODE
             ):
                 raise IdempotencyConflictError(f"fleet_comms delivery exited {result.returncode}")
             # Untrusted output can contain credentials or private storage paths.

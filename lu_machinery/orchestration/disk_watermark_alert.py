@@ -249,7 +249,7 @@ def fleet_comms_publisher(project_root: Path) -> RecipientPublisher:
             if (
                 arguments[:2] == ["channel", "publish"]
                 and result.returncode == 3
-                and (result.stderr or "").strip() == alerts.IDEMPOTENCY_CONFLICT_CODE
+                and alerts.last_nonempty_stderr_line(result.stderr) == alerts.IDEMPOTENCY_CONFLICT_CODE
             ):
                 raise alerts.IdempotencyConflictError(f"fleet_comms delivery exited {result.returncode}")
             if any(token in (result.stderr or "") for token in _RECIPIENT_REFUSED_TOKENS):

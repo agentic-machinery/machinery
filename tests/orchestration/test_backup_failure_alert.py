@@ -511,25 +511,41 @@ def test_publisher_classifies_exact_idempotency_conflict_without_leaking_output(
     """Defect class (#3170): exact key-reuse conflicts are indistinguishable from other Fleet errors or leak stderr."""
     publish = alert.fleet_comms_publisher(tmp_path)
 
-    def exact_conflict(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            command,
-            3,
-            stdout="secret-stdout-token",
-            stderr="idempotency_key_reused_with_different_payload\n",
-        )
+    conflict_cases = [
+        "idempotency_key_reused_with_different_payload\n",
+        (
+            "fleet_comms recipient roster incomplete (slots=0, lanes=1, external=available): "
+            "unregistered names are admitted and no subscription or delivery is ended\n"
+            "idempotency_key_reused_with_different_payload\n"
+        ),
+        "fleet_comms recipient roster incomplete\nidempotency_key_reused_with_different_payload\n\n",
+    ]
+    for stderr in conflict_cases:
+        def exact_conflict(
+            command: list[str],
+            *,
+            _stderr: str = stderr,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                command,
+                3,
+                stdout="secret-stdout-token",
+                stderr=_stderr,
+            )
 
-    monkeypatch.setattr(alert.subprocess, "run", exact_conflict)
-    with pytest.raises(alert.IdempotencyConflictError) as exc_info:
-        publish("body", "lu-kept-run-test")
-    assert isinstance(exc_info.value, alert.AlertError)
-    assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
-    assert "secret-stdout-token" not in str(exc_info.value)
+        monkeypatch.setattr(alert.subprocess, "run", exact_conflict)
+        with pytest.raises(alert.IdempotencyConflictError) as exc_info:
+            publish("body", "lu-kept-run-test")
+        assert isinstance(exc_info.value, alert.AlertError)
+        assert "idempotency_key_reused_with_different_payload" not in str(exc_info.value)
+        assert "secret-stdout-token" not in str(exc_info.value)
 
     non_conflict_cases = [
         ("publish", 3, "error: idempotency_key_reused_with_different_payload\n"),
         ("publish", 3, "idempotency_key_reused_with_different_payload extra\n"),
-        ("publish", 3, "line1\nidempotency_key_reused_with_different_payload\n"),
+        ("publish", 3, "  idempotency_key_reused_with_different_payload\n"),
+        ("publish", 3, "idempotency_key_reused_with_different_payload\nchannel_not_found\n"),
         ("publish", 1, "idempotency_key_reused_with_different_payload\n"),
         ("publish", 3, "channel_not_found\n"),
         ("status", 3, "idempotency_key_reused_with_different_payload\n"),
@@ -583,6 +599,9 @@ def test_real_authority_idempotency_conflict_raises_subclass_and_handle_still_fa
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     state_dir.chmod(0o700)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
     root = tmp_path / "authority"
     with AuthorityService(root=root) as service:
         service.create_channel("cto")
@@ -600,6 +619,7 @@ def test_real_authority_idempotency_conflict_raises_subclass_and_handle_still_fa
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": os.environ.get("HOME", str(tmp_path)),
+            "LU_CONFIG_DIR": str(config_dir),
             "LU_HOST_CONTEXT": str(sandbox_ctx),
         }
         return real_run(
