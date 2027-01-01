@@ -135,6 +135,7 @@ def _verification_git(path: Path, *args: str, strip: bool = True, git_dir: Path 
         output = subprocess.run(
             [GIT_BINARY, "--no-replace-objects", "-c", "core.alternateRefsCommand=",
              "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+             "-c", "maintenance.auto=false", "-c", "gc.auto=0",
              *(arg for setting in credentials for arg in ("-c", setting)),
              *([f"--git-dir={git_dir}"] if git_dir else []), "-C", str(path), *args],
             capture_output=True, text=True, check=True, timeout=timeout, env=env,

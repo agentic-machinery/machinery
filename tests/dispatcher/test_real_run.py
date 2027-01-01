@@ -145,11 +145,22 @@ def test_an_order_becomes_a_settled_delivery(world):
 
 
 def test_a_bad_order_is_refused_and_leaves_nothing(world):
-    """Defect class: an order that cannot succeed starts anyway, or its refusal leaves a task, branch or worktree."""
+    """Defect class: a bad order starts anyway, or its refusal leaves a task, branch, worktree or Git maintenance."""
+    # Force automatic maintenance to run synchronously if _verification_git's fetch fails to disable it,
+    # turning the detached background-process race into a deterministic failure.
+    for key, value in (
+        ("maintenance.auto", "true"),
+        ("maintenance.autoDetach", "false"),
+        ("maintenance.gc.enabled", "false"),
+        ("maintenance.commit-graph.enabled", "true"),
+        ("maintenance.commit-graph.auto", "1"),
+    ):
+        world.git(world.repo, "config", "--local", key, value)
     refused = world.dispatch("bad-order", "--mode", "read-only")  # it names a file to write, but may not write
     assert refused.returncode == 2 and "needs --mode workspace-write" in refused.stderr, refused
     assert not refused.stdout and not list(world.tasks.glob("bad-order*"))
     assert world.git(world.repo, "branch", "--format=%(refname:short)") == "main"
+    assert not (world.repo / ".git/objects/info/commit-graphs").exists()
     assert not (world.repo / ".worktrees/dispatch").exists() and not pids_under(str(world.root))
 
 
