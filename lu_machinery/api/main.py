@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -532,7 +533,7 @@ ORIENT_REFRESH_INTERVAL_S = 10.0
 _orient_clock: Callable[[], float] = time.monotonic
 
 
-@dataclass
+@dataclass(eq=False)
 class _OrientState:
     """Collection and snapshot state for one Monitor context."""
 
@@ -549,8 +550,20 @@ class _OrientState:
     demand: dict[str, Demand] = field(default_factory=dict)
 
 
+# Every live context's state, so a test drain also finds the workers of an app it did not build.
+_orient_states: weakref.WeakSet[_OrientState] = weakref.WeakSet()
+_orient_states_lock = threading.Lock()
+
+
+def _new_orient_state() -> _OrientState:
+    state = _OrientState()
+    with _orient_states_lock:
+        _orient_states.add(state)
+    return state
+
+
 def _orient_state(ctx: MonitorContext) -> _OrientState:
-    state: _OrientState = ctx.runtime.get_or_create_derived("orient-state", _OrientState)
+    state: _OrientState = ctx.runtime.get_or_create_derived("orient-state", _new_orient_state)
     return state
 
 # The idle-PR feed is deliberately cache-first. A live GitHub request is run by
@@ -941,7 +954,7 @@ def reset_detached_orient_state_for_tests(
     *,
     timeout_s: float = 10.0,  # not-a-parameter: test-only thread join bound
 ) -> None:
-    """Drain and clear the test context, defaulting to the shared app if built."""
+    """Drain and clear the orient state of ``ctx``, or of every live context when it is not given."""
     deadline = time.monotonic() + timeout_s
     current = threading.current_thread()
     alive: list[str] = []
@@ -960,11 +973,11 @@ def reset_detached_orient_state_for_tests(
                 _idle_pr_refresh_threads.pop(scope, None)
 
     if ctx is None:
-        shared_app = globals().get("app")
-        if shared_app is not None:
-            ctx = shared_app.state.ctx
-    if ctx is not None:
-        state = _orient_state(ctx)
+        with _orient_states_lock:
+            states = list(_orient_states)
+    else:
+        states = [_orient_state(ctx)]
+    for state in states:
         with state.lock:
             threads = [
                 thread
@@ -990,7 +1003,7 @@ def reset_detached_orient_state_for_tests(
             state.errors.clear()
             state.pending.clear()
             state.demand.clear()
-        _integrity_verdicts.clear()
+    _integrity_verdicts.clear()
 
     if alive:
         raise RuntimeError(f"detached orient worker(s) still alive after drain: {', '.join(alive)}")

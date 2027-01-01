@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -194,41 +195,60 @@ def _no_provider(directory: int, account: str) -> None:
     raise ClaudeAccountRefused("claude_account_identity_unavailable")
 
 
+# Detached workers whose module keeps no drain of its own; each can start a process.
+_NAMED_WORKERS = frozenset({
+    "page-live-github", "page-live-local",
+    "codexbar-refresh", "codexbar-scheduler", "cursor-usage-refresh", "api-account-refresh",
+    "claude-account-refresh", "claude-account-scheduler",
+})
+
+
+def _join_named_workers(timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    workers = [thread for thread in threading.enumerate() if thread.name in _NAMED_WORKERS]
+    for thread in workers:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if alive := [thread.name for thread in workers if thread.is_alive()]:
+        raise RuntimeError(f"detached API worker(s) still alive after drain: {', '.join(alive)}")
+
+
+def _join_state_scan_warmup() -> None:
+    state_router = sys.modules.get("lu_machinery.api.state_router")
+    warm = getattr(state_router, "_state_scan_warm_thread", None)
+    if warm is not None and warm is not threading.current_thread() and warm.is_alive():
+        warm.join(timeout=10.0)
+        if warm.is_alive():
+            raise RuntimeError(f"state-scan warmup worker still alive after drain: {warm.name}")
+
+
 def _drain_api_background_threads() -> None:
-    """Wait for detached Monitor refresh threads before cache invalidation or the next test."""
+    """Wait for detached Monitor refresh threads before cache invalidation or the next test.
+
+    Workers that can start a cache refresh are drained before the cache refreshes,
+    and those before the workers a refresh can start.
+    """
     failures: list[str] = []
 
-    def _run(drain) -> None:
+    def _run(drain: Callable[[], None]) -> None:
         try:
             drain()
         except RuntimeError as exc:
             failures.append(str(exc))
 
-    state_helpers = sys.modules.get("lu_machinery.api.state_helpers")
-    if state_helpers is not None:
-        _run(state_helpers.drain_background_refreshes_for_tests)
-    main = sys.modules.get("lu_machinery.api.main")
-    if main is not None:
-        _run(main.reset_detached_orient_state_for_tests)
-    project_state_router = sys.modules.get("lu_machinery.api.project_state_router")
-    if project_state_router is not None:
-        _run(project_state_router.reset_local_document_cache)
-    git_hygiene = sys.modules.get("lu_machinery.api.git_hygiene_router")
-    if git_hygiene is not None:
-        _run(git_hygiene.drain_pr_index_fills_for_tests)
-    account_logins = sys.modules.get("lu_machinery.api.account_logins")
-    if account_logins is not None:
-        _run(account_logins.drain_refresh_for_tests)
-    model_stats = sys.modules.get("lu_machinery.api.model_stats_router")
-    if model_stats is not None:
-        _run(model_stats.drain_flights_for_tests)
-    state_router = sys.modules.get("lu_machinery.api.state_router")
-    if state_router is not None:
-        warm = getattr(state_router, "_state_scan_warm_thread", None)
-        if warm is not None and warm is not threading.current_thread() and warm.is_alive():
-            warm.join(timeout=10.0)
-            if warm.is_alive():
-                failures.append(f"state-scan warmup worker still alive after drain: {warm.name}")
+    def _run_loaded(module: str, drain: str) -> None:
+        loaded = sys.modules.get(f"lu_machinery.api.{module}")
+        if loaded is not None:
+            _run(getattr(loaded, drain))
+
+    _run(_join_state_scan_warmup)
+    _run_loaded("main", "reset_detached_orient_state_for_tests")
+    _run_loaded("project_state_router", "reset_local_document_cache")
+    _run(_join_named_workers)
+    _run_loaded("state_helpers", "drain_background_refreshes_for_tests")
+    _run_loaded("git_hygiene_router", "drain_pr_index_fills_for_tests")
+    _run_loaded("account_logins", "drain_refresh_for_tests")
+    _run_loaded("model_stats_router", "drain_flights_for_tests")
+    _run_loaded("state_helpers", "drain_background_refreshes_for_tests")
     if failures:
         raise RuntimeError("; ".join(failures))
 

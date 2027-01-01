@@ -10,6 +10,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import pkgutil
 import subprocess
 import threading
 import time
@@ -25,7 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import state_helpers, state_router, subscriptions
+from lu_machinery.api import page_live, state_helpers, state_router, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
@@ -694,15 +695,16 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
     def _assert_drain_waits_for_worker(
         label: str,
         start_worker: Callable[[Callable[[], str]], None],
-        observe_wait: Callable[[Callable[[], None]], None],
+        observe_wait: Callable[[Callable[[], bool]], None],
         expected_worker_name: str,
     ) -> None:
         started = threading.Event()
         release = threading.Event()
-        wait_entered = threading.Event()
+        waited_again = threading.Event()
         drain_done = threading.Event()
         drain_ok = threading.Event()
         cond = threading.Condition()
+        waits: list[str] = []
         finished: list[str] = []
 
         def _work() -> str:
@@ -711,10 +713,15 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
             finished.append(label)
             return label
 
-        def _mark_wait_entered() -> None:
+        def _first_wait_expires() -> bool:
+            """True for the first wait, which must return at once as if its time were up; later waits are real."""
             with cond:
-                wait_entered.set()
+                waits.append(label)
+                if len(waits) == 1:
+                    return True
+                waited_again.set()
                 cond.notify_all()
+                return False
 
         def _drain() -> None:
             try:
@@ -731,13 +738,13 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
             assert started.wait(timeout=5.0)
             with pytest.raises(RuntimeError, match=expected_worker_name):
                 state_helpers.drain_background_refreshes_for_tests(timeout_s=0.0)
-            observe_wait(_mark_wait_entered)
+            observe_wait(_first_wait_expires)
             drainer = threading.Thread(target=_drain, daemon=True)
             drainer.start()
             with cond:
-                assert cond.wait_for(lambda: wait_entered.is_set() or drain_done.is_set(), timeout=5.0)
-            assert wait_entered.is_set(), f"drain returned without entering its wait for {label}"
-            assert not drain_done.is_set(), f"drain returned while {label} worker was still held"
+                assert cond.wait_for(lambda: waited_again.is_set() or drain_done.is_set(), timeout=5.0)
+            assert waits, f"drain returned without entering its wait for {label}"
+            assert not drain_done.is_set(), f"drain returned after one wait while the {label} worker was still held"
             assert not finished
         finally:
             release.set()
@@ -748,7 +755,7 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
         assert drain_done.is_set()
         assert finished == [label]
 
-    def _observe_ttl_join(on_wait: Callable[[], None]) -> None:
+    def _observe_ttl_join(wait_expires: Callable[[], bool]) -> None:
         with state_helpers._refresh_keys_lock:
             ttl_threads = [t for t in state_helpers._refresh_threads if t.is_alive()]
         assert len(ttl_threads) == 1
@@ -756,8 +763,8 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
         orig_join = worker.join
 
         def _observed_join(timeout: float | None = None) -> None:
-            on_wait()
-            orig_join(timeout=timeout)
+            if not wait_expires():
+                orig_join(timeout=timeout)
 
         monkeypatch.setattr(worker, "join", _observed_join)
 
@@ -770,13 +777,14 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
 
     orig_wait = state_helpers.concurrent.futures.wait
 
-    def _observe_swr_wait(on_wait: Callable[[], None]) -> None:
+    def _observe_swr_wait(wait_expires: Callable[[], bool]) -> None:
         def _observed_wait(
             fs: Any,
             timeout: float | None = None,
             return_when: str = concurrent.futures.ALL_COMPLETED,
         ) -> Any:
-            on_wait()
+            if wait_expires():
+                return set(), set(fs)
             return orig_wait(fs, timeout=timeout, return_when=return_when)
 
         monkeypatch.setattr(state_helpers.concurrent.futures, "wait", _observed_wait)
@@ -870,6 +878,75 @@ def test_api_drain_waits_for_project_state_refresh_workers(
     assert finished == [host_id]
     with project_state_router._LOCAL_DOCUMENT_LOCK:
         assert host_id not in project_state_router._LOCAL_DOCUMENT_REFRESH_THREADS
+
+
+def _assert_api_drain_reports_then_waits(
+    monkeypatch: pytest.MonkeyPatch, drain: Callable[[], None], start: Callable[[], object], name: str,
+    started: threading.Event, release: threading.Event,
+) -> None:
+    """The API drain names the held worker ``start`` leaves behind, and succeeds once that worker ended."""
+    before = set(threading.enumerate())
+    worker: threading.Thread | None = None
+    try:
+        start()
+        assert started.wait(timeout=5.0)
+        (worker,) = [thread for thread in threading.enumerate() if thread not in before and thread.name == name]
+        with monkeypatch.context() as patch:
+            # The join limit passes without sleeping.
+            patch.setattr(worker, "join", lambda timeout=None: None)
+            with pytest.raises(RuntimeError, match=name):
+                drain()
+    finally:
+        release.set()
+    drain()
+    assert not worker.is_alive()
+
+
+def test_api_drain_waits_for_orient_worker_of_a_fixture_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drain_api_background_threads: Callable[[], None],
+) -> None:
+    """Defect class (#3170): a section worker of an app with its own context outlives the API test drain."""
+    started, release = threading.Event(), threading.Event()
+
+    def _collect(_ctx: Any) -> dict[str, Any]:
+        started.set()
+        assert release.wait(timeout=5.0)
+        return {}
+
+    monkeypatch.setattr(api_main, "_collect_git_orient_data", _collect)
+    monkeypatch.setattr(api_main, "ORIENT_SECTION_HARD_TIMEOUT_S", 0.0)
+    client = TestClient(create_app(fixture_context(tmp_path)))
+    _assert_api_drain_reports_then_waits(
+        monkeypatch, drain_api_background_threads, lambda: client.get("/api/orient?sections=git"),
+        "orient-git-refresh", started, release,
+    )
+
+
+@pytest.mark.parametrize(("target", "starter", "name"), [
+    ("page_live.Live._refresh", "page_live.Live._wake", "page-live-github"),
+    ("page_live.Live._refresh_local", "page_live.Live._wake_local", "page-live-local"),
+    ("subscription_usage._refresh_cursor_usage_live", "subscription_usage.trigger_cursor_background_refresh",
+     "cursor-usage-refresh"),
+    ("subscription_usage._refresh_api_accounts_live", "subscription_usage.trigger_api_account_background_refresh",
+     "api-account-refresh"),
+])
+def test_api_drain_waits_for_route_workers_without_their_own_drain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drain_api_background_threads: Callable[[], None],
+    target: str, starter: str, name: str,
+) -> None:
+    """Defect class (#3170): a page-live or usage worker started by a route outlives the API test drain."""
+    started, release = threading.Event(), threading.Event()
+
+    def _held(*_args: Any) -> None:
+        started.set()
+        assert release.wait(timeout=5.0)
+
+    monkeypatch.setattr(f"lu_machinery.api.{target}", _held)
+    start: Any = pkgutil.resolve_name(f"lu_machinery.api.{starter.replace('.', ':', 1)}")
+    args = (page_live.Live(fixture_context(tmp_path)),) if starter.startswith("page_live") else ()
+    _assert_api_drain_reports_then_waits(
+        monkeypatch, drain_api_background_threads, lambda: start(*args), name, started, release,
+    )
 
 
 def test_orient_reset_keeps_tracking_and_reports_live_idle_pr_worker(monkeypatch) -> None:
