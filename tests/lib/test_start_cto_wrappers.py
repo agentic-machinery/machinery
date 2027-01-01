@@ -985,7 +985,7 @@ def test_cto_pointer_names_cto_lane_and_operator_escalation(
     assert "Ask the operator only about deleting data" in cto_template
     assert "Ask the CTO" not in cto_template
     assert "Post it through Fleet Comms" not in cto_template
-    assert "End each turn with free worker slots filled with ready work and a wake-up armed" in cto_template
+    assert "End each turn with free worker slots filled with ordered work and a wait armed" in cto_template
     assert "privately configured worker target" not in cto_template
     assert "LU_DRIVER_MIN_WORKERS" not in cto_template
 
@@ -1263,6 +1263,56 @@ def test_cto_pointer_names_cto_lane_and_operator_escalation(
         assert infra_pretool["decision"] == "deny"
         assert "post to the CTO via Fleet Comms" in infra_pretool["reason"]
         assert "ask the operator" not in infra_pretool["reason"]
+
+
+_DECIDE_ALONE = ("execute them", "execute it now", "never end a turn on a plan")
+_WAIT_FOR_A_YES = ("question is not an order", "not ordered", "ordered work")
+
+
+@pytest.mark.parametrize(
+    ("epic", "says", "never_says"),
+    [("epics", _WAIT_FOR_A_YES, _DECIDE_ALONE), ("infra", _DECIDE_ALONE, _WAIT_FOR_A_YES)],
+)
+def test_each_seat_gets_only_its_own_decision_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, epic: str, says: tuple[str, ...], never_says: tuple[str, ...]
+) -> None:
+    """Defect class: the CTO seat is told to start work nobody ordered, or a lane driver to wait for a yes (#4268)."""
+    from lu_machinery import driver_state
+
+    pointer = tmp_path / ".claude" / f"{epic}-epic" / "DRIVER-STATE.md"
+    pointer.parent.mkdir(parents=True)
+    # An older stored pointer still holds the other seat's text: each message must replace it.
+    pointer.write_text(driver_state.render_template("infra" if epic == "epics" else "epics"), encoding="utf-8")
+    for name, value in {
+        driver_state.STATE_ENV: str(pointer),
+        "SESSION_EPIC": epic,
+        "SESSION_HANDOFF_AGENT": f"claude-{epic}",
+        "CLAUDE_PROJECT_DIR": str(tmp_path),
+    }.items():
+        monkeypatch.setenv(name, value)
+    for name in (driver_state.MIN_WORKERS_ENV, "SESSION_SEAT", "LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
+        monkeypatch.delenv(name, raising=False)
+
+    event = {"session_id": "s1", "cwd": str(tmp_path)}
+    prompt = driver_state.cmd_claude_hook(json.dumps({**event, "hook_event_name": "UserPromptSubmit"}))
+    stop = driver_state.cmd_claude_stop_hook(
+        json.dumps({**event, "hook_event_name": "Stop", "last_assistant_message": "Should I proceed?"})
+    )
+    dialog = driver_state.cmd_agy_pretool_hook(
+        json.dumps({"workspacePaths": [str(tmp_path)], "toolCall": {"name": "ask_question"}})
+    )
+    texts = {
+        "prompt": prompt["hookSpecificOutput"]["additionalContext"],
+        "stop": stop["reason"],
+        "dialog": dialog["reason"],
+    }
+    for where, text in texts.items():
+        assert not [words for words in never_says if words in text], where
+        assert [words for words in says if words in text], where
+    assert all(words in texts["prompt"] for words in says if words != "execute it now")
+    # Both seats: no override is ever asked for, and the owner's list stays.
+    assert "Never ask for an admission or gate override" in texts["prompt"]
+    assert "only about deleting data, spending money, security or secrets, rule changes" in texts["prompt"]
 
 
 def test_cto_prompt_does_not_rearm_wakes_after_restart(tmp_path):

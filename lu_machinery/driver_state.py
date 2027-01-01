@@ -126,6 +126,10 @@ LIVE_WORKER_STATUSES = frozenset({"spawning", "running"})
 SKIP_TERMINATION_REASONS = frozenset({"ERROR", "MAX_INVOCATIONS", "MAX_STEPS_EXCEEDED", "USER_CANCELED", "HALTED_STEP"})
 
 POLICY_TITLE = "Standing decision policy"
+_OVERRIDE_POLICY_LINE = (
+    "- Never ask for an admission or gate override; the answer is always no. "
+    "Use the clean path (fresh recorded branch, rebase, new commit)."
+)
 _WORKER_POLICY_LINE = (
     "- End each turn with free worker slots filled with ready work and a wake-up armed "
     f"(a background `{_DISPATCH} wait` or the `schedule` tool), never with a question."
@@ -136,7 +140,8 @@ def _escalation_policy_line(*, is_cto: bool) -> str:
     if is_cto:
         return (
             "- Ask the operator only about deleting data, spending money, security or secrets, "
-            f"rule changes, or a true conflict between two operator rules. Start the final message with `{ESCALATION_MARKER}`."
+            "rule changes, a true conflict between two operator rules, or to get a yes for work that was not ordered. "
+            f"Start the final message with `{ESCALATION_MARKER}`."
         )
     return (
         "- Ask the CTO only about deleting data, spending money, security or secrets, "
@@ -146,15 +151,28 @@ def _escalation_policy_line(*, is_cto: bool) -> str:
 
 
 def render_policy(*, is_cto: bool = False) -> str:
-    """Render the standing decision policy for a lane driver or the CTO seat."""
+    """Render the standing decision policy for a lane driver or the CTO seat.
+
+    The owner talks to the CTO seat, so it answers first and starts only ordered work (#4268). A lane driver decides alone.
+    """
+    if is_cto:
+        return (
+            f"## {POLICY_TITLE}\n"
+            "- Answer the operator first. A question is not an order.\n"
+            "- Ordered work, standing orders included, runs to its end without asking again; decide its details yourself. "
+            "Work that was not ordered starts only after a yes.\n"
+            "- One topic per message, in plain words. Say \"done\" only with proof.\n"
+            f"{_OVERRIDE_POLICY_LINE}\n"
+            f"{_escalation_policy_line(is_cto=True)}\n"
+            "- End each turn with free worker slots filled with ordered work and a wait armed, as the `cto` skill says.\n"
+        )
     return (
         f"## {POLICY_TITLE}\n"
         "- Decide reversible, rule-following choices yourself and execute them now. "
         "Pick the option that obeys the rules (cross-family review, then CI Gate, then merge queue) and do it.\n"
-        "- Never ask for an admission or gate override; the answer is always no. "
-        "Use the clean path (fresh recorded branch, rebase, new commit).\n"
+        f"{_OVERRIDE_POLICY_LINE}\n"
         "- When you list an action for yourself, do it in the same turn; never end a turn on a plan.\n"
-        f"{_escalation_policy_line(is_cto=is_cto)}\n"
+        f"{_escalation_policy_line(is_cto=False)}\n"
         f"{_WORKER_POLICY_LINE}\n"
     )
 
@@ -983,6 +1001,7 @@ def _stop_policy(
         with contextlib.suppress(*COUNTER_STORAGE_ERRORS):
             _reset_counter(path, conversation)
         return None
+    _, is_cto, _ = _seat_context(path)
     reasons = [wake_reason] if wake_reason else []
     if not wake_only:
         seat = os.environ.get("SESSION_HANDOFF_AGENT", "").strip()
@@ -994,7 +1013,8 @@ def _stop_policy(
             reasons.append("your running workers are below the privately configured target; dispatch ready work")
         why = None if allow_question_or_plan else ends_on_question_or_plan(text)
         if why:
-            reasons.append(f"{why}; decide per the policy and execute it now")
+            action = "go on with ordered work" if is_cto else "decide per the policy and execute it now"
+            reasons.append(f"{why}; {action}")
     if not reasons and fully_idle:
         reasons.append(
             f"nothing is armed to wake you; start a background `{_DISPATCH} wait` or set a `schedule` timer, then end the turn"
@@ -1003,7 +1023,6 @@ def _stop_policy(
         with contextlib.suppress(*COUNTER_STORAGE_ERRORS):
             _reset_counter(path, conversation)
         return None
-    _, is_cto, _ = _seat_context(path)
     try:
         if _bump_counter(path, conversation) > MAX_CONSECUTIVE_CONTINUES:
             with contextlib.suppress(*COUNTER_STORAGE_ERRORS):
@@ -1032,7 +1051,7 @@ def _stop_policy(
 
 def _continuation_reason(reasons: list[str], *, is_cto: bool = False) -> str:
     escalation = (
-        f"Ask the operator only about deletes, money, security or rule changes, "
+        f"Ask the operator only about deletes, money, security or rule changes, or to get a yes for work that was not ordered, "
         f"with a final message starting `{ESCALATION_MARKER}`."
         if is_cto
         else f"Ask the CTO only about deletes, money, security or rule changes, via Fleet Comms, "
@@ -1050,20 +1069,19 @@ def cmd_agy_pretool_hook(stdin_text: str) -> dict:
     if path is None:
         return {"decision": "allow"}
     _, is_cto, _ = _seat_context(path)
-    escalation = (
-        "For deletes, money, security or rule changes, ask the operator "
-        f"and start your final message with `{ESCALATION_MARKER}`."
-        if is_cto
-        else "For deletes, money, security or rule changes, post to the CTO "
-        f"via Fleet Comms and start your final message with `{ESCALATION_MARKER}`."
-    )
-    return {
-        "decision": "deny",
-        "reason": (
-            "Driver sessions have no one at the prompt. Decide reversible, rule-following choices "
-            f"yourself and execute them. {escalation}"
-        ),
-    }
+    if is_cto:
+        reason = (
+            "Nobody answers a question dialog in the CTO seat. Go on with ordered work. For deletes, money, security or "
+            "rule changes, or to get a yes for work that was not ordered, ask the operator "
+            f"and start your final message with `{ESCALATION_MARKER}`."
+        )
+    else:
+        reason = (
+            "Driver sessions have no one at the prompt. Decide reversible, rule-following choices yourself and execute them. "
+            "For deletes, money, security or rule changes, post to the CTO "
+            f"via Fleet Comms and start your final message with `{ESCALATION_MARKER}`."
+        )
+    return {"decision": "deny", "reason": reason}
 
 
 def cmd_whoami(path: Path | None) -> int:

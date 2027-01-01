@@ -24,6 +24,14 @@ file also has the links of the surprises, so it belongs on the owner's private p
 - A run counts as reported when `set` gives it words (`short`, `text`, or the `title` of a surprise). Words are a whole report:
   they replace the result, worth, findings, verdict and link written before. Names of fields nobody knows are refused.
 
+## Add a prompt
+
+`set` changes only a prompt that exists. To add one, work on a copy of the calendar, append the entry with its first `agreed`
+row, and pass the copy to `validate`. Then put it in place under the lock that `set` takes (`page_history.locked` and
+`page_history.replace_file`), only if the calendar has not changed since you copied it. Run `check` afterwards.
+A run that reads private messages gets `--private` and no `--path` in `start`: it can change nothing, and its report stays in
+the task store. Its `short` and `text` appear on the page, so write only numbers there.
+
 ## Late
 
 Run `check` to see which prompts need attention. If the calendar is missing or damaged, restore it from backup.
