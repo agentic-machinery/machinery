@@ -73,12 +73,17 @@ profiles:
     post_compact_base_warning_tokens: 150000
     compact_count_backstop: 0
     rollover_mode: operator_restart
-    # Dispatched Claude coordinator turns (#3977): hand off after the 4th compaction,
-    # keeping 600K/660K tokens as a safety net for sessions that never compact.
+    # Dispatched Claude coordinator turns (#3977, #4272): set autoCompactWindow to
+    # 400K (compacts at ~366K); after the 4th compaction keep working until 330K
+    # (hard ceiling 355K before a 5th compaction; a 5th hands off at once), keeping
+    # 380K/390K tokens as a safety net for sessions that never compact.
+    coordinator_auto_compact_tokens: 400000
     coordinator_handoff_compactions: 4
-    coordinator_handoff_tokens: 600000
+    coordinator_post_compact_handoff_tokens: 330000
+    coordinator_post_compact_hard_tokens: 355000
+    coordinator_handoff_tokens: 380000
     coordinator_handoff_grace_seconds: 600
-    coordinator_handoff_hard_tokens: 660000
+    coordinator_handoff_hard_tokens: 390000
 
   # AGY coordinator turns (#2952). No launcher selects this profile.
   native_agy:

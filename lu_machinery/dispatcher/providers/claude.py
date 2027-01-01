@@ -282,6 +282,17 @@ def schema_argument(options: dict) -> str | None:
     return argument
 
 
+def _coordinator_compact_window(spec: TaskSpec) -> int | None:
+    """Return the per-turn autoCompactWindow for a dispatched Claude coordinator turn, else None."""
+    if not spec.options.get("orchestrator_stream"):
+        return None
+    from lu_machinery.lib.context_profiles import resolve_coordinator_profile
+
+    profile = resolve_coordinator_profile(spec.agent, model_id(spec.model) or spec.model)
+    window = profile.get("coordinator_auto_compact_tokens") if profile else None
+    return window if type(window) is int and window > 0 else None
+
+
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT, resolve_claude_budget_usd
 
@@ -354,6 +365,10 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
     env = {key: value for key, value in env.items() if key != PLACED_BOUNDARY_KEY_ENV}
     env.update(_BACKGROUND_ENV)
+    if (compact_window := _coordinator_compact_window(spec)) is not None:
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
+    else:
+        env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
     if advisor_enabled(spec):
         argv += ["--advisor", _ADVISOR_MODEL]
         argv[argv.index("--model") + 1] = _advised_model_arg(spec.model)
