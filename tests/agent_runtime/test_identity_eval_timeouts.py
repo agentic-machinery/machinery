@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from lu_machinery.agent_runtime import agent_github_identity, env_sanitize
+from lu_machinery.git_durability import apply_git_durability_env
 
 
 def _raise_timeout(calls: list[dict[str, Any]]):
@@ -38,9 +39,11 @@ def test_isolated_git_env_timeout_keeps_fail_closed_fallback(monkeypatch: pytest
 
     env = env_sanitize._isolated_git_env(str(tmp_path), None)
 
-    assert env == {
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+    assert env == apply_git_durability_env(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
     assert calls[0]["timeout"] == env_sanitize._GIT_TIMEOUT_SECONDS == 30

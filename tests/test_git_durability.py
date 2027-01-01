@@ -214,8 +214,12 @@ def test_execution_safe_git_sets_durability_against_hostile_caller(
         check=False,
     )
     assert leaked.returncode == 1
-    assert execution_safe_git.safe_git_env()["GIT_CONFIG_NOSYSTEM"] == "1"
-    assert execution_safe_git.safe_git_env()["GIT_CONFIG_GLOBAL"] == os.devnull
+    env_only = execution_safe_git.safe_git_env()
+    assert env_only["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env_only["GIT_CONFIG_GLOBAL"] == os.devnull
+    # safe_git_env() stays free of injected GIT_CONFIG_COUNT so read-only
+    # config auditors such as host_context._check_repo see only repository keys.
+    assert "GIT_CONFIG_COUNT" not in env_only
 
 
 def test_dispatcher_verification_git_and_isolated_git_set_durability(
