@@ -351,6 +351,11 @@ def build_parser() -> argparse.ArgumentParser:
              "apply (default: ordinary new work waits until the line has caught up)",
     )
     dispatch.add_argument(
+        "--ukrainian-trial", metavar="REASON", default=argparse.SUPPRESS,
+        help="Let Grok read Ukrainian in this one read-only task, with the Sources server; the reason is recorded. Only "
+             "the CTO seat may give it, with --task-id and without any review flag (default: Grok gets no Ukrainian work)",
+    )
+    dispatch.add_argument(
         "--priority", choices=("owner",), default=argparse.SUPPRESS,
         help="Queue priority above reviews for an order of the owner; requires --priority-reason, only the CTO seat "
              "may give it, at most 4 non-orchestrator orders live or holding a place at once (additional orders wait "
@@ -780,6 +785,14 @@ _ORCHESTRATOR_REFUSED = (
 )
 
 
+def _from_cto_seat(args) -> bool:
+    """Whether the CTO seat itself starts this. A worker marker, even an empty one, makes the caller a task."""
+    from lu_machinery import cto_safe_mode
+
+    return (args.initiator == cto_safe_mode.CTO_SEAT and not any(name in os.environ for name in cto_safe_mode._WORKER_MARKERS)
+            and cto_safe_mode.is_cto_caller(os.environ, args.initiator))
+
+
 def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
     """The record field of an orchestrator turn, ``{"stream": "epic:<N>"}``, or a typed refusal.
 
@@ -790,7 +803,6 @@ def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
     """
     import uuid
 
-    from lu_machinery import cto_safe_mode
     from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
     from lu_machinery.dispatcher import host_admission, store
     from lu_machinery.orchestration import task_record_store
@@ -805,9 +817,7 @@ def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
         stream = None
     if stream is None or not stream.startswith("epic:"):
         raise ValueError("orchestrator_entry_refused: --stream must be a canonical epic:<N> stream id")
-    # A worker marker that is present at all, even empty, makes the caller a task, never the CTO seat.
-    if (args.initiator != cto_safe_mode.CTO_SEAT or any(marker in os.environ for marker in cto_safe_mode._WORKER_MARKERS)
-            or not cto_safe_mode.is_cto_caller(os.environ, args.initiator)):
+    if not _from_cto_seat(args):
         raise ValueError("orchestrator_entry_refused: only the CTO seat starts an orchestrator turn "
                          "(--initiator claude-cto, from outside any dispatched task)")
     if agent == "opencode" and args.provider == SAVANT_PROVIDER:
@@ -1339,12 +1349,16 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         from lu_machinery.dispatcher.providers.agy import transport_model
 
         args.model = transport_model(args.model)
+    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+        checks.check_ukrainian_trial(agent, vars(args), from_cto=_from_cto_seat(args))
     if agent == "grok":
         from lu_machinery.dispatcher import job_routing
 
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             checks.check_grok_language(args.model, vars(args), kind=observation["kind"])
-            args.effort = job_routing.grok_effort(args.model, observation["kind"], vars(args))
+            # The trial reads like a reviewer, at high. A text to compare is asked for at medium.
+            args.effort = (args.effort or "high" if getattr(args, "ukrainian_trial", None)
+                           else job_routing.grok_effort(args.model, observation["kind"], vars(args)))
     # An unknown Claude account label reaches admission, which refuses it typed (claude_account_unknown).
     if agent not in providers.PROVIDERS:
         aliases = ", ".join(f"{name}={target}" for name, target in aliases_map.items())
@@ -1828,6 +1842,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         gate_fields["page"] = page_label
     if pace_override is not None:
         gate_fields["pace_override"] = pace_override
+    if (trial := selectors.get("ukrainian_trial")) is not None:
+        gate_fields["ukrainian_trial"] = trial
     if priority_fields:
         gate_fields.update(priority_fields)
     if (model_reason := selectors.get("model_reason")) is not None:

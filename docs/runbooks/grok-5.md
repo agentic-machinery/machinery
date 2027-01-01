@@ -77,3 +77,21 @@ One subscription serves the fleet and the Grok bot. It fills up each Tuesday at 
 nobody can read the meter, nothing is held back: the last reading counts until its own reset.
 
 Prepared work (`--when expiring`) does not take Grok jobs: its sweep starts jobs by account, and Grok has only one.
+
+## The Ukrainian trial
+
+Grok 5 gets no Ukrainian work. To find out how well it reads, the CTO seat can open one single task for it:
+
+```bash
+"$PY" -I -m lu_machinery.dispatch dispatch --agent grok --model xai-grok5 --mode read-only --initiator claude-cto \
+  --ukrainian-trial 'AC-05, page 1 of 5' --job-kind ukrainian_review --task-id <id> --prompt-file <brief> --worktree
+```
+
+- It is read-only, needs a task ID and a reason, and the reason is in the task record as `ukrainian_trial`.
+- It starts only from the CTO seat and outside any task. With a review flag (`--pr`, `--risk`, `--review-profile` and the
+  like) it is refused, so it can never become a review of record. The router never offers it.
+- The Sources server is there under the name `sources-relay`, for reading only. Without it the run does not start. Other
+  Grok runs do not get the server.
+- It runs at high. For a text to be compared, give `--effort medium`: the text comes back as the reply, not as a file.
+
+Name in the brief the commit and the files, and do not show it the other reader's findings.

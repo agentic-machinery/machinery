@@ -260,13 +260,36 @@ def _is_grok(model: str | None) -> bool:
     return bool(catalog["models"].get(canonical_model_id(model, catalog) or "", {}).get("family") == "xai")
 
 
+def check_ukrainian_trial(agent: str, options: dict, *, from_cto: bool) -> None:
+    """Refuse ``--ukrainian-trial`` unless it is a read-only, named Grok task of the CTO seat and no review (#3980)."""
+    from lu_machinery.dispatcher.admission import review_typed
+
+    if options.get("ukrainian_trial") is None:
+        return
+    for failed, rule in (
+        (not str(options["ukrainian_trial"]).strip(), "needs a non-empty reason"),
+        (agent != "grok", "is only for --agent grok"),
+        (options.get("mode") != "read-only", "is read-only"),
+        (not options.get("task_id"), "needs a --task-id"),
+        (review_typed(options), "is never a review: give no --pr, --risk or other review flag"),
+        (not from_cto, "starts only from the CTO seat (--initiator claude-cto, from outside any dispatched task)"),
+    ):
+        if failed:
+            raise ValueError(f"ukrainian_trial_refused: --ukrainian-trial {rule}")
+
+
+def _in_ukrainian_trial(options: dict) -> bool:
+    """Whether the task is the trial that :func:`check_ukrainian_trial` admitted when it was dispatched."""
+    return bool(options.get("ukrainian_trial")) and options.get("mode") == "read-only"
+
+
 def check_grok_language(model: str | None, options: dict, *, kind: object = None, changed: Iterable[str] = ()) -> None:
     """Refuse every Ukrainian task for a Grok model, in every mode (#3980).
 
     The task's profile, lane, family, track and page, its job kind and every path it names decide. ``changed`` adds
     the files of the commit it starts from. A brief's own words are not judged here: the rules cover those.
     """
-    if not _is_grok(model):
+    if not _is_grok(model) or _in_ukrainian_trial(options):
         return
     from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 
@@ -295,7 +318,7 @@ def check_grok_start(model: str | None, repo: Path, head: str, options: dict) ->
 
     A borrowed tree is refused in both modes: it can stand on a landed lesson, or hold files no check of a commit sees.
     """
-    if not _is_grok(model):
+    if not _is_grok(model) or _in_ukrainian_trial(options):
         return
     if options.get("cwd"):
         raise ValueError("grok_borrowed_tree_refused: a Grok run never borrows a tree with --cwd. Name the commit with "
