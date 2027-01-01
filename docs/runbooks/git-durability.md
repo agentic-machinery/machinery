@@ -29,3 +29,6 @@ repository configuration files.
 Only paths that write to a persistent repository apply these helpers. Callers
 that only read repository metadata or write into throwaway temporary
 directories that are removed on exit keep their existing minimal isolation.
+Git removes `GIT_CONFIG_COUNT` before it starts the receiving side of a push to
+a local path, so that repository is not protected by the pair (measured with
+strace).
