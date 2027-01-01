@@ -52,12 +52,17 @@ ALLOWED_UNITS = frozenset(
         "learn-ukrainian-backup-retention.service",
     }
 )
+IDEMPOTENCY_CONFLICT_CODE = "idempotency_key_reused_with_different_payload"
 
 Publisher = Callable[[str, str], None]
 
 
 class AlertError(RuntimeError):
     """The alert could not be evaluated or delivered."""
+
+
+class IdempotencyConflictError(AlertError):
+    """Fleet Comms already committed a different payload under this idempotency key."""
 
 
 def utc_now() -> str:
@@ -225,6 +230,12 @@ def fleet_comms_publisher(project_root: Path) -> Publisher:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise AlertError("fleet_comms delivery could not run") from error
         if result.returncode != 0:
+            if (
+                arguments[:2] == ["channel", "publish"]
+                and result.returncode == 3
+                and (result.stderr or "").strip() == IDEMPOTENCY_CONFLICT_CODE
+            ):
+                raise IdempotencyConflictError(f"fleet_comms delivery exited {result.returncode}")
             # Untrusted output can contain credentials or private storage paths.
             raise AlertError(f"fleet_comms delivery exited {result.returncode}")
         try:
