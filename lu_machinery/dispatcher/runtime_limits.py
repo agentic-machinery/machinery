@@ -1,398 +1,112 @@
-"""Live worker resource and tool summary prepended at launch time (AC-02).
-
-Reads only local kernel/filesystem metadata (cgroup v2 files, ``os.statvfs``,
-``/proc/self/mountinfo``, ``shutil.which``) with no subprocesses and no model
-calls. Any unreadable source degrades to ``unknown``; no failure stops a start.
-"""
+"""Live plain-text worker limits block prepended at launch time (AC-02)."""
 
 from __future__ import annotations
 
 import os
 import re
 import shutil
-import stat as stat_mod
+import stat
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 HEADER = "Runtime limits (live at start):"
-MAX_LINES = 8  # not-a-parameter: brief cap of at most eight plain-text lines
-
-DEFAULT_CGROUP_MOUNT = Path("/sys/fs/cgroup")
-DEFAULT_PROC_CGROUP = Path("/proc/self/cgroup")
-DEFAULT_MEMINFO = Path("/proc/meminfo")
-DEFAULT_MOUNTINFO = Path("/proc/self/mountinfo")
-
-_KIB = 1024  # not-a-parameter: binary unit conversion
-_MIB = 1024 * 1024  # not-a-parameter: binary unit conversion
-_GIB = 1024 * 1024 * 1024  # not-a-parameter: binary unit conversion
-
-_TEST_RUNNERS = ("pytest", "uv", "npm", "vitest", "jest", "cargo", "go")
-_FORMATTERS = ("ruff", "black", "shfmt", "prettier", "biome", "gofmt", "rustfmt")
-_CONTAINERS = ("docker", "podman", "nerdctl")
-
-_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
-
-_FALLBACK_BLOCK = "\n".join((
-    HEADER,
-    "- Memory: unknown scope limit, unknown free now",
-    "- Processors: unknown",
-    "- Worktree disk: unknown",
-    "- Temp disk: unknown",
-    "- Tools: test=unknown; formatter=unknown; container=unknown",
-))
+TOOLS = ("python", "pytest", "ruff", "node", "npm", "docker", "podman", "kubectl", "gh")
+DEFAULT_CGROUP_MOUNT, DEFAULT_PROC_CGROUP, DEFAULT_MOUNTINFO = Path("/sys/fs/cgroup"), Path("/proc/self/cgroup"), Path("/proc/self/mountinfo")
+_KIB, _MIB, _GIB = 1024, 1024 * 1024, 1024 * 1024 * 1024  # not-a-parameter: binary units
+_OCTAL = re.compile(r"\\([0-7]{3})")
 
 
-def own_cgroup_path(
-    *,
-    cgroup_mount: Path | None = None,
-    proc_cgroup: Path | None = None,
-) -> Path | None:
-    """Resolve this process's cgroup v2 directory under ``cgroup_mount``, or ``None`` if unavailable."""
-    mount = DEFAULT_CGROUP_MOUNT if cgroup_mount is None else cgroup_mount
-    proc = DEFAULT_PROC_CGROUP if proc_cgroup is None else proc_cgroup
+def _fmt_exact(n: int) -> str:
+    return f"{n // _MIB} MiB" if n == 0 or n % _MIB == 0 else (f"{n // _KIB} KiB" if n % _KIB == 0 else f"{n} B")
+
+
+def own_cgroup_path(*, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None) -> Path | None:
+    mount, proc = cgroup_mount or DEFAULT_CGROUP_MOUNT, proc_cgroup or DEFAULT_PROC_CGROUP
     try:
-        text = proc.read_text(encoding="utf-8")
+        paths = [ln[3:] for ln in proc.read_text(encoding="utf-8").splitlines() if ln.startswith("0::")]
     except (OSError, UnicodeError):
         return None
-    paths = [line[3:] for line in text.splitlines() if line.startswith("0::")]
     if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
         return None
-    rel = paths[0].lstrip("/")
-    return mount / rel if rel else mount
+    return mount / paths[0].lstrip("/") if paths[0] != "/" else mount
 
 
-def _read_cgroup_file(path: Path) -> tuple[str, str | None]:
-    """Read an ASCII cgroup control file, distinguishing missing from unreadable."""
-    try:
-        return "ok", path.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return "missing", None
-    except (OSError, UnicodeError):
-        return "unreadable", None
-
-
-def _read_ascii(path: Path) -> str | None:
-    status, value = _read_cgroup_file(path)
-    return value if status == "ok" else None
-
-
-def _parse_uint(raw: str | None) -> int | None:
-    if raw is not None and raw.isdecimal():
-        return int(raw)
-    return None
-
-
-def _cgroup_chain(cgroup_dir: Path, cgroup_mount: Path) -> list[Path]:
-    """Return ``cgroup_dir`` and its enclosing cgroup directories below ``cgroup_mount``."""
-    try:
-        rel = cgroup_dir.relative_to(cgroup_mount)
-    except ValueError:
-        return [cgroup_dir]
-    if not rel.parts:
-        return [cgroup_mount]
-    chain: list[Path] = []
-    current = cgroup_dir
-    while current != cgroup_mount:
-        chain.append(current)
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    return chain
-
-
-def _format_memory_bytes(num_bytes: int) -> str:
-    if num_bytes == 0 or num_bytes >= _MIB:
-        return f"{num_bytes // _MIB} MiB"
-    if num_bytes >= _KIB:
-        return f"{num_bytes // _KIB} KiB"
-    return f"{num_bytes} B"
-
-
-def _format_disk_bytes(num_bytes: int) -> str:
-    if num_bytes >= _GIB:
-        return f"{num_bytes / _GIB:.1f} GiB"
-    if num_bytes >= _MIB:
-        return f"{num_bytes // _MIB} MiB"
-    if num_bytes >= _KIB:
-        return f"{num_bytes // _KIB} KiB"
-    return f"{num_bytes} B"
-
-
-def _read_meminfo_available(meminfo: Path) -> int | None:
-    try:
-        text = meminfo.read_text(encoding="ascii")
-    except (OSError, UnicodeError):
-        return None
-    for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdecimal():
-                return int(parts[1]) * _KIB
-    return None
-
-
-def _memory_summary(cgroup_dir: Path | None, cgroup_mount: Path, meminfo: Path) -> str:
-    if cgroup_dir is None:
-        return "unknown scope limit, unknown free now"
-    status, raw_max = _read_cgroup_file(cgroup_dir / "memory.max")
-    if status != "ok" or raw_max is None:
-        return "unknown scope limit, unknown free now"
-    if raw_max.isdecimal():
-        limit_bytes = int(raw_max)
-        current_bytes = _parse_uint(_read_ascii(cgroup_dir / "memory.current"))
-        free_str = _format_memory_bytes(max(0, limit_bytes - current_bytes)) if current_bytes is not None else "unknown"
-        return f"{_format_memory_bytes(limit_bytes)} scope limit, {free_str} free now"
-    if raw_max == "max":
-        tightest: tuple[int, Path] | None = None
-        for ancestor in _cgroup_chain(cgroup_dir, cgroup_mount)[1:]:
-            anc_status, anc_raw = _read_cgroup_file(ancestor / "memory.max")
-            if anc_status != "ok" or anc_raw is None:
-                return "unknown scope limit, unknown free now"
-            if anc_raw == "max":
-                continue
-            if not anc_raw.isdecimal():
-                return "unknown scope limit, unknown free now"
-            anc_limit = int(anc_raw)
-            if tightest is None or anc_limit < tightest[0]:
-                tightest = (anc_limit, ancestor)
-        if tightest is not None:
-            anc_limit, anc_dir = tightest
-            anc_current = _parse_uint(_read_ascii(anc_dir / "memory.current"))
-            free_str = (
-                _format_memory_bytes(max(0, anc_limit - anc_current)) if anc_current is not None else "unknown"
-            )
-            return f"{_format_memory_bytes(anc_limit)} scope limit, {free_str} free now"
-        avail = _read_meminfo_available(meminfo)
-        free_str = _format_memory_bytes(avail) if avail is not None else "unknown"
-        return f"unlimited, {free_str} free now"
-    return "unknown scope limit, unknown free now"
-
-
-def _read_cpu_quota(cgroup_dir: Path | None, cgroup_mount: Path) -> tuple[str, float | None]:
-    if cgroup_dir is None:
-        return "unreadable", None
-    tightest: float | None = None
-    seen_controller = False
-    for directory in _cgroup_chain(cgroup_dir, cgroup_mount):
-        status, raw = _read_cgroup_file(directory / "cpu.max")
-        if status == "missing":
-            if seen_controller:
-                return "unreadable", None
-            continue
-        if status != "ok" or raw is None:
-            return "unreadable", None
-        seen_controller = True
-        parts = raw.split()
-        if len(parts) != 2 or not parts[1].isdecimal():
-            return "unreadable", None
-        period = int(parts[1])
-        if period <= 0:
-            return "unreadable", None
-        if parts[0] == "max":
-            continue
-        if not parts[0].isdecimal():
-            return "unreadable", None
-        quota = int(parts[0])
-        if quota <= 0:
-            return "unreadable", None
-        cpus = quota / period
-        if tightest is None or cpus < tightest:
-            tightest = cpus
-    return "ok", tightest
-
-
-def _read_affinity_cpus() -> int | None:
-    getaffinity = getattr(os, "sched_getaffinity", None)
-    if callable(getaffinity):
-        try:
-            cpus = getaffinity(0)
-            if cpus:
-                return len(cpus)
-        except OSError:
-            pass
-    count = os.cpu_count()
-    return count if isinstance(count, int) and count > 0 else None
-
-
-def _processors_summary(cgroup_dir: Path | None, cgroup_mount: Path) -> str:
-    quota_status, quota = _read_cpu_quota(cgroup_dir, cgroup_mount)
-    if quota_status != "ok":
-        return "unknown"
-    affinity = _read_affinity_cpus()
-    if quota is not None and affinity is not None:
-        effective = min(float(affinity), quota)
-    elif quota is not None:
-        effective = quota
-    elif affinity is not None:
-        effective = float(affinity)
-    else:
-        return "unknown"
-    if effective.is_integer():
-        return str(int(effective))
-    return f"{effective:.2f}".rstrip("0").rstrip(".")
-
-
-def _unescape_mount_path(raw: str) -> str:
-    return _OCTAL_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), raw)
-
-
-def _mount_fstype(target: Path, mountinfo: Path) -> str:
-    try:
-        text = mountinfo.read_text(encoding="utf-8")
-        resolved = os.path.realpath(target)
-    except (OSError, UnicodeError):
-        return "unknown"
-    best_len = -1
-    best_fs = ""
-    for line in text.splitlines():
-        head, sep, tail = line.partition(" - ")
-        if not sep:
-            continue
-        head_parts = head.split()
-        tail_parts = tail.split()
-        if len(head_parts) < 6 or len(tail_parts) < 3:
-            continue
-        mount_point = _unescape_mount_path(head_parts[4])
-        mp_norm = "/" if mount_point == "/" else mount_point.rstrip("/")
-        matches = mp_norm == "/" or resolved == mp_norm or resolved.startswith(mp_norm + "/")
-        if matches and len(mp_norm) >= best_len:
-            best_len = len(mp_norm)
-            best_fs = tail_parts[0]
-    return best_fs or "unknown"
-
-
-def _disk_summary(path: Path | str | None, mountinfo: Path) -> str:
-    if path is None or str(path) == "":
+def _disk(path: Path | str | None, mountinfo: Path) -> str:
+    if not path:
         return "unknown"
     try:
-        stat = os.statvfs(path)
+        st = os.statvfs(path)
+        avail = st.f_bavail * st.f_frsize
     except (OSError, ValueError, TypeError):
         return "unknown"
-    avail = stat.f_bavail * stat.f_frsize
-    fstype = _mount_fstype(Path(path), mountinfo)
-    return f"{_format_disk_bytes(avail)} free ({fstype})"
-
-
-def _resolve_tmp_dir(env: Mapping[str, str] | None) -> Path | None:
-    if env is not None:
-        for key in ("TMPDIR", "LU_TASK_SCRATCH"):
-            value = env.get(key)
-            if value:
-                return Path(value)
-    for key in ("TMPDIR", "LU_TASK_SCRATCH"):
-        value = os.environ.get(key)
-        if value:
-            return Path(value)
+    fs, best = "unknown", -1
     try:
-        return Path(tempfile.gettempdir())
-    except OSError:
-        return None
+        target = os.path.realpath(path)
+        for line in mountinfo.read_text(encoding="utf-8").splitlines():
+            head, sep, tail = line.partition(" - ")
+            hp, tp = head.split(), tail.split()
+            if sep and len(hp) >= 6 and len(tp) >= 3:
+                mp = _OCTAL.sub(lambda m: chr(int(m.group(1), 8)), hp[4]).rstrip("/") or "/"
+                if (mp == "/" or target == mp or target.startswith(mp + "/")) and len(mp) >= best:
+                    best, fs = len(mp), tp[0]
+    except (OSError, UnicodeError):
+        fs = "unknown"
+    return f"{avail / _GIB:.1f} GiB free ({fs})" if avail >= _GIB else f"{_fmt_exact(avail)} free ({fs})"
 
 
-def _dir_access(path: Path) -> str:
-    """Classify directory usability: 'ok', 'missing' (absent or non-dir), or 'unreadable'."""
+def _entry_denied(entry: str) -> bool:
     try:
-        info = os.stat(path)
+        return stat.S_ISDIR(os.stat(entry).st_mode) and not os.access(entry, os.X_OK)
     except (FileNotFoundError, NotADirectoryError):
-        return "missing"
+        return False
     except OSError:
-        return "unreadable"
-    if not stat_mod.S_ISDIR(info.st_mode):
-        return "missing"
-    return "ok" if os.access(path, os.X_OK) else "unreadable"
+        return True
 
 
-def _find_tools(
-    names: tuple[str, ...],
-    search_path: str,
-    *,
-    extra_found: Iterable[str] = (),
-    unreadable: bool = False,
-) -> str:
-    path_unreadable = unreadable
-    for entry in search_path.split(os.pathsep):
-        if entry and _dir_access(Path(entry)) == "unreadable":
-            path_unreadable = True
-            break
-    if path_unreadable:
-        return "unknown"
-    extra = set(extra_found)
+def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | None = None, *, tmp_dir: Path | str | None = None, cgroup_mount: Path | None = None, proc_cgroup: Path | None = None, mountinfo: Path | None = None) -> str:
+    """Build a 6-line live limits block; never raises."""
+    mem, cpus, tools = "unknown scope limit, unknown free now", "unknown", "unknown"
     try:
-        found = [
-            name for name in names
-            if name in extra or shutil.which(name, path=search_path) is not None
-        ]
-    except (OSError, ValueError, TypeError):
-        return "unknown"
-    return ", ".join(found) if found else "none"
-
-
-def _tools_summary(
-    worktree: Path | str | None,
-    env: Mapping[str, str] | None,
-    *,
-    extra_venv_bin: Path | str | None = None,
-    extra_tools: Iterable[str] = (),
-) -> str:
-    base_path = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
-    project_path = base_path
-    project_unreadable = False
-    used_worktree_venv = False
-    if worktree is not None and str(worktree) != "":
-        venv_root = Path(worktree) / ".venv"
-        venv_root_state = _dir_access(venv_root)
-        if venv_root_state == "unreadable":
-            project_unreadable = True
-        elif venv_root_state == "ok":
-            venv_bin = venv_root / "bin"
-            venv_bin_state = _dir_access(venv_bin)
-            if venv_bin_state == "unreadable":
-                project_unreadable = True
-            elif venv_bin_state == "ok":
-                project_path = f"{venv_bin}{os.pathsep}{base_path}" if base_path else str(venv_bin)
-                used_worktree_venv = True
-    if not used_worktree_venv and not project_unreadable and extra_venv_bin is not None and str(extra_venv_bin) != "":
-        extra_state = _dir_access(Path(extra_venv_bin))
-        if extra_state == "unreadable":
-            project_unreadable = True
-        elif extra_state == "ok":
-            project_path = f"{extra_venv_bin}{os.pathsep}{base_path}" if base_path else str(extra_venv_bin)
-    tests = _find_tools(_TEST_RUNNERS, project_path, extra_found=extra_tools, unreadable=project_unreadable)
-    formatters = _find_tools(_FORMATTERS, project_path, extra_found=extra_tools, unreadable=project_unreadable)
-    containers = _find_tools(_CONTAINERS, base_path)
-    return f"test={tests}; formatter={formatters}; container={containers}"
-
-
-def format_limits(
-    worktree: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-    *,
-    tmp_dir: Path | str | None = None,
-    extra_venv_bin: Path | str | None = None,
-    extra_tools: Iterable[str] = (),
-    cgroup_mount: Path | None = None,
-    proc_cgroup: Path | None = None,
-    meminfo: Path | None = None,
-    mountinfo: Path | None = None,
-) -> str:
-    """Build a plain-text worker limits block (at most 8 lines); never raises."""
-    try:
-        mount = DEFAULT_CGROUP_MOUNT if cgroup_mount is None else cgroup_mount
-        proc = DEFAULT_PROC_CGROUP if proc_cgroup is None else proc_cgroup
-        meminfo_path = DEFAULT_MEMINFO if meminfo is None else meminfo
-        mountinfo_path = DEFAULT_MOUNTINFO if mountinfo is None else mountinfo
-        cgroup_dir = own_cgroup_path(cgroup_mount=mount, proc_cgroup=proc)
-        resolved_tmp = tmp_dir if tmp_dir is not None else _resolve_tmp_dir(env)
-        lines = (
-            HEADER,
-            f"- Memory: {_memory_summary(cgroup_dir, mount, meminfo_path)}",
-            f"- Processors: {_processors_summary(cgroup_dir, mount)}",
-            f"- Worktree disk: {_disk_summary(worktree, mountinfo_path)}",
-            f"- Temp disk: {_disk_summary(resolved_tmp, mountinfo_path)}",
-            f"- Tools: {_tools_summary(worktree, env, extra_venv_bin=extra_venv_bin, extra_tools=extra_tools)}",
-        )
-        return "\n".join(lines[:MAX_LINES])
+        cg = own_cgroup_path(cgroup_mount=cgroup_mount, proc_cgroup=proc_cgroup)
+        if cg is not None:
+            try:
+                raw_max = (cg / "memory.max").read_text(encoding="ascii").strip()
+                if raw_max.isdecimal():
+                    cap = int(raw_max)
+                    try:
+                        raw_cur = (cg / "memory.current").read_text(encoding="ascii").strip()
+                        free = _fmt_exact(max(0, cap - int(raw_cur))) if raw_cur.isdecimal() else "unknown"
+                    except (OSError, UnicodeError):
+                        free = "unknown"
+                    mem = f"{_fmt_exact(cap)} scope limit, {free} free now"
+            except (OSError, UnicodeError):
+                pass
+            try:
+                parts = (cg / "cpu.max").read_text(encoding="ascii").strip().split()
+                valid = len(parts) == 2 and parts[1].isdecimal() and int(parts[1]) > 0
+                cpu_ok = valid and (parts[0] == "max" or (parts[0].isdecimal() and int(parts[0]) > 0))
+                quota = int(parts[0]) / int(parts[1]) if cpu_ok and parts[0] != "max" else None
+            except FileNotFoundError:
+                cpu_ok, quota = True, None
+            except (OSError, UnicodeError):
+                cpu_ok, quota = False, None
+            if cpu_ok:
+                try:
+                    aff: int | None = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+                    eff = min(float(aff), quota) if aff and quota else (quota or (float(aff) if aff else None))
+                    if eff:
+                        cpus = str(int(eff)) if eff.is_integer() else f"{eff:.2f}".rstrip("0").rstrip(".")
+                except OSError:
+                    cpus = "unknown"
+        path_str = env["PATH"] if env is not None and "PATH" in env else os.environ.get("PATH", "")
+        try:
+            if not any(_entry_denied(e) for e in path_str.split(os.pathsep) if e):
+                tools = ", ".join(name for name in TOOLS if shutil.which(name, path=path_str) is not None) or "none"
+        except (OSError, ValueError, TypeError):
+            tools = "unknown"
+        mi, src = mountinfo or DEFAULT_MOUNTINFO, env or {}
+        tmp = tmp_dir or src.get("TMPDIR") or src.get("LU_TASK_SCRATCH") or os.environ.get("TMPDIR") or os.environ.get("LU_TASK_SCRATCH") or tempfile.gettempdir()
+        return "\n".join((HEADER, f"- Memory: {mem}", f"- Processors: {cpus}", f"- Worktree disk: {_disk(worktree, mi)}", f"- Temp disk: {_disk(tmp, mi)}", f"- Tools: {tools}"))
     except (OSError, ValueError, TypeError, RuntimeError, LookupError, ArithmeticError):
-        return _FALLBACK_BLOCK
+        return "\n".join((HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Temp disk: unknown", "- Tools: unknown"))
