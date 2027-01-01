@@ -117,8 +117,8 @@ substitutions:
 # Per the 2026-10-09 resource-policy order, native Claude CLI workers are
 # eligible whenever task fit, provider health and subscription headroom admit
 # them. Budget substitutions apply on depletion, not as a standing prohibition.
-# The 2026-10-16 operator order adds the Gemini 4 hold (#10835). Grok is closed
-# for the fleet (learn-ukrainian #14207, rule 5). Sonnet 5.5 is retired (#2643). Operator order C-2903
+# The 2026-10-16 operator order adds the Gemini 4 hold (#10835). Grok 5 is a seat
+# once it is open (#3980). Sonnet 5.5 is retired (#2643). Operator order C-2903
 # (2026-10-27) sets the default pairs.
 worker_resource_policy: |
   Use gpt-6.2-sol for everyday Codex coding. Scoped Codex multi_agent_v2
@@ -141,7 +141,7 @@ worker_resource_policy: |
   Native Claude workers use Opus 5.6, Claude-lane Ukrainian included; Haiku 5.5
   takes only typed helper work, and Sonnet 5.6 only bounded code and prose. Cursor Gemini routes are language-free overflow only;
   resolve admitted models and transports from the live catalog, never infer
-  route availability. Grok is closed for the fleet: never dispatch it, in any role.
+  route availability. Grok 5 codes at medium once it is open; no older or fast Grok.
   The live model catalog governs the code and infra review rotation at every
   risk, including critical and security sign-off.
   Writer selection follows core rules and the canonical writer policy, with no

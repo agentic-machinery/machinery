@@ -84,7 +84,8 @@ Before each round and after each wait, drain the inbox for a
    head, with `--research-role advisory`, `--pinned-head` and the PR number in the prompt, but no `--pr` or
    review flags. Check its findings and put model, effort, verdict,
    [score](../drive-epic/references/decision-report.md#council-optional-independent-panel) and dispositions in
-   the PR body. It has no landing authority.
+   the PR body. It has no landing authority. Start it with the reviewer of record and show neither the other's
+   findings. Grok 5 has [its own command and count](../../../../docs/runbooks/grok-5.md#second-reviews).
 4. **Wait with one `pr_wait` command**, and never dispatch again:
 
    ```bash

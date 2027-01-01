@@ -23,7 +23,7 @@ says what to do with the answer. Wait, and answer the owner, the way your harnes
    three hours (`ok`, `too_fast`, `too_slow`, `used_up`, `unknown`), `projected_expire_pct`, `runs_out_at`, and
    `required_burn_pct_per_hour`. Fill eligible `too_slow` pools first (earliest reset first, keeping review-reserved
    accounts for reviews), and name the reason when an expiring pool has no eligible ready work. Check coverage of all
-   pools, unused ones included. Grok is closed for the fleet: skip its pool. Drill down at `/api/state/pace/v1` or
+   pools, unused ones included. The Grok pool counts once Grok 5 is open. The Grok bot shares it: leave it the last 15 percent. Drill down at `/api/state/pace/v1` or
    `/api/ai-accounts/v1` only when deeper breakdown is needed; flag low runway and unauthorized use. After a credential
    refusal, read `/api/runtime/logins`: if only the access token expired, follow the private refresh procedure.
 3. **Disk, load and keeper.** Use `servers` from `/api/state/seat/v1?seat=claude-cto` for load, memory, disk and live

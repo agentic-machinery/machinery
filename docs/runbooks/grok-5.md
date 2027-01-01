@@ -70,6 +70,59 @@ The text of a brief is not searched for Ukrainian. Whoever writes the order keep
 
 Leave `--effort` out: dispatch takes it from the job kind (`job_routing.yaml`, route `xai-grok5`).
 
+## Council
+
+Grok 5 is the fourth member of the approval council ([rule](../../agents_extensions/shared/rules/operator-expectations.md), item 12).
+While it is closed, out of allowance or down, the other three decide under the same rule. Its vote is a read-only run:
+
+```bash
+"$PY" -I -m lu_machinery.dispatch dispatch --agent grok --model xai-grok5 --mode read-only \
+  --job-kind council --repo machinery --task-id <id> --prompt-file <brief> --worktree
+```
+
+## Second reviews
+
+Grok 5 reads real pull requests beside the reviewer of record. Its verdict does not count and is not recorded. After the
+first 20 readings the CTO decides whether its reviews can become reviews of record; until then `formal_review_eligible` stays false.
+
+1. Put `MEASURE: xai-grok5 until 20 samples` in the briefs of the next code and infrastructure pull requests, in the order
+   they come, without choosing. Leave out pull requests that Grok wrote and those with Ukrainian content, which dispatch
+   refuses by itself.
+2. Start it together with the reviewer of record, on the same first review head and with the same brief, and write in both
+   briefs: "Another reader works on this head. Do not open the reviews and comments of the pull request." Show neither
+   the findings of the other.
+
+   ```bash
+   "$PY" -I -m lu_machinery.dispatch dispatch --agent grok --model xai-grok5 --mode read-only --research-role advisory \
+     --pinned-head <head> --repo <key> --task-id <id> --prompt-file <brief> --worktree
+   ```
+
+   The brief names the pull request and its base commit. Give no `--pr` and no review flag.
+3. When both are done, check every finding of both against the code, as for any review. A finding is real if it would be
+   labelled `fixed`, and wrong if it would be labelled `wrong` or `invented`.
+4. Put one line in the body of the pull request, and bring it up to date when it lands:
+
+   ```text
+   GROK5-READING: pr=<number> head=<first 12> real=<n> only_grok=<n> missed=<n> wrong=<n> both_missed=<n> minutes=<n>
+   ```
+
+| Field | Counts |
+| --- | --- |
+| `real` | Real faults that Grok 5 found |
+| `only_grok` | Of these, the ones that the reviewer of record did not find |
+| `missed` | Real faults that the reviewer of record found and Grok 5 did not |
+| `wrong` | Findings of Grok 5 that are not true |
+| `both_missed` | Real faults of this head that came out later: in a later round, in CI or after landing |
+| `minutes` | `duration_s` of its task record, divided by 60 |
+
+List the faults of `only_grok` and `both_missed` below the line, one sentence each. They show whether the two readers
+have the same blind spots. All readings so far, for each repository:
+
+```bash
+gh pr list --repo agentic-machinery/machinery --state all --limit 200 --search '"GROK5-READING" in:body' \
+  --json body --jq '.[].body | split("\n")[] | select(startswith("GROK5-READING: pr="))'
+```
+
 ## The shared allowance
 
 One subscription serves the fleet and the Grok bot. It fills up each Tuesday at 06:49 UTC. A fleet run waits while only

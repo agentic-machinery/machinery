@@ -68,7 +68,7 @@ pins:
     owner: Infra
     review_by: "2026-10-30"
     note: >-
-      No CLI version pin. Admitted model grok-4.7 is in scripts/agent_runtime/adapters/grok_build.py.
+      No CLI version pin. The admitted model is in lu_machinery/config/model_catalog.yaml (docs/runbooks/grok-5.md).
       The banner selects the build (machinery-infra #1777): the legacy Grok CLI (npm) or the unified Grok Build 2.x.
     cli_health:
       cli: grok
@@ -239,7 +239,7 @@ pins:
     pinned: >-
       gpt-6.2-sol, gpt-6-luna, claude-opus-5-6,
       claude-haiku-5-5, gemini-3.8-flash-high,
-      grok-4.7, deepseek-v4.1-flash
+      xai-grok5, deepseek-v4.1-flash
     source: scripts/config/model_catalog.yaml
     owner: Infra
     review_by: "2026-11-16"
