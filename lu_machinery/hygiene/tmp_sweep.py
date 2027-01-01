@@ -1571,6 +1571,29 @@ def _published_bases(path: Path, repo: Path, tips: tuple[str, ...]) -> tuple[str
     return tuple(sorted(published - ancestors))
 
 
+def _has_partial_clone_config(repo: Path) -> bool:
+    """True only when Git settings declare a promisor remote or ``extensions.partialclone``."""
+    promisor = _git_run(repo, "config", "--type=bool", "--get-regexp", r"^remote\..+\.promisor$")
+    ext = _git_run(repo, "config", "--get-all", "extensions.partialclone")
+    if promisor.returncode not in (0, 1) or promisor.stderr or ext.returncode not in (0, 1) or ext.stderr:
+        return False
+    return (
+        (promisor.returncode == 0 and any(ln.endswith(" true") for ln in promisor.stdout.splitlines()))
+        or (ext.returncode == 0 and any(ln.strip() for ln in ext.stdout.splitlines()))
+    )
+
+
+def _missing_promised_objects(repo: Path, rev_args: tuple[str, ...]) -> bool:
+    """True only when a configured partial clone fails cleanly because promised objects are absent."""
+    if not _has_partial_clone_config(repo):
+        return False
+    missing = _git_run(repo, "rev-list", "--objects", "--missing=print", *rev_args)
+    if missing.returncode or missing.stderr or not any(ln.startswith("?") for ln in missing.stdout.splitlines()):
+        return False
+    allowed = _git_run(repo, "rev-list", "--objects", "--missing=allow-promisor", *rev_args)
+    return allowed.returncode == 0 and not allowed.stderr
+
+
 def _check_partial_history(repo: Path, tips: tuple[str, ...], stashes: list[str]) -> None:
     """Hold commits left behind by a reset, even when bare reflogs are disabled."""
     covered = stashes if len(stashes) > 1 else []
@@ -1617,6 +1640,7 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
 
     stage = "archive"
     partial_refs: dict[Path, bytes] = {}
+    incomplete_partial = False
     try:
         if session and path not in repo_set:
             loose, pending = [], [path]
@@ -1651,6 +1675,9 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
                 # outside the published base must be available offline.
                 trees = _git_run(repo, "rev-list", "--objects", "--filter=blob:none", "--quiet", *tips)
                 if trees.returncode or trees.stderr:
+                    if _missing_promised_objects(repo, tips):
+                        incomplete_partial = True
+                        continue
                     raise ValueError("incomplete trees")
             walk = ("--objects", "--no-object-names") if bases else ()
             lone_res = _git_run(repo, "rev-list", *walk, *rev_args)
@@ -1661,6 +1688,9 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
                 d_res = _git_run(repo, "diff-index", "-p", "--binary", "HEAD" if has_head else empty, binary=True)
                 u_res = _git_run(repo, "ls-files", "-o", *(() if session else ("--exclude-standard",)), "-z", binary=True)
             if lone_res.returncode != 0 or (bases and lone_res.stderr) or (d_res and d_res.returncode != 0) or (u_res and u_res.returncode != 0):
+                if bases and _missing_promised_objects(repo, rev_args):
+                    incomplete_partial = True
+                    continue
                 raise ValueError("git inspection failed")
             lone, diff_bytes = [ln for ln in lone_res.stdout.splitlines() if ln.strip()], (d_res.stdout if d_res else b"")
             untracked = [x for x in ([os.fsdecode(p) for p in u_res.stdout.split(b"\0") if p] if u_res else []) if not (x.endswith("/") and (repo / x).resolve() in repo_set)]
@@ -1713,6 +1743,10 @@ def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, 
         stage = "refs_changed"
         if any(_partial_refs(repo) != refs for repo, refs in partial_refs.items()):
             raise ValueError("refs changed")
+        if incomplete_partial:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+            return None, None, "partial_clone_incomplete"
         if staging is None:
             return None, None, None
         stage = "manifest"
@@ -3046,10 +3080,14 @@ def move_entry(
         and row.get("kind") == "directory"
     )
     git_checked = bool(row.get("git_repos") or row.get("agy_session"))
+    now = time.time()
     saved_dir, saved_sha, save_err = _save_unpublished_git(
         path, [path / r for r in row.get("git_repos", [])], recovery_dir,
-        run_id=run_id, now=time.time(), session=row.get("agy_session"),
+        run_id=run_id, now=now, session=row.get("agy_session"),
     ) if git_checked and recovery_dir is not None else (None, None, "git_save_failed" if git_checked else None)
+    if save_err == "partial_clone_incomplete":
+        overdue = now - row.get("newest_change", 0) > RECOVERY_RETENTION_S
+        return row | {"decision": "preserve", "reason": "partial_clone_incomplete", **({"partial_clone_overdue": True} if overdue else {})}
     if save_err:
         return row | {"decision": "preserve", "reason": "git_save_failed", "git_save_stage": save_err}
     try:
@@ -3928,7 +3966,7 @@ def _sweep_locked(
                         digest_limit=digest_limit, recovery_dir=recovery_dir,
                         before_rename=before_rename if row["kind"] == "directory" else None,
                     )
-                    errors += rows[index]["reason"] == "git_save_failed"
+                    errors += rows[index]["reason"] == "git_save_failed" or bool(rows[index].get("partial_clone_overdue"))
                     if rows[index]["decision"] == "moved":
                         problem = quarantined_task_problem(quarantine.path / row["name"], path, row, tasks)
                         moved.append((index, quarantine.path / row["name"], before, problem))
@@ -4052,6 +4090,14 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
     ]
     if failures:
         summary["git_save_failures"] = failures
+    partial = [
+        {"device": row["identity"][0], "inode": row["identity"][1], "bytes": row["bytes"],
+         **({"task": row["task"]} if row.get("task") else {}),
+         **({"overdue": True} if row.get("partial_clone_overdue") else {})}
+        for row in report["rows"] if row["reason"] == "partial_clone_incomplete"
+    ]
+    if partial:
+        summary["partial_clone_incomplete"] = partial
     return summary
 
 
