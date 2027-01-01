@@ -178,6 +178,11 @@ Core technical requirements for protected branch workflows:
 5. **Stop gating on a whole-directory content hash.** A tracked generated file that hashes a whole
    directory serialises every PR touching it and invites semantic merge conflicts. Compute it in CI,
    or regenerate at merge time with a single writer.
+6. **Take software and sign-in pages only from the source.** Use the maker's own site, an official package
+   registry or a verified release; never a sponsored result or a search hit that nobody checked
+   ([FBI warning](https://www.ic3.gov/PSA/2022/PSA221221)). Before installing new software, name the maker,
+   the source, the version and the checksum or signature that was checked. If you cannot show that, do not
+   install; stop and ask.
 
 **Explicitly NOT worth it at this scale** (named so nobody rebuilds them): Kubernetes OWNERS/Prow or
 Chromium CQ ceremony · chasing Scorecard/SLSA badge levels that require multiple humans · paid merge
