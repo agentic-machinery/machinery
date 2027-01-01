@@ -4717,7 +4717,7 @@ def test_codex_coordinator_passes_profile_auto_compact_limit_and_ordinary_worker
 def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_worker_does_not(
     tmp_path, monkeypatch
 ):
-    """Defect class: Claude coordinator omits modelSettings.<model>.autoCompactWindow on default or labelled accounts, or ordinary workers inherit it (#4272)."""
+    """Defect class: Claude coordinator omits CLAUDE_CODE_AUTO_COMPACT_WINDOW or mutates --settings on default/labelled accounts, or ordinary workers inherit the coordinator window (#4272)."""
     from lu_machinery.dispatcher import providers
     from lu_machinery.dispatcher.providers import claude
     from lu_machinery.dispatcher.types import TaskSpec
@@ -4729,7 +4729,7 @@ def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_work
     monkeypatch.setattr(claude, "sources_tool_sets", lambda: ((), ()))
     monkeypatch.setattr(providers, "load_product_sources_server", lambda *_a, **_k: None)
 
-    for account in (None, "b"):
+    for account in (None, "b", "api"):
         coord_spec = TaskSpec(
             task_id=f"turn-claude-{account or 'a'}",
             agent="claude",
@@ -4742,14 +4742,14 @@ def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_work
             claude_account=account,
             options={"orchestrator_stream": STREAM, "dry_run": "True"},
         )
-        coord_argv = claude.build(coord_spec, {}).argv
-        assert coord_argv.count("--settings") == 1, coord_argv
-        settings = json.loads(coord_argv[coord_argv.index("--settings") + 1])
-        assert settings["modelSettings"] == {"claude-opus-5-6": {"autoCompactWindow": 400_000}}
-        if account == "b":
-            assert "permissions" in settings and "--setting-sources" in coord_argv
+        coord_inv = claude.build(coord_spec, {})
+        assert coord_inv.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == "400000"
+        if account is not None:
+            assert coord_inv.argv[coord_inv.argv.index("--settings") + 1] == claude._LABELLED_SETTINGS
+            assert "--setting-sources" in coord_inv.argv
         else:
-            assert "--setting-sources" not in coord_argv
+            assert "--settings" not in coord_inv.argv
+            assert "--setting-sources" not in coord_inv.argv
 
         worker_spec = TaskSpec(
             task_id=f"worker-claude-{account or 'a'}",
@@ -4763,9 +4763,8 @@ def test_claude_coordinator_passes_profile_auto_compact_window_and_ordinary_work
             claude_account=account,
             options={"dry_run": "True"},
         )
-        worker_argv = claude.build(worker_spec, {}).argv
-        worker_settings = json.loads(worker_argv[worker_argv.index("--settings") + 1])
-        assert "modelSettings" not in worker_settings
+        worker_inv = claude.build(worker_spec, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"})
+        assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in worker_inv.env
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")

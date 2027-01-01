@@ -359,27 +359,16 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             argv += ["--add-dir", str(artifacts)]
     else:
         argv += ["--add-dir", str(artifacts)]
-    compact_window = _coordinator_compact_window(spec)
     if spec.claude_account not in (None, DEFAULT_CLAUDE_ACCOUNT):
-        settings = _LABELLED_SETTINGS
-        if compact_window is not None:
-            settings = json.dumps(
-                {
-                    "modelSettings": {spec.model: {"autoCompactWindow": compact_window}},
-                    "permissions": {"deny": _BACKGROUND_DENIES.split(",")},
-                },
-                separators=(",", ":"),
-            )
-        argv += ["--settings", settings, "--setting-sources", _LABELLED_SETTING_SOURCES]
-    elif compact_window is not None:
-        argv += [
-            "--settings",
-            json.dumps({"modelSettings": {spec.model: {"autoCompactWindow": compact_window}}}, separators=(",", ":")),
-        ]
+        argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     elif slim_start:
         argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
     env = {key: value for key, value in env.items() if key != PLACED_BOUNDARY_KEY_ENV}
     env.update(_BACKGROUND_ENV)
+    if (compact_window := _coordinator_compact_window(spec)) is not None:
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
+    else:
+        env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
     if advisor_enabled(spec):
         argv += ["--advisor", _ADVISOR_MODEL]
         argv[argv.index("--model") + 1] = _advised_model_arg(spec.model)

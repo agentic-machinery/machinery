@@ -50,7 +50,7 @@ silence.
 ## Hand off at the context boundary
 
 `lu_machinery/config/context_profiles.yaml` sets the boundary per harness: native Claude sets
-`modelSettings.<model>.autoCompactWindow=400000` (compacts at about 366,000 tokens), works through its 4th
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000` (compacts at about 366,000 tokens), works through its 4th
 compaction and hands off at 330,000 tokens in that last stretch (hard ceiling 355,000; a 5th compaction hands off at
 once), with a token safety net at 380,000 tokens (hard ceiling 390,000) for a session that does not compact; native
 Codex sets `model_auto_compact_token_limit=450000`, works through its 4th compaction and hands off at 425,000 tokens

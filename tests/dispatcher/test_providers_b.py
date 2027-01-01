@@ -560,7 +560,7 @@ def test_claude_task_exposes_only_the_trusted_sources_mcp_readers(tmp_path, mode
     ("workspace-write", "a", {}, True, {"syncClaudeAiSkills": False}),
     # No user setting source, so no copied skills. The launch guard checks these exact settings.
     ("workspace-write", "b", {}, True, {"permissions": {"deny": ["Monitor", "ScheduleWakeup", "CronCreate", "Workflow"]}}),
-    ("workspace-write", None, {"orchestrator_stream": "infra-harness"}, False, {"modelSettings": {"claude-opus-5-6": {"autoCompactWindow": 400_000}}}),
+    ("workspace-write", None, {"orchestrator_stream": "infra-harness"}, False, None),
     ("read-only", None, {}, False, None),
 ])
 def test_claude_slim_start_reaches_write_workers_only(tmp_path, mode, account, options, tool_denied, settings):
