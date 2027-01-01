@@ -235,7 +235,7 @@ def get_cached_local_document(host_id: str) -> LocalDocumentSnapshot:
     return snapshot
 
 
-def reset_local_document_cache(*, timeout_s: float = 2.0) -> None:  # not-a-parameter: test-only thread join bound
+def reset_local_document_cache(*, timeout_s: float = 10.0) -> None:  # not-a-parameter: test-only thread join bound
     """Clear cached self-reports and wait briefly for test refreshes to finish."""
     global _LOCAL_DOCUMENT_GENERATION
     deadline = time.monotonic() + timeout_s

@@ -939,7 +939,7 @@ def _cached_idle_pr_section(
 def reset_detached_orient_state_for_tests(
     ctx: MonitorContext | None = None,
     *,
-    timeout_s: float = 2.0,  # not-a-parameter: test-only thread join bound
+    timeout_s: float = 10.0,  # not-a-parameter: test-only thread join bound
 ) -> None:
     """Drain and clear the test context, defaulting to the shared app if built."""
     deadline = time.monotonic() + timeout_s

@@ -11,7 +11,6 @@ import concurrent.futures
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import traceback
@@ -689,15 +688,6 @@ def test_a_listing_checks_the_model_catalog_once(monkeypatch) -> None:
     assert checks == 1
 
 
-def _loaded_api_conftest() -> Any:
-    conftest_path = Path(__file__).with_name("conftest.py").resolve()
-    for mod in sys.modules.values():
-        mod_file = getattr(mod, "__file__", None)
-        if mod_file and Path(mod_file).resolve() == conftest_path:
-            return mod
-    raise AssertionError("tests/api/conftest.py is not loaded")
-
-
 def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
     """Defect class (#3170): detached status-cache-refresh / SWR threads outlive a test and run subprocesses inside the next test."""
 
@@ -799,7 +789,10 @@ def test_background_cache_refreshes_drain_before_returning(monkeypatch) -> None:
     )
 
 
-def test_api_drain_waits_for_project_state_refresh_workers(monkeypatch) -> None:
+def test_api_drain_waits_for_project_state_refresh_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    drain_api_background_threads: Callable[[], None],
+) -> None:
     """Defect class (#3170): stale project-state refreshes started during lifespan outlive API test drain."""
     from lu_machinery.api import project_state_router
 
@@ -848,11 +841,10 @@ def test_api_drain_waits_for_project_state_refresh_workers(monkeypatch) -> None:
             orig_join(timeout=timeout)
 
         monkeypatch.setattr(worker, "join", _observed_join)
-        api_conftest = _loaded_api_conftest()
 
         def _drain() -> None:
             try:
-                api_conftest._drain_api_background_threads()
+                drain_api_background_threads()
                 drain_ok.set()
             finally:
                 with cond:
