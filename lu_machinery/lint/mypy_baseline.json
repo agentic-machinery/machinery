@@ -944,11 +944,6 @@
     },
     {
       "path": "lu_machinery/ci/component_shadow.py",
-      "code": "list-item",
-      "message": "List item 0 has incompatible type \"StringIO\"; expected \"Path\""
-    },
-    {
-      "path": "lu_machinery/ci/component_shadow.py",
       "code": "var-annotated",
       "message": "Need type annotation for \"base_failures\" (hint: \"base_failures: set[<type>] = ...\")"
     },
@@ -1121,21 +1116,6 @@
       "path": "lu_machinery/ci/flake_ledger.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"str\""
-    },
-    {
-      "path": "lu_machinery/ci/junit_results.py",
-      "code": "arg-type",
-      "message": "Argument 1 to <tuple> has incompatible type \"None | str\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/ci/junit_results.py",
-      "code": "index",
-      "message": "Value of type \"None | str\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/ci/junit_results.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | str\" has no attribute \"endswith\""
     },
     {
       "path": "lu_machinery/ci/pr_affected_tests.py",
