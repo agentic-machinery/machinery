@@ -5,6 +5,7 @@
 from datetime import date, timedelta
 from lu_machinery.ci import flake_ledger
 from lu_machinery.ci.flake_ledger import make_ledger, update_issues
+from lu_machinery.ci.junit_results import TestResult as JUnitResult
 import copy
 import json
 import subprocess
@@ -44,6 +45,38 @@ def test_ledger_counts_distinct_queue_runs_and_expiry(tmp_path, monkeypatch):
     assert update_issues(ledger, dry_run=True) == ["comment #123: expiry", "escalate #123: 66.67%"]
     entries[0]["expires_on"] = today + timedelta(days=1)
     assert not make_ledger(entries, {}, [nightly], today=today)["entries"][0]["expired"]
+
+
+def test_ledger_traverses_results_at_most_once_with_duplicate_entries(monkeypatch):
+    today = date(2026, 9, 28)
+    node = "tests/test_sample.py::test_flaky"
+    queue_path = Path("queue.xml")
+    nightly_path = Path("nightly.xml")
+    visits = 0
+
+    class CountedResults(list):
+        def __iter__(self):
+            nonlocal visits
+            for result in super().__iter__():
+                visits += 1
+                yield result
+
+    suites = {
+        queue_path: CountedResults([JUnitResult(node, "passed", "", 1, queue_path)]),
+        nightly_path: CountedResults([JUnitResult(node, "failed", "still flaky", 0, nightly_path)]),
+    }
+    monkeypatch.setattr(flake_ledger, "parse_junit", lambda paths: suites[paths[0]])
+    entries = [
+        {"node_id": node, "fix_issue": issue, "owner": "infra", "expires_on": today}
+        for issue in range(100, 108)
+    ]
+
+    ledger = make_ledger(entries, {1: [queue_path]}, [nightly_path], today=today)
+
+    assert [row["fix_issue"] for row in ledger["entries"]] == list(range(100, 108))
+    assert all(row["recovered_queue_run_ids"] == [1] for row in ledger["entries"])
+    assert all(row["nightly_failures"] == ["still flaky"] for row in ledger["entries"])
+    assert visits <= sum(map(len, suites.values()))
 
 
 def test_queue_runs_that_reused_a_green_run_are_not_missing_evidence(tmp_path, monkeypatch):
