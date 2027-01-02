@@ -1991,3 +1991,154 @@ def test_monitor_brief_alerts_preserve_unknown_and_none_severity_and_pick_highes
     assert by_name["TempRootBytesHigh"]["severity"] == "warning"
     assert by_name["SystemdUnitFailed"]["severity"] == "warning"
     assert by_name["CliHealthSignedOut"]["severity"] == "critical"
+
+
+def test_steering_packet_and_renderer_keep_unhashable_fields_unknown_without_dropping_rows(
+    tmp_path, monkeypatch, clean_caches,
+):
+    """Defect class (LU001): unhashable JSON list/object values in planning, milestone, PR, or packet state
+    fields raise TypeError in membership checks instead of keeping malformed readings unknown and preserving
+    healthy rows."""
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=10))
+    monkeypatch.setattr(git_hygiene_router, "_live_workers", lambda *_a, **_kw: None)
+
+    # 1. Planning & milestones: bad list/object status and workers stay unknown without dropping healthy rows.
+    for bad_val in (["ok"], {"status": "ok"}):
+        monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_a, _v=bad_val, **_kw: {
+            "issues": {
+                "status": _v, "workers": "ok", "observed_at": recent,
+                "coverage": {"repositories_read": 1, "repositories_total": 1, "ready_now": 1},
+                "ready_now": [{"ref": "own/pub#8"}],
+                "blockers": [{"ref": "own/pub#5", "private": False, "total": 2, "direct": 1}],
+            },
+        })
+        monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, _v=bad_val, **_kw: {
+            "status": _v, "observed_at": recent, "repositories": [
+                {"key": "pub", "repository": "own/pub", "private": False, "milestones": [
+                    {"number": 3, "open_issues": 4, "closed_issues": 6, "percent_complete": 60.0, "due_on": None},
+                ]},
+            ],
+        })
+        monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda *_a, **_kw: ({
+            "status": "ok", "observed_at": recent, "repositories": [
+                {"key": "pub", "repository": "own/pub", "private": False, "status": "ok", "open_total": 3,
+                 "pull_requests": [
+                     {"number": 1, "ci": ["failure"], "merge_state": {"state": "dirty"}, "draft": False},
+                     {"number": 2, "ci": {"state": "error"}, "merge_state": ["blocked"], "draft": False},
+                     {"number": 7, "ci": "failure", "merge_state": "dirty", "draft": False},
+                 ]},
+            ],
+        }, 5.0))
+        packet = orient_steering.build_packet(ctx, now=_NOW)
+        plan = packet["sections"]["planning"]
+        assert (plan["state"], plan["reason"], plan["status"]) == ("unknown", "planning_unknown", "unknown")
+        assert plan["blockers"] == [{"ref": "own/pub#5", "total": 2, "direct": 1}]
+        assert plan["ready_now"]["state"] == "unknown" and plan["ready_now"]["planning_status"] == "unknown"
+
+        ms = packet["sections"]["milestones"]
+        assert (ms["state"], ms["reason"], ms["status"]) == ("unknown", "milestones_unknown", "unknown")
+        assert [row["ref"] for row in ms["milestones"]] == ["own/pub#M3"]
+
+        prs = packet["sections"]["pull_requests"]
+        assert prs["state"] == "fresh"
+        assert prs["repositories"] == [{
+            "key": "pub", "status": "ok", "open": 3, "live_workers": None, "ci_failing": 1, "queued": 0,
+            "blocked": 1, "drafts": 0, "held": 0, "missing": 0, "coverage_note": None, "refs": ["own/pub#7"],
+        }]
+
+    # Unhashable workers in ready_now_state keeps readiness unknown without raising.
+    for bad_workers in (["ok"], {"state": "ok"}):
+        ready = orient_steering.ready_now_state({**_issues(ready_now=2), "workers": bad_workers})
+        assert ready["state"] == "unknown" and ready["workers"] == "unknown"
+
+    # 2. Renderer _state: unhashable section states render as unknown(invalid) without dropping healthy sections.
+    forged = _packet(
+        planning={"state": "fresh", "observed_at": recent, "blockers": [{"ref": "own/pub#5", "total": 2}],
+                  "blockers_total": 1, "private_blockers": 0, "ready_now": orient_steering.ready_now_state(_issues(ready_now=1))},
+        milestones={"state": ["fresh"], "observed_at": recent},
+        alerts={"state": {"v": "stale"}, "observed_at": recent},
+    )
+    rendered = orient_steering.render_steering_text(forged, profile="cto", max_bytes=3000)
+    assert "milestones [unknown(invalid)]:" in rendered
+    assert "alerts [unknown(invalid)]:" in rendered
+    assert f"planning [fresh@{recent}]: blockers=1(+0 private): own/pub#5 blocks 2" in rendered
+
+
+def test_monitor_brief_keeps_unhashable_fields_unknown_without_dropping_healthy_rows(
+    tmp_path, monkeypatch, clean_caches,
+):
+    """Defect class (LU001): unhashable JSON list/object values in Monitor brief PR, planning, or lead fields
+    raise TypeError in membership checks instead of keeping malformed readings unknown and preserving healthy
+    rows."""
+    ctx = fixture_context(tmp_path)
+    readers = orient_steering._readers()
+    recent = _z(_NOW - timedelta(seconds=10))
+    monitor = SimpleNamespace(hidden=frozenset(), named={}, active_slugs={"pub": "own/pub"})
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: SimpleNamespace(read_stored=lambda **_: None))
+
+    # 1. _brief_prs_and_repos: unhashable ci/merge_state never break ci_red count or drop healthy PR items.
+    pr_payload = {
+        "status": "ok", "observed_at": recent, "repositories": [{
+            "key": "pub", "name": "Pub", "repository": "own/pub", "private": False, "status": "ok", "open_total": 4,
+            "default_branch": {"ci": "success"},
+            "pull_requests": [
+                {"number": 1, "title": "Bad both", "ci": ["failure"], "merge_state": {"state": "dirty"}, "draft": False},
+                {"number": 2, "title": "Bad ci good merge", "ci": {"state": "error"}, "merge_state": "dirty", "draft": False},
+                {"number": 3, "title": "Good ci bad merge", "ci": "failure", "merge_state": ["behind"], "draft": False},
+                {"number": 4, "title": "Healthy failure", "ci": "error", "merge_state": "blocked", "draft": False},
+            ],
+        }],
+    }
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda *_a, **_kw: (pr_payload, 5.0))
+    pr_meta, pr_items, pr_priv, repo_status, unreadable = orient_steering._brief_prs_and_repos(
+        ctx, readers, monitor, _NOW, set(),
+    )
+    assert pr_meta["state"] == "fresh" and pr_priv == 0 and unreadable == []
+    assert repo_status["repositories"][0]["ci_red"] == 2
+    assert [(item["ref_label"], item["detail"]) for item in pr_items] == [
+        ("#2", "merge conflict"), ("#3", "checks failed"), ("#4", "checks failed"),
+    ]
+
+    # 2. _brief_planning_blockers: unhashable status returns unknown; valid partial status is preserved.
+    for bad_status in (["ok"], {"status": "ok"}):
+        monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_a, _s=bad_status, **_kw: {
+            "issues": {"status": _s, "observed_at": recent, "blockers": [
+                {"ref": "own/pub#9", "title": "Blocker", "private": False, "total": 3},
+            ]},
+        })
+        plan_meta, plan_items, plan_priv = orient_steering._brief_planning_blockers(ctx, readers, monitor, _NOW, set())
+        assert (plan_meta["state"], plan_meta["reason"], plan_items, plan_priv) == ("unknown", "planning_unknown", [], 0)
+
+    monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_a, **_kw: {
+        "issues": {"status": "partial", "observed_at": recent, "blockers": [
+            {"ref": "own/pub#9", "title": "Blocker", "private": False, "total": 3},
+        ]},
+    })
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, **_kw: {"status": "ok", "repositories": []})
+    partial_meta, partial_items, _ = orient_steering._brief_planning_blockers(ctx, readers, monitor, _NOW, set())
+    assert (partial_meta["state"], partial_meta["reason"]) == ("partial", "planning_partial")
+    assert [item["ref_label"] for item in partial_items] == ["#9"]
+
+    # 3. _brief_lead: unhashable delivered/limits states and item sources never raise or drop healthy items.
+    quiet_needs = {"state": "fresh", "total": 0, "items": []}
+    quiet_blocked = {"state": "fresh", "sources": {"coordinators": {"state": "fresh"}}, "items": [
+        {"source": ["coordinators"], "title": "Bad source", "detail": "ignored"},
+    ]}
+    bad_limits = {"state": ["fresh"], "items": [{"category": "runs_out", "account": "Codex", "kind_label": "Weekly"}]}
+    mixed_delivered = {
+        "state": "partial",
+        "sources": {"journal": {"state": ["fresh"]}, "broken": {"state": {"v": "partial"}},
+                    "milestones_history": {"state": "fresh"}},
+        "items": [
+            {"source": ["journal"], "project": "Bad", "title": "Ignored"},
+            {"source": "milestones_history", "project": "Pub", "title": "Shipped PR", "url": "/projects"},
+        ],
+    }
+    lead_mixed = orient_steering._brief_lead(quiet_needs, quiet_blocked, bad_limits, mixed_delivered, {"ok": True})
+    assert lead_mixed == {"kind": "delivered", "headline": "Delivered: Pub — Shipped PR", "reason": None, "target": "/projects"}
+
+    for bad_deliv_state in (["fresh"], {"state": "fresh"}):
+        bad_delivered = {"state": bad_deliv_state, "sources": {}, "items": [], "private_24h_total": 2}
+        lead_bad = orient_steering._brief_lead(quiet_needs, quiet_blocked, {"state": "fresh", "items": []}, bad_delivered, {"ok": True})
+        assert lead_bad["kind"] == "unknown" and lead_bad["reason"] == "incomplete_coverage"
