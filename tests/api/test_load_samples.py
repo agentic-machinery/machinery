@@ -172,6 +172,47 @@ def test_invalid_command_name_is_redacted(monkeypatch):
     assert sampler.top_processes() == [{"name": "unknown", "cpu_percent": 99.0}]
 
 
+@pytest.mark.parametrize("background_count", [0, 4_096], ids=["fewer-than-five", "ties-at-cutoff"])
+def test_process_scan_matches_stable_sort_of_rounded_rows(monkeypatch, background_count):
+    readings = [
+        ("other", 12.02, "other"),
+        ("bad\nname", 12.03, "unknown"),
+        (None, -0.0, "unknown"),
+    ]
+    if background_count:
+        readings += [(f"p{i:04d}", i % 80, f"p{i:04d}") for i in range(background_count)]
+        readings += [
+            ("hottest", 201.2, "hottest"),
+            ("/invalid/tool", 123.04, "unknown"),
+            ("zeta", 85.04, "zeta"),
+            ("alpha", 84.96, "alpha"),
+            ("alpha", 85.01, "alpha"),
+            ("beta", 85.03, "beta"),
+            ("aardvark", 85.03, "aardvark"),
+        ]
+    expected = sorted(
+        ({"name": safe_name, "cpu_percent": round(cpu, 1)} for _, cpu, safe_name in readings),
+        key=lambda row: (-row["cpu_percent"], row["name"]),
+    )[:5]
+    samples = [(name, cpu) for name, cpu, _ in readings]
+    samples += [
+        ("negative", -1.0),
+        ("nan", float("nan")),
+        ("positive-infinity", float("inf")),
+        ("negative-infinity", -float("inf")),
+        ("vanished", psutil.NoSuchProcess(42)),
+    ]
+    processes = []
+    for name, cpu in samples:
+        process = Mock(info={"name": name})
+        process.cpu_percent.side_effect = [0.0, cpu]
+        processes.append(process)
+    monkeypatch.setattr(sampler.psutil, "process_iter", Mock(return_value=iter(processes)))
+    monkeypatch.setattr(sampler.time, "sleep", Mock())
+
+    assert sampler.top_processes() == expected
+
+
 def test_route_is_bounded_read_only_and_contract_registered(tmp_path, observed):
     app = FastAPI()
     ctx = fixture_context(tmp_path)

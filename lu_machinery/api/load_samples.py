@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import fcntl
+import heapq
 import json
 import math
 import os
 import re
 import time
 from collections import deque
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -47,22 +49,22 @@ def top_processes() -> list[dict]:
         except psutil.Error:
             continue
     time.sleep(CPU_INTERVAL_S)
-    rows = []
-    for process in processes:
-        try:
-            cpu = process.cpu_percent(None)
-            name = process.info["name"]
-        except psutil.Error:
-            continue
-        if not math.isfinite(cpu) or cpu < 0:
-            continue
-        rows.append(
-            {
+
+    def rows() -> Iterator[dict]:
+        for process in processes:
+            try:
+                cpu = process.cpu_percent(None)
+                name = process.info["name"]
+            except psutil.Error:
+                continue
+            if not math.isfinite(cpu) or cpu < 0:
+                continue
+            yield {
                 "name": name if isinstance(name, str) and _NAME.fullmatch(name) else "unknown",
                 "cpu_percent": round(cpu, 1),
             }
-        )
-    return sorted(rows, key=lambda row: (-row["cpu_percent"], row["name"]))[:5]
+
+    return heapq.nsmallest(5, rows(), key=lambda row: (-row["cpu_percent"], row["name"]))
 
 
 def _read(path: Path) -> list[dict]:
