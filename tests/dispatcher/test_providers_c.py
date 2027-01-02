@@ -1237,6 +1237,54 @@ def test_unified_2_0_31_cli_build_accepts_platform_agent_host_and_rejects_legacy
     assert "--disable-project-configs" not in inv.argv
     with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
         cursor.build(replace(spec, model="claude-opus-5-6"), env)
+    with pytest.raises(ValueError, match="FAST_MODEL_REFUSED"):
+        cursor.build(replace(spec, model="grok-4.7-fast"), env)
     with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
         grok.build(replace(spec, agent="grok", model="gpt-6.2-sol"), env)
+
+
+def test_grok_verify_login_validates_status_json_and_fails_closed(tmp_path, monkeypatch):
+    """Defect class (Grok Build 2.x F5): verify_login must stage auth.json privately and map status --format json."""
+    from types import SimpleNamespace
+
+    from lu_machinery.cli_health import check as cli_health_check
+    from lu_machinery.dispatcher.providers import grok
+
+    valid = b'{"token": "synthetic-test-only"}'
+    assert grok.verify_login(b"not-json") == "not_json"
+    assert grok.verify_login(b"[]") == "not_json"
+
+    monkeypatch.setattr(grok.shutil, "which", lambda _cmd: None)
+    assert grok.verify_login(valid) == "grok_cli_not_found"
+
+    monkeypatch.setattr(grok.shutil, "which", lambda _cmd: "/usr/bin/grok")
+    seen_homes: list[str] = []
+
+    def fake_run(argv, *, env, extra_env_keys, timeout, combine_stderr):
+        assert argv == ("grok", "status", "--format", "json")
+        assert extra_env_keys == ("GROK_HOME",)
+        grok_home = Path(env["GROK_HOME"])
+        seen_homes.append(str(grok_home))
+        staged = grok_home / "auth.json"
+        assert staged.read_bytes() == valid
+        assert (staged.stat().st_mode & 0o777) == 0o600
+        return next(responses)
+
+    responses = iter([
+        (SimpleNamespace(returncode=0, text='{"isAuthenticated": true, "userInfo": {"email": "redacted@example.invalid"}}'), ""),
+        (SimpleNamespace(returncode=0, text='{"isAuthenticated": false}'), ""),
+        (SimpleNamespace(returncode=1, text='{"isAuthenticated": false}'), ""),
+        (SimpleNamespace(returncode=0, text="not-json"), ""),
+        (None, "timeout"),
+    ])
+    monkeypatch.setattr(cli_health_check, "_run_bounded_command", fake_run)
+
+    assert grok.verify_login(valid) is None
+    assert grok.verify_login(valid) == "unauthenticated"
+    assert grok.verify_login(valid) == "status_exit_1"
+    assert grok.verify_login(valid) == "status_not_json"
+    assert grok.verify_login(valid) == "status_timeout"
+    assert len(seen_homes) == 5
+    # Every temporary GROK_HOME directory is cleaned up after verification.
+    assert all(not Path(h).exists() for h in seen_homes)
 

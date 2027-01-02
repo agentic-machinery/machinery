@@ -47,10 +47,9 @@ def test_instruction_free_dispatch_delivers_trusted_core(tmp_path, monkeypatch, 
     if provider == "agy":
         monkeypatch.setattr(agy_sandbox, "unavailable", lambda: None)
     monkeypatch.setattr(muse, "confined_muse_argv", lambda argv, *args: argv)
-    binary = tmp_path / ("cursor-agent" if provider == "cursor" else provider)
-    # The build a Cursor (legacy) or native Grok launch identifies first.
-    banner = "grok 1.0.104 (c886b8920efa) [stable]" if provider == "grok" else "2026.12.01-2cce722"
-    binary.write_text(f"#!{sys.executable}\nBANNER = {banner!r}\n" + r'''
+    binary_name = "cursor-agent" if provider == "cursor" else provider
+    banner = "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"
+    script_body = f"#!{sys.executable}\nBANNER = {banner!r}\n" + r'''
 import json, pathlib, sys, tomllib
 args = sys.argv[1:]
 if args == ["--version"]:
@@ -68,8 +67,16 @@ if "--" in args:
 if "--input-format" in args:
     layers[0] = json.loads(layers[0])["message"]["content"][0]["text"]
 print(json.dumps({"argv": args, "layers": layers}))
-''')
-    binary.chmod(0o755)
+'''
+    if provider in {"cursor", "grok"}:
+        host_bin = tmp_path / "agent-host-2.0.31-linux-x86_64"
+        host_bin.write_text(script_body)
+        host_bin.chmod(0o755)
+        (tmp_path / binary_name).symlink_to(host_bin)
+    else:
+        binary = tmp_path / binary_name
+        binary.write_text(script_body)
+        binary.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     selected = b"Keep the same verdict.\r\n" if correction else original
     if provider == "muse" and mode == "workspace-write":
@@ -145,8 +152,8 @@ def sources_mcp_config(mode="read-only"):
 
 
 STUB = """import json, os, pathlib, sys
-if sys.argv[1:] == ["--version"]:  # the legacy build a Cursor launch identifies first
-    sys.exit(print("2026.12.01-2cce722"))
+if sys.argv[1:] == ["--version"]:  # the unified Grok Build 2.x banner Cursor identifies first
+    sys.exit(print("grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"))
 # Codex rejects mcp_servers.sources with no url and no command. An empty CODEX_HOME
 # config.toml is that case; the workspace-write argv has to carry the transport.
 if os.environ.get("STUB_CODEX_EMPTY_CONFIG") == "1":
@@ -183,11 +190,14 @@ def test_private_repo_workers_can_load_shared_skills_and_task_records(tmp_path, 
 
     primary, private = tmp_path / "control plane", tmp_path / "private checkout"
     private.mkdir()
-    if provider == "cursor":  # a stand-in that reports the legacy build: a Cursor launch identifies it first
-        (tmp_path / "bin").mkdir()
-        (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
-        (tmp_path / "bin/cursor-agent").chmod(0o755)
-        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
+    if provider == "cursor":  # a stand-in reporting the unified Grok Build 2.x binary
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        host_bin = bin_dir / "agent-host-2.0.31-linux-x86_64"
+        host_bin.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n")
+        host_bin.chmod(0o755)
+        (bin_dir / "cursor-agent").symlink_to(host_bin)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
     shared = primary / "agents_extensions/shared"
     for name in ("takeover", "full-send", "review-loop"):
         skill = shared / "skills" / name / "SKILL.md"
@@ -206,7 +216,8 @@ def test_private_repo_workers_can_load_shared_skills_and_task_records(tmp_path, 
     prompt = tmp_path / "prompt"
     original = b"List the loaded skills.\r\nRead previous.result from the shared task store."
     prompt.write_bytes(original)
-    spec = TaskSpec("context", provider, "stub", "high", mode, private, prompt, tmp_path / "final")
+    model = "grok-4.7-high" if provider == "cursor" else "stub"
+    spec = TaskSpec("context", provider, model, "high", mode, private, prompt, tmp_path / "final")
     invocation = runtime_context.build(spec, child_env(spec))
     # A real child interprets the advertised catalog and opens its files, rather than just
     # asserting that a helper was called or that environment keys were set.
@@ -349,11 +360,18 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
     prompt_bytes = 'Inspect "the file".\r\nЗвіт.\n--not-a-flag'.encode()
     prompt.write_bytes(prompt_bytes)
     final = tmp_path / "final.txt"
-    spec = TaskSpec("provider-b", provider, "explicit-model", effort, mode, worktree, prompt, final, "a")
+    model = "grok-4.7-high" if provider == "cursor" else "explicit-model"
+    spec = TaskSpec("provider-b", provider, model, effort, mode, worktree, prompt, final, "a")
     executable = "cursor-agent" if provider == "cursor" else provider
-    binary = tmp_path / executable
-    binary.write_text(f"#!{sys.executable}\n" + STUB)
-    binary.chmod(0o755)
+    if provider == "cursor":
+        host_bin = tmp_path / "agent-host-2.0.31-linux-x86_64"
+        host_bin.write_text(f"#!{sys.executable}\n" + STUB)
+        host_bin.chmod(0o755)
+        (tmp_path / executable).symlink_to(host_bin)
+    else:
+        binary = tmp_path / executable
+        binary.write_text(f"#!{sys.executable}\n" + STUB)
+        binary.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "0")
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "0")
@@ -394,7 +412,7 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
         "cursor": [
             "-p",
             "--model",
-            "explicit-model",
+            "grok-4.7-high",
             "--output-format",
             "stream-json",
             "--trust",
@@ -465,7 +483,7 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
         if mode == "workspace-write":
             expected += ["--settings", '{"syncClaudeAiSkills":false}']
     elif provider == "cursor":
-        expected += (["--disable-project-configs", "--approve-mcps"] if mode == "read-only"
+        expected += (["--approve-mcps"] if mode == "read-only"
                      else ["--approve-mcps", "--sandbox", "disabled", "--force"])
     else:
         expected += ["--dangerously-skip-permissions"]
@@ -613,7 +631,8 @@ def test_claude_parse_counts_completed_sources_mcp_calls_from_the_stream():
 def test_unknown_provider_mode_never_receives_write_or_bypass_flags(tmp_path, provider, mode):
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("private prompt must not be echoed")
-    spec = TaskSpec("unknown-mode", provider, "explicit-model", None, mode, tmp_path, prompt, tmp_path / "final.txt")
+    model = "grok-4.7-high" if provider == "cursor" else "explicit-model"
+    spec = TaskSpec("unknown-mode", provider, model, None, mode, tmp_path, prompt, tmp_path / "final.txt")
     invocation = None
     with pytest.raises(ValueError) as exc:
         invocation = load(provider).build(spec, {"PRIVATE_ENV": "must not be echoed"})

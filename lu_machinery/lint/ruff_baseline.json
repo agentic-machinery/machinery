@@ -10123,13 +10123,6 @@
     {
       "path": "tests/agent_runtime/test_grok_reviewer_tools.py",
       "code": "PLW1510",
-      "scope": "test_grok_hook_bridge_runs_publish_guard",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/agent_runtime/test_grok_reviewer_tools.py",
-      "code": "PLW1510",
       "scope": "test_guard_help_does_not_require_a_review_event",
       "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
       "occurrence": 0
@@ -10194,13 +10187,6 @@
       "path": "tests/agent_runtime/test_grok_reviewer_tools.py",
       "code": "PLW1510",
       "scope": "test_unreadable_tracked_file_is_denied",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/agent_runtime/test_grok_reviewer_tools.py",
-      "code": "PLW1510",
-      "scope": "test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewrite",
       "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
       "occurrence": 0
     },

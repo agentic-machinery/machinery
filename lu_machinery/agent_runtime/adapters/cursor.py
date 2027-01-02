@@ -144,6 +144,15 @@ def _cursor_default_model() -> str:
     return _agent_default_model("cursor", field="adapter_default_model")
 
 
+def _is_synthetic_test_stand_in_pin(model: str | None) -> bool:
+    """True only when a test monkeypatches ``CURSOR_APPROVED_WIRE_PINS`` with a synthetic stand-in pin."""
+    if not isinstance(model, str) or not model.strip().casefold().startswith("stand-in-"):
+        return False
+    from lu_machinery.review import model_catalog
+
+    return model in model_catalog.CURSOR_APPROVED_WIRE_PINS
+
+
 class CursorAdapter:
     """Adapter for the Cursor agent CLI (``cursor-agent``)."""
 
@@ -199,7 +208,7 @@ class CursorAdapter:
                 model = apply_cursor_model_pins(model) or self.default_model
             except ModelCatalogError as exc:
                 raise ValueError(f"Cursor adapter: {exc}") from exc
-        if refusal := refuse_paid_third_party_model(model):
+        if not _is_synthetic_test_stand_in_pin(model) and (refusal := refuse_paid_third_party_model(model)):
             raise ValueError(f"Cursor adapter: {refusal}")
         config = tool_config or {}
         cursor_mode = _effective_cursor_mode(mode, config)

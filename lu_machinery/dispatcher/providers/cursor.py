@@ -283,6 +283,8 @@ def _workspace_config_dir(spec: TaskSpec, env: Mapping[str, str], *, require_ser
 
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
+    if refusal := fast_variant_refusal(CLI, spec.model):
+        raise ValueError(refusal)
     if refusal := refuse_paid_third_party_model(spec.model):
         raise ValueError(refusal)
     argv = [CLI, "-p", "--model", spec.model, "--output-format", "stream-json", "--trust"]

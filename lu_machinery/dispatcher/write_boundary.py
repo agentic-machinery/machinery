@@ -512,13 +512,12 @@ def _save_login(target: Path, copy: Path, original: bytes,
     temporary sibling renamed over the host file, so a concurrent reader sees one whole login, and nothing the
     worker planted in its copy (a FIFO, a link) is followed, waited on or carried over.
 
-    With ``verify`` (Grok's: its refresh tokens may rotate on use, so an unsaved refresh can leave the host login
-    dead, and a saved bad one certainly does) a refresh is saved only under the host-wide lock on ``target``, one
-    saver at a time (another waits for it; the holder's check is bounded and a dead holder's lock is released), only
-    once ``verify`` accepts it (None, else its fixed reason), and only after the host's current login is kept as
-    ``_LOGIN_BACKUP``. A failed check or a failed backup writes nothing.
-    Without ``verify`` (Cursor's) a same-account token replacement still passes. The result names a fixed reason,
-    never content.
+    With ``verify`` (unified Grok Build 2.x, shared by both ``grok`` and ``cursor`` runs: its refresh tokens may
+    rotate on use, so an unsaved refresh can leave the host login dead, and a saved bad one certainly does) a refresh
+    is saved only under the host-wide lock on ``target``, one saver at a time (another waits for it; the holder's
+    check is bounded and a dead holder's lock is released), only once ``verify`` accepts it (None, else its fixed
+    reason), and only after the host's current login is kept as ``_LOGIN_BACKUP``. A failed check or a failed backup
+    writes nothing. The result names a fixed reason, never content.
     """
     try:
         data = _read_login(copy)
@@ -2818,8 +2817,9 @@ class _Boundary:
         if logins:  # the sandbox has stopped: what its copy holds now is final
             from lu_machinery.dispatcher.providers import grok
 
-            # Grok's refreshed login is checked with xAI before it replaces the host's (grok.verify_login).
-            verify = grok.verify_login if self.args.grok_build else None
+            # Both grok and cursor runs share ~/.grok/auth.json on Grok Build 2.x; verify any refreshed
+            # login under the host-wide lock and keep auth.json.known-good before replacing the host copy.
+            verify = grok.verify_login if (self.args.grok_build or self.args.cursor_build is not None) else None
             self.receipt["login_save"] = [_save_login(target, copy, original, verify)
                                           for target, (copy, original) in logins.items()]
         if self.args.cursor_build is not None or self.args.grok_build:

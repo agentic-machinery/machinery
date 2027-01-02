@@ -1132,6 +1132,40 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
     assert "tok-new" not in json.dumps(result) and "ref-2133-sentinel" not in json.dumps(result)
 
 
+def test_cursor_build_login_save_requires_grok_verify_login_and_keeps_backup(tmp_path, monkeypatch):
+    """Defect class (Grok Build 2.x F1): Cursor runs sharing ~/.grok must use grok.verify_login, lock, and backup."""
+    import inspect
+
+    from lu_machinery.dispatcher.providers import grok as grok_provider
+
+    # Verify the write_boundary save-back path selects grok.verify_login for --cursor-build as well as --grok-build.
+    run_src = inspect.getsource(write_boundary._Boundary.run)
+    assert "self.args.grok_build or self.args.cursor_build is not None" in run_src
+
+    host, copy = tmp_path / "host-grok", tmp_path / "copy-grok"
+    host.mkdir()
+    copy.mkdir()
+    auth, backup = host / "auth.json", host / "auth.json.known-good"
+    original = json.dumps(_GROK_LOGIN).encode()
+    refreshed = json.dumps({"https://auth.x.ai::client-1": {**_GROK_CRED, "key": "tok-cursor-new", "expires_at": 4}}).encode()
+    auth.write_bytes(original)
+    (copy / "auth.json").write_bytes(refreshed)
+
+    # Rejected refresh under cursor's verified save leaves host ~/.grok/auth.json untouched and writes no backup.
+    monkeypatch.setattr(grok_provider, "verify_login", lambda _data: "unauthenticated")
+    rejected = write_boundary._save_login(host, copy, original, grok_provider.verify_login)
+    assert rejected == {"status": "refused", "reason": "verification_failed_unauthenticated"}
+    assert auth.read_bytes() == original
+    assert not backup.exists()
+
+    # Accepted refresh writes auth.json.known-good before updating auth.json.
+    monkeypatch.setattr(grok_provider, "verify_login", lambda _data: None)
+    accepted = write_boundary._save_login(host, copy, original, grok_provider.verify_login)
+    assert accepted == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
+    assert auth.read_bytes() == refreshed
+    assert backup.read_bytes() == original
+
+
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])
 def test_codex_policy_refusal_survives_the_boundary_scratch(primary, planted):
     """Defect class: a read-only Codex run's typed policy refusal is lost with the boundary's scratch, so the

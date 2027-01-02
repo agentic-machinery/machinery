@@ -400,13 +400,14 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
 
     brief = tmp_path / "review.md"
     brief.write_text("Review this change.", encoding="utf-8")
-    # A cursor-agent stand-in reporting the legacy build: a Cursor launch identifies its build first (#1777).
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
-    (tmp_path / "bin/cursor-agent").chmod(0o755)
-    # A native grok stand-in: a grok launch identifies its build first too (#2133).
-    (tmp_path / "bin/grok").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 1.0.104 (c886b8920efa) [stable]'\n")
-    (tmp_path / "bin/grok").chmod(0o755)
+    # Unified Grok Build 2.x stand-in: both cursor-agent and grok symlink to agent-host-2.0.31-linux-x86_64.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    host_bin = bin_dir / "agent-host-2.0.31-linux-x86_64"
+    host_bin.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n")
+    host_bin.chmod(0o755)
+    (bin_dir / "cursor-agent").symlink_to(host_bin)
+    (bin_dir / "grok").symlink_to(host_bin)
     catalog = load_model_catalog()
     # The Grok review seat still names the closed model, which the provider no longer starts.
     monkeypatch.setattr("lu_machinery.config_layer.agent_defaults.grok_allowed_models", lambda: frozenset({"grok-4.7"}))

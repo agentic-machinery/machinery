@@ -250,7 +250,7 @@ def _assert_hook_command_hides_no_read_command(hook_command: str, read_commands:
     assert hidden is None, f"read command {hidden!r} hidden in hook command {hook_command!r}"
 
 
-def test_reviewer_opt_in_denies_bash_and_guards_all_tracked_reads(tmp_path: Path) -> None:
+def test_reviewer_opt_in_denies_bash_and_omits_unsupported_agent_flag(tmp_path: Path) -> None:
     review_root = tmp_path / "pytest.pwds69p6"
     review_root.mkdir()
     adapter = GrokBuildAdapter()
@@ -354,6 +354,7 @@ def test_grok_hook_bridge_runs_publish_guard(command: str, blocked: bool) -> Non
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert (result.returncode == 2) is blocked, (command, result.stderr)
 
@@ -522,7 +523,7 @@ _FLEET_GUARD_NAMES = (
 
 
 @pytest.mark.parametrize("mode", ["workspace-write", "danger"])
-def test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewrite(tmp_path: Path, mode: str) -> None:
+def test_write_mode_uses_bypass_permissions_without_unsupported_agent_or_push_rewrite(tmp_path: Path, mode: str) -> None:
     """Write sessions use bypassPermissions and omit unsupported --agent and push rewrites (#8965)."""
     adapter = GrokBuildAdapter()
     with patch("lu_machinery.agent_runtime.adapters.grok_build.shutil.which", return_value="/usr/bin/grok"):
@@ -569,6 +570,7 @@ def test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewri
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert result.returncode == 2
     assert "git push" in result.stderr

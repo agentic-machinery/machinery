@@ -58,8 +58,8 @@ def test_dispatch_returns_before_blocked_child_and_client_timeout_does_not_cance
     assert Path(record["prompt_file"]).stat().st_mode & 0o777 == 0o600
 
 
-# The legacy build a Cursor launch identifies (``cursor-agent --version``) before the provider starts.
-_LEGACY_VERSION = 'if sys.argv[1:] == ["--version"]:\n    sys.exit(print("2026.12.01-2cce722"))\n'
+# The unified Grok Build 2.x banner a Cursor launch identifies (``cursor-agent --version``) before the provider starts.
+_UNIFIED_VERSION = 'if sys.argv[1:] == ["--version"]:\n    sys.exit(print("grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"))\n'
 
 
 @pytest.mark.parametrize("models", [
@@ -74,12 +74,14 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
 
     binary_dir = sandbox.repo.parent / "bin"
     binary_dir.mkdir()
+    host_bin = binary_dir / "agent-host-2.0.31-linux-x86_64"
     executable = binary_dir / "cursor-agent"
     events = [{"type": "system", "subtype": "init", "model": model} for model in models]
     events.append({"type": "result", "subtype": "success", "result": 'VERDICT: APPROVE\nchanges: "none"'})
     stdout = "\n".join(json.dumps(event) for event in events)
-    executable.write_text(f"#!{sys.executable}\nimport sys\n{_LEGACY_VERSION}sys.stdin.read()\nprint({stdout!r})\n")
-    executable.chmod(0o755)
+    host_bin.write_text(f"#!{sys.executable}\nimport sys\n{_UNIFIED_VERSION}sys.stdin.read()\nprint({stdout!r})\n")
+    host_bin.chmod(0o755)
+    executable.symlink_to(host_bin)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
     # Exercise runtime attribution without requesting a review from a route without a review profile.
@@ -130,16 +132,18 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     release = sandbox.tasks / "cursor.release"
     first = json.dumps({"type": "system", "subtype": "init", "model": "Grok 4.7 256K High"})
     result = {"type": "result", "subtype": "success", "result": 'done\nchanges: "none"'}
+    host_bin = binary_dir / "agent-host-2.0.31-linux-x86_64"
     executable = binary_dir / "cursor-agent"
-    executable.write_text(
-        f"#!{sys.executable}\nimport pathlib, sys, time\n{_LEGACY_VERSION}sys.stdin.read()\n"
+    host_bin.write_text(
+        f"#!{sys.executable}\nimport pathlib, sys, time\n{_UNIFIED_VERSION}sys.stdin.read()\n"
         "print('startup diagnostic', file=sys.stderr, flush=True)\n"
         f"print('startup noise\\n{{}}')\nprint({first[:-1]!r}, end='', flush=True)\n"
         f"while not pathlib.Path({str(emit_init)!r}).exists():\n    time.sleep(0.02)\n"
         "print('}', flush=True)\n"
         f"while not pathlib.Path({str(release)!r}).exists():\n    time.sleep(0.02)\nprint({json.dumps(result)!r})\n"
     )
-    executable.chmod(0o755)
+    host_bin.chmod(0o755)
+    executable.symlink_to(host_bin)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
     author = sandbox.cli("dispatch", "--agent", "cursor", "--model", "grok-4.7-high", "--prompt", "Author a change",
