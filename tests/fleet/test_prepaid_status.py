@@ -300,3 +300,35 @@ def test_live_reserves_reduce_available_credit_without_inflating_settled_pace(tm
     assert estimate()["estimated_remaining_usd"] is None
     _write_json(tasks / "writer.json", dict(base, task_id="writer", mode="workspace-write", status=[]))
     assert estimate()["estimated_remaining_usd"] is None
+
+
+@pytest.mark.parametrize("monitor", [False, True])
+@pytest.mark.parametrize(("provider", "estimate", "account"), [
+    ("openai-b", prepaid_status.openai_api_credit_estimate, "b"),
+    ("gemini-a", prepaid_status.gemini_api_credit_estimate, "a"),
+])
+def test_healed_orphan_hold_releases_credit_only_without_launch_evidence(tmp_path, provider, estimate, account, monitor):
+    """A dispatcher crash before worker creation must not block the account after same-id archival."""
+    from contextlib import nullcontext
+
+    from lu_machinery.api.snapshot_collector import _SnapshotTaskIndex
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+    from lu_machinery.orchestration.dispatch_admission import ORPHANED_HOLD_REASON
+
+    now = datetime.now(UTC)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    healed = dict(schema_version=2, task_id="job", run_nonce="original", agent="opencode", provider=provider,
+                  status="crashed", pid=None, started_at=(now - timedelta(minutes=1)).isoformat(),
+                  finished_at=now.isoformat(), returncode_reason=ORPHANED_HOLD_REASON)
+    path = _write_json(tasks / "job.20260101T000000Z.archived.json", healed)
+    index = _SnapshotTaskIndex(tasks)
+    with CollectorTaskBatch(index).use() if monitor else nullcontext():
+        assert estimate(tasks, now=now, account=account, environ=env)["estimated_remaining_usd"] == 500
+        if provider == "openai-b":
+            route = ("opencode", "b")
+            starts = {route: now.date() - timedelta(days=1)}
+            assert prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)[route] == (0, False)
+    _write_json(path, dict(healed, provider_started_at=healed["started_at"]))
+    with CollectorTaskBatch(index).use() if monitor else nullcontext():
+        assert estimate(tasks, now=now, account=account, environ=env)["estimated_remaining_usd"] is None

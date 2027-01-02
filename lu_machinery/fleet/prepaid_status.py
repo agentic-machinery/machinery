@@ -255,9 +255,17 @@ _last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
 
 
 def _never_started(record: Mapping[str, Any]) -> bool:
-    """Whether the dispatcher refused this run before its provider started: it spent nothing, exactly."""
+    """A setup refusal or a proven unspawned OpenCode hold spent nothing."""
+    if record.get("usage") is not None:
+        return False
     reason = record.get("never_started_reason")
-    return record.get("usage") is None and isinstance(reason, str) and bool(reason)
+    if isinstance(reason, str) and reason:
+        return True
+    if record.get("agent") == "opencode" and record.get("status") == "crashed":
+        from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
+
+        return is_unspawned_terminal_record(record)
+    return False
 
 
 def _record_model(record: Mapping[str, Any]) -> str | None:
