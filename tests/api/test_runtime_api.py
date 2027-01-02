@@ -2130,3 +2130,193 @@ def test_agents_name_the_model_of_their_newest_task_and_leave_out_a_closed_agent
     agents = {agent["name"]: agent["last_used_model"] for agent in runtime_router.list_runtime_agents(_ctx_with_batch_state_dir(tmp_path))}
     assert (agents["claude"], agents["codex"], agents["agy"]) == ("claude-opus-5-6", "gpt-6-luna", None)
     assert (agents["cursor"], agents["deepseek"], "grok" in agents) == ("gpt-6.2-sol", None, False)
+
+
+def test_acp_rounds_and_summary_ignore_unhashable_event_fields(tmp_path: Path) -> None:
+    """Defect class (LU001): unhashable list/object ``event_type`` or ``state`` values in ACP events
+    raise ``TypeError`` in membership checks instead of failing closed while preserving valid events."""
+    now = datetime.now(UTC)
+    participants = ("codex", "grok")
+    bad_only = [
+        {"event_type": ["CALL_TERMINAL"], "outcome": "succeeded", "round": 1, "sender": "codex", "recipient": "root"},
+        {"event_type": {"type": "CALL_TERMINAL"}, "outcome": "succeeded", "round": 1, "sender": "grok", "recipient": "root"},
+        {"event_type": "CALL_TERMINAL", "outcome": "succeeded", "round": True, "sender": "codex", "recipient": "root"},
+    ]
+    assert runtime_router._acp_rounds_completed(bad_only, participants) == 0
+    mixed = [
+        *bad_only,
+        {"event_type": "CALL_TERMINAL", "outcome": "succeeded", "round": 1, "sender": "codex", "recipient": "root"},
+        {"event_type": "CALL_TERMINAL", "outcome": "succeeded", "round": 1, "sender": "grok", "recipient": "root"},
+    ]
+    assert runtime_router._acp_rounds_completed(mixed, participants) == 1
+
+    root = tmp_path / "plane"
+    _write_acp_db(
+        root,
+        [("conv-lu001", "t", "c", "i", 1, '["codex", "grok"]', _iso(now - timedelta(minutes=2)), _iso(now + timedelta(minutes=5)), 1, 1)],
+        [],
+    )
+    conn = sqlite3.connect(root / "comms.sqlite3")
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT conversation_id, rounds_requested, participants_json, created_at, deadline_at FROM acp_conversations"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    summary_bad_tail = runtime_router._acp_summary(
+        row,
+        [
+            {"event_type": "STATE", "state": "COMPLETE", "duration_ms": 123, "token_count": 7, "created_at": _iso(now - timedelta(minutes=1))},
+            {"event_type": "STATE", "state": ["COMPLETE"], "duration_ms": 999, "created_at": _iso(now)},
+            {"event_type": ["BUDGET_EXHAUSTED"], "state": {"state": "FAILED"}, "created_at": _iso(now)},
+        ],
+        participants,
+    )
+    assert summary_bad_tail is not None
+    assert summary_bad_tail["current_state"] is None
+    assert summary_bad_tail["stale_or_unhealthy"] is True
+    assert summary_bad_tail["total_duration_ms"] == 123
+    assert summary_bad_tail["total_tokens"] == 7
+    assert summary_bad_tail["termination_reason"] is None
+
+
+def test_browser_header_access_refusal_fails_closed_on_unhashable_scheme() -> None:
+    """Defect class (LU001): unhashable list/object ASGI ``scope['scheme']`` raises ``TypeError``
+    in ``_browser_header_access_refusal`` instead of failing closed with ``invalid_origin``."""
+    host = f"{api_config.API_HOST}:{api_config.API_PORT}"
+    headers = [(b"host", host.encode()), (b"origin", _LISTENER_ORIGIN.encode())]
+    for bad_scheme in (["http"], {"scheme": "http"}):
+        req = _raw_transcript_request(headers, scheme=bad_scheme)  # type: ignore[arg-type]
+        assert runtime_router._browser_header_access_refusal(req, [host]) == "invalid_origin"
+        assert runtime_router.browser_request_access_refusal(req) == "invalid_origin"
+    ok_req = _raw_transcript_request(headers, scheme="http")
+    assert runtime_router._browser_header_access_refusal(ok_req, [host]) is None
+    assert runtime_router.browser_request_access_refusal(ok_req) is None
+
+
+def test_routing_refusal_and_route_cache_fail_closed_on_unhashable_fields(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (LU001): unhashable list/object ``never_started_reason`` in ``_routing_refusal``
+    and ``status`` in ``runtime_routing`` SWR storable/timeout checks raise ``TypeError`` instead of failing closed."""
+    from fastapi import FastAPI
+
+    from lu_machinery.api import state_helpers
+
+    # 1. _routing_refusal fails closed even if classify_never_started_refusal does not reject the shape.
+    monkeypatch.setattr(runtime_router.dispatch_admission, "classify_never_started_refusal", lambda _rec: (True, None))
+    for bad_reason in (["admission_capacity"], {"code": "admission_capacity"}):
+        assert runtime_router._routing_refusal({"never_started_reason": bad_reason, "requested_task_id": "t1"}) == ("unknown", False)
+    assert runtime_router._routing_refusal({
+        "never_started_reason": "admission_capacity",
+        "requested_task_id": "t1",
+        "admission": {"admitted": False},
+    }) == ("admission_capacity", True)
+
+    # 2. runtime_routing.read storable lambda refuses unhashable status without caching or raising.
+    base = tmp_path / "batch_state"
+    (base / "tasks").mkdir(parents=True)
+    ctx = _ctx_with_batch_state_dir(base)
+    key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
+    now = datetime.now(UTC)
+
+    api = FastAPI()
+    api.include_router(runtime_router.router, prefix="/api/runtime")
+    api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
+    monkeypatch.setattr(runtime_router, "ROUTING_WAIT_S", 60.0)
+
+    for bad_status in (["ok"], {"status": "partial"}):
+        state_helpers.cache_invalidate()
+        monkeypatch.setattr(
+            runtime_router,
+            "routing_decisions",
+            lambda _ctx, _st=bad_status: {"status": _st, "reason": "bad_shape", "as_of": _iso(now)},
+        )
+        with TestClient(api) as local_client:
+            resp = local_client.get("/api/runtime/routing")
+        assert resp.status_code == 200
+        assert resp.json()["recent"]["age_s"] is None
+        assert state_helpers.cache_get_stored(key) is None
+
+    # 3. runtime_routing timeout fallback rejects cached unhashable status and answers pending.
+    from threading import Event
+
+    for bad_status in (["ok"], {"status": "ok"}):
+        state_helpers.cache_invalidate()
+        state_helpers.cache_set(key, {"status": bad_status, "as_of": _iso(now)})
+        with state_helpers._ttl_cache_lock:
+            ts, val = state_helpers._ttl_cache[key]
+            state_helpers._ttl_cache[key] = (ts - 200.0, val)
+
+        active_entered, release, scan_done = Event(), Event(), Event()
+
+        def _slow_scan(_ctx, _entered=active_entered, _release=release, _done=scan_done):
+            _entered.set()
+            try:
+                if not _release.wait(30.0):
+                    raise RuntimeError("slow scan release timed out")
+                return {"status": "unknown", "reason": "test_done", "as_of": _iso(now)}
+            finally:
+                _done.set()
+
+        async def _timeout_after_store_ok(_awaitable, _timeout, _entered=active_entered):
+            await asyncio.to_thread(_entered.wait)
+            raise TimeoutError
+
+        monkeypatch.setattr(runtime_router, "routing_decisions", _slow_scan)
+        monkeypatch.setattr(runtime_router.asyncio, "wait_for", _timeout_after_store_ok)
+        try:
+            with TestClient(api) as local_client:
+                resp = local_client.get("/api/runtime/routing")
+        finally:
+            release.set()
+            if active_entered.is_set():
+                assert scan_done.wait(30.0)
+        assert resp.status_code == 200
+        assert resp.json()["recent"]["status"] == "pending"
+        assert resp.json()["recent"]["reason"] == "task_records_being_read"
+
+
+def test_runtime_subscriptions_fails_closed_on_unhashable_reading_status(monkeypatch) -> None:
+    """Defect class (LU001): unhashable list/object ``reading['status']`` in ``runtime_subscriptions``
+    raises ``TypeError`` instead of excluding the malformed row and keeping snapshot state unavailable or stale."""
+    base_payload = {
+        "stale_after_s": 900.0,
+        "generated_at": _iso(datetime.now(UTC)),
+        "sources": {},
+        "catalog_models": [],
+        "providers": [
+            {
+                "provider": "codex",
+                "label": "Codex",
+                "accounts": [
+                    {"account": "Codex a", "watch_only": False, "plan": {"ended": False}, "reading": {"status": ["fresh"], "age_s": 1.0}},
+                    {"account": "Codex b", "watch_only": False, "plan": {"ended": False}, "reading": {"status": {"s": "stale"}, "age_s": 2.0}},
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(runtime_router.subscriptions, "subscriptions_snapshot", lambda: {})
+    monkeypatch.setattr(runtime_router, "_public_subscriptions", lambda _raw: base_payload)
+    unavailable_resp = runtime_router.runtime_subscriptions()
+    assert unavailable_resp.status_code == 200
+    assert unavailable_resp.headers["X-Snapshot-State"] == "unavailable"
+
+    mixed_payload = {
+        **base_payload,
+        "providers": [
+            {
+                "provider": "codex",
+                "label": "Codex",
+                "accounts": [
+                    {"account": "Codex a", "watch_only": False, "plan": {"ended": False}, "reading": {"status": ["fresh"], "age_s": 99.0}},
+                    {"account": "Codex b", "watch_only": False, "plan": {"ended": False}, "reading": {"status": "fresh", "age_s": 12.0}},
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(runtime_router, "_public_subscriptions", lambda _raw: mixed_payload)
+    stale_resp = runtime_router.runtime_subscriptions()
+    assert stale_resp.status_code == 200
+    assert stale_resp.headers["X-Snapshot-State"] == "stale"
+    assert stale_resp.headers["X-Snapshot-Age-S"] == "12.000"
