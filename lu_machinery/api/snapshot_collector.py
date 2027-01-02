@@ -126,6 +126,7 @@ from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher.queue import OWNER_PRIORITY
 from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
 from lu_machinery.fleet import prepaid_status
+from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS, ORCHESTRATOR_KEY
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
@@ -330,6 +331,8 @@ def _project_task(
             if key in record:
                 result[key] = record[key]
     agent = record.get("agent")
+    if agent == "opencode" and record.get("status") == "crashed" and dispatch_admission.is_unspawned_terminal_record(record):
+        result["returncode_reason"] = record["returncode_reason"]
     pools = accounts.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
     # A coordinator shift reports its own tokens, so an orchestrator turn keeps its usage.

@@ -890,36 +890,31 @@ def _gemini_run(tasks, name, started, provider="gemini-a", **overrides):
     (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
 
 
-def test_gemini_endpoint_refuses_unknown_or_spent_credit(gemini_bound):
-    """Defect classes: an unknown estimate read as full credit, or a run admitted after the credit is spent, when
-    the same key then bills the paid balance."""
-    assert opencode.endpoint_refusal("gemini-a") is None
+def test_gemini_endpoint_reserves_live_credit_and_refuses_unknown_or_spent_credit(gemini_bound):
+    """Only live work may use a reserve. Incomplete settlement still blocks its account."""
     now = datetime.now(UTC)
-    _gemini_run(gemini_bound.tasks, "unpriced", now, status="running", usage=None)
-    assert opencode.endpoint_refusal("gemini-a") == (
-        "opencode_endpoint_balance_unknown: gemini-a estimated credit could not be read")
-    assert opencode.endpoint_refusal("gemini-b") is None  # account b's estimate ignores account a's runs
+    _gemini_run(gemini_bound.tasks, "unpriced", now, status="running", mode="read-only", usage=None)
+    assert opencode.endpoint_refusal("gemini-a") is None
+    _gemini_run(gemini_bound.tasks, "unpriced", now, status="done", usage=None)
+    assert opencode.endpoint_refusal("gemini-a").startswith("opencode_endpoint_balance_unknown:")
+    assert opencode.endpoint_refusal("gemini-b") is None
     (gemini_bound.tasks / "unpriced.json").unlink()
     for index in range(16):  # 16 x $6.15 = $98.40 spent of $100
         _gemini_run(gemini_bound.tasks, f"spent-{index}", now)
-    assert opencode.endpoint_refusal("gemini-a") == (
-        "opencode_endpoint_below_floor: gemini-a estimated credit $1.60 is below the $5.00 floor")
+    assert opencode.endpoint_refusal("gemini-a").startswith("opencode_endpoint_below_floor:")
 
 
-def test_gemini_build_does_not_count_its_own_pre_launch_record(spec, gemini_bound):
-    """Defect class (review F1): the spawn-time credit check counts the run's own just-published ``spawning``
-    record as an unpriced run, so every funded launch refuses; another run without usage still reads unknown."""
+def test_gemini_launch_charges_its_own_reserve_once_and_every_other_hold(spec, gemini_bound):
+    """A writer fits exactly alongside one reader. A second reader would eat into the floor."""
     now = datetime.now(UTC)
-    _gemini_run(gemini_bound.tasks, "oc", now, status="spawning", usage=None)
-    assert opencode.build(_gemini_spec(spec), {}).argv  # the worker's build for task "oc" itself
-    assert opencode.endpoint_refusal("gemini-a") == (  # any other caller still sees an unpriced run
-        "opencode_endpoint_balance_unknown: gemini-a estimated credit could not be read")
-    _gemini_run(gemini_bound.tasks, "other", now, status="spawning", usage=None)
-    with pytest.raises(ValueError, match="opencode_endpoint_balance_unknown"):
-        opencode.build(_gemini_spec(spec), {})
-    (gemini_bound.tasks / "other.json").unlink()
-    _gemini_run(gemini_bound.tasks, "oc", now, status="running", usage=None)  # launched: no longer exempt
-    with pytest.raises(ValueError, match="opencode_endpoint_balance_unknown"):
+    _bind(gemini_bound, budget_usd=43)
+    _gemini_run(gemini_bound.tasks, "oc", now, status="spawning", mode="workspace-write", usage=None)
+    _gemini_run(gemini_bound.tasks, "other", now, status="spawning", mode="read-only", usage=None)
+    assert opencode.build(_gemini_spec(spec), {}).argv
+    assert opencode.endpoint_refusal("gemini-a", spec=_gemini_spec(spec, mode="read-only")).startswith(
+        "opencode_endpoint_below_floor:")
+    _bind(gemini_bound, budget_usd=42.99)
+    with pytest.raises(ValueError, match="opencode_endpoint_below_floor"):
         opencode.build(_gemini_spec(spec), {})
 
 
@@ -1471,15 +1466,25 @@ def test_openai_refuses_unsupported_effort_at_admission_and_build(spec, openai_b
     {"research_role": "review"},
     {"research_role": "advisory"},
     {"advisory_role": "bounded_advisory_envelope"},
-    {"research_role": "orchestration"},
 ])
-def test_openai_route_refuses_review_advice_and_driving(spec, openai_bound, options):
-    """Defect class (#2549 non-goal): the OpenAI API route runs review of record, advice or driving."""
-    bad = replace(_openai_spec(spec), options=options)
-    refusal = opencode.endpoint_refusal("openai-b", spec=bad)
-    assert refusal is not None and refusal.startswith("openai_api_role_refused:")
+def test_openai_review_and_advice_require_read_only(spec, openai_bound, options):
+    """Sol review and advice must pass both gates only with read-only permissions."""
+    reader = replace(_openai_spec(spec), options=options)
+    assert opencode.endpoint_refusal("openai-b", spec=reader) is None
+    assert opencode.build(reader, {}).argv
+    writer = replace(reader, mode="workspace-write")
+    assert opencode.endpoint_refusal("openai-b", spec=writer).startswith("openai_api_role_refused:")
     with pytest.raises(ValueError, match="openai_api_role_refused"):
-        opencode.build(bad, {})
+        opencode.build(writer, {})
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_openai_driving_remains_refused(spec, openai_bound, mode):
+    """Enabling read-only advice must not let a driver onto either mode."""
+    driver = replace(_openai_spec(spec, mode=mode), options={"research_role": "orchestration"})
+    assert opencode.endpoint_refusal("openai-b", spec=driver).startswith("openai_api_role_refused:")
+    with pytest.raises(ValueError, match="openai_api_role_refused"):
+        opencode.build(driver, {})
 
 
 def test_openai_route_admits_non_review_with_unused_cli_selectors(spec, openai_bound):
@@ -1630,19 +1635,18 @@ def test_agent_rules_falls_back_to_home_for_uncreated_dry_run_worktree(tmp_path,
     assert seen_cwds == [home, existing_wt]
 
 
-def test_openai_endpoint_refuses_unknown_expired_or_spent_credit(spec, openai_bound):
-    """Defect classes: unknown, expired or below-floor credit still dispatches; account a omits codex api spend;
-    or spawn counts its own pre-launch spawning record."""
+def test_openai_endpoint_reserves_live_runs_and_refuses_expired_or_spent_credit(spec, openai_bound):
+    """A reader fits beside another reader, while a writer would consume the floor."""
     now = datetime.now(UTC)
-    assert opencode.endpoint_refusal("openai-b") is None
-    # Launching task's own spawning record is exempt during build, but blocks other callers.
-    _openai_run(openai_bound.tasks, "oc", now, status="spawning", usage=None)
+    _bind_openai(openai_bound, budget_usd=21)
+    _openai_run(openai_bound.tasks, "oc", now, status="spawning", mode="read-only", usage=None)
     assert opencode.build(_openai_spec(spec), {}).argv
-    assert opencode.endpoint_refusal("openai-b") == (
-        "opencode_endpoint_balance_unknown: openai-b estimated credit could not be read"
-    )
+    assert opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec)) is None
+    writer = _openai_spec(spec, mode="workspace-write")
+    assert opencode.endpoint_refusal("openai-b", spec=writer).startswith("opencode_endpoint_below_floor:")
     assert opencode.endpoint_refusal("openai-a") is None
     (openai_bound.tasks / "oc.json").unlink()
+    _bind_openai(openai_bound)
 
     # 1M uncached ($2) + 1M cached ($0.10) + 200k output+reasoning ($2) = $4.10 per run; 48 runs = $196.80 spent of $200.
     for index in range(48):
@@ -2010,3 +2014,51 @@ def test_api_refuses_a_mismatched_endpoint_before_reading_its_key(endpoint, spec
         monkeypatch.setattr(opencode, getter, lambda *_: pytest.fail("read an account before validating its route"))
     run = _gemini_spec(spec) if endpoint == "gemini-a" else _openai_spec(spec, "b")
     assert "model_refused" in opencode.endpoint_refusal(endpoint, spec=run)
+
+
+def test_two_funded_preflights_cannot_both_reserve_the_last_review(spec, openai_bound, monkeypatch):
+    """Both starts passed the early check before either published its creation hold."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from threading import Barrier
+
+    from lu_machinery.dispatcher import host_admission
+
+    decision = SimpleNamespace(admitted=True, thresholds=None, meter_telemetry=None, meter_effective_cap=None,
+                               to_record=lambda **_: {})
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_, **kw: decision)
+    _bind_openai(openai_bound, budget_usd=13)
+    first, second = (_openai_spec(spec, task_id=name) for name in ("first", "second"))
+    for reader in (first, second):
+        assert opencode.endpoint_refusal("openai-b", spec=reader) is None
+
+    def reserve(reader):
+        return host_admission.reserve(reader.task_id, reader.mode, decision, agent=reader.agent,
+                                      disk_guard=lambda: False, spec=reader)
+
+    start = Barrier(2, timeout=10)
+    decided = Barrier(2, timeout=10)
+
+    def try_start(reader):
+        with ExitStack() as live:
+            start.wait()
+            try:
+                live.enter_context(reserve(reader))
+            except ValueError as exc:
+                result = str(exc).split(":")[0]
+            else:
+                result = "admitted"
+            decided.wait()  # keep every admitted hold live until both decisions have been made
+            return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(try_start, (first, second))) == ["admitted", "opencode_endpoint_below_floor"]
+    with reserve(second):  # the winning hold was abandoned before launch
+        assert opencode.build(second, {}).argv
+
+
+def test_sol_review_format_retry_cannot_replace_the_original_usage():
+    """A second billed invocation would replace the review's first token report."""
+    record = dict(schema_version=2, require_review_verdict=True, review_profile="code", agent="opencode",
+                  provider="openai-b")
+    assert worker._format_correction(record, "VERDICT: CHANGES_REQUESTED", 0) is None

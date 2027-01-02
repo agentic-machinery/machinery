@@ -271,7 +271,7 @@ def test_only_the_automatic_choice_offers_the_api_credit():
 
 
 @pytest.mark.parametrize(("credit", "chosen"), [
-    ((4.99, 90.0), API_B), ((None, 5.0), API_B), ((4.99, None), None), ((None, None), None),
+    ((4.99, 90.0), API_B), ((None, 13.0), API_B), ((5.0, 12.99), None), ((4.99, None), None), ((None, None), None),
 ])
 def test_an_account_without_known_credit_is_not_offered(credit, chosen):
     """Defect class: a review is offered on an account whose credit is used up or unknown, where the same key bills

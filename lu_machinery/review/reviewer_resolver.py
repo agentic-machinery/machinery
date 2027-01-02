@@ -1653,7 +1653,9 @@ def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
         return None
     rows = (inputs.routing_snapshot or {}).get("gemini_api_credit")
     row = rows.get(GEMINI_ENDPOINTS.get(provider)) if isinstance(rows, Mapping) else None
-    return credit_floor_refusal(provider, row if isinstance(row, Mapping) else {}, GEMINI_DISPATCH_FLOOR_USD)
+    return credit_floor_refusal(
+        provider, row if isinstance(row, Mapping) else {}, GEMINI_DISPATCH_FLOOR_USD, mode="read-only",
+    )
 
 
 def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:

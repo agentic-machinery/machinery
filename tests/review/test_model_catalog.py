@@ -1237,6 +1237,12 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 "kube-dojo/kube-dojo.github.io": ["src/content/docs/**", "src/data/daily/**"],
             }
             expected["review_scheduler"]["lesson_content_paths"] = live["review_scheduler"]["lesson_content_paths"]
+            # #4308 changes only Sol's API role note in this frozen model entry.
+            sol = expected["models"]["gpt-6.2-sol"]
+            sol["notes"] = sol["notes"].replace(
+                "refuses; not eligible for review of record, advice or driving until a measured canary.",
+                "refuses. On those endpoints Sol can review and advise in read-only mode only and cannot drive (#4308).",
+            )
         assert value == expected, f"current surface differs: {surface}"
 
 

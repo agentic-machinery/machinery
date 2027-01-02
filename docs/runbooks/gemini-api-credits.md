@@ -68,7 +68,7 @@ The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its autom
   its plan. A pool that is only ahead of its even line has room and is used first. That covers every account this
   host is signed in to. An unhealthy or rate-limited AGY route, an unknown or old reading, a week that has reset and a
   dollar estimate are not a spent pool, and an old snapshot does not prove a plan's hold;
-- the account's credit estimate is known and at least USD 5;
+- the account has enough known credit for a read-only reserve plus the USD 5 floor;
 - the change's repository is public, and the change does not touch this route's own code.
 
 Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays,
@@ -130,15 +130,18 @@ An account without an entry, or with an unreadable or loose key file, refuses wi
 estimate: `budget_usd` minus the priced token usage of that endpoint's runs started since `observed_at`. Prices
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
-when the account is unbound (`binding_unavailable`), when any of its runs has no usage
+when the account is unbound (`binding_unavailable`), when any settled run lacks complete usage
 (`incomplete_estimate`; only a `done` run's usage is complete, because OpenCode reports a step's
 tokens when the step finishes, and a provider failure that a merged pull request settled as `done`
 stays unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
 snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
-A run's own just-created record does not count against its spawn check.
+Each live run without usage holds USD 8 for reading or USD 30 for writing, as configured by
+`credit_estimates.reserve_usd` in `model_prices.yaml`. The hold reduces available credit until
+settlement replaces it with priced usage. It adds nothing to reported spend.
 
 Admission and spawn both refuse an endpoint whose estimate is unknown
-(`opencode_endpoint_balance_unknown`) or below USD 5 (`opencode_endpoint_below_floor`). When the
+(`opencode_endpoint_balance_unknown`) or would fall below USD 5 after reserving for the new run
+(`opencode_endpoint_below_floor`). The spawn check counts its own reserve once. When the
 credits run out the same key bills the paid balance, so the key alone never shows that credit is
 available. The owner's per-project monthly spend cap stays the backstop; Google applies it with
 about ten minutes' billing delay.

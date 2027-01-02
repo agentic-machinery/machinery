@@ -41,8 +41,9 @@ catalog) can spend those credits through OpenCode's built-in `openai` provider (
   refuse any symlink inside the read-only checkout that resolves outside the worktree or loops
   (`openai_api_workspace_symlink_escape`), model tools (`read`, `grep`, `glob`) cannot reach the
   mounted key file while OpenCode's config loader resolves `{file:...}` at startup.
-- Not eligible for review of record, advice or driving until a measured canary (separate decision).
-  Any review, advisory or driving typing is refused (`openai_api_role_refused`).
+- Sol can review and advise in `--mode read-only`. A write run takes author work only. Both modes
+  refuse driving (`openai_api_role_refused`). The resolver and verdict recorder still require independent
+  evidence of the served model before this route can supply a review of record.
 - The binding and key files exist only on the main host, so dispatch never places an OpenAI API
   run on a peer, whether `--provider` names it or the configured default endpoint does.
 - The run's OpenCode config enables only the `openai` provider, declares the pinned model entry on
@@ -121,5 +122,14 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
   `codex:a:api_credit`.
 - Monitor's `credit_pools` (`pool_pace.yaml` + `api_credit_cycle_spends`) attributes settled
   `openai-a` spend to `codex:a:api_credit` and settled `openai-b` spend to `codex:b:api_credit`.
-- Admission and spawn both refuse when the estimated remaining credit is unknown
-  (`opencode_endpoint_balance_unknown`) or below USD 5 (`opencode_endpoint_below_floor`).
+- Each live job without usage reserves USD 8 for reading or USD 30 for writing. The settings are
+  `credit_estimates.reserve_usd` in `model_prices.yaml`. The largest observed Sol runs over five days
+  cost USD 5.30 and USD 21 respectively. Each reserve leaves over 40% headroom even if all jobs reach
+  those highs together. These estimates cannot cap the cost of an individual provider request.
+- Admission and launch require at least USD 5 left after settled spend and all reserves, including the
+  new job's own reserve. For example, one writer and two readers need USD 51 before any of them starts.
+  Settlement replaces the reserve with priced usage. Only settled spend counts toward Monitor pace.
+- Unknown credit (`opencode_endpoint_balance_unknown`) and insufficient credit
+  (`opencode_endpoint_below_floor`) both stop dispatch. Unreadable records, unpriced settlements and
+  runs spanning the billing observation keep the balance unknown. Refresh the binding only once all
+  jobs on the account have settled and Billing has caught up.

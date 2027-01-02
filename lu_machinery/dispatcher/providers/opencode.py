@@ -59,7 +59,7 @@ _CONFIG_TIMEOUT_S = 60.0
 # plan account, so its monthly Gemini API credits pay for the run. One endpoint per account, never pooled.
 # OpenCode's built-in ``google`` provider (@ai-sdk/google) serves the model with tools; its reasoning
 # variants are low, medium and high (the SDK has no xhigh). A write run is author work only; a read-only run may
-# read or advise, and its key stays with the host relay (``gemini_api_relay``). No review of record.
+# read, advise or review, and its key stays with the host relay (``gemini_api_relay``).
 GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
 _GEMINI_PROVIDER = "google"
 _GEMINI_AGENT = "build"
@@ -77,7 +77,7 @@ _GOOGLE_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_A
 # Codex CLI refuses (codex_byok_restricted_by_api_credit_promo). One endpoint per account, never pooled.
 # OpenCode's built-in ``openai`` provider (@ai-sdk/openai) serves the model with tools and reasoning
 # variants (medium, high); an explicit model definition lets OpenCode 1.19.6 serve gpt-6.2-sol.
-# Not a review-of-record, advisory or driving seat until a measured canary (separate decision).
+# Sol reviews and advises in read-only mode only. No driving.
 OPENAI_ENDPOINTS = {"openai-a": "a", "openai-b": "b"}
 OPENAI_CREDIT_POOLS = {"openai-a": "codex:a:api_credit", "openai-b": "codex:b:api_credit"}
 _OPENAI_PROVIDER = "openai"
@@ -387,43 +387,41 @@ def _api_spec(model: str) -> dict[str, Any]:
     return dict(load_model_catalog()["models"][model]["opencode_api"])
 
 
-def _gemini_role_refusal(spec: TaskSpec) -> str | None:
-    """A write run is author work only; a read-only run reads, advises or reviews; no run drives or changes model."""
+def _api_role_refusal(spec: TaskSpec, label: str) -> str | None:
+    """A write run is author work only. Neither credit route takes driving."""
     roles = _dispatch_roles_for_spec(spec)
+    provider = label.lower()
     if "driving" in roles:
-        return "gemini_api_role_refused: the Gemini API route takes no driving"
+        return f"{provider}_api_role_refused: the {label} API route takes no driving"
     if spec.mode not in ("read-only", "workspace-write"):
-        return "gemini_api_mode_refused: the Gemini API route supports read-only and workspace-write modes only"
+        return f"{provider}_api_mode_refused: the {label} API route supports read-only and workspace-write modes only"
     if roles & {"advice", "review"} and spec.mode != "read-only":
-        return "gemini_api_role_refused: the Gemini API route advises and reviews in read-only mode only"
+        return f"{provider}_api_role_refused: the {label} API route advises and reviews in read-only mode only"
     return None
 
 
-def _openai_role_refusal(spec: TaskSpec) -> str | None:
-    """Admit only supported OpenAI models in read-only or workspace-write, never review of record, advice or driving."""
-    roles = _dispatch_roles_for_spec(spec)
-    if roles & {"review", "advice", "driving"}:
-        return (
-            "openai_api_role_refused: the OpenAI API route is not eligible for review of record, "
-            "advice or driving"
-        )
-    if spec.mode not in ("read-only", "workspace-write"):
-        return "openai_api_mode_refused: the OpenAI API route supports read-only and workspace-write modes only"
-    return None
+def credit_floor_refusal(selected: str, reading: Mapping[str, Any], floor: Decimal, *, mode: str) -> str | None:
+    """The reading already accounts for other live runs. Include the incoming run exactly once."""
+    from lu_machinery.fleet.prepaid_status import load_model_prices
 
-
-def credit_floor_refusal(selected: str, reading: Mapping[str, Any], floor: Decimal) -> str | None:
     remaining = reading.get("estimated_remaining_usd")
     if type(remaining) is not float or not math.isfinite(remaining):
         return f"opencode_endpoint_balance_unknown: {selected} estimated credit could not be read"
     if remaining < floor:
         return (f"opencode_endpoint_below_floor: {selected} estimated credit ${remaining:.2f} is below the "
                 f"${floor:.2f} floor")
+    try:
+        reserve = load_model_prices().reserve_usd[mode]
+    except (OSError, ValueError, KeyError):
+        return f"opencode_endpoint_balance_unknown: {selected} reserve could not be read"
+    if Decimal(str(remaining)) < floor + reserve:
+        return (f"opencode_endpoint_below_floor: {selected} estimated credit ${remaining:.2f} cannot cover "
+                f"the ${reserve:.2f} reserve and ${floor:.2f} floor")
     return None
 
 
 def gemini_credit_refusal(
-    selected: str, environ: Mapping[str, str] | None = None, *, launching_task_id: str | None = None,
+    selected: str, environ: Mapping[str, str] | None = None, *, mode: str, launching_task_id: str | None = None,
 ) -> str | None:
     """Refuse unless the account's estimated credit left is known and at least the floor.
 
@@ -439,11 +437,11 @@ def gemini_credit_refusal(
                                              launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
-    return credit_floor_refusal(selected, reading, GEMINI_DISPATCH_FLOOR_USD)
+    return credit_floor_refusal(selected, reading, GEMINI_DISPATCH_FLOOR_USD, mode=mode)
 
 
 def openai_credit_refusal(
-    selected: str, environ: Mapping[str, str] | None = None, *, launching_task_id: str | None = None,
+    selected: str, environ: Mapping[str, str] | None = None, *, mode: str, launching_task_id: str | None = None,
 ) -> str | None:
     """Refuse unless the OpenAI account's estimated credit left is known and at least the floor."""
     from lu_machinery.common.task_store_paths import tasks_dir
@@ -455,7 +453,7 @@ def openai_credit_refusal(
                                              launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
-    return credit_floor_refusal(selected, reading, OPENAI_DISPATCH_FLOOR_USD)
+    return credit_floor_refusal(selected, reading, OPENAI_DISPATCH_FLOOR_USD, mode=mode)
 
 
 class OpenCodeEffortRefused(ValueError):
@@ -819,7 +817,7 @@ def endpoint_refusal(
     except ValueError as exc:
         return str(exc)
     if model_id is not None and is_openai_endpoint(selected):
-        if spec is not None and (refusal := _openai_role_refusal(spec)):
+        if spec is not None and (refusal := _api_role_refusal(spec, "OpenAI")):
             return refusal
         try:
             binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
@@ -844,9 +842,9 @@ def endpoint_refusal(
         resolved = _resolved_config(env or {}, json.dumps(_openai_config_dict(route), separators=(",", ":")))
         if conflict := _config_conflict(resolved, _OPENAI_PROVIDER, _openai_provider_block(model_id), route):
             return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
-        return openai_credit_refusal(selected)
+        return openai_credit_refusal(selected, mode=spec.mode if spec is not None else "workspace-write")
     if model_id is not None and is_gemini_endpoint(selected):
-        if spec is not None and (refusal := _gemini_role_refusal(spec)):
+        if spec is not None and (refusal := _api_role_refusal(spec, "Gemini")):
             return refusal
         try:
             binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
@@ -870,7 +868,7 @@ def endpoint_refusal(
         resolved = _resolved_config(env or {}, json.dumps(_gemini_config_dict(route), separators=(",", ":")))
         if conflict := _config_conflict(resolved, _GEMINI_PROVIDER, _gemini_provider_block(route), route):
             return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
-        return gemini_credit_refusal(selected)
+        return gemini_credit_refusal(selected, mode=spec.mode if spec is not None else "workspace-write")
 
     from lu_machinery.api import subscription_usage as usage
     from lu_machinery.config_layer.loader import read_runtime_yaml
@@ -1122,8 +1120,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         return _savant_build(spec, env)
     openai_route = is_openai_endpoint(selected)
     model_id = _api_model(selected, spec) if openai_route or is_gemini_endpoint(selected) else None
-    if openai_route and (refusal := _openai_role_refusal(spec)
-                         or openai_credit_refusal(selected, launching_task_id=spec.task_id)):
+    if openai_route and (refusal := _api_role_refusal(spec, "OpenAI")
+                         or openai_credit_refusal(selected, mode=spec.mode, launching_task_id=spec.task_id)):
         raise ValueError(refusal)
     variant = _endpoint_variant(selected, spec.effort, model=model_id)
     config = _openrouter_config_dict() if selected == "openrouter" else {}
@@ -1137,7 +1135,9 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     child_env = env.copy()
     probe_config: dict[str, object] | None = None
     if model_id is not None and is_gemini_endpoint(selected):
-        if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
+        if refusal := _api_role_refusal(spec, "Gemini") or gemini_credit_refusal(
+            selected, mode=spec.mode, launching_task_id=spec.task_id,
+        ):
             raise ValueError(refusal)
         binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
         key = read_gemini_api_key(binding.key_file)
