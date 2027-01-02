@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
+from lu_machinery.ci import coverage_diff
 from lu_machinery.ci.coverage_diff import main
 
 
@@ -154,6 +156,80 @@ def context_data(tmp_path):
         return path
 
     return write
+
+
+@pytest.mark.parametrize("extra_files", [0, 1200])
+def test_arc_context_map_reads_rows_only_for_affected_files(tmp_path, monkeypatch, extra_files):
+    import coverage
+
+    path = tmp_path / ".coverage"
+    quoted = """scripts/it's "quoted".py"""
+    wanted = [f"scripts/affected_{i}.py" for i in range(extra_files)] + [quoted]
+    unrelated = [f"scripts/unrelated_{i}.py" for i in range(40)]
+    data = coverage.CoverageData(basename=str(path))
+    data.set_context("tests/test_arc.py::test_z|run")
+    data.add_arcs({name: [(-1, 2)] for name in wanted})
+    for phase in ("run", "teardown"):
+        data.set_context(f"tests/test_arc.py::test_a|{phase}")
+        data.add_arcs({quoted: [(-1, 2), (2, -1)]})
+    data.set_context("tests/test_arc.py::test_other")
+    data.add_arcs({name: [(-1, 2)] for name in unrelated} | {quoted: [(-1, 3)]})
+    data.set_context("")
+    data.add_arcs({quoted: [(3, -1)]})
+    data.write()
+
+    read_files = set()
+    connections = []
+    open_readonly = coverage_diff.open_readonly
+
+    def observe_row(cursor, row):
+        read_files.add(row[0])
+        return row
+
+    def observe_connection(filename):
+        connection = open_readonly(filename)
+        connections.append(connection)
+        # Exercise batching on newer SQLite builds with a higher default limit.
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        connection.row_factory = observe_row
+        return connection
+
+    monkeypatch.setattr(coverage_diff, "open_readonly", observe_connection)
+    losses = [{"file": name, "lost_arcs": [[-1, 2]]} for name in wanted]
+    losses[-1]["lost_arcs"].extend([[2, -1], [3, -1], [4, -1]])
+    losses.append({"file": unrelated[0], "lost_arcs": [], "lost_lines": [2]})
+    expected = {(name, -1, 2): ["tests/test_arc.py::test_z"] for name in wanted}
+    expected[(quoted, -1, 2)] = ["tests/test_arc.py::test_a", "tests/test_arc.py::test_z"]
+    expected[(quoted, 2, -1)] = ["tests/test_arc.py::test_a"]
+
+    assert coverage_diff.arc_context_map(path, losses) == expected
+    assert read_files == set(wanted)
+    (connection,) = connections
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
+
+
+def test_arc_context_map_skips_opening_database_without_lost_arcs(tmp_path, monkeypatch):
+    def unexpected_open(filename):
+        pytest.fail("opened coverage data without any lost arcs")
+
+    monkeypatch.setattr(coverage_diff, "open_readonly", unexpected_open)
+    missing = tmp_path / "missing.coverage"
+    assert coverage_diff.arc_context_map(missing, []) == {}
+    assert coverage_diff.arc_context_map(missing, [{"file": "scripts/a.py", "lost_arcs": [], "lost_lines": [1]}]) == {}
+
+
+def test_arc_context_map_closes_database_after_sql_error(tmp_path, monkeypatch):
+    broken = tmp_path / "empty.coverage"
+    broken.touch()
+    connection = coverage_diff.open_readonly(broken)
+    monkeypatch.setattr(coverage_diff, "open_readonly", lambda filename: connection)
+
+    with pytest.raises(ValueError, match=r"empty\.coverage") as error:
+        coverage_diff.arc_context_map(broken, [{"file": "scripts/a.py", "lost_arcs": [[1, -1]]}])
+    assert isinstance(error.value.__cause__, sqlite3.Error)
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
 
 
 def test_lost_identities_name_covering_tests_and_a_restore_set(reports, context_data, tmp_path, capsys):
