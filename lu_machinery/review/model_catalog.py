@@ -1118,18 +1118,28 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             values = candidate.get(field, [])
             if not isinstance(values, list) or not all(isinstance(item, str) and item.strip() for item in values):
                 raise ModelCatalogError(f"review_candidates.{name}.{field} must be a list of strings")
-        by_profile = candidate.get("excluded_author_families_by_profile", {})
-        if not isinstance(by_profile, dict) or not all(
-            profile in REVIEW_SELECTION_PROFILES
-            and isinstance(families, list)
-            and families
-            and all(any(model.get("family") == family for model in models.values()) for family in families)
-            for profile, families in by_profile.items()
-        ):
-            raise ModelCatalogError(
-                f"review_candidates.{name}.excluded_author_families_by_profile must map review profiles to "
-                "non-empty lists of catalog model families"
-            )
+        for profile_map_field in ("excluded_author_families_by_profile", "required_author_families_by_profile"):
+            by_profile = candidate.get(profile_map_field, {})
+            if not isinstance(by_profile, dict) or not all(
+                profile in REVIEW_SELECTION_PROFILES
+                and isinstance(families, list)
+                and families
+                and all(any(model.get("family") == family for model in models.values()) for family in families)
+                for profile, families in by_profile.items()
+            ):
+                raise ModelCatalogError(
+                    f"review_candidates.{name}.{profile_map_field} must map review profiles to "
+                    "non-empty lists of catalog model families"
+                )
+        required_effort = candidate.get("required_effort")
+        if required_effort is not None:
+            if not isinstance(required_effort, str) or required_effort not in VALID_CODEX_EFFORTS:
+                raise ModelCatalogError(f"review_candidates.{name}.required_effort must be a valid effort")
+            offered_efforts = models[model_id].get("efforts")
+            if offered_efforts is not None and required_effort not in offered_efforts:
+                raise ModelCatalogError(
+                    f"review_candidates.{name}.required_effort is not in models.{model_id}.efforts"
+                )
 
     _validate_orchestrator_seats(catalog.get("orchestrator_seats"), models, catalog)
     _validate_review_scheduler(catalog.get("review_scheduler"), models)
@@ -1189,6 +1199,8 @@ def validate_catalog(data: Any) -> dict[str, Any]:
         for route_name, route in (seat.get("routes") or {}).items():
             if offered is not None and route.get("effort") not in offered:
                 raise ModelCatalogError(f"seats.{seat_name}.{route_name} effort is not in models.{seat['model_id']}.efforts")
+            if "required_effort" in route and route["required_effort"] != route.get("effort"):
+                raise ModelCatalogError(f"seats.{seat_name}.{route_name}.required_effort must match route effort")
     _validate_ukrainian_seat_catalog(catalog["models"])
     return catalog
 

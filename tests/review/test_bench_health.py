@@ -29,8 +29,8 @@ CURRENT_SOL = current_sol()
 GROK = "grok-4.7-native"
 DEFAULT_COUNTS = {
     "anthropic": [GROK, "openai_frontier"],
-    # C-10093: Sol never reviews Google-authored code or infra.
-    "google": [GROK, CURRENT_OPUS],
+    # C-10093 / #4322: Sol never reviews Google-authored code or infra; Astra @ medium reviews Google.
+    "google": [GROK, "openai_astra_reviewer", CURRENT_OPUS],
     "openai": [GROK, CURRENT_OPUS],
     "moonshot": [GROK, "openai_frontier", CURRENT_OPUS],
     "zhipu": [GROK, "openai_frontier", CURRENT_OPUS],
@@ -116,8 +116,8 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
         for family in set(AUTHOR_FAMILIES) - {"anthropic", "openai"}:
             grok_seat = [] if family == "xai" else [GROK]  # Moonshot shared only Cursor's harness (#2133)
             own = [] if family == "google" else neon
-            sol = [] if family == "google" else ["openai_frontier"]  # C-10093
-            assert results[family] == [*grok_seat, *sol, CURRENT_OPUS, *own]
+            openai_seat = ["openai_astra_reviewer"] if family == "google" else ["openai_frontier"]  # C-10093, #4322
+            assert results[family] == [*grok_seat, *openai_seat, CURRENT_OPUS, *own]
     if risk == "critical":
         assert set(exclusions["anthropic"]) == set(REVIEW_CANDIDATES) - set(results["anthropic"])
         assert not {"glm-5.3", "composer-2.5", "pool", "pool-xs"} & set(exclusions["anthropic"])
@@ -255,13 +255,17 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
     else:
         assert results == DEFAULT_COUNTS
     # REVIEW-ROTATION-GROK-1127: without Codex, Grok + Neon keep Anthropic at 2 seats (pass).
-    # #3160: Opus has no second seat on AGY, so without Claude only Grok reviews Google-authored work.
-    short = {"google": [GROK]} if route == "claude" else {}
+    # #4322: Google has Astra (Codex) + Opus (Claude) + Grok, so losing either Claude or Codex still leaves 2 seats.
+    short = {}
     assert {family: seats for family, seats in results.items() if len(seats) < 2} == short
     assert main([], routing_snapshot=data) == (1 if short else 0)
-    def reviews(name, family):  # cross-family, and not a catalog author-family exclusion (C-10093)
+    def reviews(name, family):  # cross-family, and not a catalog author-family exclusion/restriction (C-10093, #4322)
         candidate = REVIEW_CANDIDATES[name]
-        return candidate.family != family and ("code", family) not in candidate.excluded_profile_author_families
+        if candidate.family == family or ("code", family) in candidate.excluded_profile_author_families:
+            return False
+        if candidate.required_profile_author_families:
+            return ("code", family) in candidate.required_profile_author_families
+        return True
 
     for finding in _findings(capsys.readouterr()):
         for name in names:
@@ -313,10 +317,9 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
         if route == "claude":
             # Claude's cap drops Opus; non-Claude near_cap leaves native Grok eligible for every
             # non-xai family (1 seat for openai = accepted single seat; 2 seats for other
-            # families; xai keeps openai_frontier only -> 1 < 2 shortfall; google keeps Grok only,
-            # since Sol never reviews Google-authored code (C-10093) -> 1 < 2 shortfall). Moonshot
-            # shared only Cursor's harness with the former Grok route (#2133).
-            counted = {"xai": ["openai_frontier"], "google": [GROK]}
+            # families including google with Grok + Astra (#4322); xai keeps openai_frontier
+            # only -> 1 < 2 shortfall). Moonshot shared only Cursor's harness with the former Grok route (#2133).
+            counted = {"xai": ["openai_frontier"]}
             assert {finding["author_family"] for finding in findings} == set(counted)
             for finding in findings:
                 assert (finding["minimum"], finding["counted_seats"]) == (2, counted[finding["author_family"]])

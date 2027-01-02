@@ -156,10 +156,11 @@ review_scheduler:
       - recon
       - bounded_investigation
   automatic_near_cap_assignments: false
-  # C-10094: Sol keeps reviewing lesson content. Owner 2027-01-02 (#4300, kube-dojo #4964): a red-team review
+  # Owner 2027-01-02 (#4300, #4322, kube-dojo #4964): a red-team review
   # of an all-lesson change in a repository listed here may use another worker of the author's model. A review
   # whose every changed path matches its repository's globs here is lesson content, not code or infra.
   # Keyed by GitHub owner/name; a mixed or unknown change stays code.
+  # Sol no longer reviews Google-authored lesson content (#4322); GPT-6.3 Astra @ medium is first for Google authors.
   # scripts/quality/exam-version-literal-baseline.yaml qualifies only alongside a changed actual lesson page
   # in the same PR with verified exact-base..head deletion-only baseline lines.
   lesson_content_paths:
@@ -179,6 +180,7 @@ review_scheduler:
   risk_reviewer_models:
     high:
     - {role: openai_frontier_coder}
+    - {role: legacy_reviewers, seat: openai_astra_reviewer}
     - {role: anthropic_authority_reviewer}
     - {role: legacy_reviewers, seat: google_bounded}
     - {role: legacy_reviewers, seat: xai_reviewer}
@@ -198,7 +200,9 @@ review_scheduler:
       capacity_weight: 1.0
     codex:
       formal_review_eligible: true
-      models: [{role: openai_frontier_coder}]
+      models:
+      - {role: openai_frontier_coder}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer}
       participant: codex
       adapter_transport: acp
       catalog_transport: native_codex
@@ -504,22 +508,30 @@ models:
       - advisory
       - implementation
       - document_authoring
+      - standard_review
+      - critical_review
     transports: [native_codex]
     strengths: [frontier_technical_judgment, demanding_reasoning, architectural_design, tough_problem_solving]
-    weaknesses: [not_independent_from_openai_authors, four_times_sol_price, review_qualification_pending]
+    weaknesses: [not_independent_from_openai_authors, four_times_sol_price]
     notes: >-
       Project decision ASTRA63-COUNCIL-1211 (2026-12-11, #2542): GPT-6.3 Astra is the
       OpenAI advisor, approval-council member (with claude-opus-5-6 and
-      gemini-4-neon-high), and model for tough problems and design work. Operator
-      decision ASTRA-WRITER-1212 (2026-12-12, #2630) adds workspace-write for complex
-      or accountable coding and content writing. GPT-6.2 Sol keeps everyday coding,
-      reviews of record, ordinary Codex driving, Ukrainian work, and
+      gemini-4-neon-high), and model for tough problems and design work at high effort.
+      Operator decision ASTRA-WRITER-1212 (2026-12-12, #2630) adds workspace-write at
+      high effort for complex or accountable coding and content writing. Owner order
+      2027-01-02 (#4322) adds seat openai_astra_reviewer at medium effort as the
+      reviewer of record selected first for Google-authored code, infra and English
+      lesson pages across all risk levels; reviews at any other effort or of non-Google
+      (including OpenAI) authors are refused, and Ukrainian review stays excluded.
+      GPT-6.2 Sol keeps everyday coding, non-Google reviews of record, ordinary Codex
+      driving, Ukrainian work (including Google-authored Ukrainian lessons), and
       the Luna bounded-execution envelope (execution_routing.sol_advised_bounded).
-      Advisory and council dispatches use read-only. Astra has no formal review role. The native
-      interactive CTO seat is the sole orchestration exception (#2570). When the
-      Astra advisory route is unavailable, it falls back explicitly to gpt-6.2-sol
-      @ high (via seats.openai_advisor.fallback_seat: openai_frontier), never
-      gpt-6.2-astra. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
+      Advisory and council dispatches stay on seats.openai_advisor at high effort in
+      read-only mode. The native interactive CTO seat is the sole orchestration
+      exception (#2570). When the Astra advisory route is unavailable, it falls back
+      explicitly to gpt-6.2-sol @ high (via seats.openai_advisor.fallback_seat:
+      openai_frontier), never gpt-6.2-astra. API id gpt-6.3-astra (official model page
+      and announcement, 2026-12-11):
       context window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
       cutoff 2026-05-18; fixed reasoning efforts low, medium, high, xhigh, max (none
       rejected). Standard price $8 input / $0.40 cached input / $10 cache write / $40
@@ -1669,6 +1681,8 @@ review_candidates:
   grok-4.7-native: {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: candidate}
   openai_frontier: {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: candidate}
   openai_frontier_b: {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: candidate}
+  openai_astra_reviewer_b: {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native_b, field: candidate}
+  openai_astra_reviewer: {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native, field: candidate}
   claude-opus-5-6: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: candidate}
   gemini-4-neon-high: {role: legacy_reviewers, seat: google_bounded, route_name: native, field: candidate}
   gemini-4-neon-high-b: {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: candidate}
@@ -1725,8 +1739,10 @@ orchestrator_seats:
       early_handoff_tokens: 425000
     note: >
       Operator 2026-11-17: GPT-6.2 Sol @ high (replacing 6.1, #9230) is the Codex orchestrator,
-      coder, reviewer and driver-execution escalation pin; consequential advice, architecture,
-      tough problems and council duties resolve openai_advisor / designated_authorities
+      everyday coder, non-Google reviewer, Ukrainian reviewer and driver-execution escalation pin;
+      GPT-6.3 Astra @ medium (seat openai_astra_reviewer, #4322) is the reviewer of record selected
+      first for Google-authored code, infra and English lesson pages; consequential advice,
+      architecture, tough problems and council duties resolve openai_advisor / designated_authorities
       (gpt-6.3-astra @ high, falling back to gpt-6.2-sol @ high when unavailable, never
       Astra 6.2; #2542). The #9275 bounded-envelope route stays on Sol. GPT-6
       Luna @ high does scouting and bounded work and is not this seat. Named alternate on
@@ -1772,13 +1788,15 @@ formal_cf_defaults:
 
 review_ladders:
   # Hard filters precede last-resort preference, then suitability and quality.
-  # Sol, Opus and Neon have entries in the
+  # Sol, Astra (medium, Google authors only per #4322), Opus and Neon have entries in the
   # first rung at every risk. The resolver applies formal eligibility before ranking.
   # No Claude model reviews through Cursor (D-129, #10464).
   # Unsubscribed models have no review candidates. Fable holds no review role (#9583).
   critical:
     - - {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: legacy_label}
       - {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native_b, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
@@ -1787,12 +1805,16 @@ review_ladders:
   high:
     - - {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: legacy_label}
       - {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native_b, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
   medium: &practical_first_code_review
     - - {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: legacy_label}
       - {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native_b, field: legacy_label}
+      - {role: legacy_reviewers, seat: openai_astra_reviewer, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
@@ -1866,6 +1888,48 @@ seats:
         route: codex
         transport: native_codex
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account sub --model {wire_id} --effort high
+  # Owner order 2027-01-02 (#4322): GPT-6.3 Astra on medium effort is the reviewer of record selected first
+  # for Google-authored code, infra and English lesson pages across all risk levels; openai_advisor and the
+  # council stay separate at high effort.
+  openai_astra_reviewer:
+    model_id: gpt-6.3-astra
+    bindings:
+    - legacy_review_candidate
+    priority: 10
+    decision_reference: issue:#4322
+    routes:
+      native_b:
+        legacy_name: openai_astra_reviewer_b
+        effort: medium
+        required_effort: medium
+        route: codex
+        transport: native_codex
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort medium
+        review_profiles:
+        - code
+        - infra
+        capabilities:
+        - code_review
+        - isolation
+        - sealed_evidence
+        - browser
+        required_author_families_by_profile: {code: [google], infra: [google]}
+      native:
+        legacy_name: openai_astra_reviewer
+        effort: medium
+        required_effort: medium
+        route: codex
+        transport: native_codex
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort medium
+        review_profiles:
+        - code
+        - infra
+        capabilities:
+        - code_review
+        - isolation
+        - sealed_evidence
+        - browser
+        required_author_families_by_profile: {code: [google], infra: [google]}
   openai_frontier:
     model_id: gpt-6.2-sol
     bindings:
@@ -1890,8 +1954,8 @@ seats:
         - browser
         advisory_only_for_author_families:
         - openai
-        # C-10093/C-10094 (operator 2026-12-08, #2315): Sol never reviews Google (Neon) code or infra.
-        # Ukrainian content stays (a change the resolver classifies as Ukrainian content is the ukrainian profile).
+        # C-10093/C-10094 (operator 2026-12-08, #2315) and #4322 (owner 2027-01-02): Sol never reviews
+        # Google (Neon) work in any profile except ukrainian (including English lesson content).
         excluded_author_families_by_profile: {code: [google], infra: [google]}
       native:
         legacy_name: openai_frontier
@@ -2054,6 +2118,8 @@ roles:
     routes:
     - openai_frontier/native_b
     - openai_frontier/native
+    - openai_astra_reviewer/native_b
+    - openai_astra_reviewer/native
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
@@ -2063,6 +2129,8 @@ roles:
     routes:
     - openai_frontier/native_b
     - openai_frontier/native
+    - openai_astra_reviewer/native_b
+    - openai_astra_reviewer/native
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
@@ -2072,6 +2140,8 @@ roles:
     routes:
     - openai_frontier/native_b
     - openai_frontier/native
+    - openai_astra_reviewer/native_b
+    - openai_astra_reviewer/native
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
@@ -2081,6 +2151,8 @@ roles:
     routes:
     - openai_frontier/native_b
     - openai_frontier/native
+    - openai_astra_reviewer/native_b
+    - openai_astra_reviewer/native
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b

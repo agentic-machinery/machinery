@@ -84,7 +84,8 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     assert resolution["branch_facts"]["existing_families"] == ["anthropic", "google"]
     assert resolution["branch_facts"]["subject_seats"] == ["codex"]
     assert resolution["resolved_risk"] == "critical"
-    assert all(row["concrete_model"] != "gpt-6.3-astra" for row in resolution["trace"])
+    astra_rows = [row for row in resolution["trace"] if row["concrete_model"] == "gpt-6.3-astra"]
+    assert all(row["status"] == "excluded" for row in astra_rows)
     seat = resolution["selected"]
     assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
     assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
@@ -1074,7 +1075,7 @@ def test_packaged_opus_5_6_admits_working_roles_and_native_efforts(monkeypatch, 
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "a5896adf4248b202b303e16b797f038a6094c97bd2be166b177d6c8929ea8b43",
+    "v2-baseline.json.gz": "112e2e5ec1e37994fa710d84e5b8b9798c4e65dbf739b74af46ef553f1d02a11",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1208,41 +1209,6 @@ def assert_frozen_surfaces(actual, *, surfaces):
         expected = deepcopy(CURRENT_BASELINE[surface])
         if surface == "catalog":
             _pop_advisory_roles(value)
-            # The pinned fixture predates these dispatcher additions.
-            # Overlay just those fields and never replace a frozen value.
-            live = load_model_catalog()
-            for lane in ("agy_turn", "claude_advised", "lexical_review"):
-                assert lane not in expected["execution_routing"]
-                expected["execution_routing"][lane] = live["execution_routing"][lane]
-            # Compare the new execution defaults against the pre-S04 behavior.
-            additions = {
-                "intake_triage": {"model_id": live["seats"]["mechanical_worker"]["model_id"]},
-                "codex_transport_health": {"model_id": live["seats"]["openai_frontier"]["model_id"], "effort": "medium"},
-                "release_takeover": {"effort": "high"},
-                "planted_defects": {"effort": "high"},
-            }
-            assert additions.keys().isdisjoint(expected["execution_routing"])
-            expected["execution_routing"].update(additions)
-            # #3980 adds one model and changes no other entry.
-            assert "xai-grok5" not in expected["models"]
-            expected["models"]["xai-grok5"] = {
-                key: field for key, field in live["models"]["xai-grok5"].items()
-                if key not in {"observed_name", "routing_wire_ids"}}
-            for seat in ("google_api_credit", "openai_frontier"):
-                model = live["seats"][seat]["model_id"]
-                assert "opencode_api" not in expected["models"][model]
-                expected["models"][model]["opencode_api"] = live["models"][model]["opencode_api"]
-            # #4300 widens KubeDojo's lesson_content_paths with lesson records and lab proofs.
-            assert expected["review_scheduler"]["lesson_content_paths"] == {
-                "kube-dojo/kube-dojo.github.io": ["src/content/docs/**", "src/data/daily/**"],
-            }
-            expected["review_scheduler"]["lesson_content_paths"] = live["review_scheduler"]["lesson_content_paths"]
-            # #4308 changes only Sol's API role note in this frozen model entry.
-            sol = expected["models"]["gpt-6.2-sol"]
-            sol["notes"] = sol["notes"].replace(
-                "refuses; not eligible for review of record, advice or driving until a measured canary.",
-                "refuses. On those endpoints Sol can review and advise in read-only mode only and cannot drive (#4308).",
-            )
         assert value == expected, f"current surface differs: {surface}"
 
 

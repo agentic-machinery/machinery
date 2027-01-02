@@ -126,10 +126,14 @@ worker_resource_policy: |
   for complex or accountable non-security code and content writing (#2630),
   and for read-only advisory, council and design work (#2542). Advisory
   and council work fall back to gpt-6.2-sol at high when Astra is unavailable.
+  Use gpt-6.3-astra at medium effort (seat openai_astra_reviewer, both Codex
+  accounts) as the reviewer of record selected first for Google-authored code,
+  infra and English lesson pages across all risk levels (#4322).
   In Machinery, only gpt-6.3-astra at high writes concurrency, launcher and
   security code (#2699). For security tooling in other repositories, use
   Opus 5.6, Sol 6.2 or Neon High.
-  Use gpt-6.2-sol at high for destructive cleanup, eligible reviews and drivers.
+  Use gpt-6.2-sol at high for destructive cleanup, eligible non-Google and
+  Ukrainian reviews, and drivers (Sol never reviews Google authors except Ukrainian).
   Terra has no driver, orchestration, formal-review, critique, designated-approval
   or Ukrainian-content judgment authority. Give it a complete bounded brief,
   owned paths and verification command; it returns blockers to its lead.
