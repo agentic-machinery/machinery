@@ -1153,8 +1153,9 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
         child_env["OPENCODE_AUTH_CONTENT"] = "{}"
         # A fixed title skips the first-turn title request, whose usage never reaches the step events. The
-        # build agent is pinned, so its effective permissions are the ones checked below.
-        argv += ["--title", "Gemini API run", "--agent", _GEMINI_AGENT]
+        # build agent is pinned, so its effective permissions are the ones checked below. INFO logs on stderr
+        # prove every stream attempt and error cause so failed runs can be bounded without silent drops.
+        argv += ["--title", "Gemini API run", "--agent", _GEMINI_AGENT, "--print-logs", "--log-level", "INFO"]
     elif openai_route:
         binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
         key = _openai_api_key(binding)
@@ -1173,7 +1174,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved OpenAI key cannot
         # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
         child_env["OPENCODE_AUTH_CONTENT"] = "{}"
-        argv += ["--title", "OpenAI API run", "--agent", _GEMINI_AGENT]
+        argv += ["--title", "OpenAI API run", "--agent", _GEMINI_AGENT, "--print-logs", "--log-level", "INFO"]
     if spec.mode == "workspace-write":
         argv.append("--auto")
         # A pinned endpoint can select a different model from the task's requested model.
@@ -1241,18 +1242,48 @@ def _sum_tokens(total: Any, step: Any) -> Any:
     return step
 
 
+_OPENCODE_STREAM_ATTEMPT_RE = re.compile(
+    r"^timestamp=\S+\s+level=INFO\s+run=(\S+)\s+message=stream(?:\s|$)"
+)
+_OPENCODE_STREAM_ERROR_RE = re.compile(
+    r'^timestamp=\S+\s+level=ERROR\s+run=(\S+)\s+message="stream error"(?:\s|$)'
+)
+_OPENCODE_SESSION_ID_RE = re.compile(r"(?:^|\s)session\.id=(\S+)")
+_OPENCODE_HTTP_ERROR_RE = re.compile(r'(?:^|\s)error\.error="AI_APICallError:')
+
+
 @dataclass(frozen=True)
 class StreamAccounting:
-    """Per-step token accounting extracted from one OpenCode JSONL stdout stream."""
+    """Per-step and per-attempt token accounting extracted from one OpenCode run's stdout and stderr."""
 
     measured_steps: tuple[dict[str, Any], ...]
     usage: dict[str, Any] | None
     started_steps: int
     finished_steps: int
     unmeasured_finish_steps: int
-    unmeasured_requests: int
+    stream_attempts: int
+    http_stream_errors: int
+    non_http_stream_errors: int
+    stderr_proven: bool
+    unmeasured_requests: int | None
     truncated_json_lines: int
     saw_error: bool
+    single_stdout_session: bool
+    terminal_429: bool
+
+
+def _is_terminal_429_error_event(event: Mapping[str, Any]) -> bool:
+    """Whether one OpenCode stdout JSONL event is an ``APIError`` reporting HTTP 429."""
+    if event.get("type") != "error":
+        return False
+    err = event.get("error")
+    if not isinstance(err, dict) or err.get("name") != "APIError":
+        return False
+    data = err.get("data")
+    if not isinstance(data, dict):
+        return False
+    status_code = data.get("statusCode")
+    return type(status_code) is int and status_code == 429
 
 
 def _is_measured_token_map(tokens: object) -> bool:
@@ -1274,17 +1305,47 @@ def _is_measured_token_map(tokens: object) -> bool:
     return sum(counts) > 0
 
 
+def _parse_stderr_stream_log(stderr: str) -> tuple[int, int, int, set[str], set[str], bool]:
+    """Count OpenCode ``--print-logs --log-level INFO`` stream attempts and stream error causes on stderr."""
+    attempts = http_errors = non_http_errors = 0
+    run_ids: set[str] = set()
+    session_ids: set[str] = set()
+    missing_session_id = False
+    for line in stderr.splitlines():
+        if match := _OPENCODE_STREAM_ATTEMPT_RE.match(line):
+            attempts += 1
+            run_ids.add(match.group(1))
+            if sid := _OPENCODE_SESSION_ID_RE.search(line):
+                session_ids.add(sid.group(1))
+            else:
+                missing_session_id = True
+        elif match := _OPENCODE_STREAM_ERROR_RE.match(line):
+            run_ids.add(match.group(1))
+            if sid := _OPENCODE_SESSION_ID_RE.search(line):
+                session_ids.add(sid.group(1))
+            else:
+                missing_session_id = True
+            if _OPENCODE_HTTP_ERROR_RE.search(line):
+                http_errors += 1
+            else:
+                non_http_errors += 1
+    return attempts, http_errors, non_http_errors, run_ids, session_ids, missing_session_id
+
+
 def parse_stream_accounting(
     stdout: str,
     stderr: str = "",
     returncode: int = 0,
     final_text: str | None = None,
 ) -> tuple[ParsedResult, StreamAccounting]:
-    """Parse one OpenCode JSONL stdout stream and return both ``ParsedResult`` and step accounting.
+    """Parse one OpenCode run's stdout JSONL and ``--print-logs --log-level INFO`` stderr log.
 
-    Counts unmatched ``step_start`` events (mid-stream drops/retries) and missing/all-zero
-    ``step_finish`` token maps (truncated streams) as unmeasured requests, plus one pre-stream
-    failure when the stream errored or exited non-zero without an unmatched ``step_start``.
+    Every ``message=stream`` attempt on stderr that neither completed with non-zero ``step_finish``
+    tokens nor failed with an HTTP error response (``AI_APICallError:``) is counted as an unmeasured
+    request, alongside unmatched ``step_start`` events, missing/all-zero ``step_finish`` maps, and
+    non-HTTP stream errors (such as pre-output ``ECONNRESET`` resets). When ``--print-logs`` stderr
+    evidence is absent or inconsistent, ``unmeasured_requests`` stays ``None`` for failed runs so
+    the credit meter fails closed (except under the time-bounded legacy pre-repair 429 audit).
     """
     text, chunks, usage, reason = None, [], None, None
     measured_steps: list[dict[str, Any]] = []
@@ -1292,7 +1353,10 @@ def parse_stream_accounting(
     finished_steps = 0
     unmeasured_finish_steps = 0
     truncated_json_lines = 0
+    error_events = 0
     saw_error = False
+    last_event: dict[str, Any] | None = None
+    stdout_sessions: set[str] = set()
     error = f"opencode exited with code {returncode}" if returncode else None
     for line in jsonl_lines(stdout):
         try:
@@ -1303,11 +1367,16 @@ def parse_stream_accounting(
             continue
         if not isinstance(event, dict):
             continue
+        last_event = event
+        sid = event.get("sessionID")
+        if isinstance(sid, str) and sid:
+            stdout_sessions.add(sid)
         kind = event.get("type")
         part = event.get("part") or {}
         if not isinstance(part, dict):
             part = {}
         if kind == "error" or event.get("error") is not None:
+            error_events += 1
             saw_error = True
             error = error or "opencode terminal error"
         if kind == "text" and isinstance(part.get("text"), str):
@@ -1340,10 +1409,54 @@ def parse_stream_accounting(
         error = error or "opencode incomplete terminal outcome"
     final_error = error or (None if text else "opencode missing final response")
     dropped_starts = max(0, started_steps - finished_steps)
-    pre_stream_failure = 1 if (saw_error or returncode != 0) and dropped_starts == 0 else 0
-    unmeasured_requests = dropped_starts + unmeasured_finish_steps + pre_stream_failure
+    stdout_unmeasured = dropped_starts + unmeasured_finish_steps
+    attempts, http_errors, non_http_errors, run_ids, stderr_sessions, missing_sid = _parse_stderr_stream_log(stderr)
+    single_stdout_session = len(stdout_sessions) <= 1
+    sessions_consistent = (
+        single_stdout_session
+        and not missing_sid
+        and len(stderr_sessions) == 1
+        and (not stdout_sessions or stderr_sessions == stdout_sessions)
+    )
+    stderr_proven = (
+        attempts > 0
+        and len(run_ids) == 1
+        and sessions_consistent
+        and truncated_json_lines == 0
+        and started_steps >= finished_steps
+        and attempts >= started_steps
+        and attempts >= len(measured_steps) + http_errors
+    )
+    unmeasured_requests: int | None
+    if stderr_proven:
+        stderr_unmeasured = attempts - len(measured_steps) - http_errors
+        unmeasured_paid = max(stderr_unmeasured, stdout_unmeasured, non_http_errors)
+        if final_error is not None:
+            unmeasured_requests = max(
+                unmeasured_paid,
+                1 if (saw_error or returncode != 0 or http_errors > 0) else 0,
+            )
+        else:
+            unmeasured_requests = unmeasured_paid
+    elif final_error is None:
+        # Without proven --print-logs stderr, still fail closed on a done run if stdout shows
+        # dropped/zero/truncated steps or if --print-logs stderr was present yet inconsistent.
+        if stdout_unmeasured > 0:
+            unmeasured_requests = stdout_unmeasured
+        elif truncated_json_lines > 0 or attempts > 0 or http_errors > 0 or non_http_errors > 0:
+            unmeasured_requests = max(1, non_http_errors)
+        else:
+            unmeasured_requests = None
+    else:
+        # Failed runs without proven --print-logs stderr keep unmeasured_requests=None so
+        # prepaid_status refuses them (except under the time-bounded legacy pre-repair 429 audit).
+        unmeasured_requests = None
     step_usage: list[dict[str, Any]] = list(measured_steps)
-    if (final_error is not None or unmeasured_requests > 0) and (step_usage or unmeasured_requests > 0):
+    if (
+        unmeasured_requests is not None
+        and (final_error is not None or unmeasured_requests > 0)
+        and (step_usage or unmeasured_requests > 0)
+    ):
         step_usage.append({"unmeasured_requests": unmeasured_requests})
     parsed = ParsedResult(
         text or None,
@@ -1351,15 +1464,26 @@ def parse_stream_accounting(
         final_error,
         step_usage=tuple(step_usage) if step_usage else None,
     )
+    terminal_429 = (
+        error_events == 1
+        and last_event is not None
+        and _is_terminal_429_error_event(last_event)
+    )
     accounting = StreamAccounting(
         measured_steps=tuple(measured_steps),
         usage=usage,
         started_steps=started_steps,
         finished_steps=finished_steps,
         unmeasured_finish_steps=unmeasured_finish_steps,
+        stream_attempts=attempts,
+        http_stream_errors=http_errors,
+        non_http_stream_errors=non_http_errors,
+        stderr_proven=stderr_proven,
         unmeasured_requests=unmeasured_requests,
         truncated_json_lines=truncated_json_lines,
         saw_error=saw_error,
+        single_stdout_session=single_stdout_session,
+        terminal_429=terminal_429,
     )
     return parsed, accounting
 

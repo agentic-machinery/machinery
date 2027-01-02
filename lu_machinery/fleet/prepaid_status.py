@@ -37,7 +37,9 @@ MODEL_CATALOG_CONFIG = "model_catalog.yaml"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
 GEMINI_API_ESTIMATE_SOURCE = CODEX_API_ESTIMATE_SOURCE
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
-_MAX_OPENCODE_STDOUT_LOG_BYTES = 64 * 1024 * 1024  # not-a-parameter: decompressed stdout log ceiling for unmeasured-step audit
+_MAX_OPENCODE_STDOUT_LOG_BYTES = 64 * 1024 * 1024  # not-a-parameter: decompressed stdout log ceiling for legacy 429 audit
+_LEGACY_OPENCODE_429_CUTOFF = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)  # not-a-parameter: fixed cut-off for pre-repair stdout-only 429 exception
+_LEGACY_OPENCODE_429_UNMEASURED_MULTIPLIER = 2  # not-a-parameter: two-request ceiling for legacy stdout-only 429 records
 
 
 @dataclass(frozen=True)
@@ -457,6 +459,18 @@ def _split_opencode_step_usage(steps: object) -> tuple[list[dict[str, Any]], int
     return (measured, recorded_unmeasured) if measured else None
 
 
+def _is_pre_cutoff_legacy_record(record: Mapping[str, Any]) -> bool:
+    """Whether a settled record finished strictly before the fixed pre-repair exception cut-off."""
+    started = parse_utc_timestamp(record.get("started_at"))
+    finished = parse_utc_timestamp(record.get("finished_at"))
+    return (
+        started is not None
+        and finished is not None
+        and started <= finished
+        and finished < _LEGACY_OPENCODE_429_CUTOFF
+    )
+
+
 def _opencode_stdout_log_path(record: Mapping[str, Any], *, tasks_dir: Path | None) -> Path | None:
     """Locate the task's retained stdout log from ``log_paths`` or (for projected records) ``tasks_dir/logs``."""
     if "log_paths" in record:
@@ -480,24 +494,37 @@ def _opencode_stdout_log_path(record: Mapping[str, Any], *, tasks_dir: Path | No
     return tasks_dir / "logs" / f"{task_id}.stdout.log"
 
 
-def _audit_opencode_stdout_unmeasured(
+def _uses_legacy_opencode_stdout_audit(record: Mapping[str, Any] | None) -> bool:
+    """Whether pricing ``record`` inspects an external stdout log that may change independently of the JSON."""
+    if not record or record.get("agent") != "opencode" or not _is_bounded_provider_failure(record):
+        return False
+    if not _is_pre_cutoff_legacy_record(record):
+        return False
+    split = _split_opencode_step_usage(record.get("step_usage"))
+    return split is not None and split[1] is None
+
+
+def _audit_legacy_opencode_429_stdout(
     record: Mapping[str, Any],
     measured_steps: list[dict[str, Any]],
     *,
     tasks_dir: Path | None,
-) -> int | None:
-    """Prove the unmeasured-request count of a legacy failed record by re-parsing its retained stdout log.
+) -> bool:
+    """Verify the time-bounded legacy exception for a pre-repair OpenCode 429 failure.
 
-    Refuses (returns ``None``) if the log is missing, stale, corrupt, truncated/cut, oversized,
-    contains malformed JSON lines, has fewer ``step_start`` than ``step_finish`` events, or disagrees
-    with the record's saved ``step_usage`` and ``usage``.
+    Only records settled before ``_LEGACY_OPENCODE_429_CUTOFF`` (2027-01-02T12:00Z) without a
+    recorded ``unmeasured_requests`` marker qualify, and only when the retained stdout log is intact,
+    belongs to a single session, has equal started/finished non-zero steps matching ``step_usage``
+    and ``usage``, and ends with a single terminal HTTP 429 ``APIError`` event.
     """
     from lu_machinery.common import task_log_io
     from lu_machinery.dispatcher.providers.opencode import parse_stream_accounting
 
+    if not _is_pre_cutoff_legacy_record(record):
+        return False
     log_path = _opencode_stdout_log_path(record, tasks_dir=tasks_dir)
     if log_path is None:
-        return None
+        return False
     try:
         raw, truncated = task_log_io.read_task_log_bytes(
             log_path,
@@ -506,21 +533,25 @@ def _audit_opencode_stdout_unmeasured(
             not_before=task_log_io.run_not_before(record),
         )
     except (OSError, ValueError):
-        return None
+        return False
     if truncated or not raw or not raw.endswith(b"\n"):
-        return None
+        return False
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return False
     rc_raw = record.get("returncode")
     returncode = rc_raw if type(rc_raw) is int else 1
     _, accounting = parse_stream_accounting(text, returncode=returncode)
-    if accounting.truncated_json_lines > 0 or accounting.started_steps < accounting.finished_steps:
-        return None
-    if list(accounting.measured_steps) != measured_steps or accounting.usage != record.get("usage"):
-        return None
-    return accounting.unmeasured_requests
+    return (
+        accounting.truncated_json_lines == 0
+        and accounting.single_stdout_session
+        and accounting.started_steps == accounting.finished_steps == len(measured_steps)
+        and accounting.unmeasured_finish_steps == 0
+        and list(accounting.measured_steps) == measured_steps
+        and accounting.usage == record.get("usage")
+        and accounting.terminal_429
+    )
 
 
 def _opencode_api_run_cost(
@@ -536,12 +567,16 @@ def _opencode_api_run_cost(
 
     A clean ``done`` run's usage is complete unless its ``step_usage`` records unmeasured requests
     (such as a dropped stream silently retried by OpenCode). A provider terminal failure that
-    recorded non-zero ``step_usage`` and a proven unmeasured-request count of at most 1 (either
-    recorded by ``opencode.parse`` or audited from the retained stdout log for legacy records) counts
-    with a proven upper bound: the list price of the finished steps plus the maximum possible price
-    of one unfinished request. A failed run without recorded steps, without a proven count or intact
-    retained log, with more than one unmeasured request, with unpriceable/all-zero steps, without
-    catalog limits, or ended by a crash, timeout, or kill still returns ``None`` so dispatch refuses.
+    recorded non-zero ``step_usage`` and a proven ``unmeasured_requests`` count of at most 1 (derived
+    from OpenCode's ``--print-logs --log-level INFO`` stderr and stdout JSONL in ``opencode.parse``)
+    counts with a proven upper bound: the list price of the finished steps plus the maximum possible
+    price of one unfinished request. As an explicit time-bounded exception for records settled before
+    2027-01-02T12:00Z (before ``--print-logs`` was enabled), a provider terminal failure without
+    ``unmeasured_requests`` whose retained stdout log proves equal started/finished steps and a
+    terminal HTTP 429 counts with the ceiling of two unfinished requests. Any other failed run—no
+    recorded steps, missing/invalid proof, post-cutoff without stderr proof, more than one unmeasured
+    request, unpriceable or all-zero steps, missing catalog limits, or a crash, timeout, or kill—
+    returns ``None`` so dispatch refuses.
     """
     clean_done = (
         record.get("status") == "done"
@@ -568,15 +603,16 @@ def _opencode_api_run_cost(
             total += priced[0]
         if clean_done:
             return None if unmeasured not in (None, 0) else total
-        if unmeasured is None:
-            unmeasured = _audit_opencode_stdout_unmeasured(record, measured_steps, tasks_dir=tasks_dir)
-        if unmeasured is None or unmeasured > 1:
-            return None
         snap_limits = load_opencode_model_limits() if limits is None else limits
         limit = snap_limits.by_model.get(entry.model_id)
         if limit is None:
             return None
-        return total + _opencode_max_step_cost(rates, long_tier, limit)
+        max_step = _opencode_max_step_cost(rates, long_tier, limit)
+        if unmeasured is not None:
+            return None if unmeasured > 1 else total + max_step
+        if _audit_legacy_opencode_429_stdout(record, measured_steps, tasks_dir=tasks_dir):
+            return total + _LEGACY_OPENCODE_429_UNMEASURED_MULTIPLIER * max_step
+        return None
     if bounded_failure:
         return None
     flat = _opencode_step_cost(usage, rates)
@@ -623,11 +659,11 @@ def _openai_api_run_cost(
     """Price an OpenCode OpenAI API run per request (step) before summing, honoring long-context tiers.
 
     When ``step_usage`` is recorded, each request is priced against the model's configured context threshold.
-    Provider terminal failures with recorded non-zero ``step_usage`` and a proven unmeasured-request count
-    of at most 1 (recorded on the task or verified from its retained stdout log) add one worst-case
-    unfinished request from the model's catalog limits and price table. Historical ``done`` records carrying
-    only summed ``usage`` are priced only when total input is at or below that threshold; otherwise they
-    return ``None`` (incomplete/unpriced) rather than undercounting spend.
+    Provider terminal failures with recorded non-zero ``step_usage`` and a proven ``unmeasured_requests``
+    count of at most 1 add one worst-case unfinished request from the model's catalog limits and price
+    table; pre-2027-01-02T12:00Z legacy 429 records proven by their retained stdout log add two. Historical
+    ``done`` records carrying only summed ``usage`` are priced only when total input is at or below that
+    threshold; otherwise they return ``None`` (incomplete/unpriced) rather than undercounting spend.
     """
     if _never_started(record):
         return Decimal(0)
@@ -760,6 +796,7 @@ def _estimate_spend(
     last = _last_runs.get(meter)
     previous = last[1] if last is not None and last[0] == directory_key else {}
     current: dict[str, tuple[_Stamp, _CodexApiRun]] = {}
+    scanned: set[str] = set()
     for path, info in iter_task_record_stats(
         tasks_dir, include_archive=True, on_error=note_read_error, report_non_regular=True,
     ):
@@ -776,15 +813,20 @@ def _estimate_spend(
             known = previous.get(key)
             if known is not None and known[0] == stamp:
                 metered = known[1]
+                cacheable = True
             else:
-                metered = run_of(path, read_monitor_task(path, tasks_dir=tasks_dir))
+                record = read_monitor_task(path, tasks_dir=tasks_dir)
+                metered = run_of(path, record)
+                cacheable = not _uses_legacy_opencode_stdout_audit(record)
         except (OSError, ValueError):
             read_errors += 1
             continue
-        current[key] = (stamp, metered)
+        scanned.add(key)
+        if cacheable:
+            current[key] = (stamp, metered)
         count(metered)
     for key, metered in live:
-        if key not in current:  # a version the scan skipped as written before ``since``, or settled after it passed
+        if key not in scanned:  # a version the scan skipped as written before ``since``, or settled after it passed
             count(metered)
 
     _last_runs[meter] = (directory_key, current)
@@ -1173,12 +1215,18 @@ def api_credit_cycle_spends(
                 continue
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
-            credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
-                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices, limits=limits, tasks_dir=tasks_dir)
+            if known is not None and known[0] == stamp:
+                credit_run = known[1]
+                cacheable = True
+            else:
+                record = read_monitor_task(path, tasks_dir=tasks_dir)
+                credit_run = _credit_run(path, record, prices=prices, limits=limits, tasks_dir=tasks_dir)
+                cacheable = not _uses_legacy_opencode_stdout_audit(record)
         except (OSError, ValueError):
             read_errors += 1
             continue
-        current[key] = (stamp, credit_run)
+        if cacheable:
+            current[key] = (stamp, credit_run)
         if credit_run is None:
             continue
         agent, label, started, run, cost, partial = credit_run

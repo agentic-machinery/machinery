@@ -130,18 +130,32 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
   new job's own reserve. For example, one writer and two readers need USD 51 before any of them starts.
   Settlement replaces the reserve with priced usage. Only settled spend counts toward Monitor pace.
 - Unknown credit (`opencode_endpoint_balance_unknown`) and insufficient credit
-  (`opencode_endpoint_below_floor`) both stop dispatch. A provider terminal failure (`status: failed`,
-  or merged-delivery `done`, with `provider_terminal_failure: true`, `provider_terminal_status: failed`,
-  and no `kill_reason`) that recorded non-zero `step_usage` counts at the list price of its finished
-  steps plus an upper bound for one unfinished request derived from `model_catalog.yaml`
-  (`opencode_api.limit`) and `model_prices.yaml` (USD 7.17 for `gpt-6.2-sol`: 1,050,000 input tokens at
-  the USD 5/M long-context cache-write rate plus 128,000 output tokens at USD 15/M) only when the run
-  has a proven unmeasured-request count of at most 1 — recorded by `opencode.parse` in `step_usage`
-  (`{"unmeasured_requests": N}`) or, for older settled records lacking that marker, proven by re-parsing
-  the intact retained stdout log (raw or `.gz`) with `opencode.parse_stream_accounting`. All-zero
-  `step_finish` maps (truncated streams) and unmatched `step_start` events (mid-stream drops/retries)
-  count as unmeasured; runs with more than one unmeasured request (or any unmeasured request on a `done`
-  run), legacy failed runs with a missing/cut/corrupt/mismatched log, failed runs without `step_usage`,
-  with unpriceable steps, without catalog limits, or ended by a crash/timeout/kill, unreadable records,
-  and runs spanning the billing observation all keep the balance unknown. Refresh the binding only once
-  all jobs on the account have settled and Billing has caught up.
+  (`opencode_endpoint_below_floor`) both stop dispatch. OpenAI API credit runs launch with
+  `--print-logs --log-level INFO` so `opencode.parse` counts every `message=stream` attempt and
+  `message="stream error"` cause on stderr alongside stdout JSONL. A provider terminal failure
+  (`status: failed`, or merged-delivery `done`, with `provider_terminal_failure: true`,
+  `provider_terminal_status: failed`, and no `kill_reason`) that recorded non-zero `step_usage`
+  counts at the list price of its finished steps plus an upper bound for one unfinished request
+  derived from `model_catalog.yaml` (`opencode_api.limit`) and `model_prices.yaml` (USD 7.17 for
+  `gpt-6.2-sol`: 1,050,000 input tokens at the USD 5/M long-context cache-write rate plus 128,000
+  output tokens at USD 15/M) when `opencode.parse` proved `unmeasured_requests <= 1` from
+  consistent `--print-logs` stderr and stdout evidence (`{"unmeasured_requests": N}` in
+  `step_usage`). HTTP error responses (`AI_APICallError:`, e.g. HTTP 429) count as unbilled; every
+  other failed or incomplete stream attempt (pre-output or mid-stream `ECONNRESET` resets,
+  unmatched `step_start` events, all-zero `step_finish` maps, or in-stream errors) counts as
+  unmeasured.
+- Explicit time-bounded exception for pre-repair records: a settled provider terminal failure that
+  finished strictly before `2027-01-02T12:00Z` without a recorded `unmeasured_requests` marker may
+  be proven from its retained stdout log alone when the log is intact, belongs to one session, has
+  equal started and finished non-zero steps matching `step_usage` and `usage`, and ends with a
+  single terminal HTTP 429 `APIError`. Such records count with the ceiling of two unfinished
+  requests instead of one (USD 14.34 for `gpt-6.2-sol`): a request lost before its first output
+  leaves no trace in an old stdout log, and the second ceiling together with the USD 5 floor and
+  each new run's reserve stand above what such a loss can cost. Nothing finished at or after
+  `2027-01-02T12:00Z` may use this exception.
+- Runs with more than one unmeasured request, `done` runs with any unmeasured request, post-cutoff
+  runs lacking proven `--print-logs` stderr evidence, pre-cutoff runs lacking an intact terminal-429
+  stdout log, failed runs without `step_usage`, with unpriceable steps, without catalog limits, or
+  ended by a crash/timeout/kill, unreadable records, and runs spanning the billing observation all
+  keep the balance unknown. Refresh the binding only once all jobs on the account have settled and
+  Billing has caught up.
