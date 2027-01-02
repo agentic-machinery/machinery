@@ -129,12 +129,12 @@ def ready_now_state(issues: Mapping[str, Any]) -> dict[str, Any]:
     Gaps are every per-issue state except ready, ready_now, path_conflicts and blocked, plus missing
     repositories and partial planning or worker readings.
     """
-    status, workers = issues.get("status"), issues.get("workers")
+    status, workers = _token(issues.get("status")), _token(issues.get("workers"))
     coverage = _map(issues.get("coverage"))
     total = _count(coverage.get("ready_now", 0)) or 0
     refs = [ref for row in issues.get("ready_now") or [] if isinstance(row, Mapping) and (ref := _ref(row.get("ref")))]
     gaps = {key: value for key, value in coverage.items()
-            if key not in _COVERAGE_TOTALS | _SETTLED_STATES and _count(value) and isinstance(key, str)}
+            if isinstance(key, str) and key not in _COVERAGE_TOTALS | _SETTLED_STATES and _count(value)}
     read, repos = _count(coverage.get("repositories_read")), _count(coverage.get("repositories_total"))
     missing = (repos - read) if read is not None and repos is not None else None
     any_gap = bool(gaps) or missing != 0 or status == "partial" or workers == "partial"
@@ -146,8 +146,8 @@ def ready_now_state(issues: Mapping[str, Any]) -> dict[str, Any]:
         state = "ok"
     return {"state": state, "count": total, "public_refs": refs[:10], "public_total": len(refs),
             "gaps": {_GAP_SHORT.get(key, key) if _token(key) else "other": value for key, value in sorted(gaps.items())},
-            "repos": [read, repos], "planning_status": _token(status) or "unknown",
-            "workers": _token(workers) or "unknown"}
+            "repos": [read, repos], "planning_status": status or "unknown",
+            "workers": workers or "unknown"}
 
 
 # ---- server side: build the packet from stored readings ----------------------------------------
@@ -201,7 +201,7 @@ def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
 
 def _planning_section(readers: Any, payload: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     issues = _map(payload.get("issues"))
-    status = issues.get("status")
+    status = _token(issues.get("status"))
     blockers = []
     private_blockers = 0
     for row in issues.get("blockers") or []:
@@ -211,9 +211,9 @@ def _planning_section(readers: Any, payload: Mapping[str, Any], now: datetime) -
             private_blockers += 1
             continue
         blockers.append({"ref": ref, "total": _count(row.get("total")), "direct": _count(row.get("direct"))})
-    reason = None if status in {"ok", "partial", "stale"} else f"planning_{_token(status) or 'unknown'}"
+    reason = None if status in {"ok", "partial", "stale"} else f"planning_{status or 'unknown'}"
     return _section(issues.get("observed_at"), readers.planning.ISSUE_STALE_S, now, reason=reason,
-                    status=_token(status) or "unknown", blockers=blockers[:10], blockers_total=len(blockers),
+                    status=status or "unknown", blockers=blockers[:10], blockers_total=len(blockers),
                     private_blockers=private_blockers, ready_now=ready_now_state(issues))
 
 
@@ -269,7 +269,8 @@ def _planning_and_pools(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[s
 def _milestones_section(ctx: Any, now: datetime) -> dict[str, Any]:
     milestones_router = _readers().milestones
     payload = milestones_router.stored_milestones(ctx, schedule_refresh=False)
-    if payload.get("status") == "pending":
+    status = _token(payload.get("status"))
+    if status == "pending":
         return _section(None, 0, now, reason="milestones_pending")
     rows, withheld = [], 0
     for repo in payload.get("repositories") or []:
@@ -288,10 +289,9 @@ def _milestones_section(ctx: Any, now: datetime) -> dict[str, Any]:
                          "pct": _pct(item.get("percent_complete")), "due_on": _stamp(item.get("due_on"))})
     # Due first (soonest), then the least complete.
     rows.sort(key=lambda row: (row["due_on"] is None, row["due_on"] or "", row["pct"] if row["pct"] is not None else 0))
-    status = payload.get("status")
-    reason = None if status in {"ok", "partial"} else f"milestones_{_token(status) or 'unknown'}"
+    reason = None if status in {"ok", "partial"} else f"milestones_{status or 'unknown'}"
     return _section(payload.get("observed_at"), milestones_router.FRESHNESS_BOUND_SECONDS, now, reason=reason,
-                    status=_token(status) or "unknown", milestones=rows[:10], milestones_total=len(rows),
+                    status=status or "unknown", milestones=rows[:10], milestones_total=len(rows),
                     withheld=withheld)
 
 
@@ -353,7 +353,8 @@ def _pull_requests_section(ctx: Any, now: datetime) -> dict[str, Any]:
         for pr in row.get("pull_requests") or []:
             if not isinstance(pr, Mapping):
                 continue
-            bad = pr.get("ci") in {"failure", "error"}
+            ci = pr.get("ci")
+            bad = isinstance(ci, str) and ci in {"failure", "error"}
             failing += bad
             queued += isinstance(pr.get("queue"), Mapping)
             draft, on_hold = pr.get("draft") is True, _held(pr)
@@ -361,7 +362,8 @@ def _pull_requests_section(ctx: Any, now: datetime) -> dict[str, Any]:
             held += on_hold
             if draft or on_hold:
                 continue
-            stuck = pr.get("merge_state") in {"blocked", "dirty", "behind"}
+            merge_state = pr.get("merge_state")
+            stuck = isinstance(merge_state, str) and merge_state in {"blocked", "dirty", "behind"}
             blocked += stuck
             number = _count(pr.get("number"))
             if public and number and (bad or stuck) and (ref := _ref(f"{row.get('repository')}#{number}")):
@@ -800,7 +802,7 @@ def _brief_prs_and_repos(
             "reason": _token(row.get("reason")), "unknown_since": _stamp(row.get("unknown_since")),
             "open": _count(row.get("open_total")), "missing": _count(row.get("missing")),
             "coverage_note": row.get("coverage_note"), "missing_heads": _count(row.get("missing_heads")), "main_ci": main_ci,
-            "ci_red": sum(1 for p in pr_list if isinstance(p, Mapping) and p.get("ci") in {"failure", "error"}),
+            "ci_red": sum(1 for p in pr_list if isinstance(p, Mapping) and isinstance(ci := p.get("ci"), str) and ci in {"failure", "error"}),
             "live_workers": _count(row.get("live_workers")),
         }
         repo_rows.append(summary)
@@ -811,7 +813,9 @@ def _brief_prs_and_repos(
         for pr in pr_list:
             if not isinstance(pr, Mapping):
                 continue
-            ci_bad, ms = pr.get("ci") in {"failure", "error"}, pr.get("merge_state")
+            ci, raw_ms = pr.get("ci"), pr.get("merge_state")
+            ci_bad = isinstance(ci, str) and ci in {"failure", "error"}
+            ms = raw_ms if isinstance(raw_ms, str) else None
             draft, on_hold = pr.get("draft") is True, _held(pr)
             drafts += draft
             held += on_hold
@@ -829,7 +833,7 @@ def _brief_prs_and_repos(
             if _is_auto_dep_pr(pr):
                 auto_deps.append((label, ci_bad))
                 continue
-            why = "checks failed" if ci_bad else {"dirty": "merge conflict", "behind": "behind main"}.get(str(ms), "cannot merge")
+            why = "checks failed" if ci_bad else {"dirty": "merge conflict", "behind": "behind main"}.get(ms or "", "cannot merge")
             items.append({"_tier": 3 if ci_bad else 4,
                           "kind": "pull_request", "source": "pull_requests",
                           "title": _clean_text(pr.get("title"), readers, max_len=110) or f"PR #{num}",
@@ -856,9 +860,9 @@ def _brief_prs_and_repos(
 
 def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime, wait_refs: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     issues, bound = _map(readers.model_stats.stored_planning(ctx, cache_only=True, monitor=True).get("issues")), int(readers.planning.ISSUE_STALE_S)
-    status = issues.get("status")
+    status = _token(issues.get("status"))
     if status not in {"ok", "partial", "stale"}:
-        return _brief_src("planning", issues.get("observed_at"), bound, now, reason=f"planning_{_token(status) or 'unknown'}"), [], 0
+        return _brief_src("planning", issues.get("observed_at"), bound, now, reason=f"planning_{status or 'unknown'}"), [], 0
     slug_to_name = {slug.lower(): (monitor.named[k].name if k in monitor.named else k) for k, slug in monitor.active_slugs.items()}
     hidden = {monitor.active_slugs[k].lower() for k in monitor.hidden if k in monitor.active_slugs}
     issue_titles: dict[str, str] = {}
@@ -1207,24 +1211,27 @@ def _brief_disk(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
 
 
 def _brief_lead(needs: Mapping[str, Any], blocked: Mapping[str, Any], limits: Mapping[str, Any], delivered: Mapping[str, Any], machinery: Mapping[str, Any]) -> dict[str, Any]:
-    fresh_blk = {k for k, s in _map(blocked.get("sources")).items() if s.get("state") == "fresh"}
-    login = next((i for i in blocked.get("items") or [] if i.get("kind") == "sign_in"), None)
-    if login is not None and login["source"] in fresh_blk:
+    fresh_blk = {k for k, s in _map(blocked.get("sources")).items() if isinstance(s, Mapping) and s.get("state") == "fresh"}
+    login = next((i for i in blocked.get("items") or [] if isinstance(i, Mapping) and i.get("kind") == "sign_in"), None)
+    if login is not None and isinstance(login.get("source"), str) and login["source"] in fresh_blk:
         return {"kind": "sign_in", "headline": f"{login['title']}: {login['detail']}.", "reason": None, "target": login["url"]}
-    if needs["state"] != "fresh":
+    if needs.get("state") != "fresh":
         return {"kind": "unknown", "headline": "Owner waits could not be verified.", "reason": needs.get("reason"), "target": "#owner-waits"}
-    if needs["total"]:
+    if needs.get("total"):
         return {"kind": "owner_wait", "headline": needs["items"][0]["what"], "reason": None, "target": "#owner-waits-list"}
-    if (blk := next((i for i in blocked.get("items") or [] if i.get("source") in fresh_blk), None)) is not None:
+    if (blk := next((i for i in blocked.get("items") or [] if isinstance(i, Mapping) and isinstance(src := i.get("source"), str) and src in fresh_blk), None)) is not None:
         return {"kind": "blocked", "headline": f"Blocked: {blk['title']} ({blk['detail']})", "reason": None, "target": blk.get("url") or "/projects"}
-    if limits["state"] in {"fresh", "partial"} and (first := next((i for i in limits.get("items") or [] if i.get("category") == "runs_out"), None)) is not None:
+    limits_state = limits.get("state")
+    if isinstance(limits_state, str) and limits_state in {"fresh", "partial"} and (first := next((i for i in limits.get("items") or [] if isinstance(i, Mapping) and i.get("category") == "runs_out"), None)) is not None:
         return {"kind": "limit", "headline": f"Running out: {first['account']} ({first['kind_label']}) {'used up now' if first.get('exhausted') else 'runs out before reset'}", "reason": None, "target": "/subscriptions"}
-    fresh_del = {k for k, s in _map(delivered.get("sources")).items() if s.get("state") in {"fresh", "partial"}}
-    if (deliv := next((i for i in delivered.get("items") or [] if i.get("source") in fresh_del), None)) is not None:
+    fresh_del = {k for k, s in _map(delivered.get("sources")).items()
+                 if isinstance(s, Mapping) and isinstance(st := s.get("state"), str) and st in {"fresh", "partial"}}
+    if (deliv := next((i for i in delivered.get("items") or [] if isinstance(i, Mapping) and isinstance(src := i.get("source"), str) and src in fresh_del), None)) is not None:
         return {"kind": "delivered", "headline": f"Delivered: {deliv['project']} — {deliv['title']}", "reason": None, "target": deliv.get("url") or "/projects"}
-    if delivered.get("state") in {"fresh", "partial"} and (priv := delivered.get("private_24h_total") or 0) > 0:
+    delivered_state = delivered.get("state")
+    if isinstance(delivered_state, str) and delivered_state in {"fresh", "partial"} and (priv := _count(delivered.get("private_24h_total")) or 0) > 0:
         return {"kind": "delivered", "headline": f"Delivered: {priv} private change{'s' if priv != 1 else ''} in the last 24h", "reason": None, "target": "/projects"}
-    if blocked["state"] == "fresh" and limits["state"] == "fresh" and delivered["state"] == "fresh" and machinery.get("ok") is True:
+    if blocked.get("state") == "fresh" and limits_state == "fresh" and delivered_state == "fresh" and machinery.get("ok") is True:
         return {"kind": "quiet", "headline": "Nothing needs you.", "reason": None, "target": None}
     return {"kind": "unknown", "headline": "Nothing waiting on you; some readings are incomplete.", "reason": "incomplete_coverage", "target": "#brief-machinery"}
 
@@ -1425,7 +1432,7 @@ def fallback_line(reason: str) -> str:
 
 def _state(section: Mapping[str, Any]) -> str:
     state = section.get("state")
-    if state not in _STATES:
+    if not isinstance(state, str) or state not in _STATES:
         return "unknown(invalid)"
     if state == "unknown":
         return f"unknown({_token(section.get('reason')) or 'no_reason'})"
