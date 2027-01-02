@@ -1605,3 +1605,311 @@ def test_a_try_refused_before_the_queue_step_ends_under_its_own_id_and_reason(wa
     _wait_on(monkeypatch, waiting, 0, ticket)
     [record] = store.list_tasks()
     assert (record["task_id"], record["never_started_reason"]) == ("job", bucket) and "refusal_reason" not in record
+
+
+def _isolated_dispatch_host(tmp_path, monkeypatch, waiting):
+    """Wire real cli.main -> host_admission.check -> host_admission.reserve over synthetic host probes."""
+    from lu_machinery.dispatcher import agy_sandbox, checks, git, headroom, ownership, pool_selector, providers
+    from lu_machinery.orchestration import release_pause
+
+    for var in (
+        ownership.TASK_ID_ENV, "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH",
+        "LU_AGY_REVIEW_BROKER", "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
+    monkeypatch.setenv("DISPATCH_MIN_METER_LAUNCH_INTERVAL_S", "0")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "choose_account", lambda *_a, **_k: None)
+    monkeypatch.setattr(ownership, "placed_parent", lambda _task: None)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: placement.PlacementConfiguration(placement.PlacementSettings()))
+    repo_root = tmp_path / "repo"
+    (repo_root / ".git").mkdir(parents=True)
+    repo_info = {"key": "public", "github": "example/public"}
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo: (repo_root, repo_info))
+    monkeypatch.setattr(git, "verifiable_origin_base", lambda _base: "origin/main")
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt", "codex/queued", "a" * 40))
+    monkeypatch.setattr(git, "verification_origin", lambda _path: "https://example.invalid/public.git")
+    monkeypatch.setattr(git, "canonical_origins", lambda _info: {"https://example.invalid/public.git"})
+    monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a: None)
+    monkeypatch.setattr(providers, "workspace_sources_refusal", lambda *_a: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(headroom, "check_runtime", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "pace_decision", lambda *_a, **_k: {"mode": "shadow", "admit": True, "reason": "ok"})
+    monkeypatch.setattr(checks, "check_trial_shadow", lambda *_a, **_k: {})
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(checks, "check_bounded_advisory", lambda *_a, **_k: {})
+    monkeypatch.setattr(checks, "check_advisory_role", lambda *_a, **_k: {})
+    monkeypatch.setattr(checks, "check_helper_admission", lambda *_a, **_k: False)
+    monkeypatch.setattr(checks, "check_private_input", lambda *_a, **_k: None)
+    monkeypatch.setattr(admission, "worker_scope_memory_limits", lambda *_a, **_k: None)
+    monkeypatch.setattr(store, "capture_task_start_remote_refs", lambda record: record.setdefault("task_start_remote_refs", {}))
+    monkeypatch.setattr(release_pause, "evaluate_dispatch_admission", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(adm, "release_pause_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: adm.HostProbe(64 * 1024**3, 0.0, 4, True))
+    monkeypatch.setattr(adm, "probe_disk", lambda *_a, **_k: adm.DiskProbe(used_bytes=1, free_bytes=99))
+    monkeypatch.setattr(adm, "probe_memory_pressure", lambda *_a, **_k: adm.MemoryPressureSample(
+        avg10=0.0, avg60=0.0, avg300=0.0, total=0, sampled_at=time.monotonic()))
+    monkeypatch.setattr(
+        adm, "probe_test_slots",
+        lambda *_a, **_k: adm.SlotQueueProbe(depth=0, pool_size=4, holder_task_ids=frozenset(), locked=0),
+    )
+    gib = 1024**3
+    healthy_slice = adm.pool_headroom.SliceMemory(current=gib, file_cache=0, high=64 * gib, max=None)
+    monkeypatch.setattr(adm, "probe_pool", lambda reserve: adm.pool_headroom.PoolCheck(int(reserve * gib), healthy_slice))
+    monkeypatch.setattr(adm, "slice_usage_clause", lambda *_a, **_k: None)
+    window_start = datetime.now(UTC) - timedelta(hours=42)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {
+        "generated_at": store.now(),
+        "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 1, "remaining_pct": 80}},
+        "pools": {"codex:a": {
+            "status": "cool", "spend_down": False, "used_pct": 10.0, "window_started_at": window_start.isoformat(),
+            "weekly_resets_at": (window_start + timedelta(hours=168)).isoformat(), "target_reason": "reset",
+        }},
+    })
+    monkeypatch.setattr(pool_selector, "shared_budget", pool_selector.read_budget)
+    monkeypatch.setattr(pool_selector, "shadow_decision", lambda *_a, **_k: {})
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority.stop_refusal", lambda *_a, **_k: None)
+    return git
+
+
+def _listed_ids(capsys, status: str) -> list[str]:
+    capsys.readouterr()
+    assert cli.main(["list", "--status", status]) == 0
+    return [row["task_id"] for row in json.loads(capsys.readouterr().out)]
+
+
+def test_queued_start_losing_capacity_between_readiness_probe_and_launch_requeues_and_preserves_provider_failure(
+    waiting, monkeypatch, tmp_path, capsys,
+):
+    """Defect class (#3325 AC-06): a queued start that loses capacity between readiness probe and launch leaves a
+    failed record, drops or duplicates its queue entry, or hides a genuine provider failure after it starts."""
+    from lu_machinery.orchestration.task_record_store import display_status
+
+    git = _isolated_dispatch_host(tmp_path, monkeypatch, waiting)
+    monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+    created_worktrees: list[str] = []
+    launched_workers: list[str] = []
+
+    def create_worktree(_repo, worktree, *_a, on_reserved=None, **_k):
+        created_worktrees.append(str(worktree))
+        if on_reserved is not None:
+            on_reserved()
+
+    def start_with_provider_failure(spec, record, _prompt, _timeout, **_k):
+        launched_workers.append(spec.task_id)
+        now = store.now()
+        settled = {
+            **record, "status": "failed", "pid": os.getpid(), "process_start": worker._identity(os.getpid()),
+            "provider_started_at": now, "finished_at": now, "returncode": 1, "never_started_reason": None,
+            "error": "provider exited 1: synthetic failure", "usage": {"input_tokens": 120, "output_tokens": 45},
+        }
+        store._write(store.record_path(spec.task_id), settled)
+
+    monkeypatch.setattr(git, "create_worktree", create_worktree)
+    monkeypatch.setattr(worker, "start", start_with_provider_failure)
+
+    argv = [
+        "dispatch", "--agent", "sol", "--model", "gpt-6.2-sol", "--mode", "workspace-write",
+        "--repo", "public", "--server", "main", "--task-id", "queued-job", "--prompt", "synthetic brief",
+    ]
+    assert cli.main(argv, initialize_process=True) == 0
+    [ticket] = queue.tickets()
+    assert ticket["task_id"] == "queued-job" and ticket["limits"] == ["write_workers"] and ticket["tries"] == 0
+    assert store.list_tasks() == [] and _listed_ids(capsys, "failed") == []
+
+    competitor = {
+        "schema_version": 2, "task_id": "competitor", "run_nonce": "c" * 32, "status": "running",
+        "agent": "codex", "mode": "workspace-write", "pid": os.getpid(),
+        "process_start": worker._identity(os.getpid()), "started_at": store.now(),
+    }
+    real_evaluate = host_admission.evaluate
+    steal_slot_before_reserve = [False]
+    late_pause_active = [False]
+    check_admitted_before_steal: list[bool] = []
+    late_pause_saw_hold: list[bool] = []
+
+    def evaluate_with_slot_race(mode, **kwargs):
+        if steal_slot_before_reserve[0] and kwargs.get("trial_phase") == "locked":
+            # A competing writer claims the lone write slot after check() admitted and before reserve() locks.
+            steal_slot_before_reserve[0] = False
+            store.replace(competitor)
+        decision = real_evaluate(mode, **kwargs)
+        if steal_slot_before_reserve[0] and kwargs.get("trial_phase") is None:
+            check_admitted_before_steal.append(decision.admitted)
+        return decision
+
+    def late_pause_check(*_a, **_k):
+        if not late_pause_active[0]:
+            return None
+        held = store.read("queued-job", ticket["run_nonce"], missing_ok=True)
+        if held is None:
+            return None  # pause arrives only after reserve() publishes the creation hold
+        assert held["status"] == "spawning" and held["pid"] is None
+        late_pause_saw_hold.append(True)
+        return "release_pause_active: cut in progress"
+
+    monkeypatch.setattr(host_admission, "evaluate", evaluate_with_slot_race)
+    monkeypatch.setattr(adm, "release_pause_refusal", late_pause_check)
+
+    ticks: list[int] = []
+    attempts: list[int] = []
+
+    def tick(_seconds):
+        ticks.append(len(ticks) + 1)
+        assert len(ticks) <= 4, "waiter looped past deterministic phases"
+        if len(ticks) == 2:
+            # Readiness probe sees 0/1 write workers and launches; competitor steals the slot before reserve().
+            monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "1")
+            steal_slot_before_reserve[0] = True
+        elif len(ticks) == 3:
+            # Competitor settles so readiness probe sees 0/1 again; a late release pause arrives after reserve().
+            store.replace({**competitor, "status": "done", "finished_at": store.now()})
+            late_pause_active[0] = True
+        elif len(ticks) == 4:
+            # Release pause lifts; the queued start launches and hits a genuine provider failure.
+            late_pause_active[0] = False
+
+    def run_real_attempt(payload, brief, own):
+        monkeypatch.setenv(queue.TICKET_ENV, own)
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(brief)))
+        capsys.readouterr()
+        rc = cli.main(payload["argv"], initialize_process=True)
+        captured = capsys.readouterr()
+        attempts.append(rc)
+        if len(attempts) == 1:
+            assert rc == os.EX_TEMPFAIL and check_admitted_before_steal == [True]
+            assert store.read("queued-job", missing_ok=True) is None
+            assert _listed_ids(capsys, "failed") == []
+            assert [(t["task_id"], t["run_nonce"], t["tries"], t["limits"]) for t in queue.tickets()] == [
+                ("queued-job", ticket["run_nonce"], 1, ["write_workers"]),
+            ]
+            assert created_worktrees == [] and launched_workers == []
+        elif len(attempts) == 2:
+            # Hold published by reserve() was discarded on late release pause without creating any failed record.
+            assert rc == os.EX_TEMPFAIL and late_pause_saw_hold == [True]
+            assert store.read("queued-job", missing_ok=True) is None
+            assert _listed_ids(capsys, "failed") == []
+            assert [(t["task_id"], t["run_nonce"], t["tries"]) for t in queue.tickets()] == [
+                ("queued-job", ticket["run_nonce"], 2),
+            ]
+            assert created_worktrees == [] and launched_workers == []
+        return subprocess.CompletedProcess(payload["argv"], rc, captured.out.encode(), captured.err.encode())
+
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", run_real_attempt)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+
+    assert ticks == [1, 2, 3, 4] and attempts == [os.EX_TEMPFAIL, os.EX_TEMPFAIL, 0]
+    assert launched_workers == ["queued-job"] and queue.tickets() == []
+
+    # Genuine provider failure evidence is preserved intact and still reported as failed.
+    record = store.read("queued-job", ticket["run_nonce"])
+    assert (record["status"], record["never_started_reason"], record["returncode"]) == ("failed", None, 1)
+    assert record["provider_started_at"] is not None
+    assert record["error"] == "provider exited 1: synthetic failure"
+    assert record["usage"] == {"input_tokens": 120, "output_tokens": 45}
+    assert display_status(record) == "failed"
+    assert _listed_ids(capsys, "failed") == ["queued-job"]
+    assert _listed_ids(capsys, "never_started") == []
+    capsys.readouterr()
+    assert cli.main(["status", "queued-job", "--run-nonce", ticket["run_nonce"]]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["status"] == "failed" and "display_status" not in shown
+
+
+@pytest.mark.parametrize("case", ["unqueued_dry_run_slot_lost", "queued_non_retryable_disk_refusal"])
+def test_refused_or_deferred_start_after_readiness_probe_leaves_no_failed_task_record(
+    waiting, monkeypatch, tmp_path, capsys, case,
+):
+    """Defect class (#3325 AC-06): a --no-queue probe that loses its slot after --dry-run or a queued start that
+    hits a non-retryable refusal after its readiness probe shows up as a failed task instead of never_started."""
+    from lu_machinery.orchestration.task_record_store import display_status
+    from lu_machinery.tools.failure_causes import classify_failure_cause
+
+    git = _isolated_dispatch_host(tmp_path, monkeypatch, waiting)
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("refused start launched a worker"))
+
+    if case == "unqueued_dry_run_slot_lost":
+        monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "1")
+        base_argv = [
+            "dispatch", "--agent", "sol", "--model", "gpt-6.2-sol", "--mode", "workspace-write",
+            "--repo", "public", "--server", "main", "--task-id", "probe-job", "--prompt", "synthetic probe",
+            "--no-queue",
+        ]
+        assert cli.main([*base_argv, "--dry-run"], initialize_process=True) == 0
+        assert store.list_tasks() == [] and queue.tickets() == []
+
+        # Another writer claims the slot between the readiness dry-run and launch.
+        store.replace({
+            "schema_version": 2, "task_id": "competitor", "run_nonce": "c" * 32, "status": "running",
+            "agent": "codex", "mode": "workspace-write", "pid": os.getpid(),
+            "process_start": worker._identity(os.getpid()), "started_at": store.now(),
+        })
+        assert cli.main(base_argv, initialize_process=True) == 3
+        assert queue.tickets() == []
+        assert store.read("probe-job", missing_ok=True) is None
+        [refusal] = [r for r in store.list_tasks() if r.get("requested_task_id") == "probe-job"]
+        assert (refusal["never_started_reason"], refusal["refusal_reason"]) == ("admission_capacity", "host_capacity")
+        assert refusal["admission_class"] == adm.ADMISSION_CLASS_DEFERRED
+        assert display_status(refusal) == "never_started"
+        assert classify_failure_cause(refusal) == (None, None)
+        assert _listed_ids(capsys, "failed") == []
+        assert _listed_ids(capsys, "never_started") == [refusal["task_id"]]
+        return
+
+    # Queued start passes readiness probe on write_workers, then hits non-retryable disk_pressure at reserve().
+    monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+    argv = [
+        "dispatch", "--agent", "sol", "--model", "gpt-6.2-sol", "--mode", "workspace-write",
+        "--repo", "public", "--server", "main", "--task-id", "probe-job", "--prompt", "synthetic probe",
+    ]
+    assert cli.main(argv, initialize_process=True) == 0
+    [ticket] = queue.tickets()
+
+    disk_full = [False]
+    check_admitted_before_disk_full: list[bool] = []
+    real_evaluate = host_admission.evaluate
+
+    def evaluate_with_disk_full(mode, **kwargs):
+        if disk_full[0] and kwargs.get("trial_phase") == "locked":
+            monkeypatch.setattr(adm, "probe_disk", lambda *_a, **_k: adm.DiskProbe(used_bytes=99, free_bytes=1))
+        decision = real_evaluate(mode, **kwargs)
+        if disk_full[0] and kwargs.get("trial_phase") is None:
+            check_admitted_before_disk_full.append(decision.admitted)
+        return decision
+
+    monkeypatch.setattr(host_admission, "evaluate", evaluate_with_disk_full)
+
+    def tick(_seconds):
+        monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "1")
+        disk_full[0] = True
+
+    def run_real_attempt(payload, brief, own):
+        monkeypatch.setenv(queue.TICKET_ENV, own)
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(brief)))
+        capsys.readouterr()
+        rc = cli.main(payload["argv"], initialize_process=True)
+        captured = capsys.readouterr()
+        assert rc == 4
+        return subprocess.CompletedProcess(payload["argv"], rc, captured.out.encode(), captured.err.encode())
+
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", run_real_attempt)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+
+    assert check_admitted_before_disk_full == [True] and queue.tickets() == []
+    [record] = store.list_tasks()
+    assert (record["task_id"], record["run_nonce"], record["pid"]) == ("probe-job", ticket["run_nonce"], None)
+    assert (record["never_started_reason"], record["refusal_reason"]) == ("admission_capacity", "disk_pressure")
+    assert display_status(record) == "never_started"
+    assert _listed_ids(capsys, "failed") == []
+    assert _listed_ids(capsys, "never_started") == ["probe-job"]
+    capsys.readouterr()
+    assert cli.main(["status", "probe-job", "--run-nonce", ticket["run_nonce"]]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["display_status"] == "never_started"
+
