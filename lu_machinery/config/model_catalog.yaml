@@ -165,7 +165,8 @@ review_scheduler:
       - "src/content/docs/**"
       - "src/data/daily/**"
       - "docs/citation-seeds/*.json"
-      - "docs/content-upgrade/**"
+      - "docs/content-upgrade/*.json"
+      - "docs/content-upgrade/*.md"
       - "scripts/labs/proofs/*.json"
   # Operator decisions 2026-10-02 (#9538), 2026-10-05 (#9769): a listed risk is
   # performed only by these models, on any catalogued review route (Opus 5.6

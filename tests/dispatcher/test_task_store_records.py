@@ -2123,6 +2123,8 @@ def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
         red_team_prompt=prompt,
     )
     assert result["review_mode"] == "red_team"
+    assert result["same_model"] is True
+    assert result["model"] == "gemini-4-neon-high"
     assert result["task"] == "kd-reviewer-2"
     assert result["verdict"] == "APPROVED"
 
@@ -2143,9 +2145,59 @@ def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
     assert len(statuses) == 1
     assert statuses[0]["state"] == "success"
     description = str(statuses[0]["description"])
-    assert description.startswith("review_mode=red_team ")
+    assert description.startswith("review_mode=red_team same_model=gemini-4-neon-high ")
     assert "kd-reviewer-2" in description
     assert "cross-family" not in description.casefold()
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_record_red_team_holds_review_budget_lock_across_in_flight_scan_and_post(
+    monkeypatch, tmp_path, synthetic_opsec
+):
+    """Defect class (#4300, AC-05): red-team publication racing with concurrent outside-review dispatch
+    because review_budget_lock was not held from require_no_outside_review_in_flight through _post_verdict."""
+    import contextlib
+
+    tasks, _comments, _statuses, prompt, _sha = _record_kubedojo_setup(monkeypatch, tmp_path, synthetic_opsec)
+    events: list[str] = []
+    held = [False]
+
+    @contextlib.contextmanager
+    def fake_budget_lock(repository, *, tasks_root=None):
+        events.append("lock-enter")
+        held[0] = True
+        try:
+            yield
+        finally:
+            held[0] = False
+            events.append("lock-exit")
+
+    real_in_flight = recorder.require_no_outside_review_in_flight
+    real_post = recorder._post_verdict
+
+    def checked_in_flight(*args, **kwargs):
+        assert held[0], "review_budget_lock must be held during in-flight outside review scan"
+        events.append("scan")
+        return real_in_flight(*args, **kwargs)
+
+    def checked_post(*args, **kwargs):
+        assert held[0], "review_budget_lock must remain held during verdict publication"
+        events.append("post")
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(git, "review_budget_lock", fake_budget_lock)
+    monkeypatch.setattr(recorder, "require_no_outside_review_in_flight", checked_in_flight)
+    monkeypatch.setattr(recorder, "_post_verdict", checked_post)
+
+    recorder.record(
+        "kd-reviewer-2",
+        pr_number=42,
+        task_root=tasks,
+        lock_root=tmp_path / "locks",
+        review_mode="red_team",
+        red_team_prompt=prompt,
+    )
+    assert events == ["lock-enter", "scan", "post", "lock-exit"]
 
 
 @pytest.mark.usefixtures("configured_roots")
@@ -2273,6 +2325,8 @@ def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_bou
             "status": "done",
         }))
         run_git(repo, "init", "-q", "-b", "main")
+        run_git(repo, "config", "user.email", "test@example.invalid")
+        run_git(repo, "config", "user.name", "Test")
         (repo / "README.md").write_text("base\n", encoding="utf-8")
         run_git(repo, "add", "README.md")
         run_git(repo, "commit", "-q", "-m", "base")
@@ -2379,3 +2433,52 @@ def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_bou
     }))
     with pytest.raises(RefusalError, match="outside-family review in flight for this head"):
         checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high")
+    (tasks / "outside-live.json").unlink()
+
+    # AC-05 (branch-only dispatch): resolves the open PR, verifies head, and blocks on recorded outside rejection.
+    monkeypatch.setattr(recorder, "_open_pr_number", lambda _active, _branch: 5207)
+    monkeypatch.setattr(recorder, "_pr", lambda _active, _branch, _num: {"headRefName": "agy/kd-lesson", "headRefOid": head})
+    monkeypatch.setattr(
+        recorder.GitHubAdapter,
+        "comments",
+        lambda self, _repo, _pr: [recorded_verdict(head, "CHANGES_REQUESTED", task_id="outside-opus")],
+    )
+    with pytest.raises(RefusalError, match="outside-family rejection exists for this head"):
+        checks.check_branch_author_families(make_args(pr=None), repo, kd_repo, head, "gemini-4-neon-high")
+
+    # AC-03 (same-family outside lesson): Opus red-teaming a Sonnet code PR in an unlisted repo stays refused.
+    sonnet_repo, sonnet_head, sonnet_tasks = build_repo(
+        "sonnet-code", {"lu_machinery/example.py": "x = 1\n"}, trailer="claude/claude-sonnet-5-6",
+        repo_slug="agentic-machinery/machinery",
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: sonnet_tasks)
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+    with pytest.raises(RefusalError, match="known, different"):
+        checks.check_branch_author_families(
+            make_args(
+                agent="claude",
+                model="claude-opus-5-6",
+                review_author_model="claude-sonnet-5-6",
+                task_id="opus-rev",
+            ),
+            sonnet_repo,
+            {"key": "machinery", "github": "agentic-machinery/machinery"},
+            sonnet_head,
+            "claude-opus-5-6",
+        )
+    from lu_machinery.fleet import credit_lane
+
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda: {"codex": "healthy", "claude": "healthy", "agy": "healthy"})
+    with pytest.raises(RefusalError, match="eligible outside-family reviewer takes precedence"):
+        checks.check_branch_author_families(
+            make_args(
+                agent="claude",
+                model="claude-opus-5-6",
+                review_author_model=None,
+                task_id="opus-rev",
+            ),
+            sonnet_repo,
+            {"key": "machinery", "github": "agentic-machinery/machinery"},
+            sonnet_head,
+            "claude-opus-5-6",
+        )

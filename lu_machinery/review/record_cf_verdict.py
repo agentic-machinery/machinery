@@ -6105,8 +6105,8 @@ def record(
     )
     posted = False
     with ExitStack() as locks:
-        if carried_from is not None:
-            # No review of this PR may start between the lineage check and the published approval.
+        if carried_from is not None or review_mode == "red_team":
+            # No review of this PR may start between the lineage/in-flight check and the published verdict.
             from lu_machinery.dispatcher.git import review_budget_lock
 
             locks.enter_context(review_budget_lock(repository, tasks_root=task_root))
@@ -6344,10 +6344,22 @@ def record(
                 pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
+        reviewer_model_id = resolve_catalog_model_id(model)
+        author_model_ids = {
+            resolved
+            for item in facts.author_models
+            if (resolved := resolve_catalog_model_id(item)) is not None
+        }
+        same_model_red_team = (
+            review_mode == "red_team"
+            and reviewer_model_id is not None
+            and reviewer_model_id in author_model_ids
+        )
+        same_model_prefix = f"same_model={model} " if same_model_red_team else ""
         description = (
-            f"review_mode=red_team unknown_history={len(facts.unknown_history)} "
+            f"review_mode=red_team {same_model_prefix}unknown_history={len(facts.unknown_history)} "
             if facts.unknown_history
-            else ("review_mode=red_team " if review_mode == "red_team" else "")
+            else (f"review_mode=red_team {same_model_prefix}" if review_mode == "red_team" else "")
         ) + (
             f"VERDICT: {verdict} ({family}, sources={sources_count}) {task_id}"
             if ukrainian
@@ -6405,6 +6417,9 @@ def record(
         "status": status,
         "publication_marker": publication_marker,
     }
+    if same_model_red_team:
+        result["same_model"] = True
+        result["model"] = model
     if required_finding_ids:
         result["finding_outcome_commands"] = _finding_outcome_commands(task_id, number, required_finding_ids)
     if residuals:

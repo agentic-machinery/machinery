@@ -976,6 +976,9 @@ def check_branch_author_families(
         if getattr(args, "owned_path", None):
             rt_inputs = replace(rt_inputs, owned_paths=(*rt_inputs.owned_paths, *args.owned_path))
         allow_same_model = same_model_lesson_red_team_allowed(rt_inputs, require_changed_paths=True)
+        is_red_team_only = bool(
+            load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only")
+        )
         if allow_same_model and missing_same_model_author_task(facts, (reviewer_model,)):
             raise RefusalError(
                 RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE,
@@ -990,6 +993,25 @@ def check_branch_author_families(
         )
         if refusal:
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {refusal}")
+        if not allow_same_model and not is_red_team_only:
+            if args.review_author_model is not None:
+                check_review_family(args.review_author_model, reviewer_model)
+            if reviewer in facts.excluded_families:
+                from lu_machinery.fleet import credit_lane
+                from lu_machinery.review.reviewer_resolver import resolve_reviewer
+
+                try:
+                    outside = resolve_reviewer(replace(rt_inputs, routing_snapshot=credit_lane.read_routing_budget()))
+                except (OSError, ValueError) as exc:
+                    raise RefusalError(
+                        RefusalReason.REVIEW_INDEPENDENCE,
+                        "RED_TEAM_REFUSED: routing state unavailable",
+                    ) from exc
+                if outside.selected is not None:
+                    raise RefusalError(
+                        RefusalReason.REVIEW_INDEPENDENCE,
+                        "RED_TEAM_REFUSED: eligible outside-family reviewer takes precedence",
+                    )
     required_capabilities = list(getattr(args, "required_capability", None) or ())
     task_extra = {"review_required_capabilities": required_capabilities} if required_capabilities else {}
     if (args.branch or args.pr) and not args.trial_role and (
@@ -1015,11 +1037,13 @@ def check_branch_author_families(
         from lu_machinery.orchestration.integration_sweep import SweepError
         from lu_machinery.review.record_cf_verdict import (
             GitHubAdapter,
+            _open_pr_number,
+            _pr,
             require_no_outside_rejection,
             require_no_outside_review_in_flight,
         )
 
-        if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
+        if is_red_team_only:
             from lu_machinery.fleet import credit_lane
             from lu_machinery.review.reviewer_resolver import resolve_reviewer
 
@@ -1032,9 +1056,16 @@ def check_branch_author_families(
             if resolution.selected is None or resolution.selected.concrete_model != canonical_model_id(reviewer_model):
                 raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
         try:
-            if args.pr is not None:
-                active, _ = git_credentials.active_slug(repository)
-                require_no_outside_rejection(GitHubAdapter(repo).comments(active, args.pr), head_sha)
+            active, _ = git_credentials.active_slug(repository)
+            pr_number = args.pr
+            if pr_number is None and args.branch:
+                pr_number = _open_pr_number(active, args.branch)
+                if pr_number is not None:
+                    pr_view = _pr(active, args.branch, pr_number)
+                    if pr_view.get("headRefName") != args.branch or pr_view.get("headRefOid") != head_sha:
+                        raise RecordError("RED_TEAM_REFUSED: open PR head does not match reviewed head")
+            if pr_number is not None:
+                require_no_outside_rejection(GitHubAdapter(repo).comments(active, pr_number), head_sha)
             require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
         except (RecordError, SweepError) as exc:
             raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None

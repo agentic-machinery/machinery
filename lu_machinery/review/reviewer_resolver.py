@@ -654,7 +654,7 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
 
     Applies only to code-profile reviews of an all-lesson change in a repository listed under
     ``review_scheduler.lesson_content_paths``. Ukrainian content, infra or security scope, mixed changes,
-    missing paths and unlisted repositories keep the existing refusal.
+    executable tools inside lesson directories, missing paths and unlisted repositories keep the existing refusal.
     """
     if (inputs.review_profile or "").strip().casefold() != "code":
         return False
@@ -663,6 +663,13 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
     paths = (*inputs.changed_paths, *inputs.owned_paths)
     if any(
         isinstance(path, str) and (_UKRAINIAN_LOCALE_PATH.search(path) or _CYRILLIC_PATH.search(path))
+        for path in paths
+    ):
+        return False
+    if any(
+        isinstance(path, str)
+        and path.startswith("src/content/docs/")
+        and not path.casefold().endswith((".md", ".mdx"))
         for path in paths
     ):
         return False

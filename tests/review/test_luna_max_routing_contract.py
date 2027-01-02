@@ -2069,16 +2069,23 @@ def test_kubedojo_complete_lesson_page_allows_same_model_red_team_and_keeps_shor
     if author_model == "gemini-4-neon-high":
         assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "eligible"
 
-    # runtime_context.check_short_scope reader: every widened lesson path is still refused as SHORT_CONTENT.
+    # runtime_context.check_short_scope reader: every widened lesson record/proof path is refused as SHORT_CONTENT.
     for path in (
         "docs/citation-seeds/example.json",
         "docs/content-upgrade/page-reviews.json",
-        "docs/content-upgrade/tool.py",
+        "docs/content-upgrade/reviews/2027-01-01-editorial.md",
         "scripts/labs/proofs/gdd-2.json",
     ):
         with pytest.raises(RefusalError) as exc_info:
             check_short_scope([path])
         assert exc_info.value.refusal_reason == RefusalReason.SHORT_CONTENT
+
+    # Executable tools under docs/content-upgrade/ never match lesson_content_paths (so C-10093 still binds).
+    tool_inputs = replace(inputs, changed_paths=("docs/content-upgrade/tool.py",))
+    if author_model == "gemini-4-neon-high":
+        sol_on_tool = evaluate_candidate(OPENAI_FRONTIER, tool_inputs, review_mode="cross_family")
+        assert sol_on_tool.status == "excluded"
+        assert "C-10093" in str(sol_on_tool.reason)
 
 
 @pytest.mark.usefixtures("configured_roots")
@@ -2090,6 +2097,9 @@ def test_kubedojo_complete_lesson_page_allows_same_model_red_team_and_keeps_shor
         ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, "scripts/labs/run.py"), "code", False),
         ("kube-dojo/kube-dojo.github.io", ("scripts/labs/proofs/runner.py",), "code", False),
         ("kube-dojo/kube-dojo.github.io", ("docs/citation-seeds/build.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/tool.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/reviews/run.sh",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/tool.py",), "code", False),
         ("kube-dojo/kube-dojo.github.io", ("src/content/docs/../../scripts/labs/run.py",), "code", False),
         ("kube-dojo/kube-dojo.github.io", (), "code", False),
         ("kube-dojo/kube-dojo.github.io", ("src/content/docs/uk/prerequisites/git-deep-dive/module-2-advanced-merging.md",), "code", False),
