@@ -41,6 +41,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
 )
+from lu_machinery.api import panel_values
 from lu_machinery.api.state_helpers import cache_get_with_age, cache_invalidate, cache_set
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, primary_root, state_root
@@ -703,9 +704,10 @@ def _api_account_snapshot(provider: str) -> dict[str, Any]:
     """Read observations without starting work; failures never replace good capacity."""
     failure = _api_account_last_failure.get(provider)
     cached = cache_get_with_age(_api_account_cache_key(provider), ttl=_api_account_cache_ttl_s())
-    if cached is not None and _api_account_is_cacheable(cached[0]) and not failure:
+    if cached is not None:
         val, age = cached
-        return _with_api_account_observation_metadata(val, freshness="fresh", age_s=age)
+        if isinstance(val, dict) and _api_account_is_cacheable(val) and not failure:
+            return _with_api_account_observation_metadata(val, freshness="fresh", age_s=age)
     good = _api_account_last_good.get(provider)
     if good:
         observed, val = good
@@ -967,9 +969,10 @@ def _agy_quota_groups_from_payload(payload: dict[str, Any]) -> list[dict[str, An
     Gemini Models and Claude/GPT stay distinct. Credit groups are not quota.
     The first bucket for a window wins; a later bucket does not overwrite it.
     """
-    command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
-    data = command.get("data") if isinstance(command.get("data"), dict) else {}
-    raw_groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    command = panel_values.mapping(payload.get("command"))
+    data = panel_values.mapping(command.get("data"))
+    groups_value = data.get("groups")
+    raw_groups = groups_value if isinstance(groups_value, list) else []
     groups: list[dict[str, Any]] = []
     seen_keys: dict[str, int] = {}
     for raw in raw_groups:
@@ -983,7 +986,8 @@ def _agy_quota_groups_from_payload(payload: dict[str, Any]) -> list[dict[str, An
         key = base if seen_keys[base] == 1 else f"{base}_{seen_keys[base]}"
         windows: list[dict[str, Any]] = []
         seen_windows: set[str] = set()
-        buckets = raw.get("buckets") if isinstance(raw.get("buckets"), list) else []
+        buckets_value = raw.get("buckets")
+        buckets = buckets_value if isinstance(buckets_value, list) else []
         for bucket in buckets:
             if not isinstance(bucket, dict):
                 continue
@@ -1166,7 +1170,7 @@ def _probe_antigravity_native(
                 {"message": "agy /usage JSON root is not an object", "kind": "fetch_error", "code": "BAD_JSON"},
             )
         )
-    command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    command = panel_values.mapping(payload.get("command"))
     for envelope in (payload, command):
         if "provider" in envelope and envelope["provider"] not in ("agy", "antigravity", "gemini"):
             return finish(
@@ -1189,9 +1193,9 @@ def _probe_antigravity_native(
     # Gemini Models window; a sibling Claude/GPT group is not discarded here.
     if public_quota:
         _note_agy_quota_parsed(_agy_quota_groups_from_payload(payload))
-    command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
-    data = command.get("data") if isinstance(command.get("data"), dict) else {}
-    groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    data = panel_values.mapping(command.get("data"))
+    raw_groups = data.get("groups")
+    groups = raw_groups if isinstance(raw_groups, list) else []
     gemini_group: dict[str, Any] | None = None
     for group in groups:
         if not isinstance(group, dict):
@@ -1211,7 +1215,7 @@ def _probe_antigravity_native(
                 "code": "NEED_LOGIN",
             },
         )
-    claude_gpt = {"five_hour": None, "weekly": None}
+    claude_gpt: dict[str, dict[str, Any] | None] = {"five_hour": None, "weekly": None}
     for group in groups:
         if not isinstance(group, dict):
             continue
@@ -2637,9 +2641,9 @@ def persist_provider_snapshot(lane: str, snapshot: dict[str, Any]) -> dict[str, 
     history = lkg.get(lane_key)
     if not isinstance(history, list):
         history = []
-    provider_windows = snapshot.get("provider_windows") if isinstance(snapshot.get("provider_windows"), dict) else {}
-    auto = provider_windows.get("auto") if isinstance(provider_windows.get("auto"), dict) else {}
-    api = provider_windows.get("api") if isinstance(provider_windows.get("api"), dict) else {}
+    provider_windows = panel_values.mapping(snapshot.get("provider_windows"))
+    auto = panel_values.mapping(provider_windows.get("auto"))
+    api = panel_values.mapping(provider_windows.get("api"))
     entry = {
         "at": snapshot.get("fetched_at") or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "source": snapshot.get("source"),
@@ -2824,15 +2828,14 @@ def get_cursor_lane_usage() -> dict[str, Any]:
     cached = cache_get_with_age(CURSOR_CACHE_KEY, ttl=_cursor_cache_ttl_s())
     if cached is not None:
         val, age = cached
-        stale_need_login = (
-            isinstance(val, dict) and val.get("probe_state") == "NEED_LOGIN" and age >= _cursor_need_login_cache_ttl_s()
-        )
-        if _cursor_probe_is_cacheable(val) and not stale_need_login:
-            return _with_cursor_observation_metadata(
-                val,
-                freshness="fresh",
-                age_s=age,
-            )
+        if isinstance(val, dict):
+            stale_need_login = val.get("probe_state") == "NEED_LOGIN" and age >= _cursor_need_login_cache_ttl_s()
+            if _cursor_probe_is_cacheable(val) and not stale_need_login:
+                return _with_cursor_observation_metadata(
+                    val,
+                    freshness="fresh",
+                    age_s=age,
+                )
 
     if not _scheduler_is_running() and _on_demand_refresh_enabled():
         trigger_cursor_background_refresh()
@@ -2931,7 +2934,7 @@ def get_provider_usage_data(provider: str, *, kick_refresh: bool = True) -> dict
 
     if cached is not None:
         val, age = cached
-        if _is_usable_capacity(val):
+        if isinstance(val, dict) and _is_usable_capacity(val):
             return _with_observation_metadata(
                 val,
                 freshness="fresh",
