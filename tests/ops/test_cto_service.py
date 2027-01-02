@@ -372,14 +372,19 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
         transcript.write_text('{}\n')
         assert svc.back(ctx, provider, start) is None
         if provider == "grok":
-            # AC-03: any fast variant reported in Grok usage telemetry refuses recovery.
-            transcript.write_text(json.dumps(
-                {"modelUsage": {"grok-5-fast": {"inputTokens": 40, "outputTokens": 10}}}
-            ) + "\n")
-            assert svc.back(ctx, provider, start) is None
-            transcript.write_text(json.dumps(
-                {"modelUsage": {"grok-5-build": {"inputTokens": 40, "outputTokens": 10}}}
-            ) + "\n")
+            # AC-03: any fast variant reported in Grok usage telemetry raises FastModelReported immediately.
+            transcript.write_text(json.dumps({
+                "session": {"inputTokens": 40, "outputTokens": 10, "totalTokens": 50, "modelCalls": 1},
+                "turns": [{"turnNumber": 1, "endedAt": datetime.now(UTC).isoformat(), "primaryModelId": "grok-5-fast",
+                           "inputTokens": 40, "outputTokens": 10, "totalTokens": 50, "modelCalls": 1}],
+            }) + "\n")
+            with pytest.raises(svc.FastModelReported, match="CTO_GROK_FAST_MODEL_REPORTED"):
+                svc.back(ctx, provider, start)
+            transcript.write_text(json.dumps({
+                "session": {"inputTokens": 40, "outputTokens": 10, "totalTokens": 50, "modelCalls": 1},
+                "turns": [{"turnNumber": 1, "endedAt": datetime.now(UTC).isoformat(), "primaryModelId": "grok-5-build",
+                           "inputTokens": 40, "outputTokens": 10, "totalTokens": 50, "modelCalls": 1}],
+            }) + "\n")
         else:
             transcript.write_text(json.dumps(
                 {"type": "assistant", "message": {"usage": {"input_tokens": 40}}} if provider == "claude" else
@@ -627,6 +632,10 @@ def test_grok_cto_full_isolated_trial_and_handback_to_claude(tmp_path, monkeypat
     grok_home = (tmp_path / "grok-home").resolve()
     grok_home.mkdir()
     (grok_home / "auth.json").write_text('{"default": {"key": "stub-oauth-token"}}\n')
+    (grok_home / "trusted_folders.toml").write_text(
+        f'[folders.{json.dumps(str(workspace))}]\ntrusted = true\ndecided_at = 1798877069\n',
+        encoding="utf-8",
+    )
 
     override_cfg = (tmp_path / "override-cfg").resolve()
     override_cfg.mkdir()
@@ -664,8 +673,14 @@ cwd = Path(argv[argv.index("--cwd") + 1]).resolve()
 grok_home = Path(os.environ["GROK_HOME"])
 usage_file = grok_home / "sessions" / quote(str(cwd), safe="") / sid / "usage.json"
 usage_file.parent.mkdir(parents=True, exist_ok=True)
+(usage_file.parent / "summary.json").write_text(json.dumps({{
+    "session_id": sid, "cwd": str(cwd), "current_model_id": "grok-5-build",
+    "created_at": 1798877000, "updated_at": 1798877001, "message_count": 1,
+}}), encoding="utf-8")
 usage_file.write_text(json.dumps({{
-    "modelUsage": {{"grok-5-build": {{"inputTokens": 420, "outputTokens": 85, "modelCalls": 1}}}}
+    "session": {{"inputTokens": 420, "outputTokens": 85, "totalTokens": 505, "modelCalls": 1}},
+    "turns": [{{"turnNumber": 1, "endedAt": datetime.now(UTC).isoformat(), "primaryModelId": "grok-5-build",
+               "inputTokens": 420, "outputTokens": 85, "totalTokens": 505, "modelCalls": 1}}],
 }}), encoding="utf-8")
 
 worker_id = os.environ["LU_INBOX_WORKER"]
@@ -895,3 +910,144 @@ Path({str(receipt_json)!r}).write_text(json.dumps({{
             assert gate["status"] == "ok", gate
         claude_transcript.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 50}}}) + "\n")
         assert svc.back(ctx, "claude", claude_start) == claude_session
+
+
+def test_grok_usage_reads_documented_records_and_rejects_fast_in_every_file(tmp_path):
+    """Defect class: Grok recovery misses mid-turn updates.jsonl or usage.json session totals, or ignores fast models in summary.json/updates.jsonl (F2)."""
+    session = "11111111-1111-4111-8111-111111111111"
+    start = datetime.now(UTC) - timedelta(seconds=5)
+
+    # 1. Healthy mid-turn updates.jsonl envelope (no usage.json yet) -> recovers.
+    d1 = tmp_path / "case1" / session
+    d1.mkdir(parents=True)
+    (d1 / "updates.jsonl").write_text(json.dumps({
+        "timestamp": 1798877000,
+        "method": "session/update",
+        "params": {"update": {"sessionUpdate": "turn_usage", "usage": {"inputTokens": 120, "outputTokens": 30}}},
+    }) + "\n", encoding="utf-8")
+    assert svc._grok_usage(d1 / "usage.json", session, start) is True
+
+    # 2. Healthy usage.json with session totals and no completed turn yet -> recovers.
+    d2 = tmp_path / "case2" / session
+    d2.mkdir(parents=True)
+    (d2 / "usage.json").write_text(json.dumps({
+        "session": {"inputTokens": 200, "outputTokens": 0, "totalTokens": 200, "modelCalls": 1},
+        "turns": [],
+    }), encoding="utf-8")
+    assert svc._grok_usage(d2 / "usage.json", session, start) is True
+
+    # 3. Clean usage.json + fast current_model_id in summary.json -> raises FastModelReported.
+    d3 = tmp_path / "case3" / session
+    d3.mkdir(parents=True)
+    (d3 / "summary.json").write_text(json.dumps({"current_model_id": "grok-5-fast"}), encoding="utf-8")
+    (d3 / "usage.json").write_text(json.dumps({
+        "session": {"inputTokens": 200, "totalTokens": 200, "modelCalls": 1}, "turns": [],
+    }), encoding="utf-8")
+    with pytest.raises(svc.FastModelReported):
+        svc._grok_usage(d3 / "usage.json", session, start)
+
+    # 4. Clean usage.json + fast model inside updates.jsonl params.update -> raises FastModelReported.
+    d4 = tmp_path / "case4" / session
+    d4.mkdir(parents=True)
+    (d4 / "usage.json").write_text(json.dumps({
+        "session": {"inputTokens": 200, "totalTokens": 200, "modelCalls": 1}, "turns": [],
+    }), encoding="utf-8")
+    (d4 / "updates.jsonl").write_text(json.dumps({
+        "timestamp": 1798877001,
+        "method": "session/update",
+        "params": {"update": {"sessionUpdate": "model_changed", "served_model": "grok-5-fast"}},
+    }) + "\n", encoding="utf-8")
+    with pytest.raises(svc.FastModelReported):
+        svc._grok_usage(d4 / "usage.json", session, start)
+
+    # 5. Fast primaryModelId in usage.json turns (including >16 KiB multi-turn files) -> raises FastModelReported.
+    d5 = tmp_path / "case5" / session
+    d5.mkdir(parents=True)
+    ended = start.isoformat()
+    turns = [
+        {"turnNumber": idx, "endedAt": ended, "primaryModelId": "grok-5-build",
+         "inputTokens": 200, "totalTokens": 200, "modelCalls": 1}
+        for idx in range(1, 140)
+    ]
+    turns.append({"turnNumber": 140, "endedAt": ended, "primaryModelId": "grok-5-fast",
+                  "inputTokens": 200, "totalTokens": 200, "modelCalls": 1})
+    (d5 / "usage.json").write_text(json.dumps({
+        "session": {"inputTokens": 28000, "totalTokens": 28000, "modelCalls": 140},
+        "turns": turns,
+    }), encoding="utf-8")
+    assert (d5 / "usage.json").stat().st_size > 16384
+    with pytest.raises(svc.FastModelReported):
+        svc._grok_usage(d5 / "usage.json", session, start)
+
+    # 6. Partial/corrupt summary.json and partial trailing line in updates.jsonl do not hide fast model.
+    d6 = tmp_path / "case6" / session
+    d6.mkdir(parents=True)
+    (d6 / "summary.json").write_text("{truncated", encoding="utf-8")
+    (d6 / "updates.jsonl").write_text(
+        json.dumps({"params": {"update": {"served_model": "grok-5-fast"}}}) + "\n{partial",
+        encoding="utf-8",
+    )
+    with pytest.raises(svc.FastModelReported):
+        svc._grok_usage(d6 / "usage.json", session, start)
+
+
+def test_grok_fast_model_stops_run_immediately_even_when_forced_or_after_recovery(seat, monkeypatch, tmp_path):
+    """Defect class: fast_model_reported keeps a forced or already-recovered Grok CTO session running instead of stopping it immediately (F3)."""
+    cfg = seat.cto.config_dir
+    (cfg / "cto-provider").write_text("grok\n")
+    override_dir = tmp_path / "override-cfg"
+    override_dir.mkdir()
+    (override_dir / "model_catalog.yaml").write_text(
+        "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5\n      reported: grok-5-build\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+    monkeypatch.setattr(svc, "launch", lambda *_: "%1")
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    live = [(True, svc._Pane("@0", "%1", 1, True, None))]
+    monkeypatch.setattr(svc, "_terminal", lambda: live[0])
+    sleeps = []
+
+    def bounded_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= 3:
+            live[0] = (True, None)
+
+    monkeypatch.setattr(svc, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=bounded_sleep))
+
+    # Case A: Forced start (after CTO_START_TIMEOUT) sees FastModelReported on tick 1 -> aborts immediately.
+    svc._report(seat, "down", provider="grok", reason="CTO_START_TIMEOUT")
+
+    def raise_fast(*_args):
+        raise svc.FastModelReported()
+
+    monkeypatch.setattr(svc, "back", raise_fast)
+    assert svc.main(["run"]) == 3
+    assert svc._status(seat)["reason"] == "CTO_GROK_FAST_MODEL_REPORTED"
+    assert sleeps == []
+
+    # Case B: Session recovers cleanly, then switches to a fast model mid-session -> aborts on next poll.
+    live[0] = (True, svc._Pane("@0", "%1", 1, True, None))
+    session = "22222222-2222-4222-8222-222222222222"
+    session_dir = tmp_path / "grok-home" / "sessions" / "ws" / session
+    session_dir.mkdir(parents=True)
+    usage_file = session_dir / "usage.json"
+    usage_file.write_text(json.dumps({
+        "session": {"inputTokens": 100, "totalTokens": 100, "modelCalls": 1}, "turns": [],
+    }), encoding="utf-8")
+    update_session(session, transcript_path=str(usage_file), source="startup",
+                   observed_model="grok-5", state_root=seat.state_root)
+    svc._report(seat, "down", provider="grok", reason=None)
+    monkeypatch.setattr(svc, "back", lambda *_: session)
+
+    def flip_to_fast(_delay):
+        sleeps.append(_delay)
+        if len(sleeps) == 1:
+            (session_dir / "summary.json").write_text(json.dumps({"current_model_id": "grok-5-fast"}), encoding="utf-8")
+        elif len(sleeps) >= 3:
+            live[0] = (True, None)
+
+    monkeypatch.setattr(svc, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=flip_to_fast))
+    assert svc.main(["run"]) == 3
+    assert svc._status(seat)["reason"] == "CTO_GROK_FAST_MODEL_REPORTED"
+    assert len(sleeps) == 1

@@ -21,7 +21,10 @@ and reread this file after each compaction.
    grok --cwd <workspace> --trust inspect --json
    ```
 
-   This writes the folder to `$GROK_HOME/trusted_folders.toml`. Without trust, `grok` skips project skills and hooks.
+   This writes the folder to `$GROK_HOME/trusted_folders.toml`. Without trust, `grok` skips project skills and hooks
+   and an unattended interactive start may stop at the `"Do you trust the contents of this directory?"` prompt; both
+   `cto_start_probe --provider grok` and `start-grok-cto.sh` refuse untrusted workspaces with
+   `CTO_GROK_WORKSPACE_UNTRUSTED`.
 3. The launcher claims the `epics` stream lease, mints your session UUID (`grok -s <UUID>`), binds the CTO capsule,
    and exports `LU_INBOX_WORKER="claude-cto-<session UUID>"` and `LEARN_UK_HOOK_RECIPIENT=claude-cto`. Keep that exact
    `LU_INBOX_WORKER` as `--worker-id` and `--sender` on every inbox and tracker command; the durable recipient stays

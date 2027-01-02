@@ -141,6 +141,43 @@ print(resolved)
   export GROK_HOME="$grok_home"
 }
 
+launcher_grok_cto_trust() {
+  project_python_run "$LU_PYTHON" -c '
+import os
+import stat
+import sys
+import tomllib
+from pathlib import Path
+
+workspace = Path(sys.argv[1]).resolve(strict=True)
+grok_home = Path(os.environ.get("GROK_HOME") or str(Path.home() / ".grok")).resolve(strict=True)
+trust_file = grok_home / "trusted_folders.toml"
+try:
+    fd = os.open(trust_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        data = tomllib.loads(handle.read(131072).decode("utf-8"))  # not-a-parameter: bounded file read limit
+except (OSError, UnicodeDecodeError, ValueError, tomllib.TOMLDecodeError):
+    print(
+        f"CTO_GROK_WORKSPACE_UNTRUSTED: workspace is not trusted in GROK_HOME/trusted_folders.toml; "
+        f"run \x27grok --cwd {workspace} --trust inspect --json\x27 once (docs/runbooks/grok-5.md).",
+        file=sys.stderr,
+    )
+    raise SystemExit(3)
+
+folders = data.get("folders")
+entry = folders.get(str(workspace)) if isinstance(folders, dict) else None
+if not isinstance(entry, dict) or entry.get("trusted") is not True:
+    print(
+        f"CTO_GROK_WORKSPACE_UNTRUSTED: workspace is not trusted in GROK_HOME/trusted_folders.toml; "
+        f"run \x27grok --cwd {workspace} --trust inspect --json\x27 once (docs/runbooks/grok-5.md).",
+        file=sys.stderr,
+    )
+    raise SystemExit(3)
+' "$LC_SESSION_ROOT" || return 3
+}
+
 launcher_grok_cto_binary() {
   LC_CTO_GROK_BINARY="$(type -P -- grok)" || {
     launcher_error 'CTO_GROK_CLI_UNAVAILABLE: native grok CLI is required.'
@@ -195,10 +232,10 @@ launcher_adapter_preflight() {
   LC_DRIVER_LEASE_ENABLED=1  # not-a-parameter: boolean lease-required flag
   launcher_grok_cto_instructions || return 3
   if [ "$LC_DRY_RUN" = 1 ]; then
-    printf '%s\n' 'LAUNCHER_DRY_RUN=1: would verify GROK_HOME login and native grok 1.x binary'
+    printf '%s\n' 'LAUNCHER_DRY_RUN=1: would verify GROK_HOME login, workspace trust and native grok 1.x binary'
     return 0
   fi
-  launcher_grok_cto_home && launcher_grok_cto_binary || return 3
+  launcher_grok_cto_home && launcher_grok_cto_trust && launcher_grok_cto_binary || return 3
 }
 
 launcher_adapter_lease_exempt() {

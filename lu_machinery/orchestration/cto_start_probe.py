@@ -61,7 +61,7 @@ probe_grok() {
     --profile native_grok_cto --model xai-grok5 --seat cto) || return 3
   LEARN_UKRAINIAN_TRUSTED=$(jq -er 'if .trusted then "1" else "0" end' <<< "$profile") || return 3
   [ "$LEARN_UKRAINIAN_TRUSTED" = 1 ] || { echo CTO_GROK_PROFILE_UNTRUSTED >&2; return 3; }
-  launcher_grok_cto_home && launcher_grok_cto_binary
+  launcher_grok_cto_home && launcher_grok_cto_trust && launcher_grok_cto_binary
 }
 "$@"
 '''
@@ -130,7 +130,7 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
         detail = "The Claude weekly usage stop refused launch."
     if not ok and (refused := _REFUSAL.search(result.stderr)):
         code = refused[1]
-        if code in {"CTO_GROK_UNOPENED", "FAST_MODEL_REFUSED", "GROK_UKRAINIAN_REFUSED"}:
+        if code in {"CTO_GROK_UNOPENED", "CTO_GROK_WORKSPACE_UNTRUSTED", "FAST_MODEL_REFUSED", "GROK_UKRAINIAN_REFUSED"}:
             line = next((entry.strip() for entry in result.stderr.splitlines() if code in entry), "")
             if line:
                 detail = line

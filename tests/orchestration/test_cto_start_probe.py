@@ -192,7 +192,7 @@ def test_grok_probe_refuses_unopened_and_succeeds_when_opened(tmp_path, monkeypa
     assert "models.xai-grok5.observed_name" in unopened[0]["detail"]
     assert "docs/runbooks/grok-5.md" in unopened[0]["detail"]
 
-    # Opening observed_name via host override makes the read-only probe pass.
+    # Opening observed_name without trusting the workspace refuses with CTO_GROK_WORKSPACE_UNTRUSTED.
     override_dir = tmp_path / "override-cfg"
     override_dir.mkdir()
     (override_dir / "model_catalog.yaml").write_text(
@@ -200,6 +200,16 @@ def test_grok_probe_refuses_unopened_and_succeeds_when_opened(tmp_path, monkeypa
         encoding="utf-8",
     )
     monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+    assert probe.main(["--provider", "grok"]) == 3
+    untrusted = json.loads(capsys.readouterr().out)
+    assert untrusted["ready"] is False
+    assert any(c["code"] == "CTO_GROK_WORKSPACE_UNTRUSTED" for c in untrusted["checks"])
+
+    # Recording folder trust in GROK_HOME/trusted_folders.toml makes the read-only probe pass.
+    (grok_home / "trusted_folders.toml").write_text(
+        f'[folders.{json.dumps(str(root))}]\ntrusted = true\ndecided_at = 1798877069\n',
+        encoding="utf-8",
+    )
     assert probe.main(["--provider", "grok"]) == 0
     ready = json.loads(capsys.readouterr().out)
     assert ready["provider"] == "grok" and ready["ready"] is True

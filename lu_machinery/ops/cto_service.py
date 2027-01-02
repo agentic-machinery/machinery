@@ -50,6 +50,16 @@ class Refused(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
+class FastModelReported(Refused):
+    """A Grok session reported a banned fast variant and must stop immediately."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "CTO_GROK_FAST_MODEL_REPORTED",
+            "fast_model_reported: Grok session reported a fast model variant.",
+        )
+
+
 def _require_grok_open() -> None:
     from lu_machinery.review.model_catalog import (
         fast_variant_refusal,
@@ -392,17 +402,31 @@ def launch(ctx: HostContext, provider: str, account: str) -> str:
 
 
 def _grok_has_fast_model(obj: Any) -> bool:
-    if isinstance(obj, dict):
-        for key in ("modelUsage", "models"):
-            mapping = obj.get(key)
-            if isinstance(mapping, dict) and any("fast" in str(name).casefold() for name in mapping):
-                return True
-        for key in ("model", "model_id", "modelId", "served_model", "new_model_id"):
-            value = obj.get(key)
-            if isinstance(value, str) and "fast" in value.casefold():
-                return True
-        turns = obj.get("turns")
-        if isinstance(turns, list) and any(_grok_has_fast_model(turn) for turn in turns):
+    if isinstance(obj, list):
+        return any(_grok_has_fast_model(item) for item in obj)
+    if not isinstance(obj, dict):
+        return False
+    for key in ("modelUsage", "models"):
+        mapping = obj.get(key)
+        if isinstance(mapping, dict) and (
+            any("fast" in str(name).casefold() for name in mapping)
+            or any(_grok_has_fast_model(entry) for entry in mapping.values())
+        ):
+            return True
+    for key in (
+        "model", "model_id", "modelId", "current_model_id", "primaryModelId",
+        "served_model", "new_model_id", "requested_model", "actual_model",
+    ):
+        value = obj.get(key)
+        if isinstance(value, str) and "fast" in value.casefold():
+            return True
+    for key in ("params", "update", "session", "usage", "turn_usage", "payload", "message"):
+        nested = obj.get(key)
+        if isinstance(nested, dict) and _grok_has_fast_model(nested):
+            return True
+    for key in ("turns", "events", "updates"):
+        items = obj.get(key)
+        if isinstance(items, list) and any(_grok_has_fast_model(item) for item in items):
             return True
     return False
 
@@ -410,11 +434,11 @@ def _grok_has_fast_model(obj: Any) -> bool:
 def _grok_positive_tokens(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    for key in ("input_tokens", "inputTokens", "total_tokens", "totalTokens", "modelCalls"):
+    for key in ("input_tokens", "inputTokens", "output_tokens", "outputTokens", "total_tokens", "totalTokens", "modelCalls"):
         value = obj.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return True
-    for key in ("usage", "turn_usage", "payload"):
+    for key in ("session", "params", "update", "usage", "turn_usage", "payload", "message"):
         nested = obj.get(key)
         if isinstance(nested, dict) and _grok_positive_tokens(nested):
             return True
@@ -426,41 +450,91 @@ def _grok_positive_tokens(obj: Any) -> bool:
     return isinstance(turns, list) and any(_grok_positive_tokens(turn) for turn in turns)
 
 
+def _read_grok_json(path: Path, *, max_depth: int) -> tuple[Any, float] | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            raw = handle.read(2 * 1024 * 1024 + 1)  # not-a-parameter: bounded session record read limit
+            if len(raw) > 2 * 1024 * 1024:  # not-a-parameter: bounded session record read limit
+                return None
+            return json_depth.loads(raw.decode("utf-8"), max_depth=max_depth), st.st_mtime
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+
+
+def _grok_session_scan(session_dir: Path, start: datetime | None) -> bool:
+    """Scan all present Grok session records for fast models (always) and fresh token usage."""
+    summary_loaded = _read_grok_json(session_dir / "summary.json", max_depth=32)  # not-a-parameter: JSON parse safety bound
+    if summary_loaded is not None and _grok_has_fast_model(summary_loaded[0]):
+        raise FastModelReported()
+    positive = False
+    usage_loaded = _read_grok_json(session_dir / "usage.json", max_depth=64)  # not-a-parameter: JSON parse safety bound
+    if usage_loaded is not None:
+        data, mtime = usage_loaded
+        if _grok_has_fast_model(data):
+            raise FastModelReported()
+        if start is not None and mtime >= start.timestamp() and _grok_positive_tokens(data):
+            positive = True
+    for stream_name in ("updates.jsonl", "events.jsonl"):
+        stream_file = session_dir / stream_name
+        try:
+            fd = os.open(stream_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                fresh = start is not None and st.st_mtime >= start.timestamp()
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json_depth.loads(line, max_depth=64)  # not-a-parameter: JSON parse safety bound
+                    except (ValueError, RecursionError):
+                        continue
+                    if _grok_has_fast_model(event):
+                        raise FastModelReported()
+                    if fresh and _grok_positive_tokens(event):
+                        positive = True
+        except FastModelReported:
+            raise
+        except (OSError, UnicodeDecodeError):
+            continue
+    return positive
+
+
 def _grok_usage(path: Path, session: str, start: datetime) -> bool:
     session_dir = path.parent
     if session_dir.is_symlink() or session_dir.name != session or path.name not in {"usage.json", "updates.jsonl", "events.jsonl"}:
         return False
-    summary = session_dir / "summary.json"
-    if summary.is_file() and not summary.is_symlink():
-        try:
-            if _grok_has_fast_model(json_depth.loads(_read(summary), max_depth=32)):  # not-a-parameter: JSON parse safety bound
-                return False
-        except (OSError, ValueError, RecursionError):
-            return False
-    usage_file = session_dir / "usage.json"
-    if usage_file.is_file() and not usage_file.is_symlink() and usage_file.stat().st_mtime >= start.timestamp():
-        data = json_depth.loads(_read(usage_file), max_depth=64)  # not-a-parameter: JSON parse safety bound
-        if _grok_has_fast_model(data):
-            return False
-        if _grok_positive_tokens(data):
-            return True
-    for stream_name in ("updates.jsonl", "events.jsonl"):
-        stream_file = session_dir / stream_name
-        if stream_file.is_symlink() or not stream_file.is_file() or stream_file.stat().st_mtime < start.timestamp():
-            continue
-        positive = False
-        with stream_file.open(encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                event = json_depth.loads(line, max_depth=64)  # not-a-parameter: JSON parse safety bound
-                if _grok_has_fast_model(event):
-                    return False
-                if _grok_positive_tokens(event):
-                    positive = True
-        if positive:
-            return True
-    return False
+    return _grok_session_scan(session_dir, start)
+
+
+def _check_grok_fast_model(ctx: HostContext, session: str) -> None:
+    from lu_machinery.agent_runtime.adapters.grok_build import grok_session_dir, resolve_grok_home
+    from lu_machinery.review.model_catalog import fast_variant_refusal
+
+    record = read_record(session, state_root=ctx.state_root)
+    if not record:
+        return
+    if fast_variant_refusal("grok", record.get("observed_model_id")):
+        raise FastModelReported()
+    path = (
+        Path(record["transcript_path"])
+        if record.get("transcript_path")
+        else grok_session_dir(resolve_grok_home(), ctx.cto.workspace, session) / "usage.json"
+    )
+    session_dir = path.parent
+    if not session_dir.is_symlink() and session_dir.name == session and session_dir.is_dir():
+        _grok_session_scan(session_dir, None)
 
 
 def _usage(ctx: HostContext, record: dict[str, Any], provider: str, start: datetime) -> bool:
@@ -469,7 +543,7 @@ def _usage(ctx: HostContext, record: dict[str, Any], provider: str, start: datet
         from lu_machinery.review.model_catalog import fast_variant_refusal
 
         if fast_variant_refusal("grok", record.get("observed_model_id")):
-            return False
+            raise FastModelReported()
         session = record["session_id"]
         path = (
             Path(record["transcript_path"])
@@ -585,6 +659,8 @@ def run(ctx: HostContext) -> None:
         if not session:
             try:
                 session = back(ctx, provider, start)
+            except FastModelReported:
+                raise
             except (OSError, ValueError, KeyError, AttributeError, TypeError, RemoteSupervisorError, Refused):
                 session = None
             if session:
@@ -593,6 +669,8 @@ def run(ctx: HostContext) -> None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise Refused("CTO_START_TIMEOUT")
+        elif provider == "grok":  # not-a-parameter: fixed CTO provider discriminator
+            _check_grok_fast_model(ctx, session)
         time.sleep(min(PROBE_SECONDS, remaining))
     try:
         invocation, reason, code = _read(ctx.cto.config_dir / "cto-last-exit").split()
