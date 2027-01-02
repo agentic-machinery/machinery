@@ -507,9 +507,15 @@ validation.
 PR #3956's 28 December 2026 triage rows for alerts 91 and 106 are superseded
 by the 2027-01-02 rows above on `c975abee22388f78405fb6ec685ad89ef43278f1`
 (alert 106's flow moved and #3956's merge fell past GitHub's 250-commit
-comparison limit). Do not pass #3956 to `code-scanning-dismiss`; after the
-refresh PR merges, an interactive seat should dismiss #91 (`--reason "won't fix"`)
-and #106 (`--reason 'false positive'`) citing that merged PR.
+comparison limit). Do not pass #3956 to `code-scanning-dismiss`; after PR #4341
+merges, the read-only check must pass first, and only the interactive operator
+should run the two dismissals below, each with the merged pull request as its
+link:
+
+```sh
+"$LU_PYTHON" -m lu_machinery.publish code-scanning-dismiss --repo agentic-machinery/machinery --number 91 --reason "won't fix" --comment 'Alert #91 The reviewed risk remains accepted. https://github.com/agentic-machinery/machinery/pull/4341'
+"$LU_PYTHON" -m lu_machinery.publish code-scanning-dismiss --repo agentic-machinery/machinery --number 106 --reason 'false positive' --comment 'Alert #106 The reviewed finding does not apply. https://github.com/agentic-machinery/machinery/pull/4341'
+```
 
 For an **open-PR-only alert** (open PR path), the linked PR must be explicitly
 open, unmerged, non-draft (`draft: false`), and same-repository (both `head.repo`
