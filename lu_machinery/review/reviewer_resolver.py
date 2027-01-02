@@ -620,21 +620,6 @@ def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
 
 _UKRAINIAN_LOCALE_PATH = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)", re.IGNORECASE)
 _CYRILLIC_PATH = re.compile(r"[\u0400-\u04ff]")
-_DAILY_APPROVED_REGISTRY_FILES = frozenset({"registry.ts", "withdrawn.ts"})
-_DAILY_PACK_PATTERNS = (
-    "*-module-[0-9]*.ts",
-    "git-deep-dive-*.ts",
-    "philosophy-*.ts",
-)
-
-
-def _is_allowed_daily_lesson_path(path: str) -> bool:
-    rel = path.removeprefix("src/data/daily/")
-    if not rel or "/" in rel or not rel[0].isalnum():
-        return False
-    if rel.casefold().endswith(".json") or rel in _DAILY_APPROVED_REGISTRY_FILES:
-        return True
-    return any(fnmatchcase(rel, pattern) for pattern in _DAILY_PACK_PATTERNS)
 
 
 def _is_safe_lesson_path(path: object) -> bool:
@@ -668,8 +653,10 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
     """Whether a red-team review may use another worker of the author's model (#4300, kube-dojo #4964).
 
     Applies only to code-profile reviews of an all-lesson change in a repository listed under
-    ``review_scheduler.lesson_content_paths``. Ukrainian content, infra or security scope, mixed changes,
-    executable tools inside lesson directories, missing paths and unlisted repositories keep the existing refusal.
+    ``review_scheduler.lesson_content_paths`` (English ``.md``/``.mdx`` lesson pages and their ``.json``/``.md``
+    lesson records and lab proofs). All ``src/data/daily/`` files, code files (``.ts``, ``.js``, ``.astro``,
+    etc.), Ukrainian content, infra or security scope, mixed changes, missing paths and unlisted repositories
+    keep the existing refusal.
     """
     if (inputs.review_profile or "").strip().casefold() != "code":
         return False
@@ -684,8 +671,9 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
     if any(
         isinstance(path, str)
         and (
-            (path.startswith("src/content/docs/") and not path.casefold().endswith((".md", ".mdx")))
-            or (path.startswith("src/data/daily/") and not _is_allowed_daily_lesson_path(path))
+            path.startswith("src/data/daily/")
+            or (path.startswith("src/content/docs/") and not path.casefold().endswith((".md", ".mdx")))
+            or not path.casefold().endswith((".md", ".mdx", ".json"))
         )
         for path in paths
     ):

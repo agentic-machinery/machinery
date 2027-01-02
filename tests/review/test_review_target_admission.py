@@ -833,7 +833,6 @@ def test_red_team_malformed_routing_diagnostics_is_typed_refusal():
 
 _KUBEDOJO_LESSON_PATHS = (
     "src/content/docs/prerequisites/git-deep-dive/module-2-advanced-merging.md",
-    "src/data/daily/git-deep-dive-advanced-merging.ts",
     "docs/citation-seeds/prerequisites-git-deep-dive-module-2-advanced-merging.json",
     "docs/content-upgrade/page-reviews.json",
     "scripts/labs/proofs/gdd-2-advanced-merging.json",

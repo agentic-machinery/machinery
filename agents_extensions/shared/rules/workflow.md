@@ -315,14 +315,15 @@ cross-family.
 
 **Lesson-page same-model exception (owner 2027-01-02, #4300, kube-dojo #4964).**
 For a repository listed in `review_scheduler.lesson_content_paths` (KubeDojo),
-when every changed path is an English lesson page or its lesson records and lab
-proof, a separate-task, fresh-session `red_team` review may use another worker
-of the author's model without waiting for outside-family reviewers to be
-unavailable. The writer task itself stays refused (`SELF_REVIEW_DETECTED`); any
-non-lesson path, Ukrainian content or unlisted repository keeps the ordinary
-rule; outside-family rejections or in-flight reviews on the same head still
-block; and the task record, PR comment and commit status carry
-`review_mode=red_team` (never cross-family).
+when every changed path is an English Markdown/MDX lesson page or its
+JSON/Markdown lesson records and lab proof (no `.ts`/`.js`/`.astro` code or
+`src/data/daily/` files), a separate-task, fresh-session `red_team` review may
+use another worker of the author's model without waiting for outside-family
+reviewers to be unavailable. The writer task itself stays refused
+(`SELF_REVIEW_DETECTED`); any non-lesson path, Ukrainian content or unlisted
+repository keeps the ordinary rule; outside-family rejections or in-flight
+reviews on the same head still block; and the task record, PR comment and commit
+status carry `review_mode=red_team` (never cross-family).
 
 ### Enqueue cleanup
 

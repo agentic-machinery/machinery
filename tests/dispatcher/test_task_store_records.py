@@ -2032,7 +2032,6 @@ def test_reader_of_the_whole_store_does_not_hold_every_record(aged_store, reader
 _KUBEDOJO_REPO = "kube-dojo/kube-dojo.github.io"
 _KUBEDOJO_LESSON_PATHS = (
     "src/content/docs/prerequisites/git-deep-dive/module-2-advanced-merging.md",
-    "src/data/daily/git-deep-dive-advanced-merging.ts",
     "docs/citation-seeds/prerequisites-git-deep-dive-module-2-advanced-merging.json",
     "docs/content-upgrade/page-reviews.json",
     "docs/content-upgrade/reviews/2027-01-01-git-deep-dive-module-2-correction-editorial.md",
@@ -2226,6 +2225,10 @@ def test_record_red_team_holds_review_budget_lock_across_in_flight_scan_and_post
         ({"changed_paths": ()}, "RED_TEAM_REFUSED: reviewer model equals a branch author model"),
         (
             {"changed_paths": (*_KUBEDOJO_LESSON_PATHS, "scripts/labs/run.py")},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": (*_KUBEDOJO_LESSON_PATHS, "src/data/daily/git-deep-dive-advanced-merging.ts")},
             "RED_TEAM_REFUSED: reviewer model equals a branch author model",
         ),
         (
@@ -2610,9 +2613,42 @@ def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_bou
         "pr": 5207,
         "verdict_record": {"state": "recorded"},
     }))
+    # Settlement handoff: once outside-live transitions pending -> recorded after posting CHANGES_REQUESTED,
+    # check_review_budget (under review_budget_lock) checks ledger first, then refreshes PR comments and blocks.
+    check_order: list[str] = []
+    real_in_flight = recorder.require_no_outside_review_in_flight
+    monkeypatch.setattr(
+        recorder,
+        "require_no_outside_review_in_flight",
+        lambda *a, **k: (check_order.append("ledger"), real_in_flight(*a, **k))[1],
+    )
+    monkeypatch.setattr(
+        recorder.GitHubAdapter,
+        "comments",
+        lambda self, _repo, _pr: (
+            check_order.append("comments"),
+            [recorded_verdict(head, "CHANGES_REQUESTED", task_id="outside-live")],
+        )[1],
+    )
+    with pytest.raises(RefusalError, match="outside-family rejection exists for this head"):
+        checks.check_review_budget(make_args(), kd_repo, head)
+    assert check_order == ["ledger", "comments"]
+
+    # When the settled outside review approved (no rejection comment), check_review_budget admits.
+    monkeypatch.setattr(recorder, "require_no_outside_review_in_flight", real_in_flight)
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
     checks.check_review_budget(make_args(), kd_repo, head)
     (tasks / "outside-live.json").unlink()
     checks.check_review_budget(make_args(), kd_repo, head)
+
+    # Lesson page plus one .ts file stays refused at dispatch.
+    ts_repo, ts_head, ts_tasks = build_repo(
+        "lesson-plus-ts", {**lesson_files, "src/data/daily/git-deep-dive-advanced-merging.ts": "export const X = 1;\n"},
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: ts_tasks)
+    with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+        checks.check_branch_author_families(make_args(), ts_repo, kd_repo, ts_head, "gemini-4-neon-high")
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
 
     # AC-05 (branch-only dispatch): resolves the open PR, verifies head, and blocks on recorded outside rejection.
     monkeypatch.setattr(recorder, "_open_pr_number", lambda _active, _branch: 5207)

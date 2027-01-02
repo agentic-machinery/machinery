@@ -1039,15 +1039,6 @@ def check_branch_author_families(
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
     if red_team:
-        from lu_machinery.orchestration.integration_sweep import SweepError
-        from lu_machinery.review.record_cf_verdict import (
-            GitHubAdapter,
-            _open_pr_number,
-            _pr,
-            require_no_outside_rejection,
-            require_no_outside_review_in_flight,
-        )
-
         if is_red_team_only:
             from lu_machinery.fleet import credit_lane
             from lu_machinery.review.reviewer_resolver import resolve_reviewer
@@ -1060,23 +1051,7 @@ def check_branch_author_families(
             resolution = resolve_reviewer(inputs, review_mode="red_team")
             if resolution.selected is None or resolution.selected.concrete_model != canonical_model_id(reviewer_model):
                 raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
-        try:
-            active, _ = git_credentials.active_slug(repository)
-            pr_number = args.pr
-            if pr_number is None and args.branch:
-                pr_number = _open_pr_number(active, args.branch)
-                if pr_number is not None:
-                    pr_view = _pr(active, args.branch, pr_number)
-                    if pr_view.get("headRefName") != args.branch or pr_view.get("headRefOid") != head_sha:
-                        raise RecordError("RED_TEAM_REFUSED: open PR head does not match reviewed head")
-            if pr_number is not None:
-                adapter = GitHubAdapter(repo)
-                require_no_outside_rejection(
-                    adapter.comments(active, pr_number), head_sha, login=adapter.identity(),
-                )
-            require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
-        except (RecordError, SweepError) as exc:
-            raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
+        _check_red_team_outside_blocks(args, repository, head_sha, repo=repo)
         return author_task_id
     if low_tier:
         return author_task_id
@@ -1469,6 +1444,42 @@ def check_write_review_budget(args, repository: dict, head_sha: str) -> None:
         print(f"dispatcher: review budget of the publish branch not checked ({str(exc)[:200]})", file=sys.stderr)
 
 
+def _check_red_team_outside_blocks(args, repository: dict, head_sha: str, repo: Path | None = None) -> None:
+    """Block red-team launch on an active/settling outside review or recorded outside rejection.
+
+    Checks the task ledger before reading PR comments so a normal settlement handoff
+    (pending -> recorded after posting a rejection comment) cannot slip between the two reads.
+    """
+    from lu_machinery.orchestration.integration_sweep import SweepError
+    from lu_machinery.review.record_cf_verdict import (
+        GitHubAdapter,
+        RecordError,
+        _open_pr_number,
+        _pr,
+        require_no_outside_rejection,
+        require_no_outside_review_in_flight,
+    )
+
+    try:
+        require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
+        active, _ = git_credentials.active_slug(repository)
+        pr_number = getattr(args, "pr", None)
+        branch = getattr(args, "branch", None)
+        if pr_number is None and branch:
+            pr_number = _open_pr_number(active, branch)
+            if pr_number is not None:
+                pr_view = _pr(active, branch, pr_number)
+                if pr_view.get("headRefName") != branch or pr_view.get("headRefOid") != head_sha:
+                    raise RecordError("RED_TEAM_REFUSED: open PR head does not match reviewed head")
+        if pr_number is not None:
+            adapter = GitHubAdapter(repo if repo is not None else Path.cwd())
+            require_no_outside_rejection(
+                adapter.comments(active, pr_number), head_sha, login=adapter.identity(),
+            )
+    except (RecordError, SweepError) as exc:
+        raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
+
+
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
     from lu_machinery.orchestration.integration_sweep import SweepError
@@ -1476,7 +1487,6 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
         RecordError,
         ReviewBudgetExhausted,
         dispatch_budget_check,
-        require_no_outside_review_in_flight,
     )
 
     try:
@@ -1489,10 +1499,7 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_UNAVAILABLE, f"review dispatch refused: {exc}") from None
     if (getattr(args, "review_mode", None) or "").strip().casefold() == "red_team":
-        try:
-            require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
-        except RecordError as exc:
-            raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
+        _check_red_team_outside_blocks(args, repository, head_sha)
 
 
 def check_review_subjects(agent, model, seats, families, owned_paths, *, review=False, repository=None):
