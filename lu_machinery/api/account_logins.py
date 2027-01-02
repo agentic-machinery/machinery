@@ -113,6 +113,8 @@ if TYPE_CHECKING:
     from lu_machinery.dispatcher.hands_ssh import SshHands
 
 TTL_S = 600.0
+GROK_TTL_S = 3600.0  # not-a-parameter: owner hard cap of one grok models call per hour
+GROK_NOT_CHECKED = "not_checked"
 _PROBE_TIMEOUT_S = 30
 _MAX_OUTPUT_BYTES = 64 * 1024
 _SUBSCRIPTION_ENDS_FILE = "subscription_ends.json"
@@ -162,6 +164,8 @@ _lock = threading.Lock()
 _snapshot: dict[str, Any] | None = None
 _snapshot_at = 0.0
 _refreshing = False
+_grok_checked_at = 0.0
+_grok_cached: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -453,12 +457,47 @@ def _agy_logins(label: str) -> list[dict[str, Any]]:
     return [_login_problem(label, row.get("error") or ("agy_account_login_rejected" if row.get("logged_in") is False else None))]
 
 
+def _grok_login_from_usage(label: str) -> list[dict[str, Any]]:
+    """While no Grok model is open, infer sign-in only from the usage reading the Monitor already has."""
+    from . import subscription_usage, subscriptions  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+    now = datetime.now(UTC)
+    grok = subscriptions.GROK_POOL
+    cache, _ = subscriptions._read_cache()
+    cached = subscriptions._cache_account(cache.get("Grok+Cursor"), now, provider=grok)
+    if cached["reading"]["status"] == "fresh" and cached["weekly"]["status"] == "ok":
+        return [_login_problem(label, None)]
+    try:
+        record = subscription_usage.get_provider_usage_data(grok, kick_refresh=False)
+    except (OSError, ValueError, RuntimeError):
+        record = None
+    if isinstance(record, Mapping) and record.get("freshness") == "fresh":
+        if (record.get("login_state") == "NEED_LOGIN" or record.get("probe_state") == "NEED_LOGIN"
+                or record.get("error_kind") == "auth"):
+            return [_login_problem(label, "grok_not_logged_in")]
+        usage = subscriptions._monitor_account(record, now, provider=grok)
+        if usage["reading"]["status"] == "fresh" and usage["weekly"]["status"] == "ok":
+            return [_login_problem(label, None)]
+    return [_login_problem(label, GROK_NOT_CHECKED)]
+
+
 def _grok_logins(label: str) -> list[dict[str, Any]]:
+    global _grok_checked_at, _grok_cached
     home = os.path.abspath(os.environ.get("GROK_HOME") or Path.home() / ".grok")
     if user_config.absent(Path(home)):
         return [_login_problem(label, "grok_unbound")]
+    if not grok_is_open():
+        return _grok_login_from_usage(label)
+    now_mono = time.monotonic()
+    with _lock:
+        if _grok_cached is not None and now_mono - _grok_checked_at < GROK_TTL_S:
+            return [dict(item) for item in _grok_cached]
     row = _native_row(_LOGIN_NAMES[label], ("grok", "models"), {"GROK_HOME": home}, _grok_login)
-    return [_login_problem(label, row.get("error") or ("grok_not_logged_in" if row.get("logged_in") is False else None))]
+    answer = [_login_problem(label, row.get("error") or ("grok_not_logged_in" if row.get("logged_in") is False else None))]
+    with _lock:
+        _grok_checked_at = now_mono
+        _grok_cached = answer
+    return [dict(item) for item in answer]
 
 
 def _probe_all(labels: Collection[str]) -> list[dict[str, Any]]:
@@ -571,7 +610,7 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
     now = int(time.time())
     for server, rows in answers.items():
         named = {(server, row["account"], _SILENT_LOGIN if row["code"] in _SILENT else row["code"]): row
-                 for row in rows if row["code"] is not None}
+                 for row in rows if row["code"] is not None and row["code"] != GROK_NOT_CHECKED}
         silent = {account for _, account, code in named if code == _SILENT_LOGIN}  # None is the whole server
         for over in [key for key in _problems if key[0] == server and key not in named and silent.isdisjoint({None, key[1]})]:
             del _problems[over]
@@ -760,7 +799,8 @@ def needed_sign_ins() -> tuple[datetime, list[dict[str, Any]]] | None:
         snapshot = _snapshot
     if snapshot is None or snapshot.get("servers_read_at") is None:
         return None
-    return datetime.fromisoformat(snapshot["servers_read_at"]), snapshot["sign_ins"]
+    rows = [row for row in snapshot["sign_ins"] if row.get("account") != "Grok" or grok_is_open()]
+    return datetime.fromisoformat(snapshot["servers_read_at"]), rows
 
 
 def _refresh() -> None:
@@ -781,7 +821,7 @@ def _refresh() -> None:
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
         sign_in = _sign_in_codes()
-        sign_ins = [{"server": server, **_login_row(row)}
+        sign_ins = [{"server": server, "expires_at": None, **_login_row(row)}
                     for server, found in {**own, **others}.items() for row in found if row["code"] in sign_in]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}

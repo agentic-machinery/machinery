@@ -23,6 +23,7 @@ from tests.session_streams.test_t3_code import STREAM, THREAD, Native
 
 pytestmark = pytest.mark.usefixtures("placeholder_seats_registered")
 HALF_HOUR = 1800
+FIXED_NOW = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
 
 
 class Killed(BaseException):
@@ -54,7 +55,7 @@ class World:
         self.database = folder / "store.db"
         SessionStreamDatabase(self.database).connect().close()
         self.native = Native()
-        self.native.now = datetime.now(UTC)
+        self.native.now = FIXED_NOW
         self.gate = Seat(
             SessionStreamStore(SessionStreamDatabase(self.database)), STREAM,
             T3Code(self.native.read, lambda: self.native.now), lambda *_: None,
@@ -389,6 +390,7 @@ def test_a_note_that_vanished_after_ready_stops_the_hand_over_and_is_reported(wo
     (report,) = world.take("claude-cto")
     assert "is missing" in report
     world.note.write_text("Open work")
+    os.utime(world.note, (world.time, world.time))
     world.ticks()
     assert len(world.t3.first_messages) == 1
 

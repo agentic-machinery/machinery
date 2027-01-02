@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
 import stat
 import subprocess
@@ -218,34 +219,71 @@ def _create_valid_request(
     )
 
 
-def _wait_for_runtime(
+def _read_runtime(
     state_root: Path,
     *,
     state: str,
     generation: int = 0,
-    timeout: float = 10.0,
 ) -> tuple[Path, dict[str, Any]]:
+    roots = list((state_root / ".agent/claudex-supervisors").glob("*/runtime.json"))
+    assert len(roots) == 1, f"expected 1 supervisor runtime under {state_root}, found {roots}"
+    payload = json.loads(roots[0].read_text(encoding="utf-8"))
+    assert payload.get("state") == state and payload.get("launch_generation") == generation, (
+        f"supervisor runtime expected {state=} {generation=}, got "
+        f"state={payload.get('state')!r} launch_generation={payload.get('launch_generation')!r}"
+    )
+    return roots[0], payload
+
+
+def _wait_for_child_ready(
+    process: subprocess.Popen[str],
+    *,
+    generation: int = 0,
+    timeout: float = 10.0,
+) -> None:
+    assert process.stdout is not None
+    stream_fd = process.stdout.fileno()
+    expected = f"CHILD_READY generation={generation}".encode()
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        roots = list((state_root / ".agent/claudex-supervisors").glob("*/runtime.json"))
-        if len(roots) == 1:
-            payload = json.loads(roots[0].read_text(encoding="utf-8"))
-            if payload.get("state") == state and payload.get("launch_generation") == generation:
-                return roots[0], payload
-        time.sleep(0.02)
-    raise AssertionError(f"supervisor did not reach {state=} {generation=}")
+    buf = bytearray()
+    with selectors.PollSelector() as selector:
+        selector.register(stream_fd, selectors.EVENT_READ)
+        while b"\n" not in buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise AssertionError(
+                    f"child generation {generation} did not signal ready within {timeout}s "
+                    f"(returncode={process.poll()}, stdout={bytes(buf)!r})"
+                )
+            chunk = os.read(stream_fd, 256)
+            if not chunk:
+                try:
+                    _, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stderr = "<stderr timed out>"
+                raise AssertionError(
+                    f"supervisor exited ({process.poll()}) before child generation {generation} "
+                    f"signaled ready; stdout={bytes(buf)!r}, stderr={stderr!r}"
+                )
+            buf.extend(chunk)
+    line, _, trailing = bytes(buf).partition(b"\n")
+    assert line == expected and not trailing, (
+        f"unexpected child readiness output: line={line!r}, trailing={trailing!r}"
+    )
 
 
 def _write_child(path: Path, *, wait_on_first_launch: bool) -> None:
     wait_source = (
-        "\nif generation == 0:\n    while True:\n        time.sleep(1)\n" if wait_on_first_launch else "\nsys.exit(7)\n"
+        "\nif generation == 0:\n    while True:\n        signal.pause()\n"
+        if wait_on_first_launch
+        else "\nsys.exit(7)\n"
     )
     path.write_text(
         "#!/usr/bin/env python\n"
         "import json\n"
         "import os\n"
+        "import signal\n"
         "import sys\n"
-        "import time\n"
         "from pathlib import Path\n"
         "generation = int(os.environ['LEARN_UKRAINIAN_CLAUDEX_LAUNCH_GENERATION'])\n"
         "record = {\n"
@@ -260,21 +298,19 @@ def _write_child(path: Path, *, wait_on_first_launch: bool) -> None:
         "}\n"
         "log = Path(os.environ['SUPERVISOR_CHILD_LOG'])\n"
         "with log.open('a', encoding='utf-8') as handle:\n"
-        "    handle.write(json.dumps(record, sort_keys=True) + '\\n')\n" + wait_source,
+        "    handle.write(json.dumps(record, sort_keys=True) + '\\n')\n"
+        "sys.stdout.write(f'CHILD_READY generation={generation}\\n')\n"
+        "sys.stdout.flush()\n" + wait_source,
         encoding="utf-8",
     )
     path.chmod(0o755)
 
 
-def _wait_for_log(path: Path, count: int, timeout: float = 10.0) -> list[dict[str, Any]]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists():
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-            if len(rows) >= count:
-                return rows
-        time.sleep(0.02)
-    raise AssertionError(f"child log did not reach {count} entries")
+def _read_log(path: Path, count: int) -> list[dict[str, Any]]:
+    assert path.exists(), f"child log does not exist: {path}"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) >= count, f"child log had {len(rows)} entries, expected at least {count}"
+    return rows
 
 
 def test_command_hash_preserves_argv_boundaries() -> None:
@@ -448,9 +484,9 @@ def test_ordinary_child_crash_never_relaunches(tmp_path: Path) -> None:
     )
 
     assert completed.returncode == 7, completed.stderr
-    rows = _wait_for_log(child_log, 1)
+    rows = _read_log(child_log, 1)
     assert len(rows) == 1
-    _, runtime = _wait_for_runtime(tmp_path, state="exited")
+    _, runtime = _read_runtime(tmp_path, state="exited")
     assert runtime["exit_code"] == 7
     assert runtime["launch_generation"] == 0
 
@@ -485,8 +521,9 @@ def test_valid_rollover_relaunches_exact_route_once(
         text=True,
     )
     try:
-        runtime_path, runtime = _wait_for_runtime(tmp_path, state="running")
-        _wait_for_log(child_log, 1)
+        _wait_for_child_ready(process, generation=0)
+        runtime_path, runtime = _read_runtime(tmp_path, state="running")
+        _read_log(child_log, 1)
         bind_session(
             state_root=tmp_path,
             run_id=runtime["run_id"],
@@ -517,7 +554,7 @@ def test_valid_rollover_relaunches_exact_route_once(
             process.wait(timeout=5)
 
     assert process.returncode == 0, f"{stdout}\n{stderr}"
-    rows = _wait_for_log(child_log, 2)
+    rows = _read_log(child_log, 2)
     assert [row["generation"] for row in rows] == [0, 1]
     assert rows[0]["argv"] == forwarded
     assert rows[1]["argv"] == forwarded
@@ -556,8 +593,9 @@ def test_relaunch_failure_leaves_handoff_lease_for_manual_recovery(tmp_path: Pat
         text=True,
     )
     try:
-        _, runtime = _wait_for_runtime(tmp_path, state="running")
-        _wait_for_log(child_log, 1)
+        _wait_for_child_ready(process, generation=0)
+        _, runtime = _read_runtime(tmp_path, state="running")
+        _read_log(child_log, 1)
         bind_session(
             state_root=tmp_path,
             run_id=runtime["run_id"],
@@ -622,7 +660,7 @@ def test_supervisor_launches_in_venv_less_worktree(
         timeout=60,
     )
     assert completed.returncode == 7, completed.stderr
-    rows = _wait_for_log(child_log, 1)
+    rows = _read_log(child_log, 1)
     assert len(rows) == 1, f"expected 1 log row, got {len(rows)}\nstderr:\n{completed.stderr}"
     assert Path(rows[0]["executable"]) == _repo_python(), (
         "expected child interpreter "
