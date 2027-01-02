@@ -3202,18 +3202,19 @@ def require_no_outside_rejection(comments: Any, sha: str, *, login: str | None =
                 or association not in TRUSTED_ASSOCIATIONS
             ):
                 continue
-            if item.get("created_at") != item.get("updated_at"):
-                raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         # Older records may retain the reviewer's REQUEST_CHANGES spelling.
         normalized = body.replace("verdict=REQUEST_CHANGES ", "verdict=CHANGES_REQUESTED ").replace(
             "VERDICT: REQUEST_CHANGES\n", "VERDICT: CHANGES_REQUESTED\n"
         )
         marker = parse_marker(normalized)
-        if marker is None:
+        # As in ``lookup_verdict``, a comment that names another head cannot decide this one, edited or damaged.
+        head = marker["sha"] if marker else integration_sweep._attributed_head(body)
+        if head not in (None, sha) and (marker or sha[:integration_sweep.HEAD_MENTION_LENGTH] not in body.casefold()):
+            continue
+        if marker is None or (login is not None and integration_sweep._edited(item)):
             raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         if (
-            marker["sha"] == sha
-            and marker.get("review_mode", "cross_family") != "red_team"
+            marker.get("review_mode", "cross_family") != "red_team"
             and marker["verdict"] in REJECTED
         ):
             raise RecordError("RED_TEAM_REFUSED: outside-family rejection exists for this head")

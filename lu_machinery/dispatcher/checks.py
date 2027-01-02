@@ -951,6 +951,7 @@ def check_branch_author_families(
             f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
             "choose a reviewer from another family",
         )
+    required_capabilities = list(getattr(args, "required_capability", None) or ())
     if red_team:
         from dataclasses import replace
 
@@ -986,8 +987,11 @@ def check_branch_author_families(
             risk=args.risk or "medium",
             review_profile=(args.review_profile or "code").strip().casefold(),
             author_model=args.review_author_model or "",
-            claude_account=claude_account_lane.account_from_record(rt_task, agent=rt_task["agent"]),
+            # The outside-family reviewers judged below include Claude seats, whichever agent this review runs on.
+            claude_account=claude_account_lane.resolve_route_account(args.claude_account, strict=False),
             language_lane=is_ukrainian_review(rt_task),
+            required_capabilities=frozenset(item.strip() for item in required_capabilities),
+            safety_refused_families=refused,
         )
         if getattr(args, "owned_path", None):
             rt_inputs = replace(rt_inputs, owned_paths=(*rt_inputs.owned_paths, *args.owned_path))
@@ -1028,7 +1032,6 @@ def check_branch_author_families(
                         RefusalReason.REVIEW_INDEPENDENCE,
                         "RED_TEAM_REFUSED: eligible outside-family reviewer takes precedence",
                     )
-    required_capabilities = list(getattr(args, "required_capability", None) or ())
     task_extra = {"review_required_capabilities": required_capabilities} if required_capabilities else {}
     if (args.branch or args.pr) and not args.trial_role and (
         protected or low_tier or args.require_review_verdict or required_capabilities
@@ -1054,11 +1057,7 @@ def check_branch_author_families(
             from lu_machinery.fleet import credit_lane
             from lu_machinery.review.reviewer_resolver import resolve_reviewer
 
-            inputs = replace(
-                rt_inputs,
-                routing_snapshot=credit_lane.read_routing_budget(),
-                required_capabilities=frozenset(required_capabilities),
-            )
+            inputs = replace(rt_inputs, routing_snapshot=credit_lane.read_routing_budget())
             resolution = resolve_reviewer(inputs, review_mode="red_team")
             if resolution.selected is None or resolution.selected.concrete_model != canonical_model_id(reviewer_model):
                 raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
@@ -1431,6 +1430,7 @@ def check_write_review_budget(args, repository: dict, head_sha: str) -> None:
 
     Evidence it cannot read does not refuse: the review dispatched after the push still decides on it.
     """
+    from lu_machinery.common.github_client import GitHubRateLimited
     from lu_machinery.orchestration.integration_sweep import SweepError
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
@@ -1451,7 +1451,7 @@ def check_write_review_budget(args, repository: dict, head_sha: str) -> None:
                          review_profile="ukrainian", next_round=True)
     except ReviewBudgetExhausted as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"write dispatch refused: {exc}; {_SPENT_BUDGET_ADVICE}") from None
-    except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
+    except (RecordError, SweepError, GitHubRateLimited, OSError, subprocess.SubprocessError) as exc:
         print(f"dispatcher: review budget of the publish branch not checked ({str(exc)[:200]})", file=sys.stderr)
 
 
@@ -1461,6 +1461,7 @@ def _check_red_team_outside_blocks(args, repository: dict, head_sha: str, repo: 
     Checks the task ledger before reading PR comments so a normal settlement handoff
     (pending -> recorded after posting a rejection comment) cannot slip between the two reads.
     """
+    from lu_machinery.common.github_client import GitHubRateLimited
     from lu_machinery.orchestration.integration_sweep import SweepError
     from lu_machinery.review.record_cf_verdict import (
         GitHubAdapter,
@@ -1487,12 +1488,13 @@ def _check_red_team_outside_blocks(args, repository: dict, head_sha: str, repo: 
             require_no_outside_rejection(
                 adapter.comments(active, pr_number), head_sha, login=adapter.identity(),
             )
-    except (RecordError, SweepError) as exc:
+    except (RecordError, SweepError, GitHubRateLimited) as exc:
         raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
 
 
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
+    from lu_machinery.common.github_client import GitHubRateLimited
     from lu_machinery.orchestration.integration_sweep import SweepError
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
@@ -1507,7 +1509,7 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
         )
     except ReviewBudgetExhausted as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}; {_SPENT_BUDGET_ADVICE}") from None
-    except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
+    except (RecordError, SweepError, GitHubRateLimited, OSError, subprocess.SubprocessError) as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_UNAVAILABLE, f"review dispatch refused: {exc}") from None
     if (getattr(args, "review_mode", None) or "").strip().casefold() == "red_team":
         _check_red_team_outside_blocks(args, repository, head_sha)

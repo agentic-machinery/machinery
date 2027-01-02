@@ -1,5 +1,6 @@
 """Approved #12192 admission and mid-run record-damage defect classes."""
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -2698,3 +2699,138 @@ def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_bou
             sonnet_head,
             "claude-opus-5-6",
         )
+
+
+_RED_TEAM_REPO = {"key": "machinery", "github": "agentic-machinery/machinery"}
+
+
+def _red_team_args(**overrides):
+    return SimpleNamespace(**{
+        "agent": "agy", "model": "gemini-4-neon-high", "task_id": "code-reviewer", "branch": "topic", "pr": 42,
+        "risk": "medium", "review_profile": "code", "review_mode": "red_team", "review_author_model": None,
+        "require_review_verdict": True, "language_lane": None, "research_track": None, "owned_path": [],
+        "subject_seat": [], "subject_family": [], "required_capability": [], "trial_role": None,
+        "review_attempt": None, "claude_account": None, **overrides,
+    })
+
+
+@pytest.fixture
+def red_team_admission(configured_roots, monkeypatch, tmp_path):  # noqa: F811
+    """Run the dispatcher's red-team admission of ``model`` on a code PR that one other model wrote."""
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.fleet import credit_lane
+    from tests.review.record_support import OTHER, SHA, facts_for
+
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path)
+    monkeypatch.setattr(recorder, "default_branch_review_base", lambda *_: (OTHER, OTHER))
+    monkeypatch.setattr(recorder, "refuse_excluded_only_range", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+
+    def admit(model, *, author, family, healthy, refused=(), **overrides):
+        facts = dataclasses.replace(
+            facts_for({family}, changed_paths=("docs/example.py",)),
+            repository=_RED_TEAM_REPO["github"],
+            commits=(recorder.CommitAttribution(SHA, family, "task-record", task_id="code-writer", task_store_id="code-writer",
+                                                  author_models=(author,)),),
+        )
+        monkeypatch.setattr(recorder, "collect_branch_review_facts", lambda **_: facts)
+        monkeypatch.setattr(review_lineage, "pr_safety_refused_families", lambda *_a, **_k: frozenset(refused))
+        routes = {route: "healthy" if route in healthy else "unhealthy" for route in ("codex", "claude", "agy", "grok", "cursor")}
+        monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_: routes)
+        return checks.check_branch_author_families(
+            _red_team_args(model=model, **overrides), tmp_path, _RED_TEAM_REPO, SHA, model,
+        )
+
+    return admit
+
+
+@pytest.mark.parametrize(
+    ("agent", "model", "author", "family"),
+    [
+        ("agy", "gemini-4-neon-high", "gemini-4-hydrogen-medium", "google"),
+        ("codex", CURRENT_SOL, "gpt-6.3-astra", "openai"),
+    ],
+)
+def test_red_team_dispatch_sees_a_healthy_claude_reviewer_from_every_agent(
+    red_team_admission, agent, model, author, family,
+):
+    """Defect class: a same-family review is admitted past a healthy Claude reviewer, because the review's own
+    agent runs on no Claude account."""
+    with pytest.raises(store.RefusalError, match="eligible outside-family reviewer takes precedence"):
+        red_team_admission(model, agent=agent, author=author, family=family, healthy={agent, "claude"})
+    assert red_team_admission(model, agent=agent, author=author, family=family, healthy={agent}) == "code-writer"
+
+
+@pytest.mark.parametrize(
+    ("healthy", "limits"),
+    [
+        ({"claude", "codex"}, {"refused": ("openai",)}),
+        ({"claude", "agy"}, {"required_capability": ["isolation"]}),
+    ],
+    ids=["safety-refused", "missing-capability"],
+)
+def test_red_team_dispatch_ignores_an_outside_reviewer_that_cannot_review(red_team_admission, healthy, limits):
+    """Defect class: an outside reviewer that dispatch itself refuses (its provider refused this PR, or it lacks a
+    required capability) also blocks the same-family review, so the PR gets no review at all."""
+    review = dict(agent="claude", author="claude-sonnet-5-6", family="anthropic", healthy=healthy)
+    with pytest.raises(store.RefusalError, match="eligible outside-family reviewer takes precedence"):
+        red_team_admission("claude-opus-5-6", **review)
+    assert red_team_admission("claude-opus-5-6", **review, **limits) == "code-writer"
+
+
+def test_red_team_dispatch_reads_a_padded_capability_name_as_the_capability(red_team_admission):
+    """Defect class: a space around a capability name hides every outside reviewer that has the capability."""
+    with pytest.raises(store.RefusalError, match="eligible outside-family reviewer takes precedence"):
+        red_team_admission("claude-opus-5-6", agent="claude", author="claude-sonnet-5-6", family="anthropic",
+                           healthy={"claude", "codex"}, required_capability=[" isolation "])
+
+
+def test_an_edited_comment_of_an_older_head_does_not_block_a_red_team_review():
+    """Defect class: one edited verdict comment blocks every later head of its PR, or a comment of the reviewed
+    head without readable times counts as unedited."""
+    from tests.review.record_support import OTHER, SHA, recorded_verdict
+
+    def check(comment):
+        recorder.require_no_outside_rejection([comment], SHA, login="fleet")
+
+    old = recorded_verdict(OTHER, "CHANGES_REQUESTED", edited=True)
+    damaged = {**old, "body": old["body"].replace(" verdict=", " broken=")}
+    assert recorder.parse_marker(damaged["body"]) is None
+    check(old)
+    check(damaged)
+
+    current = recorded_verdict(SHA, "APPROVED")
+    check(current)
+    for unreadable in (
+        recorded_verdict(SHA, "APPROVED", edited=True),
+        {key: value for key, value in current.items() if key not in {"created_at", "updated_at"}},
+        {**current, "body": current["body"].replace(" verdict=", " broken=")},
+        {**damaged, "body": f"Also read {SHA}.\n{damaged['body']}"},
+    ):
+        with pytest.raises(recorder.RecordError, match="verdict marker data unavailable"):
+            check(unreadable)
+
+
+def test_a_github_limit_refuses_a_review_dispatch_with_a_reason(red_team_admission, monkeypatch, capsys):
+    """Defect class: GitHub's rate limit crashes the dispatcher where it reads a PR's comments or review budget."""
+    from lu_machinery.common.github_client import GitHubRateLimited
+    from lu_machinery.dispatcher import checks
+    from tests.review.record_support import SHA
+
+    def limited(*_args, **_kwargs):
+        raise GitHubRateLimited(1_900_000_000)
+
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", limited)
+    with pytest.raises(store.RefusalError, match="github_rate_limited") as refusal:
+        red_team_admission("gemini-4-neon-high", author="gemini-4-hydrogen-medium", family="google", healthy={"agy"})
+    assert refusal.value.refusal_reason is store.RefusalReason.REVIEW_OUTSIDE_REVIEW
+
+    monkeypatch.setattr(recorder, "dispatch_budget_check", limited)
+    with pytest.raises(store.RefusalError, match="github_rate_limited") as refusal:
+        checks.check_review_budget(_red_team_args(), _RED_TEAM_REPO, SHA)
+    assert refusal.value.refusal_reason is store.RefusalReason.REVIEW_BUDGET_UNAVAILABLE
+
+    monkeypatch.setattr(recorder, "budget_check", limited)
+    checks.check_write_review_budget(_red_team_args(), _RED_TEAM_REPO, SHA)
+    assert "not checked (github_rate_limited" in capsys.readouterr().err
