@@ -7020,20 +7020,6 @@
       "occurrence": 1
     },
     {
-      "path": "lu_machinery/orchestration/red_ci_known_failures.py",
-      "code": "LU001",
-      "scope": "load_and_validate_registry",
-      "line_fingerprint": "f9c5e3c1e9fcdd5e7027c1d0502ece7287f3e5a6554300c1b7226edcb69db9b9",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/red_ci_known_failures.py",
-      "code": "S506",
-      "scope": "_load_yaml_or_json",
-      "line_fingerprint": "4b5d71ca25e6b1ce5714f9886f5b1968bf7e854acf9761b1cda7b59844c7dbcc",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/orchestration/release_pause.py",
       "code": "BLE001",
       "scope": "_verify_live_pr_for_takeover",
@@ -13457,13 +13443,6 @@
       "code": "PLE2515",
       "scope": "test_empty_after_sanitising_still_has_a_name",
       "line_fingerprint": "d1aa25463c001d339123f047df62f60c3cb94af03a737fd4907ca0e69737ce5b",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_red_ci_known_failures.py",
-      "code": "DTZ001",
-      "scope": "test_negative_naive_datetime_as_of",
-      "line_fingerprint": "21fada7e356e12babe7a21dd89ef6f054ee9aa20ae24f94e5d789b8866754f14",
       "occurrence": 0
     },
     {

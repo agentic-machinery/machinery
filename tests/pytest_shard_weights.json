@@ -644,7 +644,6 @@
   "tests/orchestration/test_reaper_regenerable_round3.py": 2.065,
   "tests/orchestration/test_reaper_restore_safe_git.py": 4.072,
   "tests/orchestration/test_reconcile_sweep.py": 0.924,
-  "tests/orchestration/test_red_ci_known_failures.py": 0.727,
   "tests/orchestration/test_release_pause.py": 3.304,
   "tests/orchestration/test_reused_worktree_retention.py": 4.562,
   "tests/orchestration/test_run_scheduled_backup.py": 5.105,

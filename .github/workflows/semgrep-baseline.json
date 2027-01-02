@@ -575,11 +575,6 @@
    "sha256": "395136be6978424919a600588b723950391450923ca428786cdf027d82d5f6cd"
   },
   {
-   "path": "lu_machinery/orchestration/red_ci_known_failures.py",
-   "rule": "python.lang.correctness.tempfile.tempfile-without-flush",
-   "sha256": "cf3af3d841313cdac4b5fb71520f35d996cd8482265172de20405f8df7c530ef"
-  },
-  {
    "path": "lu_machinery/storage/artifacts.py",
    "rule": "python.lang.correctness.tempfile.tempfile-without-flush",
    "sha256": "1bebbfd84cb30aa1ada66e881a60e39e885801fed60e1d118538b1082794687f"
