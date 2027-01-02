@@ -14,20 +14,10 @@ Rules:
 
 from __future__ import annotations
 
-import os
-import re
-import subprocess
-import sys
-from pathlib import Path
-
 from lu_machinery.review.verdict_parser import ACCEPTED_VERDICT_TOKENS
 
-# Soft orchestrator/consult caps (Sol fleet-comms advisory).
-MAX_ASK_ATTACHMENT_BYTES = 64 * 1024
+# Soft orchestrator/consult cap (Sol fleet-comms advisory).
 MAX_REVIEW_REQUEST_BYTES = 4 * 1024
-
-_REVIEW_TYPE_RE = re.compile(r"^(review|code.review|pr.review)$", re.IGNORECASE)
-_REVIEW_TASK_RE = re.compile(r"(^|[-_/])review($|[-_/])", re.IGNORECASE)
 
 READ_ONLY_REVIEW_CONTRACT = f"""\
 ## READ-ONLY REVIEW CONTRACT (mandatory — fail closed)
@@ -61,80 +51,11 @@ class ReviewSafetyError(RuntimeError):
     """Raised when a review job would violate isolation or size policy."""
 
 
-def is_review_class_ask(
-    *,
-    msg_type: str | None = None,
-    task_id: str | None = None,
-    content: str | None = None,
-) -> bool:
-    """Return True when this ask is a formal or informal review job."""
-    if msg_type and _REVIEW_TYPE_RE.match(msg_type.strip()):
-        return True
-    if task_id and _REVIEW_TASK_RE.search(task_id):
-        return True
-    if content:
-        head = content[:2000].lower()
-        if "verdict:" in head or "cross-family" in head or "code review" in head:
-            return True
-        if "pull request" in head and "review" in head:
-            return True
-    return False
-
-
 def prepend_read_only_contract(prompt: str) -> str:
     """Prepend the RO contract exactly once."""
     if "READ-ONLY REVIEW CONTRACT" in prompt:
         return prompt
     return f"{READ_ONLY_REVIEW_CONTRACT}\n\n{prompt}"
-
-
-DEFAULT_GIT_TIMEOUT_SECONDS: float = 15.0
-
-
-def _resolve(path: Path) -> Path:
-    return path.expanduser().resolve(strict=False)
-
-
-def primary_checkout_root(
-    repo_root: Path,
-    *,
-    timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
-) -> Path:
-    """Return the git common primary worktree root for this repo."""
-    root = _resolve(repo_root)
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return root
-    if out.returncode != 0:
-        return root
-    common = Path(out.stdout.strip())
-    # git-common-dir is usually <root>/.git or a bare git dir; primary tree is parent of .git
-    if common.name == ".git":
-        return common.parent
-    # worktree git file points at main .git/worktrees/<name> — climb to main
-    try:
-        main = subprocess.run(
-            ["git", "-C", str(root), "worktree", "list", "--porcelain"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return root
-    if main.returncode != 0:
-        return root
-    for line in main.stdout.splitlines():
-        if line.startswith("worktree "):
-            return Path(line.split(" ", 1)[1]).resolve()
-    return root
 
 
 def assert_content_size(content: str, *, limit: int, label: str) -> None:
@@ -143,124 +64,4 @@ def assert_content_size(content: str, *, limit: int, label: str) -> None:
         raise ReviewSafetyError(
             f"{label}_exceeds_cap: bytes={len(raw)} limit={limit}. "
             "Pass a pointer (PR URL / path / issue ref); workers pull evidence."
-        )
-
-
-def is_formal_review_ask(*, msg_type: str | None, task_id: str | None) -> bool:
-    """Return whether an ask is formal review work without prompt heuristics."""
-    return is_review_class_ask(msg_type=msg_type, task_id=task_id)
-
-
-def _attachment_bytes(attachment: str | Path) -> int:
-    """Measure an inline attachment or a file-backed attachment safely."""
-    value = str(attachment)
-    inline_size = len(value.encode("utf-8"))
-    path = Path(value)
-    try:
-        file_size = path.stat().st_size if path.exists() else 0
-    except (OSError, ValueError):
-        file_size = 0
-    return max(inline_size, file_size)
-
-
-def assert_formal_review_ask_payload(
-    content: str,
-    *,
-    msg_type: str | None,
-    task_id: str | None,
-    attachment: str | Path | None = None,
-    review: bool = False,
-    has_target: bool = False,
-) -> bool:
-    """Fail closed before a formal review ask can send a fat payload.
-
-    Returns whether the ask is review-class so callers can share the same
-    classification for the missing-target warning.
-    """
-    formal_review = review or is_formal_review_ask(msg_type=msg_type, task_id=task_id)
-    if not formal_review:
-        return False
-
-    warn_pr_cf_review_prefer_review_pr(content, formal_review=True, has_target=has_target)
-
-    content_size = len(content.encode("utf-8"))
-    if content_size > MAX_REVIEW_REQUEST_BYTES:
-        raise ReviewSafetyError(
-            "review_ask_content_exceeds_cap: "
-            f"bytes={content_size} limit={MAX_REVIEW_REQUEST_BYTES}. "
-            "Point the reviewer at the PR head (e.g. `ask-LANE - --type review --pr <N>`); "
-            "do not paste full review bodies."
-        )
-    if attachment is not None:
-        attachment_size = _attachment_bytes(attachment)
-        if attachment_size > MAX_ASK_ATTACHMENT_BYTES:
-            raise ReviewSafetyError(
-                "review_ask_attachment_exceeds_cap: "
-                f"bytes={attachment_size} limit={MAX_ASK_ATTACHMENT_BYTES}. "
-                "Point the reviewer at the PR head (e.g. `ask-LANE - --type review --pr <N>`); "
-                "do not attach oversized evidence files."
-            )
-    return True
-
-
-_PR_CF_REVIEW_RE = re.compile(
-    r"github\.com/[^\s]+/pull/\d+|\breview-pr-\d+\b|\bPR\s*#?\d+\b|"
-    r"formal cross-family|cross-family formal|code-review-findings\.v1",
-    re.IGNORECASE,
-)
-
-
-def allow_legacy_review_ask_escape() -> bool:
-    """Emergency escape for non-PR formal asks that still need --review."""
-    return os.environ.get("BRIDGE_ALLOW_LEGACY_REVIEW_ASK", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def looks_like_pr_cf_review(content: str) -> bool:
-    """Heuristic: body reads like a formal CF PR review (target should be named)."""
-    return bool(_PR_CF_REVIEW_RE.search(content[:4000]))
-
-
-def warn_missing_review_target(*, formal_review: bool, has_target: bool) -> None:
-    """Remind manual formal-review asks to name the PR/branch target."""
-    if formal_review and not has_target:
-        print(
-            "warning: formal review ask has no review target; name the PR head "
-            "SHA (or pass --pr <N>, which routes to the lightweight direct path).",
-            file=sys.stderr,
-        )
-
-
-def warn_pr_cf_review_prefer_review_pr(
-    content: str,
-    *,
-    formal_review: bool,
-    has_target: bool,
-) -> None:
-    """Warn when a PR CF review ask omits its target (warn-not-reject, #5486).
-
-    Sealed review-pr was removed in #8520: the direct
-    `ask-LANE --type review` round IS the formal path now, so this no longer
-    steers to a separate command — it only requires the review to name its
-    exact target (PR head SHA). Rejecting after a model already generated a
-    formal PR review is wasteful; size caps still fail closed for oversized
-    bodies/attachments.
-    """
-    if not formal_review or has_target:
-        return
-    if allow_legacy_review_ask_escape():
-        return
-    if looks_like_pr_cf_review(content):
-        print(
-            "warning: formal CF PR review via ask-* without a named target — "
-            "the direct `ask-LANE - --type review` round is the formal path "
-            "(sealed review-pr retired; removed in #8520); include the PR head SHA in "
-            "the body and post the verdict on the PR. This ask is allowed so "
-            "work is not discarded (warn-not-reject). "
-            "Silence with BRIDGE_ALLOW_LEGACY_REVIEW_ASK=1.",
-            file=sys.stderr,
         )

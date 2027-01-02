@@ -684,11 +684,6 @@
     },
     {
       "path": "lu_machinery/ai_agent_bridge/monitor_client.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/ai_agent_bridge/monitor_client.py",
       "code": "var-annotated",
       "message": "Need type annotation for \"context\""
     },

@@ -1,11 +1,7 @@
-"""Formal review asks fail before broker delivery when their payload is fat."""
+"""Review contract preamble checks."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
-from lu_machinery.ai_agent_bridge import _opencode
 from lu_machinery.ai_agent_bridge import _review_safety as safety
 
 
@@ -17,46 +13,3 @@ def test_review_contract_preamble_states_exact_accepted_tokens_without_own_verdi
     assert prompt.startswith(safety.READ_ONLY_REVIEW_CONTRACT)
     assert safety.prepend_read_only_contract(prompt) == prompt
     assert recognized_verdicts(prompt) == unsupported_verdict_tokens(prompt) == []
-
-
-@pytest.mark.parametrize(
-    ("ask", "kwargs"),
-    (
-        (_opencode.ask_glm, {"from_llm": "test"}),
-    ),
-)
-def test_named_transports_reject_fat_formal_review_body(ask, kwargs: dict[str, str]) -> None:
-    with pytest.raises(SystemExit, match=r"review_ask_content_exceeds_cap") as exc_info:
-        ask(
-            "x" * (safety.MAX_REVIEW_REQUEST_BYTES + 1),
-            task_id="review-fat",
-            msg_type="review",
-            **kwargs,
-        )
-    # #7010: the retired sealed command must not be named as the fix.
-    assert "review-pr" not in str(exc_info.value)
-
-
-@pytest.mark.parametrize(
-    ("ask", "kwargs"),
-    (
-        (_opencode.ask_glm, {"from_llm": "test"}),
-    ),
-)
-def test_named_transports_reject_fat_formal_review_attachment(
-    ask,
-    kwargs: dict[str, str],
-    tmp_path: Path,
-) -> None:
-    attachment = tmp_path / "fat-evidence.txt"
-    attachment.write_bytes(b"x" * (safety.MAX_ASK_ATTACHMENT_BYTES + 1))
-
-    with pytest.raises(SystemExit, match=r"review_ask_attachment_exceeds_cap") as exc_info:
-        ask(
-            "thin pointer only",
-            task_id="review-attachment",
-            msg_type="review",
-            data=str(attachment),
-            **kwargs,
-        )
-    assert "review-pr" not in str(exc_info.value)

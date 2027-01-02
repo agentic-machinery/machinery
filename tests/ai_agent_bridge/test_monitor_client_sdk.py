@@ -154,8 +154,6 @@ class _TestClientAdapter:
 @pytest.fixture
 def sdk(monkeypatch, tmp_path, stub_rules, stub_session):
     monkeypatch.setenv("MONITOR_CACHE_DIR", str(tmp_path / "cache"))
-    # Start from an empty cache every time.
-    cache.invalidate()
 
     sdk_client = monitor_client.MonitorClient(base_url="http://testserver")
     adapter = _TestClientAdapter(client)
@@ -196,8 +194,9 @@ def test_sdk_not_modified_path(sdk, monkeypatch):
     """
     # Populate the cache first so the second call is a cache-miss path.
     sdk.rules()
-    # Evict the cache but keep the manifest hash in hand.
-    cache.invalidate("rules")
+    # Evict the cache files directly while keeping the manifest hash in hand.
+    for cached_file in cache.cache_dir().iterdir():
+        cached_file.unlink()
 
     result = sdk.rules()
     # After eviction the SDK has to re-fetch — either as a 304 fall-
@@ -244,7 +243,6 @@ def test_sdk_survives_session_404(monkeypatch, tmp_path):
     monkeypatch.setattr(app.state, "ctx", fixture_context(empty_docs))
 
     monkeypatch.setenv("MONITOR_CACHE_DIR", str(tmp_path / "cache"))
-    cache.invalidate()
 
     sdk_client = monitor_client.MonitorClient(base_url="http://testserver")
     monkeypatch.setattr(sdk_client, "_get", _TestClientAdapter(client))

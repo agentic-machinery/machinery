@@ -15,27 +15,6 @@ def effort_choices() -> tuple[str, ...]:
     return tuple(load_agent_defaults()["efforts"])
 
 
-def resolve_model_selection(
-    *,
-    lane: str,
-    to_model: str | None,
-    model: str | None,
-    default: str,
-) -> str:
-    """Resolve the canonical flag while rejecting ambiguous legacy input."""
-    if to_model and model and to_model != model:
-        raise ValueError(
-            f"{lane}: --to-model ({to_model}) conflicts with deprecated --model ({model}); "
-            "provide one model value or make them identical"
-        )
-    from lu_machinery.review.model_catalog import mode_refusal, retired_model_refusal
-
-    selected = to_model or model or default
-    if refusal := retired_model_refusal(selected) or mode_refusal(selected, "read-only"):
-        raise ValueError(f"{lane}: {refusal}")
-    return selected
-
-
 def request_metadata(message: Mapping[str, Any]) -> dict[str, Any]:
     """Return the JSON metadata persisted with an ask row, or an empty mapping."""
     data = message.get("data")

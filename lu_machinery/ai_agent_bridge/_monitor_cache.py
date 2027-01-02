@@ -158,33 +158,3 @@ def _atomic_write(path: Path, text: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-
-
-def invalidate(key: str | None = None) -> int:
-    """Drop one cached component or the whole cache.
-
-    ``key=None`` (default) clears every ``*.body`` / ``*.meta.json``
-    pair in the cache dir. Returns the number of pairs removed.
-    """
-    base = cache_dir()
-    if not base.is_dir():
-        return 0
-
-    pairs_removed = 0
-    if key is None:
-        targets = list(base.glob("*.body"))
-    else:
-        body_path, _ = _paths(key)
-        targets = [body_path] if body_path.exists() else []
-
-    for body_path in targets:
-        meta_path = body_path.with_suffix(".meta.json").with_name(
-            body_path.stem + ".meta.json"
-        )
-        for victim in (body_path, meta_path):
-            try:
-                victim.unlink()
-            except OSError:
-                continue
-        pairs_removed += 1
-    return pairs_removed
