@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import json
@@ -10,6 +11,8 @@ import stat
 import subprocess
 import sys
 import threading
+from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +22,7 @@ from lu_machinery.api import delegate_router, model_stats_rows
 from lu_machinery.common import task_log_io
 from lu_machinery.config_layer import CONFIG_DIR_ENV
 from lu_machinery.control_plane import driver_tracker
-from lu_machinery.dispatcher import cli, store, worker
+from lu_machinery.dispatcher import cli, scratch, store, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.maintenance import task_log_retention
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
@@ -3616,3 +3619,382 @@ def test_backup_rule_r2_option_b_staging_races_and_crash_recovery(
         assert task_log_retention._scan_hot_living_handoffs(tfd) == (False, set())
     finally:
         os.close(tfd)
+
+
+def _plain_full_scan(tasks_fd: int, *_args: object, **_options: object) -> tuple[bool, set[str]]:
+    """The reference answer: read, parse and ask about everything in every scan, as before facts were kept (#3198)."""
+    module = task_log_retention
+    try:
+        names = sorted(os.listdir(tasks_fd))
+    except OSError:
+        return False, set()
+    hot_refs: dict[str, set[str]] = {}
+    hot_settled: dict[str, bool] = {}
+    spawning_with_prompt: set[str] = set()
+    expected_prompt_sha: dict[str, str] = {}
+    present_prompts: set[str] = set()
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        known_non_record = any(name.endswith(suffix) for suffix in module._SUFFIXES) or module._routine_kind(name) is not None
+        try:
+            record, _ = module._read_record(tasks_fd, name)
+        except (OSError, ValueError):
+            if not known_non_record:
+                return False, set()
+            continue
+        if record is None:
+            continue
+        task_id = record.get("task_id")
+        if not (module._task_id(task_id) and task_id in module._record_ids(name)):
+            if not known_non_record:
+                return False, set()
+            continue
+        settled = module._record_settlement(record, float("inf"))[0] is None
+        hot_settled[task_id] = hot_settled.get(task_id, True) and settled
+        if not settled:
+            if refs := module._artifact_refs_in_text(json.dumps(record, ensure_ascii=False), task_id):
+                hot_refs.setdefault(task_id, set()).update(refs)
+            if record.get("prompt_file"):
+                spawning_with_prompt.add(task_id)
+            prompt_sha = record.get("prompt_sha256")
+            if isinstance(prompt_sha, str) and prompt_sha:
+                expected_prompt_sha[task_id] = prompt_sha
+    for name in names:
+        if not name.endswith(".prompt"):
+            continue
+        task_id = name.removesuffix(".prompt")
+        if not module._task_id(task_id):
+            continue
+        present_prompts.add(task_id)
+        try:
+            info = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return False, set()
+            text = scratch.artifact_reference(tasks_fd, name, digest=expected_prompt_sha.get(task_id))
+            after = os.stat(name, dir_fd=tasks_fd, follow_symlinks=False)
+            if module._entry_identity(after) != module._entry_identity(info):
+                return False, set()
+        except (OSError, ValueError, RecursionError):
+            return False, set()
+        if refs := module._artifact_refs_in_text(text, task_id):
+            hot_refs.setdefault(task_id, set()).update(refs)
+    # Fail closed if a living task's record names a prompt file that has not finished publishing yet.
+    if spawning_with_prompt - present_prompts:
+        return False, set()
+    return True, {t for owner, targets in hot_refs.items() if not hot_settled.get(owner, False) for t in targets}
+
+
+def _replace(path: Path, text: str) -> None:
+    """Publish a new version as the store does: a new inode under the old name, here with the old mtime."""
+    before = path.stat()
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(text, encoding="utf-8")
+    os.utime(fresh, ns=(before.st_atime_ns, before.st_mtime_ns))
+    fresh.replace(path)
+
+
+def test_backup_report_parses_each_file_as_often_in_a_large_store_as_in_a_small_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class (#3198): every lock batch parsed the whole hot store again, so the work grew with its square."""
+    monkeypatch.setattr(task_log_retention, "_LOCK_BATCH_SIZE", 1)
+    as_of, sunday_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    parsed: Counter[str] = Counter()
+    real_record, real_refs = task_log_retention.parse_task_record, task_log_retention._artifact_refs_in_text
+
+    def parse_record(path: Path, raw: bytes):
+        parsed[path.name] += 1
+        return real_record(path, raw)
+
+    def parse_text(text: str, owner: str):
+        parsed[f"{owner} text"] += 1
+        return real_refs(text, owner)
+
+    monkeypatch.setattr(task_log_retention, "parse_task_record", parse_record)
+    monkeypatch.setattr(task_log_retention, "_artifact_refs_in_text", parse_text)
+    most = {}
+    for count in (3, 12):
+        root = tmp_path / str(count)
+        root.mkdir()
+        tasks, *_ = _setup_store(root, monkeypatch)
+        folders = {}
+        for index in range(count):
+            _, folder = _write_worker_family(tasks, f"task-{index}", as_of - timedelta(days=40), {"out.txt": b"x"})
+            folders[folder.name] = _folder_manifest_entry(folder)
+        _seed_stats(tasks)
+        manifest = _write_backup_manifest(root / "manifest.json", tasks, folders, top_snap=sunday_snap)
+        parsed.clear()
+        receipt = root / "receipt.json"
+        assert task_log_retention.main([
+            "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+            "--receipt", str(receipt), "--code-sha", "c" * 40,
+        ]) == 0
+        assert json.loads(receipt.read_text())["backup_artifacts"]["eligible_folders"] == count
+        assert {f"task-{index}{kind}" for index in range(count) for kind in (".json", " text")} <= parsed.keys()
+        most[count] = max(parsed.values())
+    capsys.readouterr()
+    assert most[12] == most[3]
+
+
+def test_repeated_handoff_scan_answers_like_a_first_scan_after_every_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a fact kept from an earlier scan hides a living task that names a folder now."""
+    living_workers: set[str] = {"ending"}
+    tasks, _, _, _, now, old = _setup_store(tmp_path, monkeypatch, live_workers=living_workers)
+    fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    facts: dict = {}
+
+    def scan() -> tuple[bool, set[str]]:
+        ok, refs = answer = task_log_retention._scan_hot_living_handoffs(fd, facts)
+        assert answer == _plain_full_scan(fd)
+        for name in ("one-src", "two-src", "six-src", "ten-src", "new-src"):
+            for last in (False, True):
+                assert task_log_retention._scan_hot_living_handoffs(fd, facts, only={name}, last=last) == (ok, refs & {name})
+        return answer
+
+    try:
+        _write_record(tasks, "reader", old=now, status="running")
+        order = tasks / "reader.prompt"
+        order.write_text("Read one-src.artifacts first.", encoding="utf-8")
+        _write_record(tasks, "ending", old=old, pid=7, launch_mode="scope", note="two-src.artifacts")
+        assert scan() == (True, {"one-src", "two-src"})
+        # The same size and modification time, another folder.
+        _replace(order, "Read six-src.artifacts first.")
+        assert scan() == (True, {"six-src", "two-src"})
+        # A worker ends without a new record.
+        living_workers.clear()
+        assert scan() == (True, {"six-src"})
+        # A finished task starts again under its name, and a new task appears.
+        _write_record(tasks, "again", old=old, note="ten-src.artifacts")
+        assert scan() == (True, {"six-src"})
+        _replace(tasks / "again.json", (tasks / "again.json").read_text().replace('"done"', '"running"'))
+        _write_record(tasks, "late", old=now, status="spawning", note="new-src.artifacts")
+        assert scan() == (True, {"six-src", "ten-src", "new-src"})
+        # The reader ends.
+        _write_record(tasks, "reader", old=old)
+        assert scan() == (True, {"ten-src", "new-src"})
+        # An order that is not the one its living task's record names, then a missing one.
+        wanted = hashlib.sha256(b"whole order").hexdigest()
+        _write_record(tasks, "late", old=now, status="spawning", prompt_file="late.prompt", prompt_sha256=wanted)
+        (tasks / "late.prompt").write_bytes(b"whole")
+        assert scan() == (False, set())
+        (tasks / "late.prompt").write_bytes(b"whole order")
+        assert scan() == (True, {"ten-src"})
+        (tasks / "late.prompt").unlink()
+        assert scan() == (False, set())
+        (tasks / "late.prompt").write_bytes(b"whole order")
+        assert scan() == (True, {"ten-src"})
+        # Two records of one living task name different orders: the last one by file name counts.
+        other = {"old": now, "status": "running", "prompt_sha256": "0" * 64}
+        _write_record(tasks, "late", name="late.20260101T000000Z.archived.json", **other)
+        assert scan() == (True, {"ten-src"})
+        _write_record(tasks, "again", name="again.json", old=old, note="ten-src.artifacts")
+        assert scan() == (True, set())
+        # A damaged record that was readable before.
+        (tasks / "again.json").write_text("{", encoding="utf-8")
+        assert scan() == (False, set())
+    finally:
+        os.close(fd)
+
+
+def test_handoff_scan_sees_a_second_write_that_leaves_the_same_file_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: two writes in one clock tick of the file system look the same, and the second is never seen."""
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "reader", old=now, status="running")
+    order = tasks / "reader.prompt"
+    order.write_text("Read one-src.artifacts first.", encoding="utf-8")
+    written = order.stat()
+    monkeypatch.setattr(task_log_retention, "_entry_identity", lambda _info: ())
+    facts: dict = {}
+    fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert task_log_retention._scan_hot_living_handoffs(fd, facts) == (True, {"one-src"})
+        order.write_text("Read two-src.artifacts first.", encoding="utf-8")
+        os.utime(order, ns=(written.st_atime_ns, written.st_mtime_ns))
+        assert task_log_retention._scan_hot_living_handoffs(fd, facts) == (True, {"two-src"})
+    finally:
+        os.close(fd)
+
+
+def test_handoff_scan_holds_when_a_record_changes_before_its_worker_is_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: the scan joins the references of one version of a record with the verdict on another."""
+    tasks, _, _, _, _, old = _setup_store(tmp_path, monkeypatch)
+    _write_record(tasks, "ended", old=old, launch_mode="scope", note="one-src.artifacts")
+    fd = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+    real_read = task_log_retention._read_record
+
+    def rewritten(parent_fd: int, name: str):
+        _write_record(tasks, "ended", old=old, launch_mode="scope", note="two-src.artifacts")
+        return real_read(parent_fd, name)
+
+    try:
+        assert task_log_retention._scan_hot_living_handoffs(fd) == (True, set())
+        monkeypatch.setattr(task_log_retention, "_read_record", rewritten)
+        assert task_log_retention._scan_hot_living_handoffs(fd) == (False, set())
+    finally:
+        os.close(fd)
+
+
+# What is lost, and the reason that holds the folder when the batch scan meets the loss.
+_LOSSES = {
+    "nothing": None,
+    "record cannot be read": "handoff_unreadable",
+    "order cannot be read": "handoff_unreadable",
+    "scope of a record that names the folder": "living_task_reference",
+    "scope of an order that names the folder": "living_task_reference",
+    "every scope, and an ended task has no order": "handoff_unreadable",
+    "one scope of an ended task without an order": "handoff_unreadable",
+}
+
+
+def _sweep_with_loss(
+    root: Path, patch: pytest.MonkeyPatch, program: Callable[..., tuple[bool, set[str]]], loss: str, scan: int,
+) -> tuple[int, int, bool, str, list[str]]:
+    """Apply one sweep to a new store with this scan program, and lose one proof during its scan number ``scan``."""
+    as_of, sunday_snap = _future_backup_clock()
+    ended, recent = as_of - timedelta(days=40), as_of - timedelta(days=3)  # The recent tasks stay in this sweep.
+    real_open, real_sweep = os.open, task_log_retention.sweep
+    root.mkdir()
+    tasks, *_ = _setup_store(root, patch)
+    _freeze_retention_now(patch, as_of)
+    _, folder = _write_worker_family(tasks, "target", ended, {"out.txt": b"kept?"})
+    _write_record(tasks, "busy", old=as_of, status="running")
+    (tasks / "busy.prompt").write_text("Read other-src.artifacts.", encoding="utf-8")
+    names_it = {"note": "Read target.artifacts."} if loss == "scope of a record that names the folder" else {}
+    _write_record(tasks, "scoped", old=recent, launch_mode="scope", **names_it)
+    if loss == "scope of an order that names the folder":
+        (tasks / "scoped.prompt").write_text("Read target.artifacts.", encoding="utf-8")
+    if "without an order" in loss or "has no order" in loss:
+        for task_id in ("past-1", "past-2"):
+            _write_record(tasks, task_id, old=recent, launch_mode="scope", prompt_file=f"{task_id}.prompt")
+    _seed_stats(tasks)
+    manifest = _write_backup_manifest(
+        root / "manifest.json", tasks, {folder.name: _folder_manifest_entry(folder)}, top_snap=sunday_snap)
+    unreadable = {"record cannot be read": "busy.json", "order cannot be read": "busy.prompt"}.get(loss)
+    unproven = {"past-2"} if loss.startswith("one scope") else {"scoped", "past-1", "past-2"} if "scope" in loss else set()
+    scans = 0
+    lost = False
+    provider_alive = worker._provider_alive
+
+    def open_file(path, *args, **kwargs):
+        if lost and path == unreadable:
+            raise OSError(errno.EIO, "input/output error")
+        return real_open(path, *args, **kwargs)
+
+    def counted(*args, **kwargs):
+        nonlocal scans, lost
+        scans += 1
+        lost = scans == scan
+        try:
+            return program(*args, **kwargs)
+        finally:
+            lost = False
+
+    patch.setattr(os, "open", open_file)
+    patch.setattr(worker, "_provider_alive",
+                  lambda record: None if lost and record["task_id"] in unproven else provider_alive(record))
+    patch.setattr(task_log_retention, "_scan_hot_living_handoffs", counted)
+    sweeps = []
+    patch.setattr(task_log_retention, "sweep",
+                  lambda *args, **kwargs: (sweeps.append(real_sweep(*args, **kwargs)), sweeps[-1])[1])
+    log = root / "deletions.jsonl"
+    code = task_log_retention.main([
+        "--apply", "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+        "--backup-deletion-log", str(log),
+    ])
+    reason = next(entry.reason for entry in sweeps[0].entries if entry.path.name == folder.name)
+    events = [json.loads(line)["event"] for line in log.read_text().splitlines()] if log.exists() else []
+    return code, scans, folder.is_dir(), reason, events
+
+
+@pytest.mark.parametrize(("loss", "scan"), [
+    (loss, scan) for loss in _LOSSES for scan in (1, 2, 3, 4)
+    # Before the last look, one ended task without an order stands for all of them.
+    if scan == 4 or not loss.startswith("one scope")
+])
+def test_lost_proof_keeps_the_folder_like_a_plain_full_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], loss: str, scan: int,
+) -> None:
+    """Defect class: a fact kept from an earlier scan stands in for a read or a proof of exit that fails now.
+
+    The scans of one sweep: 1 for the batch, 2 before the rename, 3 before the log entry, 4 before the deletion.
+    """
+    programs = {"plain": _plain_full_scan, "kept-facts": task_log_retention._scan_hot_living_handoffs}
+    outcomes = {}
+    for name, program in programs.items():
+        with monkeypatch.context() as patch:
+            outcomes[name] = _sweep_with_loss(tmp_path / name, patch, program, loss, scan)
+    capsys.readouterr()
+    assert outcomes["kept-facts"] == outcomes["plain"]
+    at_batch = _LOSSES[loss]
+    late = "named_meanwhile" if at_batch == "living_task_reference" else at_batch
+    held_as = {1: at_batch, 2: "unlink_refused"}.get(scan, late) if at_batch else "deleted"
+    assert outcomes["kept-facts"][2:4] == (at_batch is not None, held_as)
+
+
+def test_kept_facts_decide_every_entry_like_a_plain_full_scan_for_each_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: the faster scan changes the state or reason of an entry."""
+    monkeypatch.setattr(task_log_retention, "_LOCK_BATCH_SIZE", 1)
+    tasks, *_ = _setup_store(tmp_path, monkeypatch, live_workers={"unproven"})
+    as_of, sunday_snap = _future_backup_clock()
+    _freeze_retention_now(monkeypatch, as_of)
+    folders = {}
+    for task_id, days in {"free": 40, "young": 3, "named": 40, "recorded": 40, "unproven": 40, "old-named": 40}.items():
+        extra = {"pid": 9, "launch_mode": "scope"} if task_id == "unproven" else {}
+        _, folder = _write_worker_family(tasks, task_id, as_of - timedelta(days=days), {"out.txt": task_id.encode()}, **extra)
+        folders[folder.name] = _folder_manifest_entry(folder)
+    _write_record(tasks, "reader", old=as_of, status="running", options={"input": "recorded.artifacts/out.txt"})
+    (tasks / "reader.prompt").write_text("Read named.artifacts.", encoding="utf-8")
+    _write_record(tasks, "past-reader", old=as_of - timedelta(days=40))
+    (tasks / "past-reader.prompt").write_text("Read old-named.artifacts.", encoding="utf-8")
+    _seed_stats(tasks)
+    manifest = _write_backup_manifest(tmp_path / "manifest.json", tasks, folders, top_snap=sunday_snap)
+
+    def report(name: str) -> dict:
+        receipt = tmp_path / name
+        assert task_log_retention.main([
+            "--expire-backed-up-artifacts", "--backup-manifest", str(manifest),
+            "--receipt", str(receipt), "--code-sha", "c" * 40,
+        ]) == 0
+        return json.loads(receipt.read_text())
+
+    kept = report("kept.json")
+    monkeypatch.setattr(task_log_retention, "_scan_hot_living_handoffs", _plain_full_scan)
+    assert kept == report("read-again.json")
+    capsys.readouterr()
+    reasons = {row["task_id"]: row["reason"] for row in kept["entries"] if row["kind"] == ".artifacts"}
+    assert reasons == {
+        "free": "backed_up_weekly", "old-named": "backed_up_weekly", "young": "task_too_recent",
+        "named": "living_task_reference", "recorded": "living_task_reference", "unproven": "task_liveness_unproven",
+    }
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_report_counts_unreadable_records_without_building_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], apply: bool,
+) -> None:
+    """Defect class: the report parses every answer for rows that it never writes, or no longer sees a damaged record."""
+    tasks, _, _, _, _, old = _setup_store(tmp_path, monkeypatch)
+    _family(tasks, "ended", old)
+    _seed_stats(tasks)
+    built = []
+    real_row = model_stats_rows.summary_row
+    monkeypatch.setattr(model_stats_rows, "summary_row", lambda *args: (built.append(args[0].name), real_row(*args))[1])
+    arguments = ["--apply"] if apply else []
+    (tasks / "damaged.json").write_text("{", encoding="utf-8")
+    assert task_log_retention.main(arguments) == 1
+    summary = _summary(capsys)
+    assert summary["withheld_source"] == "model_stats" and summary["deleted_entries"] == "0"
+    assert built == (["ended.json"] if apply else [])
+    (tasks / "damaged.json").unlink()
+    assert task_log_retention.main(arguments) == 0
+    assert _summary(capsys)["withheld_source"] == "none"
