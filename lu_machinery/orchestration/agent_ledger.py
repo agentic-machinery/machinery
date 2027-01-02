@@ -152,16 +152,40 @@ def paths_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(f"{right}/") or right.startswith(f"{left}/")
 
 
-def list_tasks(repo_root: Path) -> list[dict[str, Any]]:
+def _task_timestamp(task: dict[str, Any]) -> str:
+    return str(task.get("updated_at") or task.get("created_at") or "")
+
+
+def _list_tasks(repo_root: Path, *, active_only: bool) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    if not tasks_dir(repo_root).exists():
+    directory = tasks_dir(repo_root)
+    if not directory.exists():
         return rows
-    for path in sorted(tasks_dir(repo_root).glob("*.json")):
+    bad_status: tuple[str, TypeError] | None = None
+    for path in sorted(directory.glob("*.json")):
         task = read_json(path)
-        if task:
-            rows.append(task)
-    rows.sort(key=lambda row: str(row.get("updated_at") or row.get("created_at") or ""), reverse=True)
+        if not task:
+            continue
+        if active_only:
+            try:
+                if task.get("status") not in ACTIVE_STATUSES:
+                    continue
+            except TypeError as exc:
+                # Read errors took precedence over status errors. Keep the
+                # first status error in timestamp order without holding its row.
+                timestamp = _task_timestamp(task)
+                if bad_status is None or timestamp > bad_status[0]:
+                    bad_status = (timestamp, exc.with_traceback(None))
+                continue
+        rows.append(task)
+    if bad_status is not None:
+        raise bad_status[1]
+    rows.sort(key=_task_timestamp, reverse=True)
     return rows
+
+
+def list_tasks(repo_root: Path) -> list[dict[str, Any]]:
+    return _list_tasks(repo_root, active_only=False)
 
 
 def get_task(repo_root: Path, task_id: str) -> dict[str, Any] | None:
@@ -169,7 +193,7 @@ def get_task(repo_root: Path, task_id: str) -> dict[str, Any] | None:
 
 
 def active_tasks(repo_root: Path) -> list[dict[str, Any]]:
-    return [task for task in list_tasks(repo_root) if task.get("status") in ACTIVE_STATUSES]
+    return _list_tasks(repo_root, active_only=True)
 
 
 def _overlap_conflicts(

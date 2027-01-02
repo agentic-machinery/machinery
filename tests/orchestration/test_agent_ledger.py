@@ -176,6 +176,57 @@ def test_task_paths_do_not_collapse_valid_ids(tmp_path: Path):
     assert agent_ledger.task_path(tmp_path, "a") != agent_ledger.task_path(tmp_path, "a.")
 
 
+def test_active_tasks_preserves_order_without_sorting_finished_rows(tmp_path: Path, monkeypatch):
+    """Defect class: inactive rows enter the timestamp sort, or active ties lose file-name order."""
+    assert agent_ledger.list_tasks(tmp_path) == agent_ledger.active_tasks(tmp_path) == []
+    timestamp = "2027-01-01T10:00:00Z"
+    records = {
+        "c": {"status": "blocked"},
+        "b": {"status": "queued", "created_at": timestamp},
+        "a": {"status": "running", "updated_at": timestamp},
+        "finished": {"status": "done", "updated_at": "2027-01-02T10:00:00Z"},
+    }
+    for task_id, record in records.items():
+        agent_ledger.write_json_atomic(
+            agent_ledger.task_path(tmp_path, task_id), {"task_id": task_id, **record}
+        )
+
+    history = agent_ledger.list_tasks(tmp_path)
+    assert [row["task_id"] for row in history] == ["finished", "a", "b", "c"]
+    expected = [row for row in history if row["status"] in agent_ledger.ACTIVE_STATUSES]
+    read_json = agent_ledger.read_json
+
+    class FinishedRow(dict):
+        def get(self, key, default=None):
+            assert key not in {"updated_at", "created_at"}, "finished row reached the timestamp sort"
+            return super().get(key, default)
+
+    def read_row(path):
+        row = read_json(path)
+        return FinishedRow(row) if row and row["status"] == "done" else row
+
+    monkeypatch.setattr(agent_ledger, "read_json", read_row)
+    assert agent_ledger.active_tasks(tmp_path) == expected
+
+
+def test_active_tasks_reports_corrupt_files_before_bad_statuses(tmp_path: Path):
+    """Defect class: filtering masks read errors or changes which malformed status fails first."""
+    agent_ledger.write_json_atomic(
+        agent_ledger.task_path(tmp_path, "a"), {"status": [], "created_at": "2027-01-01T10:00:00Z"}
+    )
+    agent_ledger.write_json_atomic(
+        agent_ledger.task_path(tmp_path, "b"), {"status": {}, "updated_at": "2027-01-02T10:00:00Z"}
+    )
+    corrupt = agent_ledger.task_path(tmp_path, "c")
+    corrupt.write_text("{", encoding="utf-8")
+    with pytest.raises(agent_ledger.LedgerError, match="invalid JSON"):
+        agent_ledger.active_tasks(tmp_path)
+
+    corrupt.unlink()
+    with pytest.raises(TypeError, match="unhashable type: 'dict'"):
+        agent_ledger.active_tasks(tmp_path)
+
+
 def test_corrupt_task_json_is_not_silently_ignored(tmp_path: Path):
     agent_ledger.tasks_dir(tmp_path).mkdir(parents=True)
     agent_ledger.task_path(tmp_path, "broken").write_text("{", encoding="utf-8")

@@ -6315,13 +6315,6 @@
     {
       "path": "lu_machinery/orchestration/agent_ledger.py",
       "code": "LU001",
-      "scope": "active_tasks",
-      "line_fingerprint": "432aea4e4343775dbc43f4bc80d61c910b08e59f526c3d33fa96bbae592b8b1a",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/agent_ledger.py",
-      "code": "LU001",
       "scope": "summary",
       "line_fingerprint": "cda43024d9aa9dad3435b1b435d7c9f2a2d87ad750a0a659143e2c0218bae37d",
       "occurrence": 0
