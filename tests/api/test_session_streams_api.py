@@ -1334,6 +1334,88 @@ def test_owners_roster_streamless_areas_attention_and_ledger_without_invention(m
     assert {"name": "Model, account and server routing", "state": "live"} in pub
 
 
+def test_streamless_roster_parses_history_once_per_snapshot(monkeypatch, tmp_path: Path) -> None:
+    """Several streamless areas must not reparse each historical ticket within one snapshot."""
+    ctx = fixture_context(tmp_path)
+    repos = {"machinery": "example/machinery", "public": "example/public"}
+    areas = {
+        f"area:{name}": {"name": name, "milestone": name, "answers_for": name, "repository": repo,
+                         "ticket_number": ticket, "stream_ids": [], "streamless": True}
+        for name, repo, ticket in (("machinery", "machinery", 42), ("public", "public", 42), ("other", "machinery", 43))
+    }
+    now = datetime.now(UTC).replace(microsecond=0)
+    tied = (now - timedelta(hours=4)).isoformat()
+    newest = (now - timedelta(hours=2)).isoformat()
+    finished = (now - timedelta(hours=1)).isoformat()
+
+    def row(task_id, ticket, *, nonce="run", agent="codex", started_at=tied, **extra):
+        return {"task_id": task_id, "run_nonce": nonce, "agent": agent, "ticket": ticket,
+                "status": "done", "started_at": started_at, "finished_at": finished, **extra}
+
+    noise = [row(f"noise-{i}", f"example/unrelated#{i}") for i in range(1, 257)]
+    noise_tickets = {r["ticket"] for r in noise}
+    old_active = row("active", "example/public#42", agent="claude")
+    current = {**old_active, "ticket": "  Machinery#42  ", "status": "running", "liveness": "alive"}
+    history = [
+        *noise,
+        row("duplicate", "mAcHiNeRy#42", agent="agy"),
+        old_active,
+        row("duplicate", "EXAMPLE/MACHINERY#42", agent="claude"),
+        row("duplicate", "machinery#42", nonce="retry", agent="agy"),
+        row("recent", "example/machinery#42", started_at=newest),
+        row("public-work", "example/public#42"),
+        row("orchestrator", "example/machinery#42", orchestrator={"stream": "epic:1"}),
+        row("bare", "#42"),
+        row("malformed", "example/machinery#042"),
+        row("absent", None),
+        row("marker", "none"),
+        row("object", {"number": 42}),
+    ]
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: areas)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "load_fleet_seat_roster", lambda: ([], None, None))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: (repos, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: None)
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(
+        read_stored=lambda: ({"coordinator_active": [current]}, 0.0),
+    ))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(
+        read_stored=lambda wake=False: ({"coordinator_inventory": {"records": history, "incomplete": True}}, 0.0),
+    ))
+    normalize = coordinators.telemetry_emit.ticket_reference
+    history_parses = 0
+
+    def count_noise_ticket(value):
+        nonlocal history_parses
+        if isinstance(value, str) and value in noise_tickets:
+            history_parses += 1
+        return normalize(value)
+
+    monkeypatch.setattr(coordinators.telemetry_emit, "ticket_reference", count_noise_ticket)
+    url = "/api/session-streams/v1/coordinators"
+    public = _client(ctx)
+    assert public.get(url).status_code == 200
+    assert public.get(f"{url}/area:machinery").status_code == 403
+    assert history_parses == 0
+
+    owner = TestClient(public.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    for snapshot_number in (1, 2):
+        response = owner.get(url, params={"view": "details"})
+        assert response.status_code == 200
+        details = response.json()["details"]
+        machinery = details["area:machinery"]
+        assert machinery["ledger"]["sources"]["task_records"] == "partial"
+        assert machinery["history_24h"]["finished_jobs"] == 3
+        assert machinery["history_24h"]["complete"] is False
+        assert [(r["owner"], r["state"]) for r in machinery["ledger"]["entries"]] == [
+            ("codex", "done"), ("claude", "done"), ("claude", "running"), ("agy", "done"),
+        ]
+        assert len(details["area:public"]["ledger"]["entries"]) == 1
+        assert details["area:public"]["history_24h"]["finished_jobs"] == 1
+        assert details["area:other"]["ledger"]["entries"] == []
+        assert history_parses == snapshot_number * len(noise)
+
+
 def test_pr3856_carried_p2_fixes_cleared_reports_open_pr_newest_sessions_and_stale_active(monkeypatch, tmp_path: Path) -> None:
     """Defect class: cleared report fields resurrect, open scoped PRs show as landed, >20 sessions drop newest, or stale active snapshot suppresses ended-without-successor."""
     from lu_machinery.session_streams.model import LeaseHolder
