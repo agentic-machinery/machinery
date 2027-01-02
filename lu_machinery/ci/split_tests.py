@@ -52,7 +52,7 @@ import tempfile
 import time
 import zipfile
 import zlib
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
@@ -409,8 +409,7 @@ def growth_report(progress: Path, weights: dict[str, float], now: float, limit: 
         except (ValueError, RecursionError, OverflowError) as exc:
             if not isinstance(exc, UnicodeDecodeError):
                 # The whole-file read used to surface read errors before event errors.
-                for _ in stream:
-                    pass
+                deque(stream, maxlen=0)
             raise
     pace = runner_speed(observed, {name: weights[name] for name in observed if name in weights})
     for nodeid, since in running.items():
