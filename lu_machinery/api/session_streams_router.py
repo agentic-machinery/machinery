@@ -11,10 +11,11 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
+from heapq import merge
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -514,11 +515,18 @@ def _pr_delivery_merged_at(task: Mapping[str, Any], pr_key: tuple[str, int]) -> 
     return panel_values.parse_iso_datetime(task.get("delivery_merged_at")) if primary == pr_key else None
 
 
-def _task_matches_ticket(task: Mapping[str, Any], repo_key: str | None, public_repo: str | None, ticket_num: int) -> bool:
+def _task_ticket_key(task: Mapping[str, Any]) -> str | None:
     raw = task.get("ticket")
     ref = telemetry_emit.ticket_reference(raw) or (raw.strip() if isinstance(raw, str) else None)
-    targets = {f"{r.lower()}#{ticket_num}" for r in (public_repo, repo_key) if r}
-    return bool(ref and ref != "none" and ref.lower() in targets)
+    return ref.lower() if ref and ref != "none" else None
+
+
+def _index_task_tickets(records: Iterable[dict[str, Any]]) -> dict[str, list[tuple[int, dict[str, Any]]]]:
+    by_ticket: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    for position, rec in enumerate(records):
+        if "orchestrator" not in rec and (ticket := _task_ticket_key(rec)) is not None:
+            by_ticket[ticket].append((position, rec))
+    return by_ticket
 
 
 def _read_full_turn(ctx: MonitorContext, turn: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -768,6 +776,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[
         ]}
     cto_row: dict[str, Any] | None = None
     cto_public_state = "unknown"
+    history_by_ticket = None
     for anchor, spec in [(None, cto_spec), *streams.items()]:
         cto = anchor is None
         is_resting_cfg = bool(spec.get("resting"))
@@ -789,9 +798,14 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[
                     rows.append({"name": spec["name"], "state": p_st})
                 continue
             public_repo = repos.get(repository) if isinstance(repository, str) else None
-            area_live = [(r, 1) for r in (tasks or {}).values() if r.get("liveness") != "dead" and "orchestrator" not in r and _task_matches_ticket(r, repository, public_repo, ticket_num)]
-            area_hist = [r for r in by_identity.values() if "orchestrator" not in r and _task_matches_ticket(r, repository, public_repo, ticket_num)]
-            area_prs = [lnk for t, lnk in open_prs if _task_matches_ticket(t, repository, public_repo, ticket_num) and t.get("mode") != "read-only" and not review_typed(dict(t))]
+            area_tickets = {f"{repo.lower()}#{ticket_num}" for repo in (public_repo, repository) if repo}
+            if history_by_ticket is None:
+                # Ownership resolution can add older parent records to this snapshot.
+                history_by_ticket = _index_task_tickets(by_identity.values())
+            # Keep snapshot order across both aliases so equal ledger timestamps stay stable.
+            area_hist = [r for _, r in merge(*(history_by_ticket.get(ticket, ()) for ticket in area_tickets))]
+            area_live = [(r, 1) for r in (tasks or {}).values() if r.get("liveness") != "dead" and "orchestrator" not in r and _task_ticket_key(r) in area_tickets]
+            area_prs = [lnk for t, lnk in open_prs if _task_ticket_key(t) in area_tickets and t.get("mode") != "read-only" and not review_typed(dict(t))]
             area_settled = [r for r in area_hist if isinstance(st := r.get("status"), str) and st in RELEASED_TASK_STATUSES and st != "dry_run" and (fin := panel_values.parse_iso_datetime(r.get("finished_at"))) is not None and cutoff_24h <= fin <= now]
             area_deliveries = [(r, panel_values.parse_iso_datetime(r.get("finished_at"))) for r in area_hist if r.get("status") == "done" and r.get("mode") != "read-only" and not review_typed(dict(r)) and isinstance(ms := r.get("delivery_merge_sha"), str) and _SHA40.fullmatch(ms) and _delivery_pr_keys(r)]
             lost = cfg_owner == "cto" and state == "missing" and not is_resting_cfg
