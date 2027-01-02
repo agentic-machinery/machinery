@@ -9,6 +9,17 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.197"></a>
+## [0.1.197] - 2027-01-02
+
+### Added
+
+- Gate KubeDojo exam-version baseline lesson exception on deletion-only diff ([#4320](https://github.com/agentic-machinery/machinery/pull/4320))
+
+### Fixed
+
+- Bound failed OpenCode API credit runs using recorded step_usage ([#4321](https://github.com/agentic-machinery/machinery/pull/4321))
+
 <a id="v0.1.196"></a>
 ## [0.1.196] - 2027-01-02
 
@@ -4842,7 +4853,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.196...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.197...HEAD
+[0.1.197]: https://github.com/agentic-machinery/machinery/compare/v0.1.196...v0.1.197
 [0.1.196]: https://github.com/agentic-machinery/machinery/compare/v0.1.195...v0.1.196
 [0.1.195]: https://github.com/agentic-machinery/machinery/compare/v0.1.194...v0.1.195
 [0.1.194]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...v0.1.194

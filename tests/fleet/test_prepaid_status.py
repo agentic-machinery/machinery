@@ -332,3 +332,431 @@ def test_healed_orphan_hold_releases_credit_only_without_launch_evidence(tmp_pat
     _write_json(path, dict(healed, provider_started_at=healed["started_at"]))
     with CollectorTaskBatch(index).use() if monitor else nullcontext():
         assert estimate(tasks, now=now, account=account, environ=env)["estimated_remaining_usd"] is None
+
+
+def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respects_live_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4308 AC-06): a provider-failed OpenCode run with recorded step_usage and proven
+    unmeasured_requests <= 1 marks the whole credit estimate incomplete instead of counting finished
+    steps plus one worst-case unfinished request."""
+    from lu_machinery.api.snapshot_collector import _SnapshotTaskIndex
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+
+    now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
+    started = now - timedelta(minutes=10)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(parents=True)
+
+    # OpenAI gpt-6.2-sol: 1 short step ($0.30) + 1 long step ($1.65) = $1.95 finished;
+    # worst-case unfinished request: 1,050,000 * $5/M (long-context cache_write) + 128,000 * $15/M = $7.17.
+    # Total upper bound = $9.12.
+    sol_steps = [
+        {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    ]
+    sol_usage = {"input": 400_000, "output": 40_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    _write_json(tasks / "sol-429.json", {
+        "task_id": "sol-429", "run_nonce": "s1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_usage, "step_usage": [*sol_steps, {"unmeasured_requests": 1}],
+    })
+    # Rescued workspace-write provider failure (status promoted to done, flags kept) with recorded
+    # unmeasured_requests=1 must also include the unfinished-request upper bound, never finished steps alone.
+    _write_json(tasks / "sol-rescued.json", {
+        "task_id": "sol-rescued", "run_nonce": "s2", "status": "done",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-a", "model": "gpt-6.2-sol", "mode": "workspace-write",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_steps[0], "step_usage": [sol_steps[0], {"unmeasured_requests": 1}],
+    })
+    # Gemini gemini-4-neon: 1 finished step (100k input = $0.30, 10k output = $0.15 => $0.45);
+    # worst-case unfinished request: 1,048,576 * $3/M + 65,536 * $15/M = $4.128768.
+    # Total upper bound = $4.578768.
+    gem_step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    _write_json(tasks / "gem-429.json", {
+        "task_id": "gem-429", "run_nonce": "g1", "status": "failed",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": gem_step, "step_usage": [gem_step, {"unmeasured_requests": 1}],
+    })
+    ts = now.timestamp()
+    for p in tasks.glob("*.json"):
+        os.utime(p, (ts, ts))
+
+    oai_row = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert oai_row["balance_probe_state"] == "ok"
+    assert oai_row["unpriced_runs"] == 0
+    assert oai_row["usage_usd"] == pytest.approx(9.12)
+    assert oai_row["estimated_remaining_usd"] == pytest.approx(490.88)
+
+    # Projected Monitor records agree identically with raw disk records.
+    index = _SnapshotTaskIndex(tasks)
+    starts = {("opencode", "b"): date(2027, 1, 1), ("codex", "api"): date(2027, 1, 1)}
+    with CollectorTaskBatch(index).use():
+        mon_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+        assert mon_oai["usage_usd"] == pytest.approx(9.12)
+        mon_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+        assert mon_spends[("opencode", "b")] == (pytest.approx(9.12), False)
+        assert mon_spends[("codex", "api")] == (pytest.approx(7.47), False)
+
+    codex_row = prepaid_status.codex_api_credit_estimate(tasks, now=now, environ=env)
+    assert codex_row["balance_probe_state"] == "ok"
+    assert codex_row["usage_usd"] == pytest.approx(7.47)
+    assert codex_row["estimated_remaining_usd"] == pytest.approx(492.53)
+
+    gem_row = prepaid_status.gemini_api_credit_estimate(tasks, now=now, account="a", environ=env)
+    assert gem_row["balance_probe_state"] == "ok"
+    assert gem_row["unpriced_runs"] == 0
+    assert gem_row["usage_usd"] == pytest.approx(4.578768)
+    assert gem_row["estimated_remaining_usd"] == pytest.approx(500.0 - 4.578768)
+
+    # Monitor pace (api_credit_cycle_spends) counts the upper bound without marking spend_lower_bound.
+    spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+    assert spends[("opencode", "b")] == (pytest.approx(9.12), False)
+    assert spends[("codex", "api")] == (pytest.approx(7.47), False)
+
+    # OpenAI gpt-6.2-sol with 3 unmeasured attempts (e.g. 2 pre-header resets + 400): charges 3 * $7.17 = $21.51
+    # on top of finished steps ($0.30 + $21.51 = $21.81) — multiple requests can never pass as one.
+    _write_json(tasks / "sol-multi-unmeasured.json", {
+        "task_id": "sol-multi-unmeasured", "run_nonce": "s3", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_steps[0], "step_usage": [sol_steps[0], {"unmeasured_requests": 3}],
+    })
+    ts_multi = now.timestamp()
+    os.utime(tasks / "sol-multi-unmeasured.json", (ts_multi, ts_multi))
+    multi_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert multi_oai["balance_probe_state"] == "ok"
+    assert multi_oai["usage_usd"] == pytest.approx(9.12 + 21.81)
+    assert multi_oai["estimated_remaining_usd"] == pytest.approx(500.0 - 9.12 - 21.81)
+    (tasks / "sol-multi-unmeasured.json").unlink()
+
+    # Live catalog limit override immediately updates the upper bound and invalidates scan caches.
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    catalog_override = override_dir / "model_catalog.yaml"
+    catalog_override.write_text(
+        "models:\n  gpt-6.2-sol:\n    opencode_api:\n      limit: {context: 200000, output: 50000}\n",
+        encoding="utf-8",
+    )
+    catalog_override.chmod(0o644)
+    # New limit (200k <= 272k threshold): standard tier only -> 200k * $2.50/M + 50k * $10/M = $0.50 + $0.50 = $1.00.
+    # Total for sol-429: $1.95 + $1.00 = $2.95.
+    updated_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert updated_oai["usage_usd"] == pytest.approx(2.95)
+    updated_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+    assert updated_spends[("opencode", "b")] == (pytest.approx(2.95), False)
+
+
+def _legacy_429_stdout(
+    steps: list[dict[str, object]],
+    *,
+    session_id: str = "ses_legacy",
+    status_code: int = 429,
+    error_name: str = "APIError",
+) -> str:
+    events: list[dict[str, object]] = []
+    for step in steps:
+        events.append({"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}})
+        events.append({"type": "step_finish", "sessionID": session_id, "part": {"reason": "tool-calls", "tokens": step}})
+    events.append({
+        "type": "error",
+        "sessionID": session_id,
+        "error": {"name": error_name, "data": {"message": "Rate limit reached", "statusCode": status_code}},
+    })
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+def test_legacy_pre_cutoff_429_uses_stdout_audit_with_two_request_ceiling(tmp_path: Path) -> None:
+    """Defect class (#4308 AC-06): settled pre-2027-01-02T12:00Z 429 runs lacking --print-logs
+    stderr proof must unblock the credit with a 2-request ceiling when their retained stdout log
+    proves equal started/finished steps and a terminal 429, while staying consistent across
+    compressed logs, Monitor projections, and log mutations."""
+    import gzip
+
+    from lu_machinery.api.snapshot_collector import _SnapshotTaskIndex
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+
+    now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
+    started = datetime(2027, 1, 2, 5, 0, tzinfo=UTC)
+    finished = datetime(2027, 1, 2, 5, 13, tzinfo=UTC)
+    env = _setup_bindings(tmp_path, datetime(2027, 1, 2, 0, 0, tzinfo=UTC))
+    tasks = tmp_path / "tasks"
+    logs = tasks / "logs"
+    logs.mkdir(parents=True)
+
+    # OpenAI gpt-6.2-sol: 2 finished steps ($1.95) + 2 * $7.17 worst-case unfinished requests = $16.29.
+    sol_steps = [
+        {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    ]
+    sol_usage = {"input": 400_000, "output": 40_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    sol_log = logs / "legacy-sol-429.stdout.log"
+    sol_log.write_text(_legacy_429_stdout(sol_steps), encoding="utf-8")
+    _write_json(tasks / "legacy-sol-429.json", {
+        "task_id": "legacy-sol-429", "run_nonce": "ls1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "log_paths": {"stdout": str(sol_log)},
+        "usage": sol_usage, "step_usage": sol_steps,
+    })
+
+    # Gemini gemini-4-neon (compressed .gz stdout log): 1 finished step ($0.45) + 2 * $4.128768 = $8.707536.
+    gem_step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    gem_gz = logs / "legacy-gem-429.stdout.log.gz"
+    gem_gz.write_bytes(gzip.compress(_legacy_429_stdout([gem_step]).encode("utf-8")))
+    _write_json(tasks / "legacy-gem-429.json", {
+        "task_id": "legacy-gem-429", "run_nonce": "lg1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "usage": gem_step, "step_usage": [gem_step],
+    })
+    ts = finished.timestamp()
+    for p in (*tasks.glob("*.json"), sol_log, gem_gz):
+        os.utime(p, (ts, ts))
+
+    oai_row = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert oai_row["balance_probe_state"] == "ok"
+    assert oai_row["unpriced_runs"] == 0
+    assert oai_row["usage_usd"] == pytest.approx(16.29)
+    assert oai_row["estimated_remaining_usd"] == pytest.approx(500.0 - 16.29)
+
+    gem_row = prepaid_status.gemini_api_credit_estimate(tasks, now=now, account="a", environ=env)
+    assert gem_row["balance_probe_state"] == "ok"
+    assert gem_row["usage_usd"] == pytest.approx(8.707536)
+
+    # Projected Monitor records (which omit log_paths) still resolve tasks/logs/<task_id>.stdout.log.
+    index = _SnapshotTaskIndex(tasks)
+    starts = {("opencode", "b"): date(2027, 1, 1)}
+    with CollectorTaskBatch(index).use():
+        mon_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+        assert mon_oai["usage_usd"] == pytest.approx(16.29)
+        mon_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+        assert mon_spends[("opencode", "b")] == (pytest.approx(16.29), False)
+
+    # Pre-cutoff record that already carries explicit unmeasured_requests=3 must charge 3 ceilings
+    # ($1.95 + 3 * $7.17 = $23.46), never falling back to the 2-request legacy stdout exception.
+    _write_json(tasks / "explicit-pre-cutoff.json", {
+        "task_id": "explicit-pre-cutoff", "run_nonce": "epc1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "log_paths": {"stdout": str(sol_log)},
+        "usage": sol_usage, "step_usage": [*sol_steps, {"unmeasured_requests": 3}],
+    })
+    os.utime(tasks / "explicit-pre-cutoff.json", (ts, ts))
+    explicit_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert explicit_oai["balance_probe_state"] == "ok"
+    assert explicit_oai["usage_usd"] == pytest.approx(16.29 + 23.46)
+    (tasks / "explicit-pre-cutoff.json").unlink()
+
+    # Removing the stdout log without touching the .json file must immediately fail closed (no stale cache).
+    sol_log.unlink()
+    missing_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert missing_oai["balance_probe_state"] == "incomplete_estimate"
+    assert missing_oai["unpriced_runs"] == 1
+    missing_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+    assert missing_spends[("opencode", "b")] == (0.0, True)
+
+
+@pytest.mark.parametrize(("provider", "model", "estimate", "account"), [
+    ("openai-b", "gpt-6.2-sol", prepaid_status.openai_api_credit_estimate, "b"),
+    ("gemini-a", "gemini-4-neon-high", prepaid_status.gemini_api_credit_estimate, "a"),
+])
+@pytest.mark.parametrize("legacy_bad_case", [
+    "at_cutoff",
+    "after_cutoff",
+    "missing_finished_at",
+    "inverted_timestamps",
+    "missing_log",
+    "non_429_http_error",
+    "network_error_not_429",
+    "trailing_event_after_429",
+    "two_error_events",
+    "unmatched_step_start",
+    "all_zero_unknown_step_in_log",
+    "truncated_json_line",
+    "mixed_sessions",
+    "mismatched_usage",
+])
+def test_legacy_429_exception_refuses_post_cutoff_and_invalid_stdout_logs(
+    tmp_path: Path, provider: str, model: str, estimate, account: str, legacy_bad_case: str,
+) -> None:
+    """Defect class (#4308 AC-06): the pre-repair stdout-only exception must strictly end at
+    2027-01-02T12:00Z and refuse missing/corrupt logs, non-429 errors, unequal step counts, or
+    post-repair records with unmeasured_requests > 1."""
+    now = datetime(2027, 1, 2, 14, 0, tzinfo=UTC)
+    started = datetime(2027, 1, 2, 5, 0, tzinfo=UTC)
+    finished = datetime(2027, 1, 2, 5, 13, tzinfo=UTC)
+    env = _setup_bindings(tmp_path, datetime(2027, 1, 2, 0, 0, tzinfo=UTC))
+    tasks = tmp_path / "tasks"
+    logs = tasks / "logs"
+    logs.mkdir(parents=True)
+
+    step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    zero = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    log_path = logs / "legacy-bad.stdout.log"
+    log_text = _legacy_429_stdout([step])
+    record: dict[str, object] = {
+        "task_id": "legacy-bad", "run_nonce": "lb1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "log_paths": {"stdout": str(log_path)},
+        "usage": step, "step_usage": [step],
+    }
+
+    if legacy_bad_case == "at_cutoff":
+        record["finished_at"] = "2027-01-02T12:00:00Z"
+    elif legacy_bad_case == "after_cutoff":
+        record["finished_at"] = "2027-01-02T12:00:01Z"
+    elif legacy_bad_case == "missing_finished_at":
+        record.pop("finished_at")
+    elif legacy_bad_case == "inverted_timestamps":
+        record["started_at"] = "2027-01-02T05:20:00Z"
+    elif legacy_bad_case == "missing_log":
+        log_text = ""
+    elif legacy_bad_case == "non_429_http_error":
+        log_text = _legacy_429_stdout([step], status_code=500)
+    elif legacy_bad_case == "network_error_not_429":
+        log_text = _legacy_429_stdout([step], error_name="UnknownError", status_code=429)
+    elif legacy_bad_case == "trailing_event_after_429":
+        log_text = _legacy_429_stdout([step]) + json.dumps({"type": "text", "sessionID": "ses_legacy", "part": {"text": "late"}}) + "\n"
+    elif legacy_bad_case == "two_error_events":
+        err_429 = {"type": "error", "sessionID": "ses_legacy", "error": {"name": "APIError", "data": {"statusCode": 429}}}
+        log_text = _legacy_429_stdout([step]) + json.dumps(err_429) + "\n"
+    elif legacy_bad_case == "unmatched_step_start":
+        log_text = "\n".join(json.dumps(e) for e in (
+            {"type": "step_start", "sessionID": "ses_legacy", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_legacy", "part": {"reason": "tool-calls", "tokens": step}},
+            {"type": "step_start", "sessionID": "ses_legacy", "part": {"type": "step-start"}},
+            {"type": "error", "sessionID": "ses_legacy", "error": {"name": "APIError", "data": {"statusCode": 429}}},
+        )) + "\n"
+    elif legacy_bad_case == "all_zero_unknown_step_in_log":
+        log_text = "\n".join(json.dumps(e) for e in (
+            {"type": "step_start", "sessionID": "ses_legacy", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_legacy", "part": {"reason": "tool-calls", "tokens": step}},
+            {"type": "step_start", "sessionID": "ses_legacy", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_legacy", "part": {"reason": "unknown", "tokens": zero}},
+            {"type": "error", "sessionID": "ses_legacy", "error": {"name": "APIError", "data": {"statusCode": 429}}},
+        )) + "\n"
+    elif legacy_bad_case == "truncated_json_line":
+        log_text = '{"type":"step_start"\n' + _legacy_429_stdout([step])
+    elif legacy_bad_case == "mixed_sessions":
+        log_text = "\n".join(json.dumps(e) for e in (
+            {"type": "step_start", "sessionID": "ses_a", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_a", "part": {"reason": "tool-calls", "tokens": step}},
+            {"type": "error", "sessionID": "ses_b", "error": {"name": "APIError", "data": {"statusCode": 429}}},
+        )) + "\n"
+    elif legacy_bad_case == "mismatched_usage":
+        other = {"input": 200_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        log_text = _legacy_429_stdout([other])
+
+    if legacy_bad_case != "missing_log":
+        log_path.write_text(log_text, encoding="utf-8")
+        os.utime(log_path, (finished.timestamp(), finished.timestamp()))
+    path = _write_json(tasks / "legacy-bad.json", record)
+    os.utime(path, (now.timestamp(), now.timestamp()))
+
+    row = estimate(tasks, now=now, account=account, environ=env)
+    assert row["balance_probe_state"] == "incomplete_estimate"
+    assert row["unpriced_runs"] == 1
+    assert row["estimated_remaining_usd"] is None
+    assert row["usage_usd"] is None
+
+
+@pytest.mark.parametrize(("provider", "model", "estimate", "account"), [
+    ("openai-b", "gpt-6.2-sol", prepaid_status.openai_api_credit_estimate, "b"),
+    ("gemini-a", "gemini-4-neon-high", prepaid_status.gemini_api_credit_estimate, "a"),
+])
+@pytest.mark.parametrize("bad_case", [
+    "missing_steps",
+    "empty_steps",
+    "only_unmeasured_marker",
+    "duplicate_unmeasured_marker",
+    "bool_unmeasured_marker",
+    "missing_unmeasured_marker",
+    "all_zero_step",
+    "unpriceable_step",
+    "bool_token",
+    "oom_killed",
+    "not_provider_failure",
+    "missing_terminal_status",
+    "crashed",
+    "timeout",
+    "cancelled",
+    "rate_limited",
+    "no_deliverable",
+    "model_without_catalog_limit",
+])
+def test_failed_opencode_run_without_valid_steps_or_killed_keeps_refusing(
+    tmp_path: Path, provider: str, model: str, estimate, account: str, bad_case: str,
+) -> None:
+    """Defect class (#4308 AC-02/AC-06, review F1): a failed run without recorded steps, without a
+    proven unmeasured_requests count (including legacy records), with >1 unmeasured request, with
+    unpriceable or all-zero steps, killed mid-stream, or without catalog limits must stay incomplete."""
+    now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
+    started = now - timedelta(minutes=10)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(parents=True)
+
+    step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    record: dict[str, object] = {
+        "task_id": "bad-fail", "run_nonce": "b1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": step, "step_usage": [step, {"unmeasured_requests": 1}],
+    }
+    if bad_case == "missing_steps":
+        record.pop("step_usage")
+    elif bad_case == "empty_steps":
+        record["step_usage"] = []
+    elif bad_case == "only_unmeasured_marker":
+        record["step_usage"] = [{"unmeasured_requests": 1}]
+    elif bad_case == "duplicate_unmeasured_marker":
+        record["step_usage"] = [step, {"unmeasured_requests": 1}, {"unmeasured_requests": 0}]
+    elif bad_case == "bool_unmeasured_marker":
+        record["step_usage"] = [step, {"unmeasured_requests": True}]
+    elif bad_case == "missing_unmeasured_marker":
+        # Strict proof everywhere: a record lacking unmeasured_requests (e.g. settled without --print-logs) refuses.
+        record["step_usage"] = [step]
+    elif bad_case == "all_zero_step":
+        record["step_usage"] = [step, {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                {"unmeasured_requests": 1}]
+    elif bad_case == "unpriceable_step":
+        record["step_usage"] = [step, {"input": -1, "output": 10}, {"unmeasured_requests": 1}]
+    elif bad_case == "bool_token":
+        record["step_usage"] = [{"input": True, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                {"unmeasured_requests": 1}]
+    elif bad_case == "oom_killed":
+        record["kill_reason"] = "worker_memory_cap_oom"
+    elif bad_case == "not_provider_failure":
+        record["provider_terminal_failure"] = False
+    elif bad_case == "missing_terminal_status":
+        record.pop("provider_terminal_status")
+    elif bad_case in ("crashed", "timeout", "cancelled", "rate_limited", "no_deliverable"):
+        record["status"] = bad_case
+    elif bad_case == "model_without_catalog_limit":
+        # Priced in model_prices.yaml (with cache_write for OpenAI), but has no opencode_api.limit in model_catalog.yaml.
+        record["model"] = "gpt-6.3-astra"
+
+    path = _write_json(tasks / "bad-fail.json", record)
+    ts = now.timestamp()
+    os.utime(path, (ts, ts))
+
+    row = estimate(tasks, now=now, account=account, environ=env)
+    assert row["balance_probe_state"] == "incomplete_estimate"
+    assert row["unpriced_runs"] == 1
+    assert row["estimated_remaining_usd"] is None
+    assert row["usage_usd"] is None
+

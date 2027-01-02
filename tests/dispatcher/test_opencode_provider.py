@@ -928,6 +928,8 @@ def test_gemini_build_ignores_saved_opencode_logins_and_unmetered_title_requests
     argv = invocation.argv
     assert argv[argv.index("--title") + 1] == "Gemini API run"
     assert argv.index("--title") < argv.index("--")  # an option, never part of the prompt
+    assert "--print-logs" in argv[:argv.index("--")]
+    assert argv[argv.index("--log-level") + 1] == "INFO"
 
 
 def test_gemini_endpoint_refuses_after_the_credit_validity_ends(gemini_bound):
@@ -1416,6 +1418,8 @@ def test_openai_build_pins_sol_on_openai_without_leaking_key_in_env_or_argv(spec
     assert argv[argv.index("--variant") + 1] == "high"
     assert argv[argv.index("--title") + 1] == "OpenAI API run"
     assert argv[argv.index("--agent") + 1] == "build"
+    assert "--print-logs" in argv[:argv.index("--")]
+    assert argv[argv.index("--log-level") + 1] == "INFO"
     assert ("--auto" in argv) is (mode == "workspace-write")
     config = json.loads(invocation.env["OPENCODE_CONFIG_CONTENT"])
     assert config["enabled_providers"] == ["openai"]
@@ -1987,6 +1991,329 @@ def test_opencode_parse_records_step_usage_and_openai_prices_long_context_per_st
     assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
         "incomplete_estimate", 1, None,
     )
+
+
+def test_failed_openai_and_gemini_runs_with_step_usage_preserve_credit_floor_and_resolver(
+    spec, openai_bound, gemini_bound,
+):
+    """Defect class (#4308 AC-06): two 429-failed read-only runs with proven unmeasured_requests=1
+    block the whole API credit with balance_unknown instead of admitting further runs while enforcing
+    the floor, whereas a legacy/unproven failed run without unmeasured_requests stays refused."""
+    from lu_machinery.fleet import prepaid_status
+    from lu_machinery.fleet.claude_account_lane import ClaudeAccount
+    from lu_machinery.review import reviewer_resolver
+
+    now = datetime.now(UTC)
+    _bind_openai(openai_bound, budget_usd=70)
+    # Two read-only OpenAI runs fail mid-work (429) with proven unmeasured_requests=1 after two short steps each
+    # ($0.60 finished + $7.17 bound = $7.77 each).
+    step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    summed = {"input": 200_000, "output": 20_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    for name in ("ro-429-1", "ro-429-2"):
+        _openai_run(
+            openai_bound.tasks, name, now, mode="read-only", status="failed", returncode=1,
+            provider_terminal_failure=True, provider_terminal_status="failed",
+            error="opencode terminal error", usage=summed, step_usage=[step, step, {"unmeasured_requests": 1}],
+        )
+    # $70 - 2 * $7.77 = $54.46 left >= $5 floor + $8 read-only reserve -> admitted.
+    assert opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec)) is None
+
+    # Tight budget ($28.50 - $15.54 = $12.96 < $13 floor + read-only reserve) -> refused by floor protection.
+    _bind_openai(openai_bound, budget_usd=28.50)
+    refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
+    assert refusal is not None and refusal.startswith("opencode_endpoint_below_floor:")
+
+    # Adding a failed run without unmeasured_requests proof and without an intact pre-cutoff 429 stdout log
+    # restores balance_unknown refusal.
+    _bind_openai(openai_bound, budget_usd=70)
+    _openai_run(
+        openai_bound.tasks, "ro-unproven", now, mode="read-only", status="failed",
+        provider_terminal_failure=True, provider_terminal_status="failed",
+        usage=summed, step_usage=[step, step],
+    )
+    refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
+    assert refusal is not None and refusal.startswith("opencode_endpoint_balance_unknown:")
+    (openai_bound.tasks / "ro-unproven.json").unlink()
+
+    # Pre-cutoff (before 2027-01-02T12:00Z) legacy 429 run proven by its retained stdout log counts with a
+    # two-request ceiling ($0.60 + 2 * $7.17 = $14.94), unblocking credit while keeping floor enforcement intact.
+    legacy_started = datetime(2027, 1, 2, 5, 0, tzinfo=UTC)
+    legacy_finished = datetime(2027, 1, 2, 5, 13, tzinfo=UTC)
+    legacy_logs = openai_bound.tasks / "logs"
+    legacy_logs.mkdir(exist_ok=True)
+    legacy_stdout = legacy_logs / "ro-legacy-429.stdout.log"
+    legacy_stdout.write_text(
+        "\n".join(json.dumps(e) for e in (
+            {"type": "step_start", "sessionID": "ses_leg", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_leg", "part": {"reason": "tool-calls", "tokens": step}},
+            {"type": "step_start", "sessionID": "ses_leg", "part": {"type": "step-start"}},
+            {"type": "step_finish", "sessionID": "ses_leg", "part": {"reason": "tool-calls", "tokens": step}},
+            {"type": "error", "sessionID": "ses_leg",
+             "error": {"name": "APIError", "data": {"message": "TPM", "statusCode": 429}}},
+        )) + "\n",
+        encoding="utf-8",
+    )
+    _bind_openai(openai_bound, budget_usd=70, observed_at="2027-01-02T00:00:00Z")
+    _openai_run(
+        openai_bound.tasks, "ro-legacy-429", legacy_started, mode="read-only", status="failed", returncode=1,
+        provider_terminal_failure=True, provider_terminal_status="failed",
+        finished_at=legacy_finished.isoformat(), log_paths={"stdout": str(legacy_stdout)},
+        usage=summed, step_usage=[step, step],
+    )
+    # 2 * $7.77 (new) + $14.94 (legacy 2-ceiling) = $30.48 spent -> $39.52 left >= $13 floor + reserve -> admitted.
+    assert opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec)) is None
+    # With budget $43.00 -> $12.52 left < $13 -> refused by floor protection (proving 2-ceiling is charged!).
+    _bind_openai(openai_bound, budget_usd=43.0, observed_at="2027-01-02T00:00:00Z")
+    refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
+    assert refusal is not None and refusal.startswith("opencode_endpoint_below_floor:")
+
+    # Gemini API route + reviewer_resolver consumer: failed run with recorded unmeasured_requests=1 counts with upper bound ($0.45 + $4.128768).
+    _bind(gemini_bound, budget_usd=20)
+    _gemini_run(
+        gemini_bound.tasks, "gem-429", now, mode="read-only", status="failed",
+        provider_terminal_failure=True, provider_terminal_status="failed",
+        error="opencode terminal error", usage=step, step_usage=[step, {"unmeasured_requests": 1}],
+    )
+    assert opencode.endpoint_refusal("gemini-a", spec=_gemini_spec(spec, mode="read-only")) is None
+    gem_row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=now, account="a")
+    inputs = reviewer_resolver.ResolverInputs(
+        author_model="claude-opus-5-6", review_profile="code", risk="high",
+        claude_account=ClaudeAccount("a", "explicit"), repository="agentic-machinery/machinery",
+        routing_snapshot={"gemini_api_credit": {"a": gem_row}},
+    )
+    assert reviewer_resolver._gemini_api_refusal("gemini-a", inputs) is None
+    # Below floor + reserve ($17 - $4.578768 = $12.42 < $13): resolver refuses.
+    _bind(gemini_bound, budget_usd=17)
+    tight_row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=now, account="a")
+    tight_inputs = replace(inputs, routing_snapshot={"gemini_api_credit": {"a": tight_row}})
+    resolver_refusal = reviewer_resolver._gemini_api_refusal("gemini-a", tight_inputs)
+    assert resolver_refusal is not None and resolver_refusal.startswith("opencode_endpoint_below_floor:")
+
+
+@pytest.mark.parametrize(("provider", "model", "estimate_name", "account"), [
+    ("openai-b", "gpt-6.2-sol", "openai_api_credit_estimate", "b"),
+    ("gemini-a", "gemini-4-neon-high", "gemini_api_credit_estimate", "a"),
+])
+def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_missing_stderr(
+    openai_bound, gemini_bound, provider, model, estimate_name, account,
+):
+    """Defect class (review F1-multiple-unmeasured-requests, rounds 1 and 2): OpenCode 1.19.6 emits no
+    step_start on pre-output ECONNRESET drops, all-zero 'unknown' step_finish maps on truncated streams,
+    and unmatched step_start on mid-stream drops; strict --print-logs stderr proof must refuse all multi-drop
+    and unproven runs while admitting a proven clean 429."""
+    from lu_machinery.fleet import prepaid_status
+
+    estimate = getattr(prepaid_status, estimate_name)
+    now = datetime.now(UTC)
+    tasks = openai_bound.tasks if provider.startswith("openai") else gemini_bound.tasks
+    measured = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    zero = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    sid = "ses_test001"
+    rid = "run00001"
+    prov_id = "openai" if provider.startswith("openai") else "google"
+
+    def log_stream(run_id: str = rid, session_id: str = sid) -> str:
+        return (
+            f"timestamp=2027-01-02T06:00:00.000Z level=INFO run={run_id} message=stream "
+            f"providerID={prov_id} modelID={model} session.id={session_id} small=false agent=build mode=primary"
+        )
+
+    def log_err(err_msg: str, run_id: str = rid, session_id: str = sid) -> str:
+        return (
+            f'timestamp=2027-01-02T06:00:01.000Z level=ERROR run={run_id} message="stream error" '
+            f'providerID={prov_id} modelID={model} session.id={session_id} error.error="{err_msg}"'
+        )
+
+    def write_parsed(
+        name: str, events: list[dict], stderr_lines: list[str], *,
+        returncode: int, status: str, ptf: bool, pts: str | None,
+    ):
+        stdout = "\n".join(json.dumps({"sessionID": sid, **e}) for e in events)
+        stderr = "\n".join(stderr_lines)
+        parsed = opencode.parse(stdout, stderr, returncode, None)
+        record = {
+            "schema_version": 2, "task_id": name, "run_nonce": f"r-{name}",
+            "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
+            "status": status, "provider_terminal_failure": ptf,
+            "started_at": now.isoformat(), "finished_at": now.isoformat(),
+            "usage": parsed.usage,
+            **({"step_usage": list(parsed.step_usage)} if parsed.step_usage is not None else {}),
+            **({"provider_terminal_status": pts} if pts is not None else {}),
+        }
+        path = tasks / f"{name}.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    # 1. Two pre-header resets (AI_APICallError: Cannot connect to API: ...), two in-stream 200 SSE
+    # error events (AI_APICallError: ...), and two HTTP 502s (AI_APICallError: Bad Gateway), each
+    # followed by 400: NEVER subtract AI_APICallError — every unmeasured attempt is counted (3 total),
+    # charging step1 + 3 * max_step (never 1 * max_step!).
+    step_cost = 0.30 if provider.startswith("openai") else 0.45
+    max_step = 7.17 if provider.startswith("openai") else 4.128768
+    clean_429_stdout = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "error", "error": {"name": "APIError"}},
+    ]
+    for case_name, err_label in (
+        ("pre-header-reset", "AI_APICallError: Cannot connect to API: ECONNRESET: socket closed"),
+        ("sse-error-event", "AI_APICallError: The server had an error processing your request"),
+        ("http-502-relay", "AI_APICallError: Bad Gateway"),
+        ("post-header-reset", "TypeError: ECONNRESET: The socket connection was closed unexpectedly."),
+    ):
+        multi_stderr = [
+            log_stream(),  # measured step 1
+            log_stream(), log_err(err_label),
+            log_stream(), log_err(err_label),
+            log_stream(), log_err("AI_APICallError: Bad request"),
+        ]
+        p = write_parsed(case_name, clean_429_stdout, multi_stderr,
+                         returncode=1, status="failed", ptf=True, pts="failed")
+        row = estimate(tasks, now=now, account=account)
+        assert row["balance_probe_state"] == "ok", case_name
+        assert row["usage_usd"] == pytest.approx(step_cost + 3 * max_step), case_name
+        p.unlink()
+
+    # 2. One pre-output reset in turn 1 (recovered) + one in turn 2 (recovered) + terminal 400:
+    # 5 attempts, 2 measured -> 3 unmeasured -> charges 2 * step_cost + 3 * max_step.
+    two_turn_stdout = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "error", "error": {"name": "APIError"}},
+    ]
+    two_turn_resets_stderr = [
+        log_stream(), log_err("AI_APICallError: Cannot connect to API: ECONNRESET"),
+        log_stream(),  # turn 1 recovered
+        log_stream(), log_err("TypeError: ECONNRESET: drop 2"),
+        log_stream(),  # turn 2 recovered
+        log_stream(), log_err("AI_APICallError: Bad request"),
+    ]
+    p = write_parsed("two-turn-resets", two_turn_stdout, two_turn_resets_stderr,
+                     returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(2 * step_cost + 3 * max_step)
+    p.unlink()
+
+    # 3. Silent pre-output resets with NO stream error line (Gemini RST / response.failed shape) + 400:
+    # 4 attempts, 1 measured -> 3 unmeasured -> charges step_cost + 3 * max_step.
+    silent_resets_stderr = [
+        log_stream(),  # measured step 1
+        log_stream(),  # silent drop 1
+        log_stream(),  # silent drop 2
+        log_stream(), log_err("AI_APICallError: Bad Request"),
+    ]
+    p = write_parsed("silent-resets", clean_429_stdout, silent_resets_stderr,
+                     returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + 3 * max_step)
+    p.unlink()
+
+    # 4. Pre-header reset (labelled AI_APICallError) or post-header reset that recovered and settled
+    # clean done: must FAIL CLOSED (unmeasured attempt hidden in a done run).
+    clean_done_stdout = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": measured}},
+    ]
+    for done_case, err_label in (
+        ("recovered-pre-hdr-done", "AI_APICallError: Cannot connect to API: ECONNRESET"),
+        ("recovered-post-hdr-done", "TypeError: ECONNRESET: drop before output"),
+    ):
+        recovered_reset_stderr = [
+            log_stream(), log_err(err_label),
+            log_stream(), log_err(err_label),
+            log_stream(),  # recovered step
+        ]
+        p = write_parsed(done_case, clean_done_stdout, recovered_reset_stderr,
+                         returncode=0, status="done", ptf=False, pts=None)
+        assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate", done_case
+        p.unlink()
+
+    # 4b. Inconsistent --print-logs stderr on a clean done run (e.g., wrong session ID): must refuse.
+    p = write_parsed("inconsistent-stderr-done", clean_done_stdout, [log_stream(session_id="ses_other")],
+                     returncode=0, status="done", ptf=False, pts=None)
+    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
+    p.unlink()
+
+    # 5. Repeated all-zero "unknown" step_finish events (truncated streams) followed by recovery:
+    # 4 attempts, 2 measured -> 2 unmeasured -> charges 2 * step_cost + 2 * max_step.
+    trunc_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "unknown", "tokens": zero}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "unknown", "tokens": zero}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": measured}},
+    ]
+    p = write_parsed("trunc-unknown", trunc_events, [log_stream()] * 4,
+                     returncode=0, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(2 * step_cost + 2 * max_step)
+    p.unlink()
+
+    # 6. Repeated unmatched step_start events (mid-stream drops) then terminal error:
+    # 3 attempts, 1 measured -> 2 unmeasured -> charges step_cost + 2 * max_step.
+    dropped_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "error", "error": {"name": "APIError"}},
+    ]
+    p = write_parsed("dropped-starts", dropped_events, [log_stream()] * 3,
+                     returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + 2 * max_step)
+    p.unlink()
+
+    # 7. Missing, missing-session-id, mismatched-session, or mixed-run stderr on a failed run: must refuse.
+    missing_sid_line = (
+        f"timestamp=2027-01-02T06:00:00.000Z level=INFO run={rid} message=stream "
+        f"providerID={prov_id} modelID={model} small=false agent=build mode=primary"
+    )
+    for bad_name, bad_stderr in (
+        ("no-stderr", []),
+        ("missing-session-id", [missing_sid_line, missing_sid_line,
+                                log_err("AI_APICallError: Rate limit reached")]),
+        ("wrong-session", [log_stream(session_id="ses_other"), log_stream(session_id="ses_other"),
+                           log_err("AI_APICallError: Rate limit reached", session_id="ses_other")]),
+        ("mixed-runs", [log_stream(run_id="r1"), log_stream(run_id="r2"),
+                        log_err("AI_APICallError: Rate limit reached", run_id="r2")]),
+        ("truncated-stderr", [log_stream(), log_err("AI_APICallError: Rate limit reached")]),  # 1 < 1 measured + 1 err
+    ):
+        p = write_parsed(bad_name, clean_429_stdout, bad_stderr,
+                         returncode=1, status="failed", ptf=True, pts="failed")
+        assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate", bad_name
+        p.unlink()
+
+    # 8. Control: 1 measured step + 1x terminal failure charges step_cost + 1 * max_step;
+    # 1 measured step + 6x HTTP 429 retries charges step_cost + 6 * max_step (every attempt bounded!).
+    single_err_stderr = [log_stream(), log_stream(), log_err("AI_APICallError: Bad request")]
+    p = write_parsed("single-err", clean_429_stdout, single_err_stderr,
+                     returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + max_step)
+    p.unlink()
+
+    clean_429_stderr = [
+        log_stream(),  # measured step 1
+        *[line for _ in range(6) for line in (log_stream(), log_err("AI_APICallError: Rate limit reached"))],
+    ]
+    write_parsed("clean-429", clean_429_stdout, clean_429_stderr,
+                 returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok" and row["unpriced_runs"] == 0
+    assert row["usage_usd"] == pytest.approx(step_cost + 6 * max_step)
 
 
 def test_openrouter_checks_the_same_config_it_launches(spec, funded, tmp_path, monkeypatch):
