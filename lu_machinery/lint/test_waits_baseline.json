@@ -289,20 +289,6 @@
       "occurrence": 0
     },
     {
-      "path": "tests/orchestration/test_claudex_supervisor.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_log",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_claudex_supervisor.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_runtime",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
       "path": "tests/orchestration/test_scheduled_worktree_cleanup.py",
       "kind": "timer-poll",
       "scope": "test_maintenance_timeout_terminates_git_tree_and_recovers",
