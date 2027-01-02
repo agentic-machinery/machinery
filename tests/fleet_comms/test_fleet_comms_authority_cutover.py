@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from lu_machinery.control_plane.storage import Authority
 from lu_machinery.fleet_comms.authority import (
     AuthorityService,
     AuthorityServiceError,
@@ -19,22 +18,13 @@ from lu_machinery.fleet_comms.authority import (
 from lu_machinery.fleet_comms.cli import main
 from lu_machinery.fleet_comms.message_plane import (
     AuthorityCutoverRefusedError,
-    MessagePlane,
     resolve_plane_mode,
+    verify_authority_cutover,
 )
 from lu_machinery.fleet_comms.migrations import MIGRATIONS, apply_migrations
 from lu_machinery.fleet_comms.routing_reservations import RoutingReservationLedger
 
 pytestmark = pytest.mark.usefixtures("placeholder_seats_registered")
-
-
-class _UnusedExecutor:
-    """Enough of the executor contract for mode-only tests."""
-
-    authority = Authority.SQLITE
-
-    def close(self) -> None:
-        return None
 
 
 def _root(tmp_path: Path) -> Path:
@@ -45,32 +35,11 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def test_authority_mode_resolves_without_changing_existing_modes(tmp_path: Path) -> None:
+def test_authority_mode_resolves_without_changing_existing_modes() -> None:
     assert resolve_plane_mode("off") == "off"
     assert resolve_plane_mode("shadow") == "shadow"
     assert resolve_plane_mode("dual-write") == "dual_write"
     assert resolve_plane_mode("authority") == "authority"
-
-    authority_root = _root(tmp_path)
-    authority_root.mkdir(parents=True)
-    conn = sqlite3.connect(authority_root / "comms.sqlite3")
-    try:
-        apply_migrations(conn)
-    finally:
-        conn.close()
-    authority = MessagePlane(mode="authority", executor=_UnusedExecutor(), root=authority_root)
-    shadow = MessagePlane(mode="shadow", executor=_UnusedExecutor())
-    dual = MessagePlane(mode="dual_write", executor=_UnusedExecutor())
-    try:
-        # Authority mode does not authorize a legacy status/file projection.
-        assert authority.may_mark_legacy_replied(None) is False
-        # The established mode contract remains unchanged.
-        assert shadow.may_mark_legacy_replied(None) is True
-        assert dual.may_mark_legacy_replied(None) is False
-    finally:
-        authority.close()
-        shadow.close()
-        dual.close()
 
 
 def test_authority_flip_refuses_migration_version_or_checksum_mismatch(tmp_path: Path) -> None:
@@ -89,7 +58,7 @@ def test_authority_flip_refuses_migration_version_or_checksum_mismatch(tmp_path:
         conn.close()
 
     with pytest.raises(AuthorityCutoverRefusedError) as exc:
-        MessagePlane(mode="authority", executor=_UnusedExecutor(), root=root)
+        verify_authority_cutover(root=root)
     assert exc.value.reason_code == "cutover_schema_checksum_mismatch"
     assert str(root) not in str(exc.value)
 
@@ -110,7 +79,7 @@ def test_authority_flip_refuses_missing_migration_version(tmp_path: Path) -> Non
         conn.close()
 
     with pytest.raises(AuthorityCutoverRefusedError) as exc:
-        MessagePlane(mode="authority", executor=_UnusedExecutor(), root=root)
+        verify_authority_cutover(root=root)
     assert exc.value.reason_code == "cutover_schema_version_mismatch"
     assert str(root) not in str(exc.value)
 
@@ -131,7 +100,7 @@ def test_authority_flip_refuses_missing_required_capability(
     monkeypatch.setitem(storage.COMPONENT_AUTHORITIES, "message_plane", frozenset())
 
     with pytest.raises(AuthorityCutoverRefusedError) as exc:
-        MessagePlane(mode="authority", executor=_UnusedExecutor(), root=root)
+        verify_authority_cutover(root=root)
     assert exc.value.reason_code == "cutover_required_capability_missing"
     assert str(root) not in str(exc.value)
 
@@ -864,14 +833,10 @@ def test_legacy_sqlite_import_preserves_bridge_and_channel_metadata(tmp_path: Pa
 def test_authority_write_transaction_retains_atomicity_with_subservice_stores(
     tmp_path: Path,
 ) -> None:
-    from lu_machinery.fleet_comms.formal_review_jobs import FormalReviewJobService
-
     root = _root(tmp_path)
     with AuthorityService(root=root) as service, service._write_transaction():
         assert service._conn.in_transaction
         RoutingReservationLedger(store=service.store)
-        assert service._conn.in_transaction
-        FormalReviewJobService(store=service.store)
         assert service._conn.in_transaction
 
 

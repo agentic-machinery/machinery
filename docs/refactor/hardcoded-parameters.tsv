@@ -3383,10 +3383,7 @@ lu_machinery/fleet_comms/github_pr_metrics.py	37	limit	limit	30	value		low:pinne
 lu_machinery/fleet_comms/github_pr_metrics.py	81	limit	max_depth	512	value		medium:split
 lu_machinery/fleet_comms/github_pr_metrics.py	130	limit	_COHORT_SIZE	50	value		low:pinned
 lu_machinery/fleet_comms/github_pr_metrics.py	131	limit	_PAGE_SIZE	100	value		medium:split
-lu_machinery/fleet_comms/message_plane.py	66	limit	MAX_CONTINUATIONS	2	value		low:pinned
 lu_machinery/fleet_comms/message_plane.py	68	limit	_TELEMETRY_SUMMARY_LIMIT	50	value		low:pinned
-lu_machinery/fleet_comms/message_plane.py	309	recipient_channel	sender	message-plane	value		low:pinned
-lu_machinery/fleet_comms/message_plane.py	524	limit	max_depth	512	value		medium:split
 lu_machinery/fleet_comms/message_plane.py	669	interval_timeout	timeout	0.25	value		medium:split
 lu_machinery/fleet_comms/message_plane.py	740	limit	max_depth	512	value		medium:split
 lu_machinery/fleet_comms/notify.py	69	recipient_channel	sender	signal-loop	value		low:pinned

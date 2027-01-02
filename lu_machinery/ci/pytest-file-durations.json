@@ -370,7 +370,6 @@
   "tests/fleet_comms/test_fleet_comms_formal_finalize.py": 0.854,
   "tests/fleet_comms/test_fleet_comms_formal_review_jobs.py": 1.375,
   "tests/fleet_comms/test_fleet_comms_message_plane.py": 0.649,
-  "tests/fleet_comms/test_fleet_comms_message_plane_e2e.py": 0.3,
   "tests/fleet_comms/test_fleet_comms_review_ground_truth.py": 0.207,
   "tests/fleet_comms/test_fleet_comms_review_publication.py": 1.56,
   "tests/fleet_comms/test_fleet_comms_review_publisher.py": 1.179,

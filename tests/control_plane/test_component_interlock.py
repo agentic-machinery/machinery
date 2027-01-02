@@ -65,11 +65,11 @@ def test_message_plane_authority_mode_still_refuses_pg(tmp_path: Path) -> None:
     at the verify_authority_cutover gate."""
     from lu_machinery.fleet_comms.message_plane import (
         AuthorityCutoverRefusedError,
-        MessagePlane,
+        verify_authority_cutover,
     )
 
     with pytest.raises(AuthorityCutoverRefusedError) as exc:
-        MessagePlane(mode="authority", root=tmp_path)
+        verify_authority_cutover(root=tmp_path)
     assert exc.value.reason_code == "cutover_required_capability_missing"
 
 
@@ -137,19 +137,3 @@ def test_injected_sqlite_store_does_not_bypass_executor_interlock(
             RequestExecutor(store=store)
     finally:
         store.close()
-
-
-def test_injected_executor_does_not_bypass_message_plane_interlock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from lu_machinery.fleet_comms.message_plane import MessagePlane
-    from lu_machinery.fleet_comms.request_executor import RequestExecutor
-
-    monkeypatch.setenv(_ENV, "sqlite")
-    executor = RequestExecutor(root=tmp_path)
-    try:
-        monkeypatch.setenv(_ENV, "pg")
-        with pytest.raises(ControlPlaneUnsupportedComponentError):
-            MessagePlane(mode="shadow", executor=executor)
-    finally:
-        executor.close()

@@ -155,7 +155,6 @@ WRITERS: dict[str, Writer] = {
     f"{_fc('request_executor.py')}::RequestExecutor.touch_claim": Writer(KEYED, "heartbeat of the claimant's request"),
     f"{_fc('request_executor.py')}::RequestExecutor._set_state": Writer(KEYED, "one request by id"),
     # claim_v4_runner_execution was removed in machinery #66.
-    f"{_fc('message_plane.py')}::MessagePlane._bump_continuation": Writer(KEYED, "one request by id"),
     f"{_fc('artifacts.py')}::ArtifactStore._ensure_message_stub": Writer(NO_TARGET, "a note stub with no recipient"),
     f"{_fc('seat_wait.py')}::_claim_exact_routine_delivery": Writer(
         SKIP, "exact routine delivery claim; stored Kimi deliveries passed over unwritten"

@@ -1270,8 +1270,7 @@
   },
   "lu_machinery/fleet_comms/message_plane.py": {
    "interval_timeout": 1,
-   "limit": 4,
-   "recipient_channel": 1
+   "limit": 2
   },
   "lu_machinery/fleet_comms/notify.py": {
    "host_port": 1,
