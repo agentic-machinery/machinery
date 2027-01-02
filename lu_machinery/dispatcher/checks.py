@@ -963,6 +963,11 @@ def check_branch_author_families(
                 RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
                 "RED_TEAM_REFUSED: code review requires review_profile=code",
             )
+        if getattr(args, "continuation", None):
+            raise RefusalError(
+                RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                "RED_TEAM_REFUSED: red-team review requires a fresh session, not a continued session",
+            )
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
             raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
@@ -1065,7 +1070,10 @@ def check_branch_author_families(
                     if pr_view.get("headRefName") != args.branch or pr_view.get("headRefOid") != head_sha:
                         raise RecordError("RED_TEAM_REFUSED: open PR head does not match reviewed head")
             if pr_number is not None:
-                require_no_outside_rejection(GitHubAdapter(repo).comments(active, pr_number), head_sha)
+                adapter = GitHubAdapter(repo)
+                require_no_outside_rejection(
+                    adapter.comments(active, pr_number), head_sha, login=adapter.identity(),
+                )
             require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
         except (RecordError, SweepError) as exc:
             raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
@@ -1464,7 +1472,12 @@ def check_write_review_budget(args, repository: dict, head_sha: str) -> None:
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
     from lu_machinery.orchestration.integration_sweep import SweepError
-    from lu_machinery.review.record_cf_verdict import RecordError, ReviewBudgetExhausted, dispatch_budget_check
+    from lu_machinery.review.record_cf_verdict import (
+        RecordError,
+        ReviewBudgetExhausted,
+        dispatch_budget_check,
+        require_no_outside_review_in_flight,
+    )
 
     try:
         dispatch_budget_check(
@@ -1475,6 +1488,11 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}; {_SPENT_BUDGET_ADVICE}") from None
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_UNAVAILABLE, f"review dispatch refused: {exc}") from None
+    if (getattr(args, "review_mode", None) or "").strip().casefold() == "red_team":
+        try:
+            require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
+        except RecordError as exc:
+            raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
 
 
 def check_review_subjects(agent, model, seats, families, owned_paths, *, review=False, repository=None):

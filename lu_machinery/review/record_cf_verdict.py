@@ -3063,7 +3063,7 @@ def _pr(repository: str, branch: str, number: int | None) -> dict[str, Any]:
     return checked
 
 
-def require_no_outside_rejection(comments: Any, sha: str) -> None:
+def require_no_outside_rejection(comments: Any, sha: str, *, login: str | None = None) -> None:
     """A red-team review cannot supersede recorded outside-family dissent (#10437)."""
     if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes)):
         raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
@@ -3073,6 +3073,16 @@ def require_no_outside_rejection(comments: Any, sha: str) -> None:
             raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         if MARKER_PREFIX not in body:
             continue
+        if login is not None:
+            association = item.get("author_association")
+            if (
+                _author_login(item, rest_only=True) != login
+                or not isinstance(association, str)
+                or association not in TRUSTED_ASSOCIATIONS
+            ):
+                continue
+            if item.get("created_at") != item.get("updated_at"):
+                raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         # Older records may retain the reviewer's REQUEST_CHANGES spelling.
         normalized = body.replace("verdict=REQUEST_CHANGES ", "verdict=CHANGES_REQUESTED ").replace(
             "VERDICT: REQUEST_CHANGES\n", "VERDICT: CHANGES_REQUESTED\n"
@@ -6041,6 +6051,10 @@ def record(
         if reviewer_ids & author_ids:
             raise RecordError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if review_mode == "red_team":
+        if task.get("continued_from") or (
+            isinstance(task.get("options"), Mapping) and task["options"].get("continuation")
+        ):
+            raise RecordError("RED_TEAM_REFUSED: red-team review requires a fresh session, not a continued session")
         allow_same_model = same_model_lesson_red_team_allowed(
             _qualification_inputs(facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused),
             require_changed_paths=True,
@@ -6124,7 +6138,7 @@ def record(
 
         require_unclassified(comments, login, task=task_id, started=started)
         if review_mode == "red_team":
-            require_no_outside_rejection(comments, sha)
+            require_no_outside_rejection(comments, sha, login=login)
             require_no_outside_review_in_flight(task_root, repository, sha)
         if carried_from is not None:
             _require_approval_to_carry(

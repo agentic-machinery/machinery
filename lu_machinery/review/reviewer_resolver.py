@@ -668,8 +668,13 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
         return False
     if any(
         isinstance(path, str)
-        and path.startswith("src/content/docs/")
-        and not path.casefold().endswith((".md", ".mdx"))
+        and (
+            (path.startswith("src/content/docs/") and not path.casefold().endswith((".md", ".mdx")))
+            or (
+                path.startswith("src/data/daily/")
+                and ("/" in path.removeprefix("src/data/daily/") or not path.casefold().endswith((".ts", ".json")))
+            )
+        )
         for path in paths
     ):
         return False
