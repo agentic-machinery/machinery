@@ -502,6 +502,15 @@ def _replace_below(parent: int, name: str, data: bytes) -> None:
         raise
 
 
+def _login_verifier(args) -> Callable[[bytes], str | None] | None:
+    """Return ``grok.verify_login`` for unified Grok Build 2.x routes (``--grok-build`` or ``--cursor-build``)."""
+    if getattr(args, "grok_build", False) or getattr(args, "cursor_build", None) is not None:
+        from lu_machinery.dispatcher.providers import grok
+
+        return grok.verify_login
+    return None
+
+
 def _save_login(target: Path, copy: Path, original: bytes,
                 verify: Callable[[bytes], str | None] | None = None) -> dict[str, str | bool]:
     """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
@@ -2160,10 +2169,13 @@ class _Boundary:
         command = self.args.command[1:] if self.args.command[:1] == ["--"] else self.args.command
         if not command or not Path(command[0]).is_absolute():
             raise Refused("the provider executable is not an absolute path")
+        cli_entry: Path | None = None
         if self.args.cursor_build is not None:
             command = [self._cursor_build(command[0]), *command[1:]]
+            cli_entry = Path(command[0]).resolve(strict=True)
         if self.args.grok_build:
             command = [self._grok_build(command), *command[1:]]
+            cli_entry = Path(command[0]).resolve(strict=True)
         git_dir =Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
                       ).resolve(strict=True)
@@ -2415,7 +2427,8 @@ class _Boundary:
                 else:
                     config_ro_probe = resolved_cfg
         restores = [*base_restores, *own, *([] if snapshot_only else [self.worktree]), *outputs, *credentials, tmp,
-                    boundary, *projected_reads, *([config_proj_dir] if config_proj_dir is not None else [])]
+                    boundary, *projected_reads, *([config_proj_dir] if config_proj_dir is not None else []),
+                    *([cli_entry] if cli_entry is not None else [])]
         if self.args.runtime is not None:
             restores.append(Path(self.args.runtime))
         if self.args.codex_auth is not None:
@@ -2483,6 +2496,11 @@ class _Boundary:
             ])
         if state_stub is not None:
             probes.append({"op": "create", "path": str(state_stub / f".canary-{nonce}"), "expect_any": ["EROFS"]})
+        if cli_entry is not None:
+            probes.extend([
+                {"op": "stat", "path": str(cli_entry), "expect_any": ["OK"]},
+                {"op": "write_open", "path": str(cli_entry), "expect_any": ["EROFS", "EACCES"]},
+            ])
         if slot_mounts:
             pool_target = test_slots._default_pool()
             probes.append({"op": "create", "path": str(pool_target / f".canary-{nonce}"), "expect_any": ["EROFS"]})
@@ -2555,6 +2573,18 @@ class _Boundary:
             # DeepSeek and OpenRouter use static keys. Shell access needs no writable shared login.
             source = logins[path][0] if path in logins else path
             argv += ["--ro-bind" if opencode else "--bind", str(source), str(path)]
+        if cli_entry is not None:
+            # Unified Grok Build 2.x installs agent-host under ~/.grok/bin or ~/.grok/downloads,
+            # which the login-directory bind over ~/.grok would otherwise hide. Pre-create only the
+            # mount point inside the task-local login copy when nested there, and bind the identified
+            # entry point read-only at its resolved path without exposing any sibling files.
+            for login_target, (login_copy, _orig) in logins.items():
+                if cli_entry.is_relative_to(login_target) and cli_entry != login_target:
+                    mountpoint = login_copy / cli_entry.relative_to(login_target)
+                    mountpoint.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if not os.path.lexists(mountpoint):
+                        _write_private(mountpoint, b"", 0o400)
+            argv += ["--ro-bind", str(cli_entry), str(cli_entry)]
         for path in outputs:
             argv += ["--bind", str(path), str(path)]
         argv += ["--bind", str(tmp), str(tmp), "--ro-bind", str(boundary), str(boundary)]
@@ -2815,11 +2845,9 @@ class _Boundary:
             payload = {"schema": "agy-tool-results.v1", "calls": export_saved_step_outputs(app)}
             _write_private(agy_sandbox.tool_results_file(state_dir / "final"), json.dumps(payload).encode())
         if logins:  # the sandbox has stopped: what its copy holds now is final
-            from lu_machinery.dispatcher.providers import grok
-
             # Both grok and cursor runs share ~/.grok/auth.json on Grok Build 2.x; verify any refreshed
             # login under the host-wide lock and keep auth.json.known-good before replacing the host copy.
-            verify = grok.verify_login if (self.args.grok_build or self.args.cursor_build is not None) else None
+            verify = _login_verifier(self.args)
             self.receipt["login_save"] = [_save_login(target, copy, original, verify)
                                           for target, (copy, original) in logins.items()]
         if self.args.cursor_build is not None or self.args.grok_build:

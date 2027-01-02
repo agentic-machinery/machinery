@@ -1133,14 +1133,15 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
 
 
 def test_cursor_build_login_save_requires_grok_verify_login_and_keeps_backup(tmp_path, monkeypatch):
-    """Defect class (Grok Build 2.x F1): Cursor runs sharing ~/.grok must use grok.verify_login, lock, and backup."""
-    import inspect
+    """Defect class (Grok Build 2.x F1/F7): Cursor runs sharing ~/.grok must use grok.verify_login, lock, and backup."""
+    from types import SimpleNamespace
 
     from lu_machinery.dispatcher.providers import grok as grok_provider
 
-    # Verify the write_boundary save-back path selects grok.verify_login for --cursor-build as well as --grok-build.
-    run_src = inspect.getsource(write_boundary._Boundary.run)
-    assert "self.args.grok_build or self.args.cursor_build is not None" in run_src
+    # Verify _login_verifier selects grok.verify_login for --grok-build and --cursor-build, and None otherwise.
+    assert write_boundary._login_verifier(SimpleNamespace(grok_build=True, cursor_build=None)) is grok_provider.verify_login
+    assert write_boundary._login_verifier(SimpleNamespace(grok_build=False, cursor_build="any")) is grok_provider.verify_login
+    assert write_boundary._login_verifier(SimpleNamespace(grok_build=False, cursor_build=None)) is None
 
     host, copy = tmp_path / "host-grok", tmp_path / "copy-grok"
     host.mkdir()
@@ -1153,17 +1154,97 @@ def test_cursor_build_login_save_requires_grok_verify_login_and_keeps_backup(tmp
 
     # Rejected refresh under cursor's verified save leaves host ~/.grok/auth.json untouched and writes no backup.
     monkeypatch.setattr(grok_provider, "verify_login", lambda _data: "unauthenticated")
-    rejected = write_boundary._save_login(host, copy, original, grok_provider.verify_login)
+    rejected = write_boundary._save_login(host, copy, original, write_boundary._login_verifier(SimpleNamespace(grok_build=False, cursor_build="any")))
     assert rejected == {"status": "refused", "reason": "verification_failed_unauthenticated"}
     assert auth.read_bytes() == original
     assert not backup.exists()
 
     # Accepted refresh writes auth.json.known-good before updating auth.json.
     monkeypatch.setattr(grok_provider, "verify_login", lambda _data: None)
-    accepted = write_boundary._save_login(host, copy, original, grok_provider.verify_login)
+    accepted = write_boundary._save_login(host, copy, original, write_boundary._login_verifier(SimpleNamespace(grok_build=False, cursor_build="any")))
     assert accepted == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
     assert auth.read_bytes() == refreshed
     assert backup.read_bytes() == original
+
+
+@pytest.mark.parametrize("agent", ["grok", "cursor"])
+@pytest.mark.parametrize("subpath", ["bin/agent-host", "downloads/agent-host-2.0.31-linux-x86_64"])
+def test_grok_and_cursor_2_x_binary_under_dot_grok_is_ro_bound_after_login_without_exposing_siblings(
+    primary, tmp_path, monkeypatch, agent, subpath,
+):
+    """Defect class (Grok Build 2.x F6): login bind over ~/.grok hid ~/.grok/bin and ~/.grok/downloads agent-host."""
+    _repo, worktree, receipt = primary
+    home = Path(os.environ["HOME"]).resolve()
+    grok_dir = home / ".grok"
+    grok_dir.mkdir(parents=True, exist_ok=True)
+    (grok_dir / "auth.json").write_text(json.dumps(_GROK_LOGIN), encoding="utf-8")
+    (grok_dir / "auth.json").chmod(0o600)
+    sibling_secret = grok_dir / "sibling-secret.txt"
+    sibling_secret.write_text("must-not-be-exposed", encoding="utf-8")
+
+    entry = grok_dir / subpath
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text("#!/bin/sh\necho 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n", encoding="utf-8")
+    entry.chmod(0o755)
+    sibling_bin = entry.parent / "sibling-tool"
+    sibling_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    alias = home / ".local" / "bin" / ("grok" if agent == "grok" else "cursor-agent")
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    if alias.exists() or alias.is_symlink():
+        alias.unlink()
+    alias.symlink_to(entry)
+
+    captured: dict[str, object] = {}
+    real_popen = write_boundary.subprocess.Popen
+
+    class _AbortAfterCapture(Exception):
+        pass
+
+    def fake_popen(argv, *args, **kwargs):
+        if Path(str(argv[0])).name != "bwrap" or "--unshare-all" not in argv:
+            return real_popen(argv, *args, **kwargs)
+        captured["argv"] = list(argv)
+        plan_path = next((Path(a) for a in argv if str(a).endswith("/plan.json")), None)
+        assert plan_path is not None
+        captured["plan"] = json.loads(plan_path.read_text(encoding="utf-8"))
+        raise _AbortAfterCapture()
+
+    monkeypatch.setattr(write_boundary.subprocess, "Popen", fake_popen)
+    cli_args = [
+        "--task-id", f"wb-f6-{agent}",
+        "--worktree", str(worktree),
+        "--scratch", str(write_boundary.scratch(f"wb-f6-{agent}")),
+        "--receipt", str(receipt),
+        "--credential", str(grok_dir),
+        *(["--grok-build"] if agent == "grok" else ["--cursor-build", "any"]),
+        "--",
+        str(alias),
+        "-m", "xai-grok5",
+    ]
+    write_boundary.main(cli_args)
+
+    argv = captured["argv"]
+    assert isinstance(argv, list)
+    resolved_entry = str(entry.resolve())
+    resolved_grok = str(grok_dir.resolve())
+    # Find the --bind <login-0> ~/.grok mount and the --ro-bind <entry> <entry> mount.
+    login_bind_idx = next(
+        i for i in range(len(argv) - 2)
+        if argv[i] == "--bind" and argv[i + 2] == resolved_grok
+    )
+    entry_ro_idx = next(
+        i for i in range(len(argv) - 2)
+        if argv[i] == "--ro-bind" and argv[i + 1] == resolved_entry and argv[i + 2] == resolved_entry
+    )
+    assert entry_ro_idx > login_bind_idx
+    # Neither sibling file is bound into the sandbox.
+    assert str(sibling_secret.resolve()) not in argv
+    assert str(sibling_bin.resolve()) not in argv
+    # Canary probes confirm the entry point is visible and read-only inside the sandbox.
+    probes = captured["plan"]["probes"]
+    assert {"op": "stat", "path": resolved_entry, "expect_any": ["OK"]} in probes
+    assert {"op": "write_open", "path": resolved_entry, "expect_any": ["EROFS", "EACCES"]} in probes
 
 
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])

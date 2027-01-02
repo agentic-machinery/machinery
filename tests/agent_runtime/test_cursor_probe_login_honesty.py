@@ -169,25 +169,33 @@ def test_path_missing_binary_and_no_key_is_need_login_missing_binary(tmp_path, m
     assert result["error_kind"] == "missing_binary"
 
 
-def test_probe_cursor_login_reports_grok_build_app_version_and_hides_address(monkeypatch):
-    """Defect class (AC-03): Cursor login probe omits Grok Build app/version or leaks email from status JSON."""
+def test_probe_cursor_login_reports_grok_build_app_version_and_hides_address(tmp_path, monkeypatch):
+    """Defect class (AC-03): Cursor login probe omits Grok Build app/version, spawns extra CLI calls, or leaks email."""
     fixture = Path(__file__).resolve().parent / "fixtures" / "grok" / "status_authenticated_2_0_31.json"
     status_stdout = fixture.read_text(encoding="utf-8")
+    host_bin = tmp_path / "downloads" / "agent-host-2.0.31-linux-x86_64"
+    host_bin.parent.mkdir(parents=True)
+    host_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    host_bin.chmod(0o755)
+    alias = tmp_path / "bin" / "cursor-agent"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(host_bin)
+
+    calls: list[list[str]] = []
 
     def fake_run(argv, **_kwargs):
-        if argv[1:] == ["--version"]:
-            return SimpleNamespace(stdout="grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]\n", stderr="", returncode=0)
-        if argv[1:] == ["status", "--format", "json"]:
-            return SimpleNamespace(stdout=status_stdout, stderr="", returncode=0)
-        raise AssertionError(argv)
+        calls.append(list(argv))
+        assert argv[1:] == ["status", "--format", "json"]
+        return SimpleNamespace(stdout=status_stdout, stderr="", returncode=0)
 
     monkeypatch.delenv("CURSOR_API_KEY", raising=False)
     monkeypatch.setattr(cursor_mod, "_load_cursor_api_key_from_env_file", lambda: None)
-    monkeypatch.setattr(cursor_mod, "_cursor_cli_binary", lambda: "/usr/local/bin/cursor-agent")
+    monkeypatch.setattr(cursor_mod, "_cursor_cli_binary", lambda: str(alias))
     monkeypatch.setattr(cursor_mod.subprocess, "run", fake_run)
 
     result = cursor_mod.probe_cursor_login()
     rendered = json.dumps(result)
+    assert len(calls) == 1
     assert result["app"] == "Grok Build"
     assert result["version"] == "2.0.31"
     assert result["auth_provider"] == "cursor"

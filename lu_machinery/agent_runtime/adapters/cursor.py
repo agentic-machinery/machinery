@@ -57,9 +57,9 @@ from ..tool_calls import normalize_tool_calls, parse_json_events
 from .base import InvocationPlan
 from .grok_build import (
     GROK_APP_NAME,
+    UNIFIED_GROK_ENTRY_RE,
     extract_usage_tokens,
     grok_app_third_party_grant_state,
-    parse_grok_build_version,
     refuse_paid_third_party_model,
 )
 
@@ -633,22 +633,19 @@ def _cursor_env_or_file_authenticated() -> bool:
     return _load_cursor_api_key_from_env_file() is not None
 
 
-def _probe_cursor_app_version(binary: str, *, timeout_s: float) -> tuple[str | None, str | None]:
-    """Return ``(app, version)`` from ``binary --version``, or ``(None, None)``."""
+def _probe_cursor_app_version(binary: str) -> tuple[str, str]:
+    """Return ``(app, version)`` from the resolved unified ``agent-host-<ver>-...`` filename.
+
+    Reading the resolved symlink target avoids spawning a second CLI subprocess
+    inside ``probe_cursor_login()``.
+    """
     try:
-        res = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [binary, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return None, None
-    if res.returncode != 0:
-        return None, None
-    version = parse_grok_build_version(res.stdout or "")
-    return (GROK_APP_NAME, version) if version is not None else (None, None)
+        entry_name = Path(binary).resolve().name
+    except OSError:
+        entry_name = Path(binary).name
+    match = UNIFIED_GROK_ENTRY_RE.fullmatch(entry_name)
+    version = match.group(1) if match is not None and match.group(1) else "unknown"
+    return GROK_APP_NAME, version
 
 
 def _cursor_login_probe_failure(exc: BaseException, fetched_at: str) -> dict[str, Any]:
@@ -705,7 +702,7 @@ def probe_cursor_login(*, timeout_s: float = 5.0) -> dict[str, Any]:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return _cursor_login_probe_failure(exc, fetched_at)
 
-    app, version = _probe_cursor_app_version(binary, timeout_s=timeout_s)
+    app, version = _probe_cursor_app_version(binary)
     try:
         parsed = json_depth.loads(res.stdout or "{}", max_depth=512)
     except json.JSONDecodeError:
