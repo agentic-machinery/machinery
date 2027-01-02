@@ -750,50 +750,52 @@ def grok_shared_use(
 
     from . import pool_burn_attribution as pba  # noqa: PLC0415  # lazy-ok: avoid import cycle
 
+    def _drew(record: Mapping[str, Any]) -> bool:
+        return (normalize_seat(str(record.get("agent") or "")) in {"grok", "cursor"}
+                and record.get("never_started_reason") is None and pba._in_window(record, window_start, read_at))
+
     try:
         if tasks_dir is None or not tasks_dir.is_dir():
             return _result("unknown", used, None, None, "tasks_unavailable")
         batch = pba.collector_task_batch(tasks_dir)
-        paths: list[Path] = []
+        since = window_start.timestamp()
+        listed: list[dict[str, Any]] = []
         if batch is not None:
-            for listing in batch.directories().values():
-                if listing.failures or listing.moving or listing.stranded or any(
-                        isinstance(v.data, str) for v in listing.files.values()):
+            for directory, listing in batch.directories().items():
+                if listing.failures or listing.moving or any(changed >= since for _, changed in listing.stranded.values()):
                     return _result("unknown", used, None, None, "tasks_unreadable")
-                paths.extend(p for p, v in listing.files.items()
-                             if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
+                for version in listing.files.values():
+                    if directory.name == pba.ARCHIVE_DIR_NAME and version.info.st_mtime < since:
+                        continue
+                    if isinstance(version.data, str):
+                        return _result("unknown", used, None, None, "tasks_unreadable")
+                    if version.data is not None and _drew(version.data):
+                        listed.append(version.data)
         else:
             with listed_task_store(tasks_dir, include_archive=True) as store_listing:
-                if store_listing.failures or store_listing.moving or store_listing.stranded:
+                if store_listing.failures or store_listing.moving or any(
+                        changed >= since for _, changed in store_listing.stranded.values()):
                     return _result("unknown", used, None, None, "tasks_unreadable")
                 for directory, (dir_fd, entries) in store_listing.directories.items():
-                    is_archive = directory.name == pba.ARCHIVE_DIR_NAME
                     for name, inode in entries:
                         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                         if not stat.S_ISREG(info.st_mode) or info.st_ino != inode:
                             return _result("unknown", used, None, None, "tasks_unreadable")
-                        if is_archive and info.st_mtime < window_start.timestamp():
+                        if directory.name == pba.ARCHIVE_DIR_NAME and info.st_mtime < since:
                             continue
-                        listed = pba.read_cached_task_record(
+                        record = pba.read_cached_task_record(
                             directory / name, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
-                        if listed is not None and pba._in_window(listed, window_start, read_at):
-                            paths.append(directory / name)
+                        if record is not None and _drew(record):
+                            listed.append(record)
         found: dict[tuple[str, str], dict[str, Any]] = {}
-        for path in paths:
-            record = pba.read_listed_task_record(path, tasks_dir=tasks_dir)
-            if record is None:
-                return _result("unknown", used, None, None, "tasks_unreadable")
+        for record in listed:
             st = record.get("status")
-            if pba._in_window(record, window_start, read_at) and (
-                    pba._run(record) not in found or not (isinstance(st, str) and st in pba._ACTIVE)):
+            if pba._run(record) not in found or not (isinstance(st, str) and st in pba._ACTIVE):
                 found[pba._run(record)] = record
-        records = list(found.values())
     except (OSError, ValueError, RuntimeError):
         return _result("unknown", used, None, None, "tasks_unreadable")
     runs: dict[str, dict[str, Any]] = {}
-    for record in records:
-        if normalize_seat(str(record.get("agent") or "")) not in {"grok", "cursor"} or record.get("never_started_reason") is not None:
-            continue
+    for record in found.values():
         started = _moment(record.get("started_at"))
         status = record.get("status")
         active = isinstance(status, str) and status in pba._ACTIVE

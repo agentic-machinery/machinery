@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,7 +19,9 @@ from fastapi.testclient import TestClient
 from lu_machinery.api import (
     account_logins,
     ai_accounts,
+    model_stats_rows,
     runtime_router,
+    snapshot_collector,
     snapshot_store,
     state_router,
     subscriptions,
@@ -24,7 +29,10 @@ from lu_machinery.api import (
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+from lu_machinery.dispatcher.providers import grok
 from lu_machinery.fleet import account_watch
+from lu_machinery.orchestration import task_record_store
 
 _NOW = datetime(2026, 12, 18, 20, 0, tzinfo=UTC)
 _RESET = _NOW + timedelta(hours=84)  # half of the week is over
@@ -605,7 +613,6 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
         "usage": {"input_tokens": 20000, "cached_input_tokens": 5000, "output_tokens": 5000},
     }), encoding="utf-8")
     # Archived records older than the weekly window are skipped by mtime without decoding.
-    import os
     old_arch = tasks_dir / "archive" / "ancient.json"
     old_arch.parent.mkdir()
     old_arch.write_text("{old-unopened", encoding="utf-8")
@@ -627,8 +634,6 @@ def test_open_grok_names_both_users_shows_shares_and_counts_sign_out(
     unk = next(r for r in state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks_dir)["accounts"] if r["pool"] == "grok")
     assert (unk["shared_use"]["status"], unk["shared_use"]["agents_used_pct"], unk["shared_use"]["bot_and_others_used_pct"]) == (
         "unknown", None, None)
-    from contextlib import nullcontext
-    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
     bad_dir = tmp_path / "bad_tasks"
     bad_dir.mkdir()
     (bad_dir / "corrupt.json").write_text("{not json", encoding="utf-8")
@@ -698,3 +703,118 @@ assert.match(renderAccounts({...pace, accounts: [ncRow]}, rd, at), /not checked/
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+_GROK_START, _GROK_END = _NOW - timedelta(minutes=115), _NOW - timedelta(minutes=65)
+
+
+@pytest.fixture
+def grok_row(seed: Seed, monkeypatch: pytest.MonkeyPatch) -> Callable[[Path], dict[str, Any]]:
+    """The Grok row of the pace answer while Grok is open; its meter rose by 20 points during ``_grok_run``."""
+    seed(1, used=45.0)
+    monkeypatch.setattr(subscriptions, "grok_is_open", lambda: True)
+    history = [(used, _RESET, _NOW - timedelta(hours=ago)) for used, ago in ((0.0, 3), (15.0, 2), (35.0, 1))]
+    monkeypatch.setattr(subscriptions, "_quota_history", lambda pool: history if pool == "grok" else [])
+    return lambda tasks: next(row for row in state_router.build_pace_snapshot(now=_NOW, tasks_dir=tasks)["accounts"]
+                              if row["pool"] == "grok")
+
+
+def _grok_run(tasks: Path, name: str = "grok-run", **changed: Any) -> Path:
+    path = tasks / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "task_id": name, "run_nonce": name, "agent": "grok", "model": "xai-grok5", "status": "done",
+        "started_at": _iso(_GROK_START), "finished_at": _iso(_GROK_END),
+        "usage": {"input_tokens": 20000, "cached_input_tokens": 5000, "output_tokens": 5000}, **changed}), encoding="utf-8")
+    return path
+
+
+def _task_reading(tasks: Path, batch: bool) -> Any:
+    """One reading of the Monitor: in the collector through its task list, elsewhere straight from the files."""
+    return CollectorTaskBatch(CollectorTaskIndex(tasks, snapshot_collector._project_task)).use() if batch else nullcontext()
+
+
+def _shares(row: dict[str, Any]) -> tuple[Any, ...]:
+    shared = row["shared_use"]
+    return shared["status"], shared["agents_used_pct"], shared["bot_and_others_used_pct"], shared["reason"]
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_a_real_grok_run_is_counted(grok_row: Any, tmp_path: Path, batch: bool) -> None:
+    """Defect class (#4297): the usage that the Grok CLI reports is not understood, so its first run hides the shares."""
+    stream = Path(__file__).parents[1] / "fixtures/grok/streaming-messages-multi.jsonl"
+    usage = grok.parse(stream.read_text(encoding="utf-8"), "", 0, None).usage
+    assert usage is not None
+    _grok_run(tmp_path / "tasks", usage=usage)
+    with _task_reading(tmp_path / "tasks", batch):
+        assert _shares(grok_row(tmp_path / "tasks")) == ("ok", 20.0, 25.0, None)
+    # Fresh input, cache reads and output of every model add up; a model without its counts leaves the run unmeasured.
+    [counts] = usage.values()
+    assert model_stats_rows.tokens(usage) == ((17320, 17024, 216), True)
+    assert model_stats_rows.tokens({"one": counts, "two": {**counts, "cacheCreationInputTokens": 5}}) == ((34645, 34048, 432), True)
+    assert model_stats_rows.tokens({"one": counts, "two": {"modelCalls": 1}})[1] is False
+
+
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("name", ["ancient.json", f".ancient.json.1.{'a' * 32}.moving"])
+def test_only_a_damaged_file_of_this_week_hides_the_shares(grok_row: Any, tmp_path: Path, batch: bool, name: str) -> None:
+    """Defect class (#4297): one damaged or stranded file from before the week hides the shares for good."""
+    tasks = tmp_path / "tasks"
+    _grok_run(tasks)
+    damaged = tasks / "archive" / name
+    damaged.parent.mkdir()
+    damaged.write_text("{damaged", encoding="utf-8")
+    for age, expected in ((timedelta(days=30), ("ok", 20.0, 25.0, None)),
+                          (timedelta(hours=1), ("unknown", None, None, "tasks_unreadable"))):
+        os.utime(damaged, ((_NOW - age).timestamp(),) * 2)
+        with _task_reading(tasks, batch):
+            assert _shares(grok_row(tasks)) == expected
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_a_run_that_died_past_its_deadline_hides_no_shares(grok_row: Any, tmp_path: Path, batch: bool) -> None:
+    """Defect class: the collector's list forgets a run's own deadline, so a dead run counts as live for a whole day."""
+    _grok_run(tmp_path / "tasks")
+    _grok_run(tmp_path / "tasks", "dead-run", agent="grok-build", status="running", finished_at=None, usage=None,
+              started_at=_iso(_NOW - timedelta(hours=3)), hard_timeout=3600.0)
+    with _task_reading(tmp_path / "tasks", batch):
+        assert _shares(grok_row(tmp_path / "tasks")) == ("ok", 20.0, 25.0, None)
+
+
+def test_the_shares_read_no_listed_file_again(
+    grok_row: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4297): every minute each run of the week is read from the disk again, those of other agents too."""
+    tasks = tmp_path / "tasks"
+    _grok_run(tasks)
+    _grok_run(tasks, "refused-run", never_started_reason="refused", usage=None)
+    _grok_run(tasks, "claude-run", agent="claude")
+    parsed: list[str] = []
+    parse = task_record_store.parse_task_record
+    monkeypatch.setattr(task_record_store, "parse_task_record",
+                        lambda path, *args, **kwargs: parsed.append(path.stem) or parse(path, *args, **kwargs))
+    index = CollectorTaskIndex(tasks, snapshot_collector._project_task)
+    index.refresh()
+    parsed.clear()
+    with CollectorTaskBatch(index).use():
+        assert _shares(grok_row(tasks)) == ("ok", 20.0, 25.0, None)
+    assert parsed == []  # the collector's list already holds them
+    with _task_reading(tasks, False):
+        assert _shares(grok_row(tasks)) == ("ok", 20.0, 25.0, None)
+    assert len(parsed) == len(set(parsed))
+
+
+@pytest.mark.parametrize("age_s", [60.0, subscriptions.STALE_AFTER_S, 10 * subscriptions.STALE_AFTER_S])
+def test_an_aged_pace_copy_withdraws_the_shares(grok_row: Any, tmp_path: Path, age_s: float) -> None:
+    """Defect class (#4297): a stored answer still gives the shares as current after the reading behind them is too old."""
+    (tmp_path / "tasks").mkdir()
+    spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
+    row, built = grok_row(tmp_path / "tasks"), _NOW.timestamp()
+    record = SimpleNamespace(body=json.dumps({"accounts": [row]}).encode(), etag="x", collected_at=built,
+                             stale_after_s=spec.stale_after_s, unavailable=False)
+    body, _, _ = snapshot_store._apply_dynamic_aging(spec, record, age_s, {}, built + age_s)
+    [served] = json.loads(body)["accounts"]
+    if age_s == 60.0:
+        assert served["shared_use"] == row["shared_use"] and row["shared_use"]["status"] == "ok"
+    else:
+        assert _shares(served) == ("unknown", None, None, "stale_reading") and served["shared_use"]["total_used_pct"] is None

@@ -861,6 +861,22 @@ def test_grok_sign_in_skips_cli_while_closed_and_asks_at_most_hourly_when_open(f
     assert not any(row["account"] == "Grok" for row in account_logins.needed_sign_ins()[1])
 
 
+def test_one_failed_grok_check_is_no_alarm_and_a_second_one_is(fleet, monkeypatch):
+    """Defect class (#4297): the kept answer of one failed check repeats for an hour and counts as a long silence."""
+    began, mono = fleet.now, time.monotonic()
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: True)
+    monkeypatch.setattr(account_logins, "time", SimpleNamespace(
+        time=lambda: fleet.now, monotonic=lambda: mono + fleet.now - began))
+    failed = {"logged_in": None, "error": "probe_failed"}
+    fleet.native["Grok"] = failed
+    assert [fleet.run() for _ in range(6)] == [0] * 6 and fleet.asked.count("Grok") == 1
+    fleet.native.clear()  # the next check gets its answer
+    assert [fleet.run() for _ in range(6)] == [0] * 6 and fleet.asked.count("Grok") == 2
+    fleet.native["Grok"] = failed
+    sent = [fleet.run() for _ in range(12)]
+    assert fleet.asked.count("Grok") == 4 and sent[-1] == 1 and "Grok on server main" in fleet.sent[0][1]
+
+
 def test_a_stale_pace_copy_names_no_sign_in_state():
     """Defect class (PR 3609 round 1): the pace view stopped, and its rows go on to say "signed in"."""
     from lu_machinery.api import snapshot_store

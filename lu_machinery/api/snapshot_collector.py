@@ -53,6 +53,7 @@ from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
 from starlette.types import ASGIApp, Message
 
+from lu_machinery.agent_identity import normalize_seat
 from lu_machinery.api import (
     ai_accounts,
     codexbar_usage,
@@ -280,7 +281,7 @@ _TASK_FIELDS = (
 )
 _LIVE_FIELDS = (
     "owned_paths", "owned_path_grants", "server", "placement", "harness", "epic", "admission_hold",
-    "worktree_prep", "process_start", "worker_identity",
+    "worktree_prep", "process_start", "worker_identity", "hard_timeout",
 )
 _NESTED_FIELDS = {
     "options": ("repo", "repository", "repository_id", "data_class", "review_profile"),
@@ -335,8 +336,9 @@ def _project_task(
         result["returncode_reason"] = record["returncode_reason"]
     pools = accounts.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
-    # A coordinator shift reports its own tokens, so an orchestrator turn keeps its usage.
-    if (agent == "opencode" or record.get("provider_terminal_error_code") or ORCHESTRATOR_KEY in record
+    # A coordinator shift reports its own tokens, so an orchestrator turn keeps its usage. So do the runs that share
+    # the Grok account with its bot (``subscriptions.grok_shared_use``).
+    if (normalize_seat(str(agent)) in ("opencode", "grok", "cursor") or record.get("provider_terminal_error_code") or ORCHESTRATOR_KEY in record
             or (isinstance(account, str) and any(account in labels for labels in pools.values()))):
         for key in ("usage", "step_usage"):
             if key in record:

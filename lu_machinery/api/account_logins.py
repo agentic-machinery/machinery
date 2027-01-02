@@ -472,9 +472,6 @@ def _grok_login_from_usage(label: str) -> list[dict[str, Any]]:
     except (OSError, ValueError, RuntimeError):
         record = None
     if isinstance(record, Mapping) and record.get("freshness") == "fresh":
-        if (record.get("login_state") == "NEED_LOGIN" or record.get("probe_state") == "NEED_LOGIN"
-                or record.get("error_kind") == "auth"):
-            return [_login_problem(label, "grok_not_logged_in")]
         usage = subscriptions._monitor_account(record, now, provider=grok)
         if usage["reading"]["status"] == "fresh" and usage["weekly"]["status"] == "ok":
             return [_login_problem(label, None)]
@@ -622,7 +619,9 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
             if problem is None or (None not in (since, problem.since) and since != problem.since):
                 problem = _problems[key] = _Problem(since, since or now)  # another time is another incident
             problem.since = since or problem.since
-            if problem.told or (row["code"] in _SILENT and now - problem.started < _SILENCE_S):
+            # Grok's kept answer repeats for an hour: its silence counts only after another check had time to answer.
+            silence_s = _SILENCE_S + (GROK_TTL_S if key[1] == "grok" else 0)
+            if problem.told or (row["code"] in _SILENT and now - problem.started < silence_s):
                 continue
             problem.told = True
             name = _LOGIN_NAMES.get(row["account"], "Every subscription login")
