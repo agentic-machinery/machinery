@@ -77,3 +77,13 @@ One subscription serves the fleet and the Grok bot. It fills up each Tuesday at 
 nobody can read the meter, nothing is held back: the last reading counts until its own reset.
 
 Prepared work (`--when expiring`) does not take Grok jobs: its sweep starts jobs by account, and Grok has only one.
+
+## The coordinator seat
+
+Once `observed_name` is installed on the host, the CTO seat starts on Grok 5 with the same wrapper (`#4323`):
+1. Trust the CTO workspace once so Grok loads `.claude/skills/cto`: `grok --cwd <workspace> --trust inspect --json`.
+2. Check readiness without starting a session: `"$PY" -IB -m lu_machinery.orchestration.cto_start_probe --provider grok`.
+3. Switch the seat: `lu-start-cto grok` (writes `cto-provider`, clears the old lease, and verifies `usage.json`).
+4. Switch back to Claude at any time: `lu-start-cto claude a` (or `b`).
+Before `observed_name` is set, both `cto_start_probe --provider grok` and `lu-start-cto grok` refuse with `CTO_GROK_UNOPENED` without touching the live seat.
+The seat enforces `--no-subagents`, refuses fast variants and `LU_RULES_SEAT=content`, and routes all Ukrainian work to other models.

@@ -311,7 +311,7 @@ def preflight_supervisory_successor() -> bool:
         script = 'source "$1"; session_supervisor_preflight_successor'
         if os.environ.get("LC_PROVIDER") == "claude" and entrypoint == "supervisory-preflight":
             raise ValueError("missing launcher identity")
-        if Path(entrypoint).name in {"start-claude-cto.sh", "start-codex-cto.sh"}:
+        if Path(entrypoint).name in {"start-claude-cto.sh", "start-codex-cto.sh", "start-grok-cto.sh"}:
             return False
         result = subprocess.run(
             ["bash", "-c", script, entrypoint, str(helper)],

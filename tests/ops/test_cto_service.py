@@ -56,6 +56,9 @@ def configure_launcher(seat, monkeypatch, tmp_path, provider, body):
     monkeypatch.setattr(svc, "PACKAGE", package)
     launcher = package / f"start-{provider}-cto.sh"
     executable(launcher, body)
+    claude_launcher = package / "start-claude-cto.sh"
+    if not claude_launcher.exists():
+        executable(claude_launcher, body)
     executable(tmp_path / "pgrep", 'touch "$CFG/scanned"')
     executable(tmp_path / "logger", 'echo "$*" > "$CFG/journal"')
     executable(tmp_path / "claude", """echo '{"loggedIn": true}'""")
@@ -64,9 +67,17 @@ def configure_launcher(seat, monkeypatch, tmp_path, provider, body):
     seat.selector_file.write_text("export LU_FLEET_REPO_SELECTOR_FILE=verified")
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
     monkeypatch.setenv("SESSION_STREAM_ID", "old")
-    settings = dict(REPO=seat.cto.workspace, CFG=cfg, LAUNCHER=launcher, CODEX_LAUNCHER=launcher, CODEX_ENABLED=1,
-                    CODEX_ACCOUNT="sub", ACCOUNT_A=cfg, ACCOUNT_B=cfg, SELECTOR_PROFILE=seat.selector_file,
-                    MODEL="model", EFFORT="high", KICK="start")
+    if provider == "grok":
+        override_dir = tmp_path / "grok-catalog-override"
+        override_dir.mkdir(exist_ok=True)
+        (override_dir / "model_catalog.yaml").write_text(
+            "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5\n      reported: grok-5-build\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+    settings = dict(REPO=seat.cto.workspace, CFG=cfg, LAUNCHER=claude_launcher, CODEX_LAUNCHER=launcher,
+                    CODEX_ENABLED=1, CODEX_ACCOUNT="sub", ACCOUNT_A=cfg, ACCOUNT_B=cfg,
+                    SELECTOR_PROFILE=seat.selector_file, MODEL="model", EFFORT="high", KICK="start")
     template = source.read_text()
     for key, value in settings.items():
         template = template.replace(f"@{key}@", shlex.quote(str(value)))
@@ -300,7 +311,7 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
     with epics_monitor_stub(store) as url:
         ctx = replace(seat, monitor_url=url)
         stream = f"epic:{svc.load_registry()['epics'][0]}"
-        harness = "claude-code" if provider == "claude" else "codex-cli"
+        harness = {"claude": "claude-code", "codex": "codex-cli", "grok": "grok-cli"}[provider]
         holder = LeaseHolder(provider, harness, "fixture", os.getpid(), host_id="fixture-host")
         client = svc.RemoteEpicClient(base=url)
         lease, _ = client.claim(stream_id=stream, holder=holder, lineage_id="prior")
@@ -334,7 +345,7 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
                     source="startup", observed_model=None, agent_type=None, profile_id=None,
                 ))
                 assert result["status"] == "ok", result
-        else:
+        elif provider == "codex":
             from lu_machinery.agent_runtime import codex_hook_probe
             from lu_machinery.session_supervisor import bind_cto_capsule
 
@@ -346,12 +357,34 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
             transcript = tmp_path / "sessions/2026/01/01" / transcript.name
             transcript.parent.mkdir(parents=True)
             update_session(session, source="startup", state_root=tmp_path)
+        else:
+            from lu_machinery.agent_runtime.adapters.grok_build import grok_session_dir
+            from lu_machinery.session_supervisor import bind_cto_capsule
+
+            monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+            monkeypatch.setenv("SESSION_SUPERVISOR_CAPSULE_PATH", str(capsule))
+            bind_cto_capsule(lease, session, "start-grok-cto.sh", bind=True)
+            grok_home = tmp_path / "grok-home"
+            transcript = grok_session_dir(grok_home, ctx.cto.workspace, session) / "usage.json"
+            transcript.parent.mkdir(parents=True)
+            update_session(session, transcript_path=str(transcript), source="startup",
+                           observed_model="grok-5", state_root=tmp_path)
         transcript.write_text('{}\n')
         assert svc.back(ctx, provider, start) is None
-        transcript.write_text(json.dumps(
-            {"type": "assistant", "message": {"usage": {"input_tokens": 40}}} if provider == "claude" else
-            {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 40}}}}
-        ) + "\n")
+        if provider == "grok":
+            # AC-03: any fast variant reported in Grok usage telemetry refuses recovery.
+            transcript.write_text(json.dumps(
+                {"modelUsage": {"grok-5-fast": {"inputTokens": 40, "outputTokens": 10}}}
+            ) + "\n")
+            assert svc.back(ctx, provider, start) is None
+            transcript.write_text(json.dumps(
+                {"modelUsage": {"grok-5-build": {"inputTokens": 40, "outputTokens": 10}}}
+            ) + "\n")
+        else:
+            transcript.write_text(json.dumps(
+                {"type": "assistant", "message": {"usage": {"input_tokens": 40}}} if provider == "claude" else
+                {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 40}}}}
+            ) + "\n")
         assert svc.back(ctx, provider, start) == session
         svc._report(ctx, "back", provider=provider, session=session)
         with monkeypatch.context() as patch:
@@ -400,7 +433,7 @@ echo "$*" >> "$TEST_DIR/calls"
 [[ "$1" = --user ]]
 case "$2" in
   list-units)
-    [[ "$*" = *'lu-driver-claude-epics-*.scope lu-driver-codex-epics-*.scope' ]]
+    [[ "$*" = *'lu-driver-claude-epics-*.scope lu-driver-codex-epics-*.scope lu-driver-grok-epics-*.scope' ]]
     if [[ -f "$TEST_DIR/active" ]]; then echo "$TEST_UNIT loaded active running test"; fi ;;
   show) [[ "$3" = "$TEST_UNIT" ]]; if [[ -f "$TEST_DIR/active" ]]; then echo active; else echo inactive; fi ;;
   kill)
@@ -462,6 +495,7 @@ def test_surviving_scope_blocks_release_and_start(seat, monkeypatch):
 
 @pytest.mark.parametrize(("argv", "expected"), [
     (["--restart"], []), (["--recover", "--here"], []), (["--provider", "codex"], ["--provider", "codex"]),
+    (["grok"], ["--provider", "grok"]), (["--provider", "grok"], ["--provider", "grok"]),
     (["claude", "b"], ["--provider", "claude", "--account", "b"]),
 ])
 def test_rendered_wrapper_only_asks_service_even_for_legacy_callers(tmp_path, argv, expected):
@@ -536,3 +570,328 @@ def test_missing_tmux_executable_cannot_prove_quiescence(seat, monkeypatch, tmp_
     monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("unknown terminal state"))
     assert svc.main(["clear"]) == 3
     assert svc._status(seat)["reason"] == "CTO_TERMINAL_UNKNOWN"
+
+
+def test_grok_unopened_refuses_without_changing_saved_provider_or_restarting(seat, monkeypatch, capsys):
+    """Defect class: selecting unopened Grok 5 overwrites cto-provider or restarts the live seat without one clear refusal sentence (AC-01)."""
+    cfg = seat.cto.config_dir
+    (cfg / "cto-provider").write_text("claude\n")
+    calls = []
+    monkeypatch.setattr(svc, "_call", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, 0))
+    assert svc.main(["restart", "--provider", "grok"]) == 3
+    err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(err_lines) == 1
+    assert err_lines[0].startswith("CTO_GROK_UNOPENED:")
+    assert "models.xai-grok5.observed_name" in err_lines[0]
+    assert "docs/runbooks/grok-5.md" in err_lines[0]
+    assert calls == []
+    assert (cfg / "cto-provider").read_text() == "claude\n"
+    assert (cfg / "claude-account").read_text() == "a\n"
+
+    assert svc.main(["restart", "--provider", "grok", "--account", "a"]) == 3
+    assert "CTO_GROK_CLAUDE_ACCOUNT_CONFLICT" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_grok_cto_full_isolated_trial_and_handback_to_claude(tmp_path, monkeypatch, isolated_monitor_state):
+    """Defect class: Grok 5 CTO seat breaks isolated startup, lease, mail, handoff, or switch-back to Claude (AC-04)."""
+    from lu_machinery.common.repo_root import machinery_path, machinery_root
+    from lu_machinery.hooks.session_start_gate import phase_session_record
+    from tests.host_context.conftest import build_host_layout
+    from tests.launcher_sandbox import launcher_environment
+
+    layout_root = (tmp_path / "layout").resolve()
+    layout = build_host_layout(layout_root)
+    package_root = (tmp_path / "pkg-checkout").resolve()
+    package_root.mkdir()
+    shutil.copytree(machinery_root(), package_root / "lu_machinery",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(machinery_path("agents_extensions/shared"), package_root / "agents_extensions/shared",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # Bypass systemd scope entry and workspace extension deploy inside the isolated sandbox;
+    # every other real gate (route, profile, role, GROK_HOME, cli_build, lease claim, capsule bind,
+    # session record, env_sanitize, lease close) executes real code.
+    (package_root / "lu_machinery/lib/driver_scope.sh").write_text("launcher_enter_driver_scope() { :; }\n")
+    (package_root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_workspace() { :; }\n")
+
+    workspace = (tmp_path / "cto-workspace").resolve()
+    workspace.mkdir()
+    cfg = (tmp_path / "cto-cfg").resolve()
+    cfg.mkdir()
+    (cfg / "claude-account").write_text("a\n")
+    (cfg / "cto-provider").write_text("claude\n")
+    role_file = cfg / "CTO-ROLE-PROMPT.txt"
+    role_file.write_text("Isolated CTO role for AC-04.\n")
+    role_file.chmod(0o600)
+
+    grok_home = (tmp_path / "grok-home").resolve()
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text('{"default": {"key": "stub-oauth-token"}}\n')
+
+    override_cfg = (tmp_path / "override-cfg").resolve()
+    override_cfg.mkdir()
+    (override_cfg / "model_catalog.yaml").write_text(
+        "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5\n      reported: grok-5-build\n",
+        encoding="utf-8",
+    )
+
+    state_root = (tmp_path / "state").resolve()
+    state_root.mkdir(mode=0o700)
+    plane_root = (tmp_path / "fleet-plane").resolve()
+    plane_root.mkdir()
+
+    # Stand-in grok binary: reports native 1.x banner on --version, and on interactive start runs one turn:
+    # records usage.json, verifies service back(), drains mail in, publishes mail out, records handoff note,
+    # verifies driver_state whoami, and switches saved selection back to Claude account a.
+    bin_dir = (tmp_path / "bin").resolve()
+    bin_dir.mkdir()
+    receipt_json = tmp_path / "trial-receipt.json"
+    handoff_file = tmp_path / "handoff-note.md"
+    standin = bin_dir / "grok"
+    standin.write_text(f"""#!{sys.executable}
+import json, os, subprocess, sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote
+
+if sys.argv[1:] == ["--version"]:
+    print("grok 1.0.122 (6601fc1d2a9d) [stable]")
+    raise SystemExit(0)
+
+argv = sys.argv[1:]
+sid = argv[argv.index("-s") + 1]
+cwd = Path(argv[argv.index("--cwd") + 1]).resolve()
+grok_home = Path(os.environ["GROK_HOME"])
+usage_file = grok_home / "sessions" / quote(str(cwd), safe="") / sid / "usage.json"
+usage_file.parent.mkdir(parents=True, exist_ok=True)
+usage_file.write_text(json.dumps({{
+    "modelUsage": {{"grok-5-build": {{"inputTokens": 420, "outputTokens": 85, "modelCalls": 1}}}}
+}}), encoding="utf-8")
+
+worker_id = os.environ["LU_INBOX_WORKER"]
+assert worker_id == f"claude-cto-{{sid}}", worker_id
+assert os.environ["LEARN_UK_HOOK_RECIPIENT"] == "claude-cto"
+assert os.environ["SESSION_SEAT"] == "cto"
+assert os.environ["GROK_SESSION"] == "1"
+assert os.environ["GROK_DISABLE_AUTOUPDATER"] == "1"
+assert "XAI_API_KEY" not in os.environ
+
+def run_py(*args):
+    proc = subprocess.run([sys.executable, "-I", *args], capture_output=True, text=True, timeout=30, check=False)
+    assert proc.returncode == 0, f"args={{args}}\\nstdout={{proc.stdout}}\\nstderr={{proc.stderr}}"
+    return proc.stdout
+
+# Mail in: receive and ack the inbound order using the exported LU_INBOX_WORKER identity.
+plane_root = {str(plane_root)!r}
+received = json.loads(run_py(
+    "-m", "lu_machinery.fleet_comms", "deliveries", "receive-all",
+    "--recipient", "claude-cto", "--worker-id", worker_id, "--root", plane_root,
+))
+assert len(received["deliveries"]) == 1, received
+delivery = received["deliveries"][0]
+assert "AC-04 trial order" in delivery["body"]
+run_py(
+    "-m", "lu_machinery.fleet_comms", "deliveries", "ack",
+    delivery["delivery_id"], "--worker-id", worker_id,
+    "--fence-token", str(delivery["fence_token"]), "--root", plane_root,
+)
+
+# Mail out: publish a reply to a registered downstream slot (claude-devops).
+outbound = json.loads(run_py(
+    "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto",
+    "AC-04 Grok CTO turn complete; handing back to Claude.",
+    "--sender", worker_id, "--recipient", "claude-devops",
+    "--kind", "message", "--idempotency-key", "ac04-out-1", "--root", plane_root,
+))
+
+# Pinned-identity diagnostic + handoff note prepared for the Claude successor.
+whoami = run_py("-m", "lu_machinery.driver_state", "whoami")
+assert "epics" in whoami
+Path({str(handoff_file)!r}).write_text(
+    "1. Continue on Claude (AC-04)\\n\\nLive workers:\\n- none\\nOpen PRs:\\n- none\\nMode:\\n- CTO-only\\nParked:\\n- none\\n",
+    encoding="utf-8",
+)
+
+# Verify cto_service.back() recognizes this live Grok session while lease is held.
+from lu_machinery.host_context import load_host_context
+from lu_machinery.ops import cto_service as _svc
+
+ctx = load_host_context(role="state", env={{"LU_HOST_CONTEXT": os.environ["LU_HOST_CONTEXT"]}})
+os.environ["INVOCATION_ID"] = os.environ["LU_CTO_INVOCATION"]
+recovered = _svc.back(ctx, "grok", datetime.now(UTC) - timedelta(seconds=60))
+assert recovered == sid, recovered
+
+# Request handover back to Claude account a.
+chosen, account = _svc.selection(ctx, "claude", "a")
+assert (chosen, account) == ("claude", "a")
+
+Path({str(receipt_json)!r}).write_text(json.dumps({{
+    "argv": argv,
+    "session_id": sid,
+    "worker_id": worker_id,
+    "outbound_message_id": outbound["message_id"],
+    "recovered": recovered,
+}}), encoding="utf-8")
+""")
+    standin.chmod(0o700)
+
+    store = SessionStreamStore(SessionStreamDatabase(tmp_path / "streams.sqlite3"))
+    stream = f"epic:{svc.load_registry()['epics'][0]}"
+    with epics_monitor_stub(store) as monitor_url:
+        host_data = json.loads(layout.file.read_text(encoding="utf-8"))
+        host_data["state_root"] = str(state_root)
+        host_data["monitor_url"] = monitor_url
+        (cfg / "lu-start-cto").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (cfg / "lu-start-cto").chmod(0o700)
+        host_data["cto"] = {
+            "workspace": str(workspace),
+            "starter": str(cfg / "lu-start-cto"),
+            "config_dir": str(cfg),
+        }
+        host_file = tmp_path / "host.v1.json"
+        host_file.write_text(json.dumps(host_data), encoding="utf-8")
+
+        fleet_env = {
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+            "LANG": "C.UTF-8",
+            "LU_HOST_CONTEXT": str(host_file),
+        }
+
+        def fleet_cli(*args: str) -> dict[str, object]:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", *args],
+                env=fleet_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, f"args={args}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+            return json.loads(proc.stdout)
+
+        fleet_cli(
+            "channel", "create", "cto",
+            "--subscriber", "claude-cto", "--subscriber", "claude-devops",
+            "--root", str(plane_root),
+        )
+        inbound = fleet_cli(
+            "channel", "publish", "cto",
+            "AC-04 trial order: drain mail, reply, hand off, return to Claude.",
+            "--sender", "owner-trial", "--recipient", "claude-cto",
+            "--kind", "order", "--idempotency-key", "ac04-in-1",
+            "--root", str(plane_root),
+        )
+
+        monkeypatch.setenv("LU_CONFIG_DIR", str(override_cfg))
+        monkeypatch.setenv("GROK_HOME", str(grok_home))
+        ctx = svc.load_host_context(role="state", env={"LU_HOST_CONTEXT": str(host_file)})
+
+        # 1. Switch seat selection to Grok 5.
+        assert svc.selection(ctx, "grok") == ("grok", "default")
+        assert (cfg / "cto-provider").read_text() == "grok\n"
+
+        # 2. Run the real package start-grok-cto.sh in the isolated workspace.
+        invocation = "c" * 32
+        env = launcher_environment(
+            tmp_path=tmp_path,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LU_HOST_CONTEXT=str(host_file),
+            LU_CONFIG_DIR=str(override_cfg),
+            LU_PYTHON=str(layout.python),
+            LU_STATE_ROOT=str(state_root),
+            LU_MONITOR_LOOPBACK=monitor_url,
+            GROK_HOME=str(grok_home),
+            LC_WORKSPACE_ROOT=str(workspace),
+            LU_CTO_INVOCATION=invocation,
+            XAI_API_KEY="sk-must-be-dropped-by-sanitizer",
+        )
+        for conflict in ("LU_TASKS_DIR", "LU_GITHUB_CACHE_DIR", "FLEET_COMMS_ROOT", "DELEGATE_MONITOR_API"):
+            env.pop(conflict, None)
+        grok_launcher = package_root / "lu_machinery/start-grok-cto.sh"
+        result = subprocess.run(
+            [str(grok_launcher), "--role-file", str(role_file)],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+        receipt = json.loads(receipt_json.read_text(encoding="utf-8"))
+        argv = receipt["argv"]
+        assert argv[argv.index("-m") + 1] == "grok-5"
+        assert argv[argv.index("--effort") + 1] == "high"
+        assert "--no-subagents" in argv
+        assert "--no-plan" in argv
+        assert "--always-approve" in argv
+        assert "references/grok.md" in argv[-1]
+        assert "Ukrainian" in argv[-1]
+
+        # 3. After Grok exits cleanly, lease is released, handoff note exists, outbound mail arrived, and provider is claude/a.
+        assert store.lease_projection(stream)[1] == "released"
+        assert handoff_file.is_file() and "Continue on Claude (AC-04)" in handoff_file.read_text(encoding="utf-8")
+        assert (cfg / "cto-provider").read_text() == "claude\n"
+        assert (cfg / "claude-account").read_text() == "a\n"
+        worker_mail = fleet_cli(
+            "deliveries", "receive-all",
+            "--recipient", "claude-devops", "--worker-id", "claude-devops",
+            "--root", str(plane_root),
+        )
+        assert len(worker_mail["deliveries"]) == 1
+        assert "handing back to Claude" in worker_mail["deliveries"][0]["body"]
+        assert inbound["message_id"]
+
+        # 4. Restart back to Claude succeeds and proves recovery on the same stream.
+        claude_invocation = "d" * 32
+        monkeypatch.setenv("INVOCATION_ID", claude_invocation)
+        client = svc.RemoteEpicClient(base=monitor_url)
+        claude_holder = LeaseHolder("claude", "claude-code", "claude-cto", os.getpid(), host_id="trial-host")
+        claude_lease, _ = client.claim(stream_id=stream, holder=claude_holder, lineage_id="ac04-handback")
+        capsule = state_root / ".agent/session-capsules" / stream.replace(":", "-") / "claude-handback.json"
+        capsule.parent.mkdir(parents=True, exist_ok=True)
+        capsule.write_text(json.dumps(dict(
+            session_id=claude_lease.session_id,
+            lease_id=claude_lease.lease_id,
+            launcher="start-claude-cto.sh",
+            process_id=os.getpid(),
+        )))
+        lease_env = workspace / ".claude/epics-epic/session-lease.env"
+        lease_env.parent.mkdir(parents=True, exist_ok=True)
+        lease_env.write_text(
+            f"export SESSION_STREAM_ID={stream}\n"
+            f"export SESSION_STREAM_SESSION_ID={claude_lease.session_id}\n"
+            f"export SESSION_STREAM_LEASE_ID={claude_lease.lease_id}\n"
+            f"export SESSION_STREAM_GENERATION={claude_lease.generation}\n"
+            f"export SESSION_STREAM_FENCING_TOKEN={claude_lease.fencing_token}\n"
+            f"export SESSION_STREAM_AGENT=claude\n"
+            f"export SESSION_STREAM_HARNESS=claude-code\n"
+            f"export SESSION_STREAM_INSTANCE_ID=claude-cto\n"
+            f"export SESSION_STREAM_PROCESS_ID={os.getpid()}\n"
+            f"export SESSION_SUPERVISOR_CAPSULE_PATH={shlex.quote(str(capsule))}\n"
+            f"export LU_MONITOR_HOST_ID=trial-host\n"
+            f"export LU_CTO_INVOCATION={claude_invocation}\n"
+        )
+        claude_start = datetime.now(UTC) - timedelta(seconds=1)
+        claude_session = "claude-handback-session-1"
+        claude_transcript = tmp_path / f"{claude_session}.jsonl"
+        with monkeypatch.context() as patch:
+            for key, value in svc.receipt(ctx)[1].items():
+                patch.setenv(key, value)
+            patch.setenv("LU_STATE_ROOT", str(state_root))
+            patch.setenv("SESSION_SEAT", "cto")
+            patch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+            patch.setenv("CLAUDE_ENV_FILE", str(tmp_path / "claude.env"))
+            gate = phase_session_record(SimpleNamespace(
+                record_session_id=claude_session,
+                repo_root=str(state_root),
+                transcript_path=str(claude_transcript),
+                source="startup",
+                observed_model=None,
+                agent_type=None,
+                profile_id=None,
+            ))
+            assert gate["status"] == "ok", gate
+        claude_transcript.write_text(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 50}}}) + "\n")
+        assert svc.back(ctx, "claude", claude_start) == claude_session

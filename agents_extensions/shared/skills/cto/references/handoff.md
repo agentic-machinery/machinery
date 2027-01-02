@@ -29,9 +29,9 @@ alone unless the operator has selected a change.
 lu-start-cto --restart
 ```
 
-For an approved change use `lu-start-cto claude a`, `lu-start-cto claude b` or `lu-start-cto codex` instead. Success means
-that the manager accepted the job. Report a refusal with its reason. Never launch a second provider or repeat an uncertain
-request.
+For an approved change use `lu-start-cto claude a`, `lu-start-cto claude b`, `lu-start-cto codex` or `lu-start-cto grok`
+instead. Success means that the manager accepted the job. Report a refusal with its reason. Never launch a second provider
+or repeat an uncertain request.
 
 ## What the note contains
 

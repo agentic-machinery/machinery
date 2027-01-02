@@ -1,6 +1,7 @@
 graft lu_machinery
 # The detached CTO launchers are package entrypoints, including in the sdist.
 include lu_machinery/start-codex-cto.sh
+include lu_machinery/start-grok-cto.sh
 # CI census inputs belong to the selected checkout, including this repository's.
 # components.json stays bundled for component_shadow's release fingerprint;
 # stack_pins.yaml stays for ops.host_stack_drift, not the CI report.
@@ -81,6 +82,7 @@ include agents_extensions/shared/skills/cto/references/claude.md
 include agents_extensions/shared/skills/cto/references/codex.md
 include agents_extensions/shared/skills/cto/references/cycle.md
 include agents_extensions/shared/skills/cto/references/decisions.md
+include agents_extensions/shared/skills/cto/references/grok.md
 include agents_extensions/shared/skills/cto/references/handoff.md
 include agents_extensions/shared/skills/cto/references/learning.md
 include agents_extensions/shared/skills/cto/references/recipes.md

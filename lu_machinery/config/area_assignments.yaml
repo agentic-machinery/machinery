@@ -26,6 +26,7 @@ assignments:
     slots:
       - claude-epics
       - codex-epics
+      - grok-epics
   devops:
     driver_agent_type: infra-orchestrator
     slots:

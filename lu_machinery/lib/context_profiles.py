@@ -71,20 +71,23 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         errors.append(f"profile_id {profile_id!r} does not match registry key {key!r}")
 
     if "required_seat" in profile and (
-        profile["required_seat"] != "cto" or profile["transport"] != "native_codex" or key == "fallback"
+        profile["required_seat"] != "cto"
+        or profile["transport"] not in {"native_codex", "native_grok"}
+        or key == "fallback"
     ):
-        errors.append("required_seat can only scope a native Codex profile to the CTO seat")
+        errors.append("required_seat can only scope a native Codex or native Grok profile to the CTO seat")
 
     if not isinstance(profile["transport"], str) or profile["transport"] not in {
         "claudex",
         "glmcc",
         "native",
         "native_codex",
+        "native_grok",
         "native_agy",
         "unknown",
     }:
         errors.append(
-            "transport must be claudex, glmcc, native, native_codex, native_agy, or unknown"
+            "transport must be claudex, glmcc, native, native_codex, native_grok, native_agy, or unknown"
         )
     if not isinstance(profile["main_model_id"], str) or not profile["main_model_id"].strip():
         errors.append("main_model_id must be a non-empty string")
@@ -355,7 +358,7 @@ def resolve_profile(
             reason = "model-mismatch"
         else:
             effective = dict(expected)
-            if expected["transport"] == "native_codex" and match is True:
+            if expected["transport"] in {"native_codex", "native_grok"} and match is True:
                 effective["main_model_id"] = requested_model_id
             reason = "explicit-profile"
 
@@ -370,7 +373,7 @@ def resolve_profile(
             "expected_profile_id": expected.get("profile_id") if expected else None,
             "expected_main_model_id": (
                 effective["main_model_id"]
-                if expected and reason == "explicit-profile" and expected["transport"] == "native_codex"
+                if expected and reason == "explicit-profile" and expected["transport"] in {"native_codex", "native_grok"}
                 else expected.get("main_model_id") if expected else None
             ),
             "expected_main_context_window_tokens": (

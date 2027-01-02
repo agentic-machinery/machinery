@@ -52,10 +52,24 @@ probe_codex() {
   LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS=$(jq -er .auto_compact_capacity_tokens <<< "$profile") || return 3
   launcher_codex_cto_config && launcher_codex_cto_account_check && launcher_codex_cto_verify_native
 }
+probe_grok() {
+  source "$package/launchers/grok.sh" || return 3
+  LC_SESSION_ROOT=$PWD LC_GROK_CTO=1
+  launcher_grok_cto_route || return
+  local profile
+  profile=$("$LU_PYTHON" -IB "$package/lib/context_profiles.py" \
+    --profile native_grok_cto --model xai-grok5 --seat cto) || return 3
+  LEARN_UKRAINIAN_TRUSTED=$(jq -er 'if .trusted then "1" else "0" end' <<< "$profile") || return 3
+  [ "$LEARN_UKRAINIAN_TRUSTED" = 1 ] || { echo CTO_GROK_PROFILE_UNTRUSTED >&2; return 3; }
+  launcher_grok_cto_home && launcher_grok_cto_binary
+}
 "$@"
 '''
-_REFUSAL = re.compile(r"^(?:Error: |CODEX_ACCOUNT_REFUSED: )?"
-                      r"(CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+)(?=[:\s]|$)", re.MULTILINE)
+_REFUSAL = re.compile(
+    r"^(?:Error: |CODEX_ACCOUNT_REFUSED: )?"
+    r"(CTO_[A-Z_]+|FAST_MODEL_REFUSED|GROK_UKRAINIAN_REFUSED|cto-codex-[a-z-]+|codex_account_[a-z_]+)(?=[:\s]|$)",
+    re.MULTILINE,
+)
 
 
 class Check(TypedDict):
@@ -78,7 +92,7 @@ coordination take place only during a real start.
 Exit codes: 0 ready; 3 a check failed; 2 invalid command usage.
 Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2649.""",
     )
-    parser.add_argument("--provider", choices=("claude", "codex"), required=True, help="CTO provider to check.")
+    parser.add_argument("--provider", choices=("claude", "codex", "grok"), required=True, help="CTO provider to check.")  # not-a-parameter: fixed CTO provider CLI choices
     parser.add_argument("--workspace", type=Path, help="Absolute CTO workspace path, e.g. /work/cto. "
                         "Defaults to the configured CTO workspace.")
     parser.add_argument("--format", choices=("json",), default="json", help="Verdict format (default: json).")
@@ -116,6 +130,10 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
         detail = "The Claude weekly usage stop refused launch."
     if not ok and (refused := _REFUSAL.search(result.stderr)):
         code = refused[1]
+        if code in {"CTO_GROK_UNOPENED", "FAST_MODEL_REFUSED", "GROK_UKRAINIAN_REFUSED"}:
+            line = next((entry.strip() for entry in result.stderr.splitlines() if code in entry), "")
+            if line:
+                detail = line
     return {"code": code, "ok": ok, "detail": detail}
 
 
@@ -140,6 +158,11 @@ def probe(provider: str, workspace: Path | None) -> list[Check]:
         ))
     if provider == "codex" and all(check["ok"] for check in checks[:2]):
         checks.append(_check(root, "cto-codex-native", "probe_codex", policy["CODEX_ACCOUNT"]))
+    if provider == "grok":  # not-a-parameter: fixed CTO provider discriminator
+        grok_launcher = str(machinery_path("start-grok-cto.sh"))
+        checks.append(_check(root, "CTO_GROK_LAUNCHER_UNAVAILABLE", "cto_start_grok_launcher", grok_launcher))
+        if checks[0]["ok"]:
+            checks.append(_check(root, "cto-grok-native", "probe_grok"))
     checks.append(_check(root, "cto-role-readable", "cto_start_role", str(Path(policy["CFG"]) / "CTO-ROLE-PROMPT.txt")))
     if provider == "claude":
         launcher = Path(policy["LAUNCHER"])

@@ -66,7 +66,14 @@ class SupervisorError(ValueError):
 
 
 # Executable statements of the released selector, normalized by _parse_cto_wrapper.
-_CTO_WORKSPACE_TEMPLATE = "dddaa11f7b45bdd252e24b5981fd6f8bde935bfae9f9dfff79ff03306074cbd5"
+# Keep the prior released selector hash alongside the Grok-aware template so installing
+# this release never breaks a host whose rendered ~/.local/bin/lu-start-cto has not yet
+# been re-rendered (its policy keys and restart exec contract are identical).
+_CTO_WORKSPACE_TEMPLATE = "97976c3f32c29455bd10e377e2c0ef012bb3f14122ccf94a1a88815910e5f929"
+_CTO_WORKSPACE_TEMPLATES = frozenset({
+    _CTO_WORKSPACE_TEMPLATE,
+    "dddaa11f7b45bdd252e24b5981fd6f8bde935bfae9f9dfff79ff03306074cbd5",
+})
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
@@ -130,7 +137,7 @@ def cto_start_policy(wrapper: Path) -> dict[str, str]:
     if len(source) > _MAX_CTO_WRAPPER_BYTES:
         raise ValueError("workspace template exceeds its read bound")
     template, policy = _parse_cto_wrapper(source)
-    if template != _CTO_WORKSPACE_TEMPLATE:
+    if template not in _CTO_WORKSPACE_TEMPLATES:
         raise ValueError("unsupported provider-aware workspace template")
     return policy
 

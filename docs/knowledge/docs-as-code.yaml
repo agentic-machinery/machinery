@@ -34,5 +34,6 @@ mappings:
   lu_machinery/fleet_comms/seat_wait.py: [docs/t3-code/coordinator-guide.md]
   lu_machinery/config/fleet_communications.yaml: [docs/t3-code/coordinator-guide.md]
   lu_machinery/git_durability.py: [docs/runbooks/git-durability.md]
+  lu_machinery/start-grok-cto.sh: [docs/runbooks/grok-5.md]
 tables: {}
 exclusions: []

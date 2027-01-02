@@ -597,3 +597,32 @@ def test_registry_rejects_invalid_post_compact_base_warning_tokens(
     profiles[profile_id]["post_compact_base_warning_tokens"] = value
     with pytest.raises(ContextProfileError, match="post_compact_base_warning_tokens"):
         load_registry(_write_registry(tmp_path, profiles))
+
+
+def test_native_grok_cto_profile_requires_cto_seat_and_rejects_fast_variants() -> None:
+    """Defect class: native_grok_cto admits a non-CTO seat or a fast Grok variant (AC-01, AC-03)."""
+    canonical = resolve_profile("native_grok_cto", "xai-grok5", seat="cto")
+    assert canonical["trusted"] is True
+    assert canonical["profile_id"] == "native_grok_cto"
+    assert canonical["transport"] == "native_grok"
+    assert canonical["main_model_id"] == "xai-grok5"
+    assert canonical["main_context_window_tokens"] == 1_000_000
+
+    observed = resolve_profile("native_grok_cto", "grok-5-build", seat="cto")
+    assert observed["trusted"] is True
+    assert observed["main_model_id"] == "grok-5-build"
+    assert observed["expected_main_model_id"] == "grok-5-build"
+
+    for model, seat, reason in (
+        ("grok-5-fast", "cto", "model-mismatch"),
+        ("grok-5[fast=true]", "cto", "model-mismatch"),
+        ("grok-4.7", "cto", "model-mismatch"),
+        ("xai-grok5", None, "seat-mismatch"),
+        ("xai-grok5", "driver", "seat-mismatch"),
+        (None, "cto", "missing-model"),
+    ):
+        refused = resolve_profile("native_grok_cto", model, seat=seat)
+        assert (refused["profile_id"], refused["resolution_reason"], refused["trusted"]) == (
+            "fallback", reason, False,
+        )
+    assert resolve_coordinator_profile("grok", "xai-grok5") is None

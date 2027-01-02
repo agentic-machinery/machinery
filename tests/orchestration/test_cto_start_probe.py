@@ -26,7 +26,7 @@ _DEPLOY_ONLY_CODEX_CODES = {
     "cto-codex-hook-trust-write-failed",
 }
 _WORKSPACE_CODES = {
-    "CTO_CODEX_LAUNCHER_UNAVAILABLE", "CTO_CODEX_OPT_IN_REQUIRED",
+    "CTO_CODEX_LAUNCHER_UNAVAILABLE", "CTO_CODEX_OPT_IN_REQUIRED", "CTO_GROK_LAUNCHER_UNAVAILABLE",
 }
 _LAUNCH_CONTEXT_ONLY = {
     "CTO_PROVIDER_ARGUMENT_INVALID", "CTO_ACCOUNT_INVALID",
@@ -157,3 +157,54 @@ def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatc
     monkeypatch.delenv("LU_CLAUDE_CAP_OVERRIDE", raising=False)
     result = probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))
     assert result == {"code": "claude-weekly-usage", "ok": False, "detail": detail}
+
+
+def test_grok_probe_refuses_unopened_and_succeeds_when_opened(tmp_path, monkeypatch, capsys):
+    """Defect class: probe silently admits unopened Grok 5 or fails once observed_name and login exist (AC-01, AC-03)."""
+    import os
+    import sys
+
+    root = (tmp_path / "workspace").resolve()
+    cfg = (tmp_path / "cfg").resolve()
+    grok_home = (tmp_path / "grok-home").resolve()
+    bin_dir = (tmp_path / "bin").resolve()
+    for directory in (root, cfg, grok_home, bin_dir):
+        directory.mkdir()
+    (cfg / "CTO-ROLE-PROMPT.txt").write_text("role\n", encoding="utf-8")
+    (grok_home / "auth.json").write_text('{"default": {"key": "stub"}}\n', encoding="utf-8")
+    fake_grok = bin_dir / "grok"
+    fake_grok.write_text("#!/bin/sh\necho 'grok 1.0.122 (6601fc1d2a9d) [stable]'\n", encoding="utf-8")
+    fake_grok.chmod(0o700)
+
+    policy = {"REPO": str(root), "CFG": str(cfg), "CODEX_ENABLED": "0",
+              "LAUNCHER": str(machinery_path("start-claude-cto.sh")), "ACCOUNT_A": str(cfg)}
+    monkeypatch.setattr(probe, "cto_start_policy", lambda _wrapper: policy)
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.defpath}")
+
+    # Default catalog has models.xai-grok5.observed_name: null -> refuses with one clear sentence.
+    assert probe.main(["--provider", "grok"]) == 3
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["provider"] == "grok" and verdict["ready"] is False
+    unopened = [c for c in verdict["checks"] if c["code"] == "CTO_GROK_UNOPENED"]
+    assert len(unopened) == 1
+    assert "models.xai-grok5.observed_name" in unopened[0]["detail"]
+    assert "docs/runbooks/grok-5.md" in unopened[0]["detail"]
+
+    # Opening observed_name via host override makes the read-only probe pass.
+    override_dir = tmp_path / "override-cfg"
+    override_dir.mkdir()
+    (override_dir / "model_catalog.yaml").write_text(
+        "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5\n      reported: grok-5-build\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+    assert probe.main(["--provider", "grok"]) == 0
+    ready = json.loads(capsys.readouterr().out)
+    assert ready["provider"] == "grok" and ready["ready"] is True
+    assert {c["code"]: c["ok"] for c in ready["checks"]} == {
+        "CTO_GROK_LAUNCHER_UNAVAILABLE": True,
+        "cto-grok-native": True,
+        "cto-role-readable": True,
+    }

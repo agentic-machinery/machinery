@@ -1,6 +1,6 @@
 # Startup
 
-Your harness file ([Claude](claude.md) or [Codex](codex.md)) gives the steps that differ.
+Your harness file ([Claude](claude.md), [Codex](codex.md) or [Grok 5](grok.md)) gives the steps that differ.
 
 ## 1. Launcher and rules
 
@@ -10,8 +10,9 @@ the rules core in your system prompt. Before dispatch, also read the driver rule
 `$LEARN_UKRAINIAN_PYTHON` and session scratch.
 
 Before relying on a provider for a start or handoff, run
-`"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex` (or `--provider claude`) in the
-configured host launch environment. Exit 0 is ready, 3 means a check could not establish readiness, 2 is invalid usage.
+`"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex` (`--provider claude` or
+`--provider grok`) in the configured host launch environment. Exit 0 is ready, 3 means a check could not establish
+readiness, 2 is invalid usage.
 
 ## 2. Read the handoff and the mistakes ledger
 
@@ -58,8 +59,8 @@ PYTHON
 
 ## 4. Identity and inbox
 
-Your consumer identity is `claude-cto-<own native SessionStart ID>` on both harnesses: use it as `LU_INBOX_WORKER`, as
-`--worker-id` and as tracker actor. Reconcile the `cto` and `epics` channels and both provider slots.
+Your consumer identity is `claude-cto-<own native SessionStart ID>` on every harness: use it as `LU_INBOX_WORKER`, as
+`--worker-id` and as tracker actor. Reconcile the `cto` and `epics` channels and all provider slots.
 [Drain](recipes.md#drain-ordinary-deliveries) `claude-cto` and each slot you own
 ([ownership and worker questions](recipes.md#inbox-ownership)), and [publish and confirm](recipes.md#publish-orders) each lane
 order or relay by message ID.

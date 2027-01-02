@@ -33,12 +33,57 @@ UNIT = "lu-cto.service"
 PACKAGE = Path(__file__).resolve().parents[1]
 START_SECONDS = 600
 PROBE_SECONDS = 5
-SCOPES = ("lu-driver-claude-epics-*.scope", "lu-driver-codex-epics-*.scope")
-PROVIDERS = ("claude", "codex")
+SCOPES = ("lu-driver-claude-epics-*.scope", "lu-driver-codex-epics-*.scope", "lu-driver-grok-epics-*.scope")
+PROVIDERS = ("claude", "codex", "grok")  # not-a-parameter: fixed CTO provider enum
+_GROK_UNOPENED_DETAIL = (
+    "Grok 5 is not open yet; enter its observed name at "
+    "models.xai-grok5.observed_name in lu_machinery/config/model_catalog.yaml (docs/runbooks/grok-5.md)."
+)
 
 
 class Refused(RuntimeError):
     """Only public reason codes go to the journal and status output."""
+
+    def __init__(self, code: str, detail: str | None = None) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def _require_grok_open() -> None:
+    from lu_machinery.review.model_catalog import (
+        fast_variant_refusal,
+        grok_wire_model,
+        load_model_catalog,
+        mode_refusal,
+    )
+
+    catalog = load_model_catalog()
+    row = catalog.get("models", {}).get("xai-grok5")
+    if not isinstance(row, dict):
+        raise Refused("CTO_GROK_ROUTE_UNCERTIFIED")
+    observed = row.get("observed_name")
+    if observed is None:
+        raise Refused("CTO_GROK_UNOPENED", _GROK_UNOPENED_DETAIL)
+    for field in ("selector", "reported"):
+        value = observed.get(field) if isinstance(observed, dict) else None
+        if refusal := fast_variant_refusal("grok", value):
+            raise Refused("CTO_GROK_FAST_MODEL_REFUSED", refusal)
+    if mode_refusal("xai-grok5", "workspace-write", catalog):
+        raise Refused("CTO_GROK_ROUTE_UNCERTIFIED")
+    cto = row.get("cto")
+    wire = grok_wire_model("xai-grok5", catalog)
+    if refusal := fast_variant_refusal("grok", wire):
+        raise Refused("CTO_GROK_FAST_MODEL_REFUSED", refusal)
+    if (
+        not isinstance(cto, dict)
+        or cto.get("transport") != "native_grok"
+        or cto.get("context_profile") != "native_grok_cto"
+        or cto.get("effort") not in row.get("efforts", [])
+        or not isinstance(wire, str)
+        or not wire
+    ):
+        raise Refused("CTO_GROK_ROUTE_UNCERTIFIED")
 
 
 def _read(path: Path) -> str:
@@ -81,6 +126,11 @@ def selection(ctx: HostContext, provider: str | None = None, account: str | None
             if policy["CODEX_ENABLED"] != "1":
                 raise Refused("CTO_CODEX_OPT_IN_REQUIRED")
             label = policy["CODEX_ACCOUNT"]
+        elif chosen == "grok":
+            if account:
+                raise Refused("CTO_GROK_CLAUDE_ACCOUNT_CONFLICT")
+            _require_grok_open()
+            label = "default"
         else:
             label = account or _setting(cfg / "claude-account", ("a", "b"))
         if account:
@@ -165,7 +215,7 @@ def _scopes() -> list[str]:
     units = []
     for line in result.stdout.splitlines():
         fields = line.split()
-        if len(fields) < 4 or not re.fullmatch(r"lu-driver-(claude|codex)-epics-[a-zA-Z0-9_-]+\.scope", fields[0]):
+        if len(fields) < 4 or not re.fullmatch(r"lu-driver-(claude|codex|grok)-epics-[a-zA-Z0-9_-]+\.scope", fields[0]):
             raise Refused("CTO_SCOPES_UNKNOWN")
         if fields[2] != "inactive":
             units.append(fields[0])
@@ -195,7 +245,7 @@ def receipt(ctx: HostContext) -> tuple[Lease, dict[str, str]] | None:
         env["LU_MONITOR_HOST_ID"] = resolve_launcher_host_id()
     lease = lease_from_environment(env)
     if lease.stream_id != f"epic:{load_registry()['epics'][0]}" or (lease.holder.agent, lease.holder.harness) not in {
-        ("claude", "claude-code"), ("codex", "codex-cli"),
+        ("claude", "claude-code"), ("codex", "codex-cli"), ("grok", "grok-cli"),
     }:
         raise Refused("CTO_RECEIPT_INVALID")
     return lease, env
@@ -239,7 +289,8 @@ def clear(ctx: HostContext) -> None:
 # The pane waits for exactly one launcher. Never journal provider output or the role.
 _PANE = r"""
 set -eu
-source "$1/lib/lu-start-cto.workspace.sh"
+package=$1
+source "$package/lib/lu-start-cto.workspace.sh"
 shift
 reason=CTO_LAUNCHER_EXITED
 refuse() { reason=$1; exit 4; }
@@ -275,6 +326,10 @@ if [ "$1" = codex ]; then
     cto_start_codex_opt_in "$CODEX_ENABLED" || refuse CTO_CODEX_OPT_IN_REQUIRED
     cto_start_codex_launcher "$2" "$CODEX_LAUNCHER" || refuse CTO_CODEX_LAUNCHER_UNAVAILABLE
     "$CODEX_LAUNCHER" --account "$2" --role-file "$role"
+elif [ "$1" = grok ]; then
+    grok_launcher=$package/start-grok-cto.sh
+    cto_start_grok_launcher "$grok_launcher" || refuse CTO_GROK_LAUNCHER_UNAVAILABLE
+    "$grok_launcher" --role-file "$role"
 else
     cto_start_claude_auth "$2" "$CLAUDE_CONFIG_DIR" || refuse CTO_ACCOUNT_UNAVAILABLE
     export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
@@ -292,13 +347,20 @@ fi
 def launch(ctx: HostContext, provider: str, account: str) -> str:
     policy = cto_start_policy(ctx.cto.starter)
     launcher = PACKAGE / f"start-{provider}-cto.sh"
+    policy_launcher_ok = (
+        policy["LAUNCHER"] == str(PACKAGE / "start-claude-cto.sh")
+        and launcher.is_file()
+        and os.access(launcher, os.X_OK)
+        if provider == "grok"  # not-a-parameter: fixed CTO provider discriminator
+        else policy["CODEX_LAUNCHER" if provider == "codex" else "LAUNCHER"] == str(launcher)
+    )
     if (policy["REPO"] != str(ctx.cto.workspace) or policy["CFG"] != str(ctx.cto.config_dir)
-            or policy["CODEX_LAUNCHER" if provider == "codex" else "LAUNCHER"] != str(launcher)
+            or not policy_launcher_ok
             or not policy["SELECTOR_PROFILE"].startswith("/") or launcher.is_symlink()
             or (provider == "codex" and (policy["CODEX_ENABLED"], policy["CODEX_ACCOUNT"]) != ("1", account))):
         raise Refused("CTO_LAUNCH_POLICY_INVALID")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "SHELL", "XDG_RUNTIME_DIR",
-           "DBUS_SESSION_BUS_ADDRESS", "LU_HOST_CONTEXT", "LU_CONFIG_DIR") if k in os.environ}
+           "DBUS_SESSION_BUS_ADDRESS", "LU_HOST_CONTEXT", "LU_CONFIG_DIR", "GROK_HOME") if k in os.environ}
     env.update(hook_environment(ctx), LU_CTO_INVOCATION=os.environ["INVOCATION_ID"],
                TERM="tmux-256color", COLORTERM="truecolor")
     env.update({key: value for key, value in policy.items() if not key.startswith("ACCOUNT_")})
@@ -329,7 +391,92 @@ def launch(ctx: HostContext, provider: str, account: str) -> str:
     return result.stdout.strip()
 
 
+def _grok_has_fast_model(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for key in ("modelUsage", "models"):
+            mapping = obj.get(key)
+            if isinstance(mapping, dict) and any("fast" in str(name).casefold() for name in mapping):
+                return True
+        for key in ("model", "model_id", "modelId", "served_model", "new_model_id"):
+            value = obj.get(key)
+            if isinstance(value, str) and "fast" in value.casefold():
+                return True
+        turns = obj.get("turns")
+        if isinstance(turns, list) and any(_grok_has_fast_model(turn) for turn in turns):
+            return True
+    return False
+
+
+def _grok_positive_tokens(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for key in ("input_tokens", "inputTokens", "total_tokens", "totalTokens", "modelCalls"):
+        value = obj.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return True
+    for key in ("usage", "turn_usage", "payload"):
+        nested = obj.get(key)
+        if isinstance(nested, dict) and _grok_positive_tokens(nested):
+            return True
+    for key in ("modelUsage", "models"):
+        mapping = obj.get(key)
+        if isinstance(mapping, dict) and any(_grok_positive_tokens(entry) for entry in mapping.values()):
+            return True
+    turns = obj.get("turns")
+    return isinstance(turns, list) and any(_grok_positive_tokens(turn) for turn in turns)
+
+
+def _grok_usage(path: Path, session: str, start: datetime) -> bool:
+    session_dir = path.parent
+    if session_dir.is_symlink() or session_dir.name != session or path.name not in {"usage.json", "updates.jsonl", "events.jsonl"}:
+        return False
+    summary = session_dir / "summary.json"
+    if summary.is_file() and not summary.is_symlink():
+        try:
+            if _grok_has_fast_model(json_depth.loads(_read(summary), max_depth=32)):  # not-a-parameter: JSON parse safety bound
+                return False
+        except (OSError, ValueError, RecursionError):
+            return False
+    usage_file = session_dir / "usage.json"
+    if usage_file.is_file() and not usage_file.is_symlink() and usage_file.stat().st_mtime >= start.timestamp():
+        data = json_depth.loads(_read(usage_file), max_depth=64)  # not-a-parameter: JSON parse safety bound
+        if _grok_has_fast_model(data):
+            return False
+        if _grok_positive_tokens(data):
+            return True
+    for stream_name in ("updates.jsonl", "events.jsonl"):
+        stream_file = session_dir / stream_name
+        if stream_file.is_symlink() or not stream_file.is_file() or stream_file.stat().st_mtime < start.timestamp():
+            continue
+        positive = False
+        with stream_file.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                event = json_depth.loads(line, max_depth=64)  # not-a-parameter: JSON parse safety bound
+                if _grok_has_fast_model(event):
+                    return False
+                if _grok_positive_tokens(event):
+                    positive = True
+        if positive:
+            return True
+    return False
+
+
 def _usage(ctx: HostContext, record: dict[str, Any], provider: str, start: datetime) -> bool:
+    if provider == "grok":  # not-a-parameter: fixed CTO provider discriminator
+        from lu_machinery.agent_runtime.adapters.grok_build import grok_session_dir, resolve_grok_home
+        from lu_machinery.review.model_catalog import fast_variant_refusal
+
+        if fast_variant_refusal("grok", record.get("observed_model_id")):
+            return False
+        session = record["session_id"]
+        path = (
+            Path(record["transcript_path"])
+            if record.get("transcript_path")
+            else grok_session_dir(resolve_grok_home(), ctx.cto.workspace, session) / "usage.json"
+        )
+        return _grok_usage(path, session, start)
     if (record.get("observed_context_used_tokens", 0) > 0
             and record.get("observed_context_used_at_epoch", 0) >= int(start.timestamp())):
         return True
@@ -401,7 +548,7 @@ def _status(ctx: HostContext) -> dict[str, Any]:
 
 
 def _report(ctx: HostContext, state: str, *, provider: str | None = None, session: str | None = None,
-            reason: str | None = None) -> None:
+            reason: str | None = None, stderr_message: str | None = None) -> None:
     previous = _status(ctx)
     data = {"state": state, "since": datetime.now(UTC).isoformat(), "session": session,
             "provider": provider or previous["provider"], "release": ctx.runtime.lu_machinery,
@@ -413,7 +560,7 @@ def _report(ctx: HostContext, state: str, *, provider: str | None = None, sessio
     except OSError:
         print("CTO_STATUS_UNAVAILABLE", file=sys.stderr, flush=True)
     if reason:
-        print(reason, file=sys.stderr, flush=True)
+        print(stderr_message or reason, file=sys.stderr, flush=True)
 
 
 def run(ctx: HostContext) -> None:
@@ -524,13 +671,14 @@ Related: docs/runbooks/session-supervisor.md, #2840.""",
             else:
                 run(ctx)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, Refused) else f"CTO_{args.verb.upper()}_FAILED"
+        reason = exc.code if isinstance(exc, Refused) else f"CTO_{args.verb.upper()}_FAILED"
+        rendered = str(exc) if isinstance(exc, Refused) else reason
         if isinstance(exc, RemoteSupervisorError):
-            reason = "CTO_MONITOR_UNAVAILABLE"
+            reason = rendered = "CTO_MONITOR_UNAVAILABLE"
         if isinstance(ctx, HostContext) and args.verb in {"run", "clear"} and reason != "CTO_SERVICE_REQUIRED":
-            _report(ctx, "down", reason=reason)
+            _report(ctx, "down", reason=reason, stderr_message=rendered)
         else:
-            print(reason, file=sys.stderr)
+            print(rendered, file=sys.stderr)
         return 3
     return 0
 
