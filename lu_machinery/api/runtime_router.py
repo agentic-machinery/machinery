@@ -689,20 +689,20 @@ def recent_runtime_records(*, limit: int = 50, ctx: MonitorContext | None = None
         if not isinstance(initiator, str) or not _RUNTIME_ATTRIBUTION_ID.fullmatch(initiator):
             initiator = "unknown"
         source_provenance = record.get("attribution_source")
-        if source_provenance not in _RUNTIME_ATTRIBUTION_SOURCES:
+        if not isinstance(source_provenance, str) or source_provenance not in _RUNTIME_ATTRIBUTION_SOURCES:
             source_provenance = "unknown"
         source_task_id = record.get("attribution_task_id")
         if not isinstance(source_task_id, str) or not _RUNTIME_ATTRIBUTION_ID.fullmatch(source_task_id):
             source_task_id = None
         failure_code = record.get("failure_code")
-        if failure_code not in _RUNTIME_FAILURE_CODES:
+        if not isinstance(failure_code, str) or failure_code not in _RUNTIME_FAILURE_CODES:
             outcome = record.get("outcome")
-            if outcome in {"timeout", "hard_timeout", "stalled"}:
+            if isinstance(outcome, str) and outcome in {"timeout", "hard_timeout", "stalled"}:
                 failure_code = "timeout"
             elif outcome == "rate_limited":
                 failure_code = "rate_limited"
             else:
-                failure_code = "unknown" if outcome not in {"ok", None} else None
+                failure_code = None if outcome is None or outcome == "ok" else "unknown"
         summaries.append({
             "ts": _isoformat_z(ts) if ts else record.get("ts"),
             "agent": record.get("agent"),
@@ -992,6 +992,8 @@ def _routing_refusal(record: Mapping[str, Any]) -> tuple[str | None, bool]:
     code = record.get("never_started_reason")
     if code is None:
         return None, False
+    if not isinstance(code, str):
+        return _ROUTING_REFUSAL_UNKNOWN, False
     pre_launch, contradiction = dispatch_admission.classify_never_started_refusal(record)
     if contradiction is not None or code not in _ROUTING_START_REFUSALS:
         return _ROUTING_REFUSAL_UNKNOWN, False
@@ -1000,7 +1002,7 @@ def _routing_refusal(record: Mapping[str, Any]) -> tuple[str | None, bool]:
     admitted = isinstance(snapshot, Mapping) and snapshot.get("admitted") is True
     if code in _ROUTING_PRE_LAUNCH_CODES and (not cli_record or (code == StartRefusal.CAPACITY.value and admitted)):
         return _ROUTING_REFUSAL_UNKNOWN, False
-    return cast(str, code), cli_record
+    return code, cli_record
 
 
 def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str | None) -> dict[str, Any]:
@@ -1473,8 +1475,10 @@ def _acp_classification(state: str | None) -> str:
 
 
 def _acp_synthesis_state(events: list[dict[str, Any]], current_state: str | None) -> str:
-    states = {event["state"] for event in events if event.get("state")}
-    event_types = {event["event_type"] for event in events if event.get("event_type")}
+    states = {state for event in events if isinstance((state := event.get("state")), str) and state}
+    event_types = {
+        event_type for event in events if isinstance((event_type := event.get("event_type")), str) and event_type
+    }
     if current_state == "FAILED":
         return "failed"
     if current_state in {"PARTIAL", "PARTIAL_COMPLETE", "CANCELLED"}:
@@ -1497,7 +1501,8 @@ def _acp_termination(events: list[dict[str, Any]], current_state: str | None) ->
         "DEADLINE_EXCEEDED": "deadline_exceeded",
     }
     for event in reversed(events):
-        reason = terminal_events.get(event.get("event_type"))
+        event_type = event.get("event_type")
+        reason = terminal_events.get(event_type) if isinstance(event_type, str) else None
         if reason:
             return reason
     if current_state == "CANCELLED":
@@ -1576,16 +1581,18 @@ def _acp_rounds_completed(
 ) -> int:
     lanes_by_round: dict[int, set[str]] = defaultdict(set)
     for event in events:
+        event_type = event.get("event_type")
         if (
-            event.get("event_type") not in _ACP_MESSAGE_EVENTS
+            not isinstance(event_type, str)
+            or event_type not in _ACP_MESSAGE_EVENTS
             or event.get("outcome") != "succeeded"
         ):
             continue
         round_number = event.get("round")
-        if not isinstance(round_number, int):
+        if isinstance(round_number, bool) or not isinstance(round_number, int):
             continue
         for lane in (event.get("sender"), event.get("recipient")):
-            if lane in participants:
+            if isinstance(lane, str) and lane in participants:
                 lanes_by_round[round_number].add(lane)
     completed = 0
     for round_number in sorted(lanes_by_round):
@@ -1605,20 +1612,23 @@ def _acp_summary(
     rounds_requested = _acp_int(row["rounds_requested"], minimum=1)
     if conversation_id is None or created_at is None or rounds_requested is None:
         return None
-    current_state = events[-1]["state"] if events else "CREATED"
+    raw_state = events[-1].get("state") if events else "CREATED"
+    current_state = raw_state if isinstance(raw_state, str) else None
     deadline_at = _acp_timestamp(row["deadline_at"])
     terminal = current_state in {"COMPLETE", "PARTIAL_COMPLETE", "FAILED", "CANCELLED"}
     deadline = _parse_iso_datetime(deadline_at)
     expired = not terminal and (deadline is None or datetime.now(UTC) > deadline)
-    stale_or_unhealthy = expired or current_state in {
+    stale_or_unhealthy = expired or current_state is None or current_state in {
         "PARTIAL", "PARTIAL_COMPLETE", "FAILED", "CANCELLED",
     }
-    updated_at = events[-1]["created_at"] if events else created_at
+    raw_updated = events[-1].get("created_at") if events else created_at
+    updated_at = raw_updated if isinstance(raw_updated, str) else created_at
     terminal_event = next(
         (
             event
             for event in reversed(events)
             if event.get("event_type") == "STATE"
+            and isinstance(event.get("state"), str)
             and event.get("state") in {"COMPLETE", "PARTIAL_COMPLETE", "FAILED", "CANCELLED"}
         ),
         None,
@@ -1980,7 +1990,7 @@ def _browser_header_access_refusal(
                 return "invalid_origin"
         else:
             scheme = request.scope.get("scheme")
-            if len(origins) != 1 or len(hosts) != 1 or scheme not in {"http", "https"}:
+            if len(origins) != 1 or len(hosts) != 1 or not isinstance(scheme, str) or scheme not in {"http", "https"}:
                 return "invalid_origin"
             if origins[0] != f"{scheme}://{hosts[0]}":
                 return "invalid_origin"
@@ -3143,7 +3153,11 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
         store_ok = True
         value, _, stored = await cache_read_swr(
             key, ROUTING_TTL_S, functools.partial(routing_decisions, ctx),
-            storable=lambda value: value.get("status") in {"ok", "partial"},
+            storable=lambda value: (
+                isinstance(value, Mapping)
+                and isinstance(value.get("status"), str)
+                and value.get("status") in {"ok", "partial"}
+            ),
         )
         return value, stored
 
@@ -3155,9 +3169,11 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
         last = cache_get_stored(key) if store_ok else None
         last_val = last[0] if last is not None and isinstance(last[0], dict) else None
         last_scanned = _routing_started(last_val.get("as_of")) if last_val is not None else None
+        last_status = last_val.get("status") if last_val is not None else None
         if (
             last_val is not None
-            and last_val.get("status") in {"ok", "partial"}
+            and isinstance(last_status, str)
+            and last_status in {"ok", "partial"}
             and last_scanned is not None
             and (datetime.now(UTC) - last_scanned).total_seconds() <= ROUTING_STALE_AFTER_S
         ):
@@ -3374,11 +3390,18 @@ def runtime_subscriptions():
     console reader retains its private diagnostic view.
     """
     payload = _public_subscriptions(subscriptions.subscriptions_snapshot())
-    readings = [account.get("reading", {}) for provider in payload["providers"] for account in provider["accounts"]
-                if not account.get("plan", {}).get("ended") and not account["watch_only"]]
+    readings = [
+        panel_values.mapping(account.get("reading"))
+        for provider in payload["providers"]
+        for account in provider["accounts"]
+        if not panel_values.mapping(account.get("plan")).get("ended") and not account["watch_only"]
+    ]
     # A fresh or stale row is a reading the panel can show. Unknown is a gap in
     # that row, not an empty panel, so it must not discard the other ages.
-    usable = [reading for reading in readings if reading.get("status") in {"fresh", "stale"}]
+    usable = [
+        reading for reading in readings
+        if isinstance(reading.get("status"), str) and reading.get("status") in {"fresh", "stale"}
+    ]
     ages = [reading["age_s"] for reading in usable if panel_values.number(reading.get("age_s")) is not None]
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         max(ages) if ages else None, payload.get("stale_after_s", subscriptions.STALE_AFTER_S),

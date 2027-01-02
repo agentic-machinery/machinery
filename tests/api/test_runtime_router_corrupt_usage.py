@@ -14,7 +14,7 @@ counter keyword.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -268,3 +268,70 @@ def test_agents_api_reports_unreadable(tmp_path: Path, monkeypatch: pytest.Monke
     data = response.json()
     assert isinstance(data["agents"], list)
     assert data["unreadable"] == ONE_UNREADABLE_LINE
+
+
+def test_recent_runtime_records_fails_closed_on_unhashable_list_and_object_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (LU001): unhashable JSON list/object values in usage record
+    ``attribution_source``, ``failure_code``, or ``outcome`` fields raise
+    ``TypeError`` in membership checks instead of failing closed while
+    preserving valid rows."""
+    usage_dir = _usage_api_dir(tmp_path)
+    now = datetime.now(UTC)
+    records = [
+        {
+            **_record("codex", "ok", day=now - timedelta(seconds=1)),
+            "attribution_source": ["explicit"],
+            "failure_code": ["timeout"],
+            "outcome": ["timeout"],
+        },
+        {
+            **_record("claude", "ok", day=now - timedelta(seconds=2)),
+            "attribution_source": {"source": "explicit"},
+            "failure_code": {"code": "timeout"},
+            "outcome": {"outcome": "ok"},
+        },
+        {
+            **_record("codex", "timeout", day=now - timedelta(seconds=3)),
+            "attribution_source": "explicit",
+            "failure_code": ["invalid"],
+        },
+        {
+            **_record("codex", "rate_limited", day=now - timedelta(seconds=4)),
+            "attribution_source": "session_env",
+            "failure_code": {"invalid": True},
+        },
+        {
+            **_record("codex", "ok", day=now - timedelta(seconds=5)),
+            "attribution_source": "explicit",
+            "failure_code": None,
+        },
+        {
+            **_record("codex", "error", day=now - timedelta(seconds=6)),
+            "attribution_source": "explicit",
+            "failure_code": "acp_turn_limit",
+        },
+        {
+            **_record("codex", "error", day=now - timedelta(seconds=7)),
+            "attribution_source": "explicit",
+            "failure_code": None,
+        },
+    ]
+    _today_file(usage_dir).write_bytes(b"".join(_line(rec) for rec in records))
+    monkeypatch.setattr(app.state, "ctx", _ctx_with_batch_state_dir(tmp_path))
+
+    data = runtime_router.recent_runtime_records(limit=20, ctx=app.state.ctx)
+
+    assert data["unreadable"] == {"files": 0, "lines": 0, "records": 0, "total": 0}
+    rows = data["records"]
+    assert len(rows) == len(records)
+    assert [(row["source_provenance"], row["failure_code"]) for row in rows] == [
+        ("unknown", "unknown"),
+        ("unknown", "unknown"),
+        ("explicit", "timeout"),
+        ("session_env", "rate_limited"),
+        ("explicit", None),
+        ("explicit", "acp_turn_limit"),
+        ("explicit", "unknown"),
+    ]
