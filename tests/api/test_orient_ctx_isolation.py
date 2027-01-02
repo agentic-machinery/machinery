@@ -6,7 +6,7 @@ import asyncio
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -319,6 +319,75 @@ def test_expired_product_snapshot_is_stale_during_refresh_however_old(monkeypatc
     finally:
         release.set()
         _join_refresh(ctx)
+
+
+@pytest.mark.parametrize("separator", ["\r\n", "\u2028"])
+def test_session_hint_stops_before_reading_large_body(monkeypatch, tmp_path, separator):
+    note = tmp_path / "note.md"
+    note.write_bytes((" \t\r\n\u0085  Synthetic heading  " + separator).encode() + b"body " * (1 << 19))
+    bytes_read = []
+    open_path = Path.open
+
+    @contextmanager
+    def track_read(path, *args, **kwargs):
+        with open_path(path, *args, **kwargs) as handle:
+            yield handle
+            bytes_read.append(handle.buffer.raw.tell())
+
+    monkeypatch.setattr(Path, "open", track_read)
+
+    assert api_main._first_non_empty_line(note) == "Synthetic heading"
+    assert 0 < sum(bytes_read) < note.stat().st_size // 8
+
+
+def test_session_hints_use_the_isolated_project_and_newest_ten_names(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    notes = project / "docs" / "session-state"
+    notes.mkdir(parents=True)
+    for day in range(1, 10):
+        (notes / f"day-{day:02d}.md").write_bytes(f"  Heading {day}  ".encode())
+    (notes / "day-10.md").touch()
+    (notes / "day-11.md").symlink_to("missing.md")
+    unreadable = notes / "day-12.md"
+    unreadable.touch()
+    (notes / "day-13.txt").touch()
+    open_path = Path.open
+
+    def deny_read(path, *args, **kwargs):
+        if path == unreadable:
+            raise PermissionError
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_read)
+
+    app = api_main.create_app(fixture_context(project), product=ProductContribution(), disable_background_loops=True)
+    with _local_client(app) as client:
+        response = client.get("/api/orient?sections=session_hints&fresh=true")
+    assert response.status_code == 200
+    assert response.json()["session_hints"] == [
+        {"file": f"docs/session-state/day-{day:02d}.md", "first_line": first_line}
+        for day, first_line in [
+            (12, ""), (11, ""), (10, ""),
+            (9, "Heading 9"), (8, "Heading 8"), (7, "Heading 7"), (6, "Heading 6"),
+            (5, "Heading 5"), (4, "Heading 4"), (3, "Heading 3"),
+        ]
+    ]
+
+    empty_app = api_main.create_app(
+        fixture_context(tmp_path / "empty"), product=ProductContribution(), disable_background_loops=True,
+    )
+    with _local_client(empty_app) as client:
+        response = client.get("/api/orient?sections=session_hints&fresh=true")
+    assert response.status_code == 200
+    assert response.json()["session_hints"] == []
+
+
+def test_session_hint_rejects_invalid_utf8_before_heading(tmp_path):
+    note = tmp_path / "note.md"
+    note.write_bytes(b" \r\n\xff\nSynthetic heading\n")
+
+    with pytest.raises(UnicodeDecodeError):
+        api_main._first_non_empty_line(note)
 
 
 def test_sparse_reader_gets_an_inline_section_at_once_and_fresh_still_collects_it(monkeypatch, tmp_path):

@@ -1515,14 +1515,22 @@ def _collect_health_orient_data(
 
 
 def _first_non_empty_line(path: Path) -> str:
+    fragments: list[str] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                return stripped
+        with path.open(encoding="utf-8") as note:
+            # Bound read-ahead even when a Unicode line break precedes a long
+            # body with no newlines. Keep fragments until a splitlines boundary.
+            while chunk := note.read(8192):
+                for line in chunk.splitlines(keepends=True):
+                    fragments.append(line)
+                    if line[-1] in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+                        stripped = "".join(fragments).strip()
+                        if stripped:
+                            return stripped
+                        fragments.clear()
     except OSError:
         return ""
-    return ""
+    return "".join(fragments).strip()
 
 
 def _collect_session_hints_orient_data(ctx: MonitorContext | None = None) -> list[dict]:
