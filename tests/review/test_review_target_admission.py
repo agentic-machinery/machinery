@@ -831,4 +831,98 @@ def test_red_team_malformed_routing_diagnostics_is_typed_refusal():
         )
 
 
+_KUBEDOJO_LESSON_PATHS = (
+    "src/content/docs/prerequisites/git-deep-dive/module-2-advanced-merging.md",
+    "docs/citation-seeds/prerequisites-git-deep-dive-module-2-advanced-merging.json",
+    "docs/content-upgrade/page-reviews.json",
+    "scripts/labs/proofs/gdd-2-advanced-merging.json",
+)
+
+
+def _kubedojo_facts(*, repository="kube-dojo/kube-dojo.github.io", changed_paths=_KUBEDOJO_LESSON_PATHS,
+                    task_id="kd-writer-1", model="gemini-4-neon-high", family="google"):
+    from lu_machinery.review.record_cf_verdict import CommitAttribution
+    from tests.review.record_support import SHA, facts_for
+
+    return dataclasses.replace(
+        facts_for({family}, changed_paths=changed_paths),
+        repository=repository,
+        commits=(
+            CommitAttribution(
+                SHA,
+                family,
+                "task-record" if task_id else "trailer-model",
+                task_id=task_id,
+                author_models=(model,),
+            ),
+        ),
+    )
+
+
+def test_red_team_same_model_kubedojo_lesson_admitted_for_different_worker():
+    """Defect class (#4300, AC-01): target admission refusing another worker of the same model on a
+    complete KubeDojo lesson page, or refusing it because outside-family reviewers are healthy."""
+    (target,) = resolve_and_admit(
+        ("agy",),
+        model="gemini-4-neon-high",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="medium",
+        review_mode="red_team",
+        review_task_id="kd-reviewer-2",
+        review_author_model="gemini-4-neon-high",
+        review_facts=_kubedojo_facts(),
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    assert (target.recipient, target.model) == ("agy", "gemini-4-neon-high")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"review_task_id": "kd-writer-1"}, "SELF_REVIEW_DETECTED"),
+        ({"review_facts": _kubedojo_facts(task_id=None)}, "AUTHOR_IDENTITY_UNRESOLVED"),
+        (
+            {"review_facts": _kubedojo_facts(changed_paths=()), "review_owned_paths": _KUBEDOJO_LESSON_PATHS},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"review_facts": _kubedojo_facts(changed_paths=(*_KUBEDOJO_LESSON_PATHS, "scripts/labs/run.py"))},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"review_facts": _kubedojo_facts(changed_paths=("src/content/docs/uk/k8s/pods.md",))},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        ({"language_lane": True}, "RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family"),
+        ({"research_track": "l2-uk-en"}, "RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family"),
+        (
+            {"review_facts": _kubedojo_facts(repository="agentic-machinery/machinery")},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+    ],
+)
+def test_red_team_same_model_kubedojo_lesson_admission_refusals(overrides, expected):
+    """Defect class (#4300, AC-02/AC-03): target admission failing to block the writer task, missing
+    author task identity, missing changed paths, code paths, Ukrainian content, or another repository."""
+    kwargs = dict(
+        model="gemini-4-neon-high",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="medium",
+        review_mode="red_team",
+        review_task_id="kd-reviewer-2",
+        review_author_model="gemini-4-neon-high",
+        review_facts=_kubedojo_facts(),
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    kwargs.update(overrides)
+    with pytest.raises(ReviewAdmissionRefused, match=expected):
+        resolve_and_admit(("agy",), **kwargs)
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

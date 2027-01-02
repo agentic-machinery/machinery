@@ -166,6 +166,7 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_family,
     resolve_reviewer,
     review_task_id_comparison_keys,
+    same_model_lesson_red_team_allowed,
 )
 from lu_machinery.review.role_resolution import invocation_provider, resolve_routing_reference
 from lu_machinery.review.security_paths import git_changed_paths, is_security_sensitive_change
@@ -2381,6 +2382,23 @@ def _verdict_already_posted(
     )
 
 
+def missing_same_model_author_task(facts: BranchReviewFacts, reviewer_models: Iterable[object]) -> bool:
+    """Whether any commit authored by a reviewer's model lacks an attributed author task id (#4300)."""
+    reviewer_ids = {resolved for model in reviewer_models if (resolved := resolve_catalog_model_id(model)) is not None}
+    if not reviewer_ids:
+        return False
+    reviewer_families = {resolve_family(model) for model in reviewer_ids} - {"unknown"}
+    return any(
+        commit.source != VERIFIED_APP_BOT
+        and not (commit.task_id or commit.record_task_id)
+        and (
+            any(resolve_catalog_model_id(model) in reviewer_ids for model in commit.author_models)
+            or (not commit.author_models and commit.family in reviewer_families)
+        )
+        for commit in facts.commits
+    )
+
+
 def _qualification_inputs(
     facts: BranchReviewFacts,
     *,
@@ -3045,7 +3063,7 @@ def _pr(repository: str, branch: str, number: int | None) -> dict[str, Any]:
     return checked
 
 
-def require_no_outside_rejection(comments: Any, sha: str) -> None:
+def require_no_outside_rejection(comments: Any, sha: str, *, login: str | None = None) -> None:
     """A red-team review cannot supersede recorded outside-family dissent (#10437)."""
     if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes)):
         raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
@@ -3055,6 +3073,16 @@ def require_no_outside_rejection(comments: Any, sha: str) -> None:
             raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         if MARKER_PREFIX not in body:
             continue
+        if login is not None:
+            association = item.get("author_association")
+            if (
+                _author_login(item, rest_only=True) != login
+                or not isinstance(association, str)
+                or association not in TRUSTED_ASSOCIATIONS
+            ):
+                continue
+            if item.get("created_at") != item.get("updated_at"):
+                raise RecordError("RED_TEAM_REFUSED: verdict marker data unavailable")
         # Older records may retain the reviewer's REQUEST_CHANGES spelling.
         normalized = body.replace("verdict=REQUEST_CHANGES ", "verdict=CHANGES_REQUESTED ").replace(
             "VERDICT: REQUEST_CHANGES\n", "VERDICT: CHANGES_REQUESTED\n"
@@ -4094,6 +4122,12 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                     or task.get("review_risk")
                     or task.get("type") == "review"
                 )
+                verdict_record = task.get("verdict_record")
+                pending_verdict = (
+                    task.get("status") == "done"
+                    and isinstance(verdict_record, dict)
+                    and verdict_record.get("state") == "pending"
+                )
                 if (
                     (review or prep_matches)
                     and (
@@ -4106,7 +4140,7 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                         )
                         or (prep_matches and task.get("repository") is None)
                     )
-                    and task.get("status") in {"spawning", "running", "queued"}
+                    and (task.get("status") in {"spawning", "running", "queued"} or (review and pending_verdict))
                     and task.get("review_mode", "cross_family") != "red_team"
                     and (
                         prep_matches
@@ -4124,6 +4158,10 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                         }
                     )
                 ):
+                    if pending_verdict:
+                        raise RecordError(
+                            "RED_TEAM_REFUSED: outside-family review verdict pending publication for this head"
+                        )
                     raise RecordError("RED_TEAM_REFUSED: outside-family review in flight for this head")
     except (OSError, ValueError, TypeError) as exc:
         raise RecordError("RED_TEAM_REFUSED: task ledger unavailable") from exc
@@ -6023,11 +6061,23 @@ def record(
         if reviewer_ids & author_ids:
             raise RecordError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if review_mode == "red_team":
+        if task.get("continued_from") or (
+            isinstance(task.get("options"), Mapping) and task["options"].get("continuation")
+        ):
+            raise RecordError("RED_TEAM_REFUSED: red-team review requires a fresh session, not a continued session")
+        allow_same_model = same_model_lesson_red_team_allowed(
+            _qualification_inputs(facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused),
+            require_changed_paths=True,
+        )
+        reviewer_models = (task.get("model"), task.get("resolved_model"), model)
+        if allow_same_model and missing_same_model_author_task(facts, reviewer_models):
+            raise RecordError("AUTHOR_IDENTITY_UNRESOLVED: same-model red-team review needs attributed author task identities")
         refusal = red_team_seat_refusal(
-            (task.get("model"), task.get("resolved_model"), model),
+            reviewer_models,
             author_models=facts.author_models,
             author_model=task.get("review_author_model"),
             author_task_models=facts.author_task_models,
+            allow_same_model=allow_same_model,
         )
         if refusal:
             raise RecordError(refusal)
@@ -6079,8 +6129,8 @@ def record(
     )
     posted = False
     with ExitStack() as locks:
-        if carried_from is not None:
-            # No review of this PR may start between the lineage check and the published approval.
+        if carried_from is not None or review_mode == "red_team":
+            # No review of this PR may start between the lineage/in-flight check and the published verdict.
             from lu_machinery.dispatcher.git import review_budget_lock
 
             locks.enter_context(review_budget_lock(repository, tasks_root=task_root))
@@ -6098,7 +6148,7 @@ def record(
 
         require_unclassified(comments, login, task=task_id, started=started)
         if review_mode == "red_team":
-            require_no_outside_rejection(comments, sha)
+            require_no_outside_rejection(comments, sha, login=login)
             require_no_outside_review_in_flight(task_root, repository, sha)
         if carried_from is not None:
             _require_approval_to_carry(
@@ -6139,16 +6189,15 @@ def record(
             if not isinstance(body, str):
                 raise RecordError("comment lookup partial")
             if MARKER_PREFIX in body:
+                if not (
+                    _author_login(item, rest_only=True) == login
+                    and item.get("author_association") in TRUSTED_ASSOCIATIONS
+                ):
+                    continue
                 marker = parse_marker(body)
                 if marker is None and f"sha={sha}" in body:
                     raise RecordError("unparseable marker on reviewed SHA")
-                if (
-                    marker
-                    and marker["sha"] == sha
-                    and marker["task"] == task_id
-                    and _author_login(item, rest_only=True) == login
-                    and item.get("author_association") in TRUSTED_ASSOCIATIONS
-                ):
+                if marker and marker["sha"] == sha and marker["task"] == task_id:
                     if (
                         marker["started"] != started
                         or marker["model"] != model
@@ -6318,10 +6367,22 @@ def record(
                 pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
+        reviewer_model_id = resolve_catalog_model_id(model)
+        author_model_ids = {
+            resolved
+            for item in facts.author_models
+            if (resolved := resolve_catalog_model_id(item)) is not None
+        }
+        same_model_red_team = (
+            review_mode == "red_team"
+            and reviewer_model_id is not None
+            and reviewer_model_id in author_model_ids
+        )
+        same_model_prefix = f"same_model={model} " if same_model_red_team else ""
         description = (
-            f"review_mode=red_team unknown_history={len(facts.unknown_history)} "
+            f"review_mode=red_team {same_model_prefix}unknown_history={len(facts.unknown_history)} "
             if facts.unknown_history
-            else ("review_mode=red_team " if review_mode == "red_team" else "")
+            else (f"review_mode=red_team {same_model_prefix}" if review_mode == "red_team" else "")
         ) + (
             f"VERDICT: {verdict} ({family}, sources={sources_count}) {task_id}"
             if ukrainian
@@ -6379,6 +6440,9 @@ def record(
         "status": status,
         "publication_marker": publication_marker,
     }
+    if same_model_red_team:
+        result["same_model"] = True
+        result["model"] = model
     if required_finding_ids:
         result["finding_outcome_commands"] = _finding_outcome_commands(task_id, number, required_finding_ids)
     if residuals:

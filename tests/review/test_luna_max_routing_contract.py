@@ -2001,6 +2001,157 @@ def test_catalog_author_exclusion_binds_in_red_team_and_low_tier():
                                          model=CURRENT_SOL, family="openai", low_tier=True)
 
 
+_KUBEDOJO_COMPLETE_LESSON_PATHS = (
+    "src/content/docs/prerequisites/git-deep-dive/module-2-advanced-merging.md",
+    "src/content/docs/k8s/pods.mdx",
+    "docs/citation-seeds/prerequisites-git-deep-dive-module-2-advanced-merging.json",
+    "docs/content-upgrade/page-reviews.json",
+    "docs/content-upgrade/reviews/2027-01-01-git-deep-dive-module-2-correction-editorial.md",
+    "scripts/labs/proofs/gdd-2-advanced-merging.json",
+)
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("candidate_name", "author_model"),
+    [
+        ("gemini-4-neon-high", "gemini-4-neon-high"),
+        ("openai_frontier", CURRENT_SOL),
+        (CURRENT_OPUS, CURRENT_OPUS),
+    ],
+)
+def test_kubedojo_complete_lesson_page_allows_same_model_red_team_and_keeps_short_scope_strict(
+    candidate_name, author_model
+):
+    """Defect class (#4300, AC-01): a complete KubeDojo lesson PR (page, daily data, citation seed,
+    content-upgrade records, lab proof) wrongly refused same-model red-team or blocked behind healthy
+    outside-family reviewers; or widening lesson_content_paths loosened short-rules scope checks."""
+    from lu_machinery.dispatcher.runtime_context import check_short_scope
+    from lu_machinery.dispatcher.store import RefusalError, RefusalReason
+    from lu_machinery.review.reviewer_resolver import RedTeamResolution
+
+    candidate = REVIEW_CANDIDATES[candidate_name]
+    snapshot = {"agy": "healthy", "claude": "healthy", "codex": "healthy"}
+    inputs = ResolverInputs(
+        author_model=author_model,
+        author_models=(author_model,),
+        author_task_models=(author_model,),
+        risk="medium",
+        review_profile="code",
+        repository="kube-dojo/kube-dojo.github.io",
+        changed_paths=_KUBEDOJO_COMPLETE_LESSON_PATHS,
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot=snapshot,
+    )
+    # Cross-family stays refused; red_team accepts the author's model.
+    assert evaluate_candidate(candidate, inputs, review_mode="cross_family").status != "eligible"
+    assert evaluate_candidate(candidate, inputs, review_mode="red_team").status == "eligible"
+
+    # Outside-family precedence does not exclude the author's model on an all-lesson KubeDojo PR.
+    resolution = resolve_reviewer(inputs, review_mode="red_team")
+    assert isinstance(resolution, RedTeamResolution)
+    assert resolution.review_mode == "red_team"
+    assert "does not attest cross-family review" in resolution.limitation
+    own_row = next(row for row in resolution.trace if row.name == candidate.name)
+    assert own_row.status in {"eligible", "selected"}
+    assert own_row.reason != "eligible outside-family reviewer takes precedence"
+
+    pinned = resolve_reviewer(
+        replace(inputs, pinned_candidate=candidate.name, pressure_override_reason="same-model lesson red-team"),
+        review_mode="red_team",
+    )
+    assert pinned.selected is not None
+    assert pinned.selected.concrete_model == candidate.concrete_model
+    assert pinned.review_mode == "red_team"
+
+    # C-10094 reader: Sol remains eligible to review a Google-authored complete KubeDojo lesson PR.
+    if author_model == "gemini-4-neon-high":
+        assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "eligible"
+
+    # runtime_context.check_short_scope reader: every widened lesson record/proof path is refused as SHORT_CONTENT.
+    for path in (
+        "docs/citation-seeds/example.json",
+        "docs/content-upgrade/page-reviews.json",
+        "docs/content-upgrade/reviews/2027-01-01-editorial.md",
+        "scripts/labs/proofs/gdd-2.json",
+    ):
+        with pytest.raises(RefusalError) as exc_info:
+            check_short_scope([path])
+        assert exc_info.value.refusal_reason == RefusalReason.SHORT_CONTENT
+
+    # Executable tools under docs/content-upgrade/ never match lesson_content_paths (so C-10093 still binds).
+    tool_inputs = replace(inputs, changed_paths=("docs/content-upgrade/tool.py",))
+    if author_model == "gemini-4-neon-high":
+        sol_on_tool = evaluate_candidate(OPENAI_FRONTIER, tool_inputs, review_mode="cross_family")
+        assert sol_on_tool.status == "excluded"
+        assert "C-10093" in str(sol_on_tool.reason)
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("repository", "paths", "review_profile", "language_lane"),
+    [
+        ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, "src/components/Quiz.astro"), "code", False),
+        ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, ".github/workflows/ci.yml"), "code", False),
+        ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, "scripts/labs/run.py"), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("scripts/labs/proofs/runner.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/citation-seeds/build.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/tool.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/reviews/run.sh",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/tool.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/helper.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/helper.js",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/Widget.astro",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, "src/data/daily/git-deep-dive-advanced-merging.ts"), "code", False),
+        ("kube-dojo/kube-dojo.github.io", (*_KUBEDOJO_COMPLETE_LESSON_PATHS, "src/data/daily/registry.ts"), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/withdrawn.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/day-1.json",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/tool.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/run.sh",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/packs.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/types.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/validator.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/scripts/tool.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/scripts/cka-module-2.1.ts",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/../../scripts/labs/run.py",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", (), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/uk/prerequisites/git-deep-dive/module-2-advanced-merging.md",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("scripts/labs/proofs/kb-1.2-kubectl-basics-uk.json",), "code", False),
+        ("kube-dojo/kube-dojo.github.io", _KUBEDOJO_COMPLETE_LESSON_PATHS, "code", True),
+        ("kube-dojo/kube-dojo.github.io", _KUBEDOJO_COMPLETE_LESSON_PATHS, "infra", False),
+        ("agentic-machinery/machinery", _KUBEDOJO_COMPLETE_LESSON_PATHS, "code", False),
+        ("learn-ukrainian/learn-ukrainian.github.io", _KUBEDOJO_COMPLETE_LESSON_PATHS, "code", False),
+        (None, _KUBEDOJO_COMPLETE_LESSON_PATHS, "code", False),
+    ],
+)
+def test_same_model_red_team_stays_refused_outside_kubedojo_english_lesson_paths(
+    repository, paths, review_profile, language_lane
+):
+    """Defect class (#4300, AC-03): same-model red-team leaking to a mixed code/workflow/tool/lab-runner
+    change, Ukrainian content, infra profile, missing paths, path traversal, or another repository."""
+    candidate = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    inputs = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        author_models=("gemini-4-neon-high",),
+        author_task_models=("gemini-4-neon-high",),
+        risk="medium",
+        review_profile=review_profile,
+        language_lane=language_lane,
+        repository=repository,
+        changed_paths=paths,
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+    )
+    result = evaluate_candidate(candidate, inputs, review_mode="red_team")
+    assert result.status == "excluded"
+    assert "reviewer model equals a branch author model" in str(result.reason)
+
+    # Outside-family precedence remains enforced on every non-lesson target.
+    resolution = resolve_reviewer(inputs, review_mode="red_team")
+    assert resolution.selected is not None
+    assert resolution.selected.family != "google"
+
+
 _AUTHORITY_DOWN = {
     "agy": "unhealthy",
     "agy:gemini:b": "unhealthy",

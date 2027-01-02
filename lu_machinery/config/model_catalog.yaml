@@ -156,11 +156,18 @@ review_scheduler:
       - recon
       - bounded_investigation
   automatic_near_cap_assignments: false
-  # C-10094: Sol keeps reviewing lesson content. A review whose every changed path matches its repository's
-  # globs here is lesson content, not code or infra, for the route author-family exclusions
-  # (excluded_author_families_by_profile). Keyed by GitHub owner/name; a mixed or unknown change stays code.
+  # C-10094: Sol keeps reviewing lesson content. Owner 2027-01-02 (#4300, kube-dojo #4964): a red-team review
+  # of an all-lesson change in a repository listed here may use another worker of the author's model. A review
+  # whose every changed path matches its repository's globs here is lesson content, not code or infra.
+  # Keyed by GitHub owner/name; a mixed or unknown change stays code.
   lesson_content_paths:
-    kube-dojo/kube-dojo.github.io: ["src/content/docs/**", "src/data/daily/**"]
+    kube-dojo/kube-dojo.github.io:
+      - "src/content/docs/**"
+      - "src/data/daily/**"
+      - "docs/citation-seeds/*.json"
+      - "docs/content-upgrade/*.json"
+      - "docs/content-upgrade/*.md"
+      - "scripts/labs/proofs/*.json"
   # Operator decisions 2026-10-02 (#9538), 2026-10-05 (#9769): a listed risk is
   # performed only by these models, on any catalogued review route (Opus 5.6
   # natively; no Claude model through Cursor, #10464). This is an eligibility gate: ladders, explicit

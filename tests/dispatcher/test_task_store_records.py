@@ -2027,3 +2027,674 @@ def test_reader_of_the_whole_store_does_not_hold_every_record(aged_store, reader
     finally:
         tracemalloc.stop()
     assert peak < size * records / 4
+
+
+_KUBEDOJO_REPO = "kube-dojo/kube-dojo.github.io"
+_KUBEDOJO_LESSON_PATHS = (
+    "src/content/docs/prerequisites/git-deep-dive/module-2-advanced-merging.md",
+    "docs/citation-seeds/prerequisites-git-deep-dive-module-2-advanced-merging.json",
+    "docs/content-upgrade/page-reviews.json",
+    "docs/content-upgrade/reviews/2027-01-01-git-deep-dive-module-2-correction-editorial.md",
+    "scripts/labs/proofs/gdd-2-advanced-merging.json",
+)
+
+
+def _record_kubedojo_setup(monkeypatch, tmp_path, synthetic_opsec, *, repository=_KUBEDOJO_REPO,
+                           changed_paths=_KUBEDOJO_LESSON_PATHS, author_task_id="kd-writer-1",
+                           reviewer_task_id="kd-reviewer-2", model="gemini-4-neon-high", family="google",
+                           extra_comments=()):
+    import dataclasses
+
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from tests.opsec_fixtures import synthetic_rules
+    from tests.review.record_support import APPROVAL_REPLY, BRANCH, SHA, facts_for, setup_record, write_task
+
+    (synthetic_opsec / "rules.json").write_text(json.dumps(synthetic_rules(
+        rule="3-absolute-path", level=3, pattern=r"(?<![<\w:])/[A-Za-z][^\s`'\"<>),;\]}|*]*",
+    )))
+
+    tasks, comments, _calls = setup_record(monkeypatch, tmp_path)
+    comments.extend(extra_comments)
+    catalog = {
+        **recorder.load_fleet_repos(),
+        "kube-dojo": FleetRepo("kube-dojo", _KUBEDOJO_REPO, "kube-dojo", "public-product"),
+        "machinery": FleetRepo("machinery", "agentic-machinery/machinery", "machinery", "public-infra"),
+    }
+    monkeypatch.setattr(recorder, "load_fleet_repos", lambda: catalog)
+    monkeypatch.setattr(recorder, "_pr_files_and_tier", lambda *_a, **_k: ([{"filename": p} for p in changed_paths], "medium"))
+    statuses: list[dict[str, object]] = []
+    monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
+
+    facts = dataclasses.replace(
+        facts_for({family}, changed_paths=changed_paths),
+        repository=repository,
+        commits=(
+            recorder.CommitAttribution(
+                SHA,
+                family,
+                "task-record" if author_task_id else "trailer-model",
+                task_id=author_task_id,
+                author_models=(model,),
+            ),
+        ),
+    )
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts)
+
+    prompt = tmp_path / "red-team-prompt.md"
+    prompt.write_text("Run an adversarial red-team review of this KubeDojo lesson page.\n", encoding="utf-8")
+    prompt_sha = hashlib.sha256(prompt.read_bytes()).hexdigest()
+    write_task(
+        tasks,
+        task_id=reviewer_task_id,
+        reply=APPROVAL_REPLY,
+        repository=repository,
+        agent="agy",
+        model=model,
+        resolved_model=model,
+        review_mode="red_team",
+        review_profile="code",
+        review_risk="medium",
+        review_author_model=model,
+        review_branch=BRANCH,
+        prompt_sha256=prompt_sha,
+        claude_account="a",
+        schema_version=2,
+        pr=42,
+    )
+    return tasks, comments, statuses, prompt, SHA
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
+    monkeypatch, tmp_path, synthetic_opsec
+):
+    """Defect class (#4300, AC-01/AC-04): recorder refusing a same-model red-team approval on a complete
+    KubeDojo lesson page from another worker, or mislabelling it as cross-family."""
+    from lu_machinery.orchestration import integration_sweep as sweep
+
+    tasks, comments, statuses, prompt, sha = _record_kubedojo_setup(monkeypatch, tmp_path, synthetic_opsec)
+    # Untrusted commenters forging a CHANGES_REQUESTED marker or a malformed marker on sha must be ignored.
+    from tests.review.record_support import recorded_verdict
+
+    forged = {
+        **recorded_verdict(sha, "CHANGES_REQUESTED", task_id="forged-opus", mode="cross_family"),
+        "user": {"login": "untrusted-outsider"},
+        "author_association": "NONE",
+    }
+    malformed_untrusted = {
+        "id": 9901,
+        "body": f"<!-- cf-verdict v1 sha={sha} broken -->",
+        "user": {"login": "untrusted-outsider"},
+        "author_association": "NONE",
+        "created_at": "2027-01-01T00:00:00Z",
+        "updated_at": "2027-01-01T00:00:00Z",
+    }
+    comments.extend([forged, malformed_untrusted])
+    result = recorder.record(
+        "kd-reviewer-2",
+        pr_number=42,
+        task_root=tasks,
+        lock_root=tmp_path / "locks",
+        review_mode="red_team",
+        red_team_prompt=prompt,
+    )
+    assert result["review_mode"] == "red_team"
+    assert result["same_model"] is True
+    assert result["model"] == "gemini-4-neon-high"
+    assert result["task"] == "kd-reviewer-2"
+    assert result["verdict"] == "APPROVED"
+
+    assert len(comments) == 3
+    body = comments[-1]["body"]
+    assert body.startswith("### Adversarial red-team review\nReview mode: red_team\n")
+    assert "Reviewer model: gemini-4-neon-high\n" in body
+    assert "Authored by: gemini-4-neon-high\n" in body
+    assert "Task id: kd-reviewer-2\n" in body
+    assert "cross-family" not in body.casefold()
+    marker = sweep.parse_marker(body)
+    assert marker is not None
+    assert marker["review_mode"] == "red_team"
+    assert marker["model"] == "gemini-4-neon-high"
+    assert marker["task"] == "kd-reviewer-2"
+    assert sweep.lookup_verdict(comments, sha, "fleet").state == "APPROVED"
+
+    assert len(statuses) == 1
+    assert statuses[0]["state"] == "success"
+    description = str(statuses[0]["description"])
+    assert description.startswith("review_mode=red_team same_model=gemini-4-neon-high ")
+    assert "kd-reviewer-2" in description
+    assert "cross-family" not in description.casefold()
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_record_red_team_holds_review_budget_lock_across_in_flight_scan_and_post(
+    monkeypatch, tmp_path, synthetic_opsec
+):
+    """Defect class (#4300, AC-05): red-team publication racing with concurrent outside-review dispatch
+    because review_budget_lock was not held from require_no_outside_review_in_flight through _post_verdict."""
+    import contextlib
+
+    tasks, _comments, _statuses, prompt, _sha = _record_kubedojo_setup(monkeypatch, tmp_path, synthetic_opsec)
+    events: list[str] = []
+    held = [False]
+
+    @contextlib.contextmanager
+    def fake_budget_lock(repository, *, tasks_root=None):
+        events.append("lock-enter")
+        held[0] = True
+        try:
+            yield
+        finally:
+            held[0] = False
+            events.append("lock-exit")
+
+    real_in_flight = recorder.require_no_outside_review_in_flight
+    real_post = recorder._post_verdict
+
+    def checked_in_flight(*args, **kwargs):
+        assert held[0], "review_budget_lock must be held during in-flight outside review scan"
+        events.append("scan")
+        return real_in_flight(*args, **kwargs)
+
+    def checked_post(*args, **kwargs):
+        assert held[0], "review_budget_lock must remain held during verdict publication"
+        events.append("post")
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(git, "review_budget_lock", fake_budget_lock)
+    monkeypatch.setattr(recorder, "require_no_outside_review_in_flight", checked_in_flight)
+    monkeypatch.setattr(recorder, "_post_verdict", checked_post)
+
+    recorder.record(
+        "kd-reviewer-2",
+        pr_number=42,
+        task_root=tasks,
+        lock_root=tmp_path / "locks",
+        review_mode="red_team",
+        red_team_prompt=prompt,
+    )
+    assert events == ["lock-enter", "scan", "post", "lock-exit"]
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("setup_overrides", "expected"),
+    [
+        ({"reviewer_task_id": "kd-writer-1"}, "SELF_REVIEW_DETECTED"),
+        ({"author_task_id": None}, "AUTHOR_IDENTITY_UNRESOLVED"),
+        ({"changed_paths": ()}, "RED_TEAM_REFUSED: reviewer model equals a branch author model"),
+        (
+            {"changed_paths": (*_KUBEDOJO_LESSON_PATHS, "scripts/labs/run.py")},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": (*_KUBEDOJO_LESSON_PATHS, "src/data/daily/git-deep-dive-advanced-merging.ts")},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": ("src/data/daily/packs.ts",)},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": ("src/data/daily/types.ts",)},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": ("src/content/docs/uk/prerequisites/git-deep-dive/module-2-advanced-merging.md",)},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"repository": "agentic-machinery/machinery"},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+    ],
+)
+def test_record_same_model_kubedojo_lesson_red_team_refuses_self_and_scope_boundaries(
+    monkeypatch, tmp_path, synthetic_opsec, setup_overrides, expected
+):
+    """Defect class (#4300, AC-02/AC-03): recorder failing to block the writer itself, unattributed
+    commits, empty diffs, mixed code paths, Ukrainian paths, or another repository."""
+    tasks, comments, statuses, prompt, _sha = _record_kubedojo_setup(
+        monkeypatch, tmp_path, synthetic_opsec, **setup_overrides,
+    )
+    reviewer_id = setup_overrides.get("reviewer_task_id", "kd-reviewer-2")
+    with pytest.raises(recorder.RecordError, match=expected):
+        recorder.record(
+            reviewer_id,
+            pr_number=42,
+            task_root=tasks,
+            lock_root=tmp_path / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt,
+        )
+    assert comments == []
+    assert statuses == []
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_record_same_model_kubedojo_lesson_red_team_blocked_by_outside_rejection_and_in_flight(
+    monkeypatch, tmp_path, synthetic_opsec
+):
+    """Defect class (#4300, AC-05): same-model red-team approval bypassing an outside-family rejection or
+    an in-flight outside-family review of the same head."""
+    from tests.review.record_support import SHA, recorded_verdict, write_task
+
+    rejected = recorded_verdict(SHA, "CHANGES_REQUESTED", task_id="outside-opus", mode="cross_family")
+    tasks_rej, comments_rej, statuses_rej, prompt_rej, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "rej", synthetic_opsec, extra_comments=(rejected,),
+    )
+    with pytest.raises(recorder.RecordError, match="outside-family rejection exists for this head"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_rej,
+            lock_root=tmp_path / "rej" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_rej,
+        )
+    assert len(comments_rej) == 1
+    assert statuses_rej == []
+
+    tasks_live, comments_live, statuses_live, prompt_live, sha = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "live", synthetic_opsec,
+    )
+    write_task(
+        tasks_live,
+        task_id="outside-in-flight",
+        repository=_KUBEDOJO_REPO,
+        agent="claude",
+        model="claude-opus-5-6",
+        status="running",
+        review_mode="cross_family",
+        pinned_head=sha,
+        pr=42,
+        schema_version=2,
+    )
+    with pytest.raises(recorder.RecordError, match="outside-family review in flight for this head"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_live,
+            lock_root=tmp_path / "live" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_live,
+        )
+    assert comments_live == []
+    assert statuses_live == []
+
+    # Trusted malformed marker on reviewed SHA still refuses (fail closed on damaged trusted evidence).
+    malformed_trusted = {
+        "id": 9902,
+        "body": f"<!-- cf-verdict v1 sha={SHA} broken -->",
+        "user": {"login": "fleet"},
+        "author_association": "OWNER",
+        "created_at": "2027-01-01T00:00:00Z",
+        "updated_at": "2027-01-01T00:00:00Z",
+    }
+    tasks_bad, comments_bad, statuses_bad, prompt_bad, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "bad-marker", synthetic_opsec, extra_comments=(malformed_trusted,),
+    )
+    with pytest.raises(recorder.RecordError, match="verdict marker data unavailable"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_bad,
+            lock_root=tmp_path / "bad-marker" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_bad,
+        )
+    assert len(comments_bad) == 1
+    assert statuses_bad == []
+
+    # Same fail-closed check on the duplicate-verdict scan in cross_family mode (trusted malformed refuses, untrusted ignored).
+    tasks_cf_bad, comments_cf_bad, statuses_cf_bad, _prompt_cf, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "cf-bad-marker", synthetic_opsec, extra_comments=(malformed_trusted,),
+    )
+    cf_rec_path = tasks_cf_bad / "kd-reviewer-2.json"
+    cf_rec = json.loads(cf_rec_path.read_text(encoding="utf-8"))
+    cf_rec.update(agent="claude", model="claude-opus-5-6", resolved_model="claude-opus-5-6", review_mode="cross_family")
+    cf_rec_path.write_text(json.dumps(cf_rec), encoding="utf-8")
+    with pytest.raises(recorder.RecordError, match="unparseable marker on reviewed SHA"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_cf_bad,
+            lock_root=tmp_path / "cf-bad-marker" / "locks",
+        )
+    assert len(comments_cf_bad) == 1
+    assert statuses_cf_bad == []
+
+    # Finished outside review awaiting verdict publication (status=done, verdict_record.state=pending) still blocks.
+    tasks_pend, comments_pend, statuses_pend, prompt_pend, sha_pend = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "pending-settle", synthetic_opsec,
+    )
+    write_task(
+        tasks_pend,
+        task_id="outside-settling",
+        repository=_KUBEDOJO_REPO,
+        agent="claude",
+        model="claude-opus-5-6",
+        status="done",
+        review_mode="cross_family",
+        pinned_head=sha_pend,
+        pr=42,
+        schema_version=2,
+        verdict_record={"state": "pending"},
+    )
+    with pytest.raises(recorder.RecordError, match="outside-family review verdict pending publication for this head"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_pend,
+            lock_root=tmp_path / "pending-settle" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_pend,
+        )
+    assert comments_pend == []
+    assert statuses_pend == []
+    # Once the outside review's verdict settlement is no longer pending (e.g. recorded and approved), it does not block.
+    settling_path = tasks_pend / "outside-settling.json"
+    settling_data = json.loads(settling_path.read_text(encoding="utf-8"))
+    settling_data["verdict_record"] = {"state": "recorded"}
+    settling_path.write_text(json.dumps(settling_data), encoding="utf-8")
+    settled_result = recorder.record(
+        "kd-reviewer-2",
+        pr_number=42,
+        task_root=tasks_pend,
+        lock_root=tmp_path / "pending-settle" / "locks",
+        review_mode="red_team",
+        red_team_prompt=prompt_pend,
+    )
+    assert settled_result["verdict"] == "APPROVED"
+
+    # Resumed/continued sessions stay refused under the fresh-session red-team rule.
+    tasks_cont, comments_cont, statuses_cont, prompt_cont, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "cont", synthetic_opsec,
+    )
+    rec_path = tasks_cont / "kd-reviewer-2.json"
+    rec_data = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_data["continued_from"] = {"task_id": "kd-reviewer-1", "run_nonce": "a" * 32, "id": "sess-1"}
+    rec_path.write_text(json.dumps(rec_data), encoding="utf-8")
+    with pytest.raises(recorder.RecordError, match="requires a fresh session"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_cont,
+            lock_root=tmp_path / "cont" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_cont,
+        )
+    assert comments_cont == []
+    assert statuses_cont == []
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_boundaries(monkeypatch, tmp_path):
+    """Defect class (#4300, AC-01/AC-02/AC-03/AC-05): dispatcher checks refusing a valid same-model
+    KubeDojo lesson red-team review at launch, or admitting self-review, mixed code, Ukrainian content,
+    another repository, or an outside-blocked head."""
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.dispatcher.store import RefusalError
+    from tests.review.record_support import recorded_verdict
+
+    # check_review_family allows known same-model in red_team mode (branch facts bind next) and keeps cross_family refused.
+    checks.check_review_family("gemini-4-neon-high", "gemini-4-neon-high", review_mode="red_team")
+    with pytest.raises(RefusalError, match="known, different"):
+        checks.check_review_family("gemini-4-neon-high", "gemini-4-neon-high")
+    with pytest.raises(RefusalError, match="known, different"):
+        checks.check_review_family("unknown-model", "gemini-4-neon-high", review_mode="red_team")
+
+    def build_repo(name: str, files: dict[str, str], *, trailer: str = "agy/kd-writer-1",
+                   repo_slug: str = _KUBEDOJO_REPO) -> tuple[Path, str, Path]:
+        root = tmp_path / name
+        repo, origin, tasks = root / "repo", root / "origin.git", root / "tasks"
+        repo.mkdir(parents=True)
+        tasks.mkdir(parents=True)
+        (tasks / "kd-writer-1.json").write_text(json.dumps({
+            "task_id": "kd-writer-1",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "repository": repo_slug,
+            "status": "done",
+        }))
+        run_git(repo, "init", "-q", "-b", "main")
+        run_git(repo, "config", "user.email", "test@example.invalid")
+        run_git(repo, "config", "user.name", "Test")
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        run_git(repo, "add", "README.md")
+        run_git(repo, "commit", "-q", "-m", "base")
+        run_git(repo, "clone", "-q", "--bare", str(repo), str(origin))
+        run_git(repo, "remote", "add", "origin", str(origin))
+        run_git(repo, "fetch", "-q", "origin")
+        for rel, content in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        run_git(repo, "add", ".")
+        run_git(repo, "commit", "-q", "-m", f"lesson\n\nX-Agent: {trailer}")
+        head = run_git(repo, "rev-parse", "HEAD").strip()
+        return repo, head, tasks
+
+    lesson_files = {path: "content\n" for path in _KUBEDOJO_LESSON_PATHS}
+    repo, head, tasks = build_repo("ok", lesson_files)
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(recorder, "default_branch_review_base", lambda r, h: (
+        run_git(r, "rev-parse", "origin/main").strip(),
+        run_git(r, "rev-parse", "origin/main").strip(),
+    ))
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+
+    def make_args(**overrides):
+        base = dict(
+            agent="agy",
+            model="gemini-4-neon-high",
+            task_id="kd-reviewer-2",
+            branch="agy/kd-lesson",
+            pr=5207,
+            risk="medium",
+            review_profile="code",
+            review_mode="red_team",
+            review_author_model="gemini-4-neon-high",
+            require_review_verdict=True,
+            language_lane=None,
+            research_track=None,
+            owned_path=[],
+            subject_seat=[],
+            subject_family=[],
+            required_capability=[],
+            trial_role=None,
+            review_attempt=None,
+            claude_account=None,
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    kd_repo = {"key": "kube-dojo", "github": _KUBEDOJO_REPO}
+    # Untrusted commenter forging a CHANGES_REQUESTED marker does not block dispatch.
+    forged_rejection = {
+        **recorded_verdict(head, "CHANGES_REQUESTED", task_id="forged-opus"),
+        "user": {"login": "untrusted-outsider"},
+        "author_association": "NONE",
+    }
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [forged_rejection])
+    assert checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high") == "kd-writer-1"
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+
+    # Continued/resumed session is refused at dispatch.
+    with pytest.raises(RefusalError, match="requires a fresh session"):
+        checks.check_branch_author_families(
+            make_args(continuation='{"task_id": "kd-reviewer-1"}'), repo, kd_repo, head, "gemini-4-neon-high",
+        )
+
+    # AC-02: writer task itself is refused.
+    with pytest.raises(RefusalError, match="SELF_REVIEW_DETECTED"):
+        checks.check_branch_author_families(
+            make_args(task_id="kd-writer-1"), repo, kd_repo, head, "gemini-4-neon-high",
+        )
+
+    # AC-03: another repository, language lane, mixed code path, Ukrainian path.
+    other_repo, other_head, other_tasks = build_repo(
+        "other-repo", lesson_files, repo_slug="agentic-machinery/machinery",
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: other_tasks)
+    with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+        checks.check_branch_author_families(
+            make_args(), other_repo, {"key": "machinery", "github": "agentic-machinery/machinery"},
+            other_head, "gemini-4-neon-high",
+        )
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    with pytest.raises(RefusalError, match="Ukrainian-language reviews stay cross-family"):
+        checks.check_branch_author_families(
+            make_args(language_lane="uk"), repo, kd_repo, head, "gemini-4-neon-high",
+        )
+    mixed_repo, mixed_head, mixed_tasks = build_repo("mixed", {**lesson_files, "scripts/labs/run.py": "print(1)\n"})
+    monkeypatch.setattr(store, "tasks_dir", lambda: mixed_tasks)
+    with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+        checks.check_branch_author_families(make_args(), mixed_repo, kd_repo, mixed_head, "gemini-4-neon-high")
+
+    uk_repo, uk_head, uk_tasks = build_repo("uk", {"src/content/docs/uk/k8s/pods.md": "укр\n"})
+    monkeypatch.setattr(store, "tasks_dir", lambda: uk_tasks)
+    with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+        checks.check_branch_author_families(make_args(), uk_repo, kd_repo, uk_head, "gemini-4-neon-high")
+
+    # AC-05: outside rejection or outside review in flight blocks launch.
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(
+        recorder.GitHubAdapter,
+        "comments",
+        lambda self, _repo, _pr: [recorded_verdict(head, "CHANGES_REQUESTED", task_id="outside-opus")],
+    )
+    with pytest.raises(RefusalError, match="outside-family rejection exists for this head"):
+        checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high")
+
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+    (tasks / "outside-live.json").write_text(json.dumps({
+        "task_id": "outside-live",
+        "repository": _KUBEDOJO_REPO,
+        "agent": "claude",
+        "model": "claude-opus-5-6",
+        "status": "running",
+        "review_mode": "cross_family",
+        "pinned_head": head,
+        "pr": 5207,
+    }))
+    with pytest.raises(RefusalError, match="outside-family review in flight for this head"):
+        checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high")
+    # check_review_budget (invoked under review_budget_lock right before launch) rechecks in-flight outside reviews.
+    monkeypatch.setattr(recorder, "dispatch_budget_check", lambda *a, **k: None)
+    with pytest.raises(RefusalError, match="outside-family review in flight for this head"):
+        checks.check_review_budget(make_args(), kd_repo, head)
+    # Finished outside review awaiting verdict publication (status=done, verdict_record.state=pending) also blocks.
+    (tasks / "outside-live.json").write_text(json.dumps({
+        "task_id": "outside-live",
+        "repository": _KUBEDOJO_REPO,
+        "agent": "claude",
+        "model": "claude-opus-5-6",
+        "status": "done",
+        "review_mode": "cross_family",
+        "pinned_head": head,
+        "pr": 5207,
+        "verdict_record": {"state": "pending"},
+    }))
+    with pytest.raises(RefusalError, match="outside-family review verdict pending publication for this head"):
+        checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high")
+    with pytest.raises(RefusalError, match="outside-family review verdict pending publication for this head"):
+        checks.check_review_budget(make_args(), kd_repo, head)
+    (tasks / "outside-live.json").write_text(json.dumps({
+        "task_id": "outside-live",
+        "repository": _KUBEDOJO_REPO,
+        "agent": "claude",
+        "model": "claude-opus-5-6",
+        "status": "done",
+        "review_mode": "cross_family",
+        "pinned_head": head,
+        "pr": 5207,
+        "verdict_record": {"state": "recorded"},
+    }))
+    # Settlement handoff: once outside-live transitions pending -> recorded after posting CHANGES_REQUESTED,
+    # check_review_budget (under review_budget_lock) checks ledger first, then refreshes PR comments and blocks.
+    check_order: list[str] = []
+    real_in_flight = recorder.require_no_outside_review_in_flight
+    monkeypatch.setattr(
+        recorder,
+        "require_no_outside_review_in_flight",
+        lambda *a, **k: (check_order.append("ledger"), real_in_flight(*a, **k))[1],
+    )
+    monkeypatch.setattr(
+        recorder.GitHubAdapter,
+        "comments",
+        lambda self, _repo, _pr: (
+            check_order.append("comments"),
+            [recorded_verdict(head, "CHANGES_REQUESTED", task_id="outside-live")],
+        )[1],
+    )
+    with pytest.raises(RefusalError, match="outside-family rejection exists for this head"):
+        checks.check_review_budget(make_args(), kd_repo, head)
+    assert check_order == ["ledger", "comments"]
+
+    # When the settled outside review approved (no rejection comment), check_review_budget admits.
+    monkeypatch.setattr(recorder, "require_no_outside_review_in_flight", real_in_flight)
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+    checks.check_review_budget(make_args(), kd_repo, head)
+    (tasks / "outside-live.json").unlink()
+    checks.check_review_budget(make_args(), kd_repo, head)
+
+    # Lesson page plus one .ts file stays refused at dispatch.
+    ts_repo, ts_head, ts_tasks = build_repo(
+        "lesson-plus-ts", {**lesson_files, "src/data/daily/git-deep-dive-advanced-merging.ts": "export const X = 1;\n"},
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: ts_tasks)
+    with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+        checks.check_branch_author_families(make_args(), ts_repo, kd_repo, ts_head, "gemini-4-neon-high")
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+
+    # AC-05 (branch-only dispatch): resolves the open PR, verifies head, and blocks on recorded outside rejection.
+    monkeypatch.setattr(recorder, "_open_pr_number", lambda _active, _branch: 5207)
+    monkeypatch.setattr(recorder, "_pr", lambda _active, _branch, _num: {"headRefName": "agy/kd-lesson", "headRefOid": head})
+    monkeypatch.setattr(
+        recorder.GitHubAdapter,
+        "comments",
+        lambda self, _repo, _pr: [recorded_verdict(head, "CHANGES_REQUESTED", task_id="outside-opus")],
+    )
+    with pytest.raises(RefusalError, match="outside-family rejection exists for this head"):
+        checks.check_branch_author_families(make_args(pr=None), repo, kd_repo, head, "gemini-4-neon-high")
+
+    # AC-03 (same-family outside lesson): Opus red-teaming a Sonnet code PR in an unlisted repo stays refused.
+    sonnet_repo, sonnet_head, sonnet_tasks = build_repo(
+        "sonnet-code", {"lu_machinery/example.py": "x = 1\n"}, trailer="claude/claude-sonnet-5-6",
+        repo_slug="agentic-machinery/machinery",
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: sonnet_tasks)
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+    with pytest.raises(RefusalError, match="known, different"):
+        checks.check_branch_author_families(
+            make_args(
+                agent="claude",
+                model="claude-opus-5-6",
+                review_author_model="claude-sonnet-5-6",
+                task_id="opus-rev",
+            ),
+            sonnet_repo,
+            {"key": "machinery", "github": "agentic-machinery/machinery"},
+            sonnet_head,
+            "claude-opus-5-6",
+        )
+    from lu_machinery.fleet import credit_lane
+
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda: {"codex": "healthy", "claude": "healthy", "agy": "healthy"})
+    with pytest.raises(RefusalError, match="eligible outside-family reviewer takes precedence"):
+        checks.check_branch_author_families(
+            make_args(
+                agent="claude",
+                model="claude-opus-5-6",
+                review_author_model=None,
+                task_id="opus-rev",
+            ),
+            sonnet_repo,
+            {"key": "machinery", "github": "agentic-machinery/machinery"},
+            sonnet_head,
+            "claude-opus-5-6",
+        )

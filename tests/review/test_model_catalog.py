@@ -1232,6 +1232,11 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 model = live["seats"][seat]["model_id"]
                 assert "opencode_api" not in expected["models"][model]
                 expected["models"][model]["opencode_api"] = live["models"][model]["opencode_api"]
+            # #4300 widens KubeDojo's lesson_content_paths with lesson records and lab proofs.
+            assert expected["review_scheduler"]["lesson_content_paths"] == {
+                "kube-dojo/kube-dojo.github.io": ["src/content/docs/**", "src/data/daily/**"],
+            }
+            expected["review_scheduler"]["lesson_content_paths"] = live["review_scheduler"]["lesson_content_paths"]
         assert value == expected, f"current surface differs: {surface}"
 
 
