@@ -3400,9 +3400,11 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
     )
 
     manifest = "registry/lexicon/atlas-runtime-release.json"
+    split_manifest = "registry/projects/open_model_data/splits/ua_gec_split_manifest_v1.json"
     fingerprint = "site/src/data/lexicon-manifest.fingerprint.json"
     assert frozenset({
         manifest,
+        split_manifest,
         fingerprint,
         "registry/artifacts/classification-v1.meta.json",
         "curriculum/l2-uk-en/curriculum_manifest.sha256.json",
@@ -3413,10 +3415,17 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
     }) == METADATA_ONLY_RELEASE_MANIFESTS
     payload = "curriculum/l2-uk-en/a2/liudyna-i-stosunky.mdx"
     lookalike = "registry/lexicon/atlas-runtime-release.jsonl"
+    split_neighbour = "registry/projects/open_model_data/splits/v4_work_grouping_split_config_v1.json"
     code = "scripts/deploy/prepare_atlas_runtime_release.py"
     assert changes_learner_content([manifest], repository="learn-ukrainian/learn-ukrainian.github.io") is False
+    assert changes_learner_content([split_manifest], repository="learn-ukrainian/learn-ukrainian.github.io") is False
+    assert changes_learner_content([split_manifest, code], repository="learn-ukrainian/learn-ukrainian.github.io") is False
+    assert changes_learner_content([split_neighbour], repository="learn-ukrainian/learn-ukrainian.github.io") is True
+    assert changes_learner_content([split_manifest, split_neighbour], repository="learn-ukrainian/learn-ukrainian.github.io") is True
     decision = decide_auto_deploy([manifest])
     assert decision.deploy is False and decision.reason == "content_drift"
+    split_decision = decide_auto_deploy([split_manifest])
+    assert split_decision.deploy is False and split_decision.reason == "content_drift"
 
     reference = _behavior_receipt_reference(tmp_path, receipt_updates={"review_profile": "infra"})
     ledger = _add(
@@ -3438,13 +3447,22 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
         ([manifest], False),
         ([manifest, code], False),
         ([manifest], True),
+        ([split_manifest], False),
+        ([split_manifest, code], False),
+        ([split_manifest], True),
     ):
         result = evaluated(paths, local=local)
         blockers = " ".join(result["hard_blockers"])
         assert "behavior_proof" in result["valid_evidence"]["AC-IMPL"], blockers
         assert "learner-content change requires a ukrainian behavior-proof receipt" not in blockers
 
-    for paths in ([manifest, payload], [lookalike], [manifest, lookalike]):
+    for paths in (
+        [manifest, payload],
+        [lookalike],
+        [manifest, lookalike],
+        [split_neighbour],
+        [split_manifest, split_neighbour],
+    ):
         result = evaluated(paths)
         blockers = " ".join(result["hard_blockers"])
         assert "learner-content change requires a ukrainian behavior-proof receipt" in blockers
