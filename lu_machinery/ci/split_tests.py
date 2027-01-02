@@ -55,6 +55,7 @@ import zlib
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -377,30 +378,40 @@ def growth_report(progress: Path, weights: dict[str, float], now: float, limit: 
     """
     observed: dict[str, float] = defaultdict(float)
     running: dict[str, float] = {}
-    for line in progress.read_text(encoding="utf-8").splitlines():
+    with progress.open(encoding="utf-8") as stream:
+        # Preserve splitlines() separators without splitting the whole file.
+        event_lines = chain.from_iterable(map(str.splitlines, stream))
         try:
-            entry = json_depth.loads(line, max_depth=2)
-        except ValueError:  # the kill can cut the last line short
-            continue
-        if (
-            not isinstance(entry, list)
-            or len(entry) != 3
-            or not isinstance(entry[0], str)
-            or not isinstance(entry[1], str)
-            or not isinstance(entry[2], (int, float))
-            or isinstance(entry[2], bool)
-            or not math.isfinite(entry[2])
-        ):
-            raise ValueError("invalid progress event")
-        nodeid, phase, seconds = entry
-        if phase == "start":
-            running[nodeid] = seconds
-            continue
-        observed[nodeid.split("::", 1)[0]] += seconds
-        if phase == "teardown":
-            running.pop(nodeid, None)
-        elif nodeid in running:
-            running[nodeid] += seconds  # this phase is counted already
+            for line in event_lines:
+                try:
+                    entry = json_depth.loads(line, max_depth=2)
+                except ValueError:  # the kill can cut the last line short
+                    continue
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != 3
+                    or not isinstance(entry[0], str)
+                    or not isinstance(entry[1], str)
+                    or not isinstance(entry[2], (int, float))
+                    or isinstance(entry[2], bool)
+                    or not math.isfinite(entry[2])
+                ):
+                    raise ValueError("invalid progress event")
+                nodeid, phase, seconds = entry
+                if phase == "start":
+                    running[nodeid] = seconds
+                    continue
+                observed[nodeid.split("::", 1)[0]] += seconds
+                if phase == "teardown":
+                    running.pop(nodeid, None)
+                elif nodeid in running:
+                    running[nodeid] += seconds  # this phase is counted already
+        except (ValueError, RecursionError, OverflowError) as exc:
+            if not isinstance(exc, UnicodeDecodeError):
+                # The whole-file read used to surface read errors before event errors.
+                for _ in stream:
+                    pass
+            raise
     pace = runner_speed(observed, {name: weights[name] for name in observed if name in weights})
     for nodeid, since in running.items():
         observed[nodeid.split("::", 1)[0]] += now - since

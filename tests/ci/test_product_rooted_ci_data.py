@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import tracemalloc
 import zipfile
 from pathlib import Path
 
@@ -588,6 +589,27 @@ def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path)
         '- "tests/test_5.py": 62.0s run, 10.0s recorded, +31.3s at this pace',
         '- "tests/test_new.py": 30.0s run, no recorded weight, +20.0s at this pace',
     ]
+
+
+def test_growth_report_does_not_buffer_repeated_events(tmp_path: Path) -> None:
+    """Defect class: a large progress log is buffered even when it tracks only one test."""
+    from lu_machinery.ci.split_tests import growth_report
+
+    progress = tmp_path / "progress.jsonl"
+    repeats = 4096
+    with progress.open("w", encoding="utf-8") as stream:
+        for _ in range(repeats):
+            stream.write('["tests/test_repeat.py::test_case", "teardown", 1]\n')
+
+    tracemalloc.start()
+    try:
+        report = growth_report(progress, {}, now=0)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert f"1 file(s) ran {repeats} test-seconds" in report[0]
+    assert peak < progress.stat().st_size
 
 
 def test_selection_names_only_manifest_run_files(tmp_path: Path, installed: tuple[Path, Path]) -> None:
