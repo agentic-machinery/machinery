@@ -35,10 +35,10 @@ def _write_jsonl(path: Path, rows: list[object]) -> None:
 class DigestCodexRolloutTests(unittest.TestCase):
     def test_redacts_ip_and_user_host(self) -> None:
         text = digest.redact_opsec("blocked ssh deploy@internal-node on 203.0.113.50")
-        self.assertNotIn("203.0.113.50", text)
-        self.assertNotIn("deploy@internal-node", text)
-        self.assertIn("[redacted-ip]", text)
-        self.assertTrue("[redacted-host]" in text or "[redacted-ssh]" in text)
+        assert "203.0.113.50" not in text
+        assert "deploy@internal-node" not in text
+        assert "[redacted-ip]" in text
+        assert "[redacted-host]" in text or "[redacted-ssh]" in text
 
     def test_write_digest_and_index(self) -> None:
         tmp = Path(self._tmp())
@@ -66,7 +66,7 @@ class DigestCodexRolloutTests(unittest.TestCase):
         try:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                self.assertEqual(digest.main(), 0)
+                assert digest.main() == 0
         finally:
             for key, value in old.items():
                 if value is None:
@@ -76,17 +76,17 @@ class DigestCodexRolloutTests(unittest.TestCase):
 
         latest = repo / "logs" / "agent-digests" / "watchdesk-latest.md"
         out = buf.getvalue().strip().splitlines()
-        self.assertEqual(out[0], str(latest))
-        self.assertEqual(out[1], f"bytes={latest.stat().st_size} sources=1 label=watchdesk")
+        assert out[0] == str(latest)
+        assert out[1] == f"bytes={latest.stat().st_size} sources=1 label=watchdesk"
 
         body = latest.read_text(encoding="utf-8")
-        self.assertIn("lease expired; dispatch stuck", body)
-        self.assertNotIn("CLAUDE.md", body)
-        self.assertIn("keyword extract (no LLM)", body)
+        assert "lease expired; dispatch stuck" in body
+        assert "CLAUDE.md" not in body
+        assert "keyword extract (no LLM)" in body
 
         index = (repo / "logs" / "agent-digests" / "index.md").read_text(encoding="utf-8")
-        self.assertIn("watchdesk", index)
-        self.assertIn("watchdesk-latest.md", index)
+        assert "watchdesk" in index
+        assert "watchdesk-latest.md" in index
 
         home_dir = tmp / "homes"
         account_a = home_dir / "a"
@@ -128,16 +128,16 @@ class DigestCodexRolloutTests(unittest.TestCase):
         try:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                self.assertEqual(digest.main(), 0)
+                assert digest.main() == 0
             body = (repo_b / "logs" / "agent-digests" / "local-latest.md").read_text(encoding="utf-8")
-            self.assertIn("## codex:b/rollout-b.jsonl", body)
-            self.assertIn("rollout-a.jsonl", body)
-            self.assertNotIn("## codex:b/rollout-a.jsonl", body)
-            self.assertNotIn("bound-account", body)
-            self.assertNotIn(str(account_a), body)
-            self.assertNotIn(str(account_b), body)
-            self.assertIn("[codex-home]", body)
-            self.assertNotIn(str(account_b), body)
+            assert "## codex:b/rollout-b.jsonl" in body
+            assert "rollout-a.jsonl" in body
+            assert "## codex:b/rollout-a.jsonl" not in body
+            assert "bound-account" not in body
+            assert str(account_a) not in body
+            assert str(account_b) not in body
+            assert "[codex-home]" in body
+            assert str(account_b) not in body
         finally:
             for key, value in saved.items():
                 if value is None:
