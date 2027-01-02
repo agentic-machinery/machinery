@@ -1322,6 +1322,7 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
     """
     import asyncio
     import threading
+    from contextlib import suppress
 
     from lu_machinery.api import state_helpers
 
@@ -1329,7 +1330,8 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
     lock = threading.Lock()
     calls = []
-    third_done, waking, release = threading.Event(), threading.Event(), threading.Event()
+    armed, third_done, waking, release = (threading.Event() for _ in range(4))
+    fourth_started_ref: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
     def compute():
         with lock:
@@ -1340,8 +1342,14 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
                 # collection means no later refresh can start before the jump.
                 now[0] += state_helpers.DEMAND_WINDOW_S
                 third_done.set()
+        if n == 2:
+            assert armed.wait(5), "the test never armed dormancy observation"
         if n == 4:  # the wake-up collection, held open for an overlapping reader
             waking.set()
+            if fourth_started_ref:
+                loop, event = fourth_started_ref[0]
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
             assert release.wait(5), "the test never released the wake-up collection"
         return n
 
@@ -1350,28 +1358,106 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
             return len(calls)
 
     async def scenario():
+        loop = asyncio.get_running_loop()
+        fourth_started = asyncio.Event()
+        fourth_started_ref.append((loop, fourth_started))
+        dormant_checked = asyncio.Event()
+        dormant_waiting = asyncio.Event()
+
         snapshot = state_helpers.PeriodicSnapshot(compute, 0.01)
-        async with snapshot.lifespan():
-            assert await asyncio.to_thread(third_done.wait, 5), "condition never held"
-            await asyncio.sleep(0.3)  # thirty intervals without a reader
-            assert count() == 3, "an unread snapshot kept refreshing"
+        real_active = snapshot._demand.active
 
-            # Handlers read in the thread pool, as production routes do.
-            first = asyncio.ensure_future(asyncio.to_thread(snapshot.read))
-            assert await asyncio.to_thread(waking.wait, 5), "condition never held"
-            second_entered = threading.Event()
+        def observe_active() -> bool:
+            active = real_active()
+            if not active:
+                dormant_checked.set()
+            return active
 
-            def read_second():
-                second_entered.set()
-                return snapshot.read()
+        monkeypatch.setattr(snapshot._demand, "active", observe_active)
 
-            second = asyncio.ensure_future(asyncio.to_thread(read_second))
-            assert await asyncio.to_thread(second_entered.wait, 5), "overlapping reader never started"
-            done, _ = await asyncio.wait({second}, timeout=0.2)
-            assert not done, "an overlapping read returned the dormant observation"
+        try:
+            async with snapshot.lifespan():
+                try:
+                    wake = snapshot._wake
+                    assert wake is not None
+                    real_wake_wait = wake.wait
+
+                    async def observe_wake_wait() -> bool:
+                        if dormant_checked.is_set():
+                            dormant_waiting.set()
+                        return await real_wake_wait()
+
+                    monkeypatch.setattr(wake, "wait", observe_wake_wait)
+                    armed.set()
+
+                    assert await asyncio.to_thread(third_done.wait, 5), "condition never held"
+
+                    wait_dormant = asyncio.create_task(dormant_waiting.wait())
+                    wait_fourth = asyncio.create_task(fourth_started.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {wait_dormant, wait_fourth},
+                            timeout=5.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for task in (wait_dormant, wait_fourth):
+                            if not task.done():
+                                task.cancel()
+                        for task in (wait_dormant, wait_fourth):
+                            with suppress(asyncio.CancelledError):
+                                await task
+                    assert not fourth_started.is_set(), "an unread snapshot kept refreshing"
+                    assert wait_dormant in done, f"an unread snapshot never went dormant (count={count()})"
+                    assert not wake.is_set(), "dormant wake event was set without a reader"
+                    assert count() == 3, "an unread snapshot kept refreshing"
+
+                    # Handlers read in the thread pool, as production routes do.
+                    first = asyncio.ensure_future(asyncio.to_thread(snapshot.read))
+                    assert await asyncio.to_thread(waking.wait, 5), "condition never held"
+
+                    second_waiting = asyncio.Event()
+                    second_thread: list[threading.Thread] = []
+                    real_wait_for = snapshot._settled.wait_for
+
+                    def observe_wait_for(predicate, timeout=None):
+                        if second_thread and threading.current_thread() is second_thread[0]:
+                            with suppress(RuntimeError):
+                                loop.call_soon_threadsafe(second_waiting.set)
+                        return real_wait_for(predicate, timeout=timeout)
+
+                    monkeypatch.setattr(snapshot._settled, "wait_for", observe_wait_for)
+
+                    def read_second():
+                        second_thread.append(threading.current_thread())
+                        return snapshot.read()
+
+                    second = asyncio.ensure_future(asyncio.to_thread(read_second))
+                    wait_second_joined = asyncio.create_task(second_waiting.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {second, wait_second_joined},
+                            timeout=5.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wait_second_joined.done():
+                            wait_second_joined.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await wait_second_joined
+                    assert not second.done(), "an overlapping read returned the dormant observation"
+                    assert wait_second_joined in done, "overlapping reader never joined the wake-up refresh"
+                    release.set()
+                    assert await asyncio.wait_for(first, timeout=5.0) == (4, 0.0), (
+                        "a dormant read returned the old observation"
+                    )
+                    assert await asyncio.wait_for(second, timeout=5.0) == (4, 0.0)
+                finally:
+                    armed.set()
+                    release.set()
+        finally:
+            armed.set()
             release.set()
-            assert await first == (4, 0.0), "a dormant read returned the old observation"
-            assert await second == (4, 0.0)
 
     asyncio.run(scenario())
 

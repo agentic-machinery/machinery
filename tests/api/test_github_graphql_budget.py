@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -177,10 +176,32 @@ def test_ttl_cache_and_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:
 
     now = [100.0]
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
-    state_helpers.cache_invalidate("github-budget-test")
+    key = "github-budget-test"
+    state_helpers.cache_invalidate(key)
     calls = []
     started = threading.Event()
     release = threading.Event()
+    followers_joined = threading.Event()
+    claim_lock = threading.Lock()
+    claimed_futures: list[object] = []
+    followers = 0
+    real_claim = state_helpers._claim_flight
+
+    def observe_claim(claim_key: str, ttl: float, *, force: bool):
+        nonlocal followers
+        result = real_claim(claim_key, ttl, force=force)
+        if claim_key == key:
+            fut, leader, cached = result
+            with claim_lock:
+                if fut is not None and cached is None:
+                    claimed_futures.append(fut)
+                if not leader and fut is not None and cached is None:
+                    followers += 1
+                    if followers == 3:
+                        followers_joined.set()
+        return result
+
+    monkeypatch.setattr(state_helpers, "_claim_flight", observe_claim)
 
     def compute():
         calls.append(1)
@@ -188,16 +209,20 @@ def test_ttl_cache_and_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:
         assert release.wait(timeout=2)
         return {"remaining": 10}
 
-    key = "github-budget-test"
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(state_helpers.cache_get_or_compute, key, 60.0, compute) for _ in range(4)]
-        assert started.wait(timeout=2)
-        time.sleep(0.02)
-        release.set()
-        assert [future.result(timeout=2) for future in futures] == [{"remaining": 10}] * 4
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            try:
+                futures = [pool.submit(state_helpers.cache_get_or_compute, key, 60.0, compute) for _ in range(4)]
+                assert started.wait(timeout=2)
+                assert followers_joined.wait(timeout=2), f"expected 3 coalesced followers, saw {followers}"
+            finally:
+                release.set()
+            assert [future.result(timeout=2) for future in futures] == [{"remaining": 10}] * 4
 
-    assert len(calls) == 1
-    assert state_helpers.cache_get_or_compute(key, 60.0, lambda: pytest.fail("warm cache missed")) == {"remaining": 10}
-    now[0] += 60.0
-    assert state_helpers.cache_get_or_compute(key, 60.0, lambda: {"remaining": 9}) == {"remaining": 9}
-    state_helpers.cache_invalidate(key)
+        assert len(calls) == 1
+        assert len(claimed_futures) == 4 and len({id(f) for f in claimed_futures}) == 1
+        assert state_helpers.cache_get_or_compute(key, 60.0, lambda: pytest.fail("warm cache missed")) == {"remaining": 10}
+        now[0] += 60.0
+        assert state_helpers.cache_get_or_compute(key, 60.0, lambda: {"remaining": 9}) == {"remaining": 9}
+    finally:
+        state_helpers.cache_invalidate(key)
