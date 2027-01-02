@@ -131,10 +131,26 @@ estimate: `budget_usd` minus the priced token usage of that endpoint's runs star
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
 when the account is unbound (`binding_unavailable`), when any settled run lacks complete usage
-(`incomplete_estimate`; only a `done` run's usage is complete, because OpenCode reports a step's
-tokens when the step finishes, and a provider failure that a merged pull request settled as `done`
-stays unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
-snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
+(`incomplete_estimate`; Gemini API runs launch with `--print-logs --log-level INFO` so
+`opencode.parse` counts every `message=stream` attempt on stderr alongside stdout JSONL, treating
+every attempt without non-zero `step_finish` tokens as unmeasured regardless of error label —
+including HTTP 429/502, pre-header or mid-stream resets, in-stream 200 SSE error events, all-zero
+`step_finish` maps, and unmatched `step_start` retries; only a clean `done` run with zero
+unmeasured attempts and consistent stderr is complete, while a provider terminal failure with
+`provider_terminal_failure: true`, `provider_terminal_status: failed`, no `kill_reason`, non-zero
+`step_usage`, and a proven `{"unmeasured_requests": N}` count counts at its finished steps plus
+`max(1, N)` worst-case unfinished requests from `model_catalog.yaml` and `model_prices.yaml` —
+USD 4.128768 per unmeasured request for `gemini-4-neon`, 1,048,576 input at USD 3/M plus 65,536
+output at USD 15/M; as an explicit time-bounded exception for records finished strictly before
+`2027-01-02T12:00Z` without `unmeasured_requests`, a retained stdout log with equal started and
+finished non-zero steps and a single terminal HTTP 429 `APIError` counts with the ceiling of two
+unfinished requests — USD 8.257536 for `gemini-4-neon` — because a request lost before its first
+output leaves no trace in an old stdout log and the second ceiling, the USD 5 floor, and each new
+run's reserve stand above what such a loss can cost; nothing finished at or after
+`2027-01-02T12:00Z` may use that exception, and post-cutoff runs lacking `--print-logs` stderr
+proof, `done` runs with any unmeasured attempt or inconsistent stderr, and any failed, rescued, or
+killed run without priceable non-zero `step_usage` stay unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached snapshot is
+served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
 Each live run without usage holds USD 8 for reading or USD 30 for writing, as configured by
 `credit_estimates.reserve_usd` in `model_prices.yaml`. The hold reduces available credit until
 settlement replaces it with priced usage. It adds nothing to reported spend.
