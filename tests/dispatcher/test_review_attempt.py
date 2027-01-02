@@ -71,7 +71,10 @@ def attempt(tmp_path, monkeypatch):
 
 
 def invoke(attempt, *flags):
-    return cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--prompt", "Review", *attempt, *flags])
+    return cli.main([
+        "dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "medium",
+        "--prompt", "Review", *attempt, *flags,
+    ])
 
 
 @pytest.mark.parametrize("flags", [("--mode", "workspace-write"), ("--cwd", "existing")])

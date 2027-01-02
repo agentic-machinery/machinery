@@ -105,7 +105,7 @@ are the tie-breakers.
    constants — confirm current capability before relying on a specific string. Distinguish the
    MODEL from the HARNESS it rides in (see "Harness vs model" in `model-assignment.md`):
    hermes and opencode each host many models and add their own capabilities.
-   **Tiers:** authority (Opus 5.6 / GPT-6.3 Astra @ `high` for advice, council and authoring complex or accountable code and content; GPT-6.3 Astra @ `medium` is the reviewer of record selected first for Google-authored code, infra and English lessons, #4322; Sol 6.2 for everyday coding, driving, non-Google/Ukrainian reviews and bounded envelopes) · practical
+   **Tiers:** authority (Opus 5.6 / GPT-6.3 Astra @ `high` for advice, council and authoring complex or accountable code and content; reviews follow one rule across every profile and risk (#4322): Google work → GPT-6.3 Astra @ `medium` or Grok 5 once open, Opus 5.6 for Google Ukrainian; everybody else → Gemini 4 Neon; Opus 5.6 reserve; Sol 6.2 for everyday coding, driving and bounded envelopes — never reviews) · practical
    (Terra/Hydrogen) · helper (Haiku: typed work only, #2643) · heap (Luna and weaker with a complete Sol advisory envelope,
    or the narrow #10919 driver-brief exception in item 4).
    **Kimi models are retired (OO-58, #11327). Do not dispatch them.**

@@ -49,7 +49,7 @@ RECEIPT = json.dumps({
 MODELS = {
     "agy": "gemini-4-neon-high",
     "claude": "claude-opus-5-6",
-    "codex": CURRENT_SOL,
+    "codex": "gpt-6.3-astra",
     "grok": "grok-4.7",
     "muse": "muse-wonder-full-1.0",
 }
@@ -125,6 +125,8 @@ def task(route: str, head: str, **changes: object) -> dict:
                           stable=True)})
     elif route == "agy":
         record.update(resolved_model=MODELS["agy"], resolved_model_known=True, resolved_model_source="agy-stream-json")
+    elif route == "codex":
+        record.setdefault("effort", "medium")
     record.update(changes)
     return record
 

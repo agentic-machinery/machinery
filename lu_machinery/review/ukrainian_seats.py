@@ -1,12 +1,12 @@
 """The Ukrainian review seats. Every gate reads this module and no other copy.
 
-CLAUDE-UK-REVIEW-1129 adds native Opus to the independent Sources-backed seats.
-UKQUORUM-MULTIFAMILY-1202 (C-9148) adds two-family authorship quorum: missing or
-unresolved attribution keeps the historical Gemini+Sol pair rule and is evaluated
-first; single-family rules are unchanged; any two of the three eligible seat
-families need the one remaining eligible seat family; all-three authorship fails
-closed with ``NO_INDEPENDENT_UKRAINIAN_SEAT``. Eligibility comes strictly from
-``UKRAINIAN_SEAT_FAMILIES``, never from live health.
+Owner decision 2027-01-02 (#4322): GPT-6.2 Sol reviews nothing any more, Ukrainian
+included; neither GPT-6.3 Astra nor Grok 5 judges Ukrainian. Active Ukrainian seat
+families are strictly ``google`` (Gemini 4 Neon) and ``anthropic`` (native Opus 5.6).
+Missing or unresolved attribution requires both eligible seats; any concrete author set
+leaving at least one eligible seat requires 1 approval; authorship by both ``google``
+and ``anthropic`` fails closed with ``NO_INDEPENDENT_UKRAINIAN_SEAT``. Eligibility comes
+strictly from ``UKRAINIAN_SEAT_FAMILIES``, never from live health.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
-UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
-UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
+UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, ANTHROPIC})
+UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("claude", ANTHROPIC)})
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
 
 
@@ -78,10 +78,10 @@ def _has_unresolved_attribution(authors: frozenset[str]) -> bool:
 
 
 def ukrainian_quorum_refusal(author_families: Iterable[str]) -> str | None:
-    """Return the stated fail-closed reason when all three eligible seat families authored the head.
+    """Return the stated fail-closed reason when all eligible seat families authored the head.
 
-    Missing or unresolved attribution is evaluated first and stays on the
-    historical pair rule rather than this refusal.
+    Missing or unresolved attribution is evaluated first and requires both eligible
+    seats rather than this refusal.
     """
     authors = frozenset(author_families)
     if _has_unresolved_attribution(authors):
@@ -98,25 +98,14 @@ def ukrainian_quorum(
     authors = frozenset(author_families)
     available = (frozenset(approving_families) & UKRAINIAN_SEAT_FAMILIES) - authors
     if _has_unresolved_attribution(authors):
-        # Missing or unresolved attribution is evaluated first and requires the
-        # historical pair. It cannot establish the independence needed for an
-        # Opus substitution.
         required = 2
-        available &= {GEMINI, SOL}
     else:
         eligible = UKRAINIAN_SEAT_FAMILIES - authors
         if not eligible:
-            # All three eligible seat families authored this head: no independent
-            # Ukrainian seat remains, so quorum fails closed.
+            # All eligible Ukrainian seat families authored this head: fail closed.
             return (), 1
-        if authors in (frozenset({SOL}), frozenset({GEMINI})) or (
-            len(authors) == 2 and len(eligible) == 1
-        ):
-            required = 1
-        else:
-            required = 2
-    # Prefer the previously required seats when more families approved than needed.
-    contributing = tuple(family for family in (GEMINI, SOL, ANTHROPIC) if family in available)[:required]
+        required = 1
+    contributing = tuple(family for family in (GEMINI, ANTHROPIC) if family in available)[:required]
     return contributing, required - len(contributing)
 
 

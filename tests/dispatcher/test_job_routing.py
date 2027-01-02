@@ -84,9 +84,8 @@ def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_
     stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
     snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
     assert choose("everyday_code", snapshot)["pool"] == "codex:b"
-    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "codex:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "claude:b"
     snapshot["pools"]["claude:b"] = pool("claude:b", 0.5, status="near_cap")
-    snapshot["pools"]["codex:b"] = pool("codex:b", 0.5, status="near_cap")
     assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
 
 
@@ -147,10 +146,10 @@ def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_c
         "machinery_security_code": [[ASTRA]], "security_code": [[ASTRA, OPUS, SOL, NEON, GROK]],
         "everyday_code": [[SOL, ASTRA, OPUS, NEON, GROK]], "bounded_code": [[LUNA, "claude-sonnet-5-6", SOL, HAIKU]],
         "fact_gathering": [[HAIKU, LUNA, GROK]], "mechanical": [[HAIKU], [SOL]],
-        "ukrainian_writing": [[NEON, ASTRA, SOL], [OPUS]], "ukrainian_review": [[NEON, SOL, OPUS]],
+        "ukrainian_writing": [[NEON, ASTRA, SOL], [OPUS]], "ukrainian_review": [[NEON], [OPUS]],
         "advice": [[OPUS, ASTRA, GROK], [SOL]], "council": [[ASTRA, OPUS, NEON, GROK]], "code_review": [],
         "kubedojo_coordinator": [[OPUS]], "kubedojo_writing": [[OPUS, NEON]],
-        "kubedojo_hard_writing": [[ASTRA], [OPUS, NEON]], "kubedojo_review": [[SOL, NEON, OPUS]],
+        "kubedojo_hard_writing": [[ASTRA], [OPUS, NEON]], "kubedojo_review": [[NEON], [GROK, ASTRA], [OPUS]],
         "kubedojo_research": [[OPUS, SOL, GROK]],
     }
     table = job_routing.load_table()
@@ -165,8 +164,8 @@ def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_c
             assert result["reason"] == "reviewer_resolver" and result["model"] is None
         else:
             assert table["jobs"][kind]["tiers"] == tiers
-            assert list(result["candidates"]) == tiers[0]
-            assert result["tier"] == 1 and result["model"] in tiers[0] and result["pool"] in ROUTES
+            expected_tier = 2 if kind in {"ukrainian_review", "kubedojo_review"} else 1
+            assert result["tier"] == expected_tier and result["model"] in tiers[expected_tier - 1] and result["pool"] in ROUTES
 
 
 @pytest.mark.parametrize("banned", ["grok-4.7", "claude-sonnet-5-5", "gemini-4-hydrogen"])

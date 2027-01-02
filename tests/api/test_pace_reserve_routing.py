@@ -11,7 +11,12 @@ import pytest
 from lu_machinery.api import state_router
 from lu_machinery.fleet import capacity_pick, credit_lane, idle_settle
 from lu_machinery.fleet.reset_reserve import unavailable_reserve
-from lu_machinery.review.reviewer_resolver import OPENAI_FRONTIER, ResolverInputs, evaluate_candidate, resolve_reviewer
+from lu_machinery.review.reviewer_resolver import (
+    REVIEW_CANDIDATES,
+    ResolverInputs,
+    evaluate_candidate,
+    resolve_reviewer,
+)
 from tests.api.test_routing_budget import _configure_base
 from tests.api.test_routing_budget_endpoint import _record
 from tests.claude_route_accounts import HOST_ACCOUNT
@@ -133,8 +138,13 @@ def test_claude_headroom_reaches_routing_consumers(visible, monkeypatch, tmp_pat
         authoritative_data_available=True,
     )
     assert recommendation["primary_agent_for_code"] == ("claude" if visible else "codex")
+    # With Neon (the primary reviewer for OpenAI work) unavailable, Claude Opus 5.6 is selected as reserve.
+    reserve_snapshot = {**data, "agents": {**data["agents"], "agy": {"status": "unhealthy"}, "opencode": {"status": "unhealthy"}}}
     result = resolve_reviewer(
-        ResolverInputs(author_model=CURRENT_SOL, review_profile="code", risk="critical", routing_snapshot=data, claude_account=HOST_ACCOUNT)
+        ResolverInputs(
+            author_model=CURRENT_SOL, review_profile="code", risk="critical",
+            routing_snapshot=reserve_snapshot, claude_account=HOST_ACCOUNT,
+        )
     )
     assert result.selected is not None
     assert result.selected.route == "claude"
@@ -288,16 +298,16 @@ def test_reviewer_resolver_covered_deficit(reserve_case, grok_status):
         agents["grok"] = {"status": grok_status}
     result = resolve_reviewer(
         ResolverInputs(
-            author_model="claude-opus-5-5",
+            author_model="gemini-4-neon-high",
             review_profile="code",
             risk="critical",
             routing_snapshot={"agents": agents}, claude_account=HOST_ACCOUNT,
         )
     )
-    sol = next(candidate for candidate in result.trace if candidate.name == "openai_frontier")
+    astra = next(candidate for candidate in result.trace if candidate.name == "openai_astra_reviewer")
     # Reviews do not require pace coverage while allowance remains above reserve.
-    assert sol.status == "selected"
-    assert result.selected.concrete_model == CURRENT_SOL
+    assert astra.status == "selected"
+    assert result.selected.concrete_model == "gpt-6.3-astra"
 
 
 @pytest.mark.parametrize("native_only", [False, True])
@@ -342,9 +352,9 @@ def test_credit_relief_is_model_specific(reserve_case, monkeypatch):
     policy = replace(credit_lane.load_policy(), allowed_models={"codex": ("gpt-6-luna",)})
     monkeypatch.setattr(credit_lane, "load_policy", lambda: policy)
     result = evaluate_candidate(
-        OPENAI_FRONTIER,
+        REVIEW_CANDIDATES["openai_astra_reviewer"],
         ResolverInputs(
-            author_model="claude-opus-5-5",
+            author_model="gemini-4-neon-high",
             routing_snapshot={"agents": {"codex": info}}, claude_account=HOST_ACCOUNT,
         ),
     )
@@ -405,8 +415,8 @@ def test_cover_never_relaxes_hot_from_other_sources(reserve_case, source):
     assert decision["uncovered"] is True
     assert capacity_pick.is_avoid_lane(info, lane="codex")
     result = evaluate_candidate(
-        OPENAI_FRONTIER,
-        ResolverInputs(author_model="claude-opus-5-5", routing_snapshot={"agents": {"codex": info}}, claude_account=HOST_ACCOUNT),
+        REVIEW_CANDIDATES["openai_astra_reviewer"],
+        ResolverInputs(author_model="gemini-4-neon-high", routing_snapshot={"agents": {"codex": info}}, claude_account=HOST_ACCOUNT),
     )
     assert result.status == "eligible" and result.credit is None
 

@@ -254,6 +254,8 @@ def record_verdict(
     review_root.mkdir(parents=True, exist_ok=True)
     if cli:
         monkeypatch.setenv("LU_TASKS_DIR", str(review_root))
+    if model == "gpt-6.3-astra":
+        review.setdefault("effort", "medium")
     fields = {
         "repository": REPOSITORY,
         "worktree_branch": "feature",
@@ -330,7 +332,7 @@ GROK_RECEIPT = {
 @pytest.mark.parametrize("trailer", ["cursor/feature", "cursor/auto", "cursor/unattested", "codex/unrecognized"])
 @pytest.mark.parametrize(
     "agent,model,review",
-    [("claude", "claude-opus-5-6", {}), ("codex", CURRENT_SOL, {}), ("grok", "grok-4.7", GROK_RECEIPT)],
+    [("claude", "claude-opus-5-6", {}), ("codex", "gpt-6.3-astra", {"effort": "medium"}), ("grok", "grok-4.7", GROK_RECEIPT)],
 )
 def test_auto_and_unknown_authors_preserve_review_independence(
     repo, tasks, monkeypatch, tmp_path, trailer, agent, model, review
@@ -381,7 +383,7 @@ def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, m
     assert fact.author_task_ids == {"hot-task", "old-task"}
     assert fact.author_models == ("claude-opus-5-6",) * 3
     assert fact.author_task_models == ("claude-opus-5-6",)
-    assert selected(fact, "critical") == "openai_frontier"
+    assert selected(fact, "critical") == "gemini-4-neon-high"
     provenance = tmp_path / "public"
     provenance.mkdir()
     _run_git("init", "-q", "-b", "trunk", cwd=provenance)
@@ -400,7 +402,7 @@ def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, m
         tmp_path,
         repo,
         agent="codex",
-        model=CURRENT_SOL,
+        model="gpt-6.3-astra",
         review_risk="critical",
         comments=posted,
         _caller=provenance,
@@ -416,7 +418,7 @@ def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, m
     assert "Withheld findings: 0\n" in posted[0]["body"]
     # A published reply cites target paths repository-relative.
     assert record_verdict(
-        monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, review_risk="medium", comments=posted,
+        monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", review_risk="medium", comments=posted,
         _caller=provenance, _cli=True, _task_id="review-public",
         _reply=json.dumps({
             "schema_version": "code-review-findings.v1", "findings": [],
@@ -436,16 +438,16 @@ def test_unchanged_head_approval_stays_reusable_when_quota_changes(repo, tasks, 
     repo.commit(OPUS)
     repo.publish()
     posted: list[dict] = []
-    first = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, comments=posted)
+    first = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", comments=posted)
     # The recorder never consults routing health, so a later quota swing cannot invalidate it.
-    second = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, comments=posted)
+    second = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", comments=posted)
     assert (first["comment"], second["comment"]) == ("posted", "existing")
 
 
 def test_fresh_branch_with_one_family_has_a_reviewer(repo, tasks):
     fresh = facts(repo, tasks, writer=SOL, owned=(CLAUDE_ADAPTER.replace("claude", "codex"),))
     assert fresh.commits == () and fresh.author_families == {"openai"}
-    assert selected(fresh, "critical") == "claude-opus-5-6"
+    assert selected(fresh, "critical") == "gemini-4-neon-high"
 
 
 # --- 2. mixed-family exhausted -------------------------------------------------------------------
@@ -485,7 +487,7 @@ def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatc
     verdict = lookup_verdict(posted, fact.head_sha, "fleet", low_tier=False)
     assert (verdict.state, verdict.family) == ("APPROVED", "google")
     # Neither family can review the shared commit independently.
-    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-6")):
+    for agent, model in (("codex", "gpt-6.3-astra"), ("claude", "claude-opus-5-6")):
         with pytest.raises(recorder.RecordError, match="cannot partition a commit authored by both families"):
             record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, review_risk="medium")
 
@@ -565,7 +567,7 @@ def test_incoming_family_joins_the_authors(repo, tasks):
     repo.commit(OPUS)
     repo.commit(GROK)
     assert selected(facts(repo, tasks, writer=SOL), "critical") == "gemini-4-neon-high"
-    assert selected(facts(repo, tasks, writer="claude/claude-sonnet-5-5"), "critical") == "openai_frontier"
+    assert selected(facts(repo, tasks, writer="claude/claude-sonnet-5-5"), "critical") == "gemini-4-neon-high"
     repo.commit("agy/gemini-4-neon-high")
     assert selected(facts(repo, tasks, writer=SOL), "critical") is None
 
@@ -670,7 +672,7 @@ def test_explicit_subjects_and_ambiguous_shared_hooks(repo, tasks, monkeypatch, 
 
     repo.commit(OPUS, path=SHARED_HOOK)
     repo.publish()
-    receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, review_risk="critical")
+    receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", review_risk="critical")
     assert receipt["verdict"] == "APPROVED"
     with pytest.raises(recorder.RecordError, match="equals an author family"):
         record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-6", review_risk="critical")
@@ -683,7 +685,7 @@ def test_explicit_subjects_and_ambiguous_shared_hooks(repo, tasks, monkeypatch, 
     assert inferred.subject_families == frozenset()
     assert inferred.subject_evidence == (muse,)
     receipt = record_verdict(
-        monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, review_risk="critical", _task_id="review-muse"
+        monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", review_risk="critical", _task_id="review-muse"
     )
     assert receipt["verdict"] == "APPROVED"
 
@@ -691,9 +693,9 @@ def test_explicit_subjects_and_ambiguous_shared_hooks(repo, tasks, monkeypatch, 
 def test_recorder_applies_protected_seats_to_the_actual_reviewer(repo, tasks, monkeypatch, tmp_path):
     repo.commit(OPUS, path="lu_machinery/agent_runtime/adapters/codex.py")
     repo.publish()
-    # Sol is outside the author family but governs this change's seat.
+    # Astra is outside the author family but governs this change's seat.
     with pytest.raises(recorder.RecordError, match="subject exclusion"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, review_risk="critical")
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", review_risk="critical")
 
 
 # --- 5a. commit-set agreement (A1) ---------------------------------------------------------------
@@ -705,9 +707,9 @@ def test_recorder_refuses_a_github_listing_that_differs_from_rev_list(repo, task
     repo.publish()
     listing = github_listing(repo, repo.sha("origin/main"), repo.sha("feature"))
     with pytest.raises(recorder.RecordError, match=r"differs from the local base\.\.head enumeration"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing[1:])
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing[1:])
     assert (
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing)["verdict"]
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing)["verdict"]
         == "APPROVED"
     )
 
@@ -812,7 +814,7 @@ def test_the_stale_custom_base_alone_would_have_been_feasible(repo, tasks):
         incoming_model=CURRENT_SOL,
         owned_paths=(CODEX_ADAPTER,),
     )
-    assert selected(stale, "critical") == "claude-opus-5-6"
+    assert selected(stale, "critical") == "gemini-4-neon-high"
 
 
 # --- round 6: admission evaluates the commits a reused checkout actually ends up with ----------------
@@ -1057,7 +1059,7 @@ def test_closeout_unknown_history_preview_preserves_default_refusal(repo, tasks,
     )
     assert main([*args, "--review-mode", "red_team"]) == 0
     resolved = json.loads(state.read_text())["resolved_reviewer"]
-    assert resolved["selected"]["concrete_model"] == "claude-opus-5-6"
+    assert resolved["selected"]["concrete_model"] == "gemini-4-neon"
     assert resolved["review_mode"] == "red_team" and resolved["limitation"]
     facts = resolved["branch_facts"]
     assert facts["unknown_history"] == [historical]
@@ -1163,7 +1165,7 @@ def test_forged_bot_field_in_local_data_is_never_proof(repo, tasks, monkeypatch,
     listing = github_listing(repo, repo.sha("origin/main"), head)
     listing[0].update({"author": {"login": "dependabot[bot]", "is_bot": True}})
     with pytest.raises(recorder.RecordError, match="missing explicit X-Agent"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing)
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing)
 
 
 def test_github_unreachable_fails_closed(repo, tasks, monkeypatch, tmp_path):
@@ -1175,7 +1177,7 @@ def test_github_unreachable_fails_closed(repo, tasks, monkeypatch, tmp_path):
     assert requested == [head]
     # The recorder's PR listing without author data (GitHub returned no proof) refuses too.
     with pytest.raises(recorder.RecordError, match="missing explicit X-Agent"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL)
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra")
 
 
 def listing_with_authors(repo: MiniRepo, authors: dict[str, dict]) -> list[dict]:
@@ -1210,12 +1212,12 @@ def test_verified_dependabot_branch_is_attributed_reviewed_and_recorded_without_
         entry.name: entry
         for entry in recorder.structural_review_route(fact, risk="critical", claude_account=HOST_ACCOUNT).trace
     }
-    assert {trace["claude-opus-5-6"].status, trace["openai_frontier"].status} <= {"selected", "eligible"}
+    assert {trace["claude-opus-5-6"].status, trace["openai_astra_reviewer"].status} <= {"selected", "eligible"}
     assert "same family" not in " ".join(str(entry.reason) for entry in trace.values())
     assert selected(fact, "critical") is not None
 
     listing = listing_with_authors(repo, {head: github_commit(head)})
-    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-6")):
+    for agent, model, expected_effort in (("codex", "gpt-6.3-astra", "medium"), ("claude", "claude-opus-5-6", "unknown")):
         posted: list[dict] = []
         receipt = record_verdict(
             monkeypatch,
@@ -1231,7 +1233,7 @@ def test_verified_dependabot_branch_is_attributed_reviewed_and_recorded_without_
         assert receipt["authorship"] == "verified_app_bot" and receipt["app_bot_commits"] == [head]
         body = posted[0]["body"]
         family = recorder.resolve_family(model)
-        assert body.rstrip().endswith(f"model={model} family={family} authorship=verified_app_bot effort=unknown -->")
+        assert body.rstrip().endswith(f"model={model} family={family} authorship=verified_app_bot effort={expected_effort} -->")
         assert "Authorship: verified_app_bot\nNo author model assumed.\n" in body
         marker = recorder.parse_marker(body)
         assert marker["authorship"] == "verified_app_bot" and marker["model"] == model
@@ -1269,7 +1271,7 @@ def test_human_commit_without_trailer_keeps_its_refusal(repo, tasks, monkeypatch
     assert refused.value.code == recorder.FACTS_AUTHORSHIP_UNKNOWN and requested == [head]
     listing = listing_with_authors(repo, {head: human_commit(head)})
     with pytest.raises(recorder.RecordError, match="missing explicit X-Agent"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing)
+        record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing)
 
 
 @pytest.mark.parametrize(
@@ -1314,7 +1316,7 @@ def test_human_commit_claiming_to_be_dependabot_keeps_its_refusal(repo, tasks, m
             tmp_path,
             repo,
             agent="codex",
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             listing=listing_with_authors(repo, {head: data}),
         )
 
@@ -1330,7 +1332,7 @@ def test_bot_commit_then_human_commit_applies_the_human_rule(repo, tasks, monkey
     assert human in requested
     with pytest.raises(recorder.RecordError, match="missing explicit X-Agent"):
         record_verdict(
-            monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing_with_authors(repo, authors)
+            monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing_with_authors(repo, authors)
         )
 
 
@@ -1342,9 +1344,9 @@ def test_bot_commit_then_agent_commit_keeps_the_agent_family(repo, tasks, monkey
     fact = facts(repo, tasks)
     assert {commit.source for commit in fact.commits} == {"verified_app_bot", "trailer-model"}
     assert fact.existing_families == {"verified_app_bot", "anthropic"} and fact.app_bot_commits == (bot,)
-    assert selected(fact, "critical") == "openai_frontier"
+    assert selected(fact, "critical") == "gemini-4-neon-high"
     listing = listing_with_authors(repo, {bot: github_commit(bot)})
     with pytest.raises(recorder.RecordError, match="equals an author family"):
         record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-6", listing=listing)
-    receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing)
+    receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model="gpt-6.3-astra", listing=listing)
     assert receipt["verdict"] == "APPROVED" and receipt["app_bot_commits"] == [bot]

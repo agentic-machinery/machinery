@@ -104,7 +104,7 @@ def test_candidate_suitability_roles_must_be_nonempty_and_held(roles):
         validate_catalog(catalog)
 
 
-@pytest.mark.parametrize("primary", ["unknown", "openai_frontier", "gemini-4-neon-high-b"])
+@pytest.mark.parametrize("primary", ["unknown", "openai_astra_reviewer", "gemini-4-neon-high-b"])
 def test_transport_fallback_must_reference_primary_of_same_model(primary):
     catalog = deepcopy(load_model_catalog())
     catalog["review_candidates"]["gemini-4-neon-high-b"]["transport_fallback_for"] = primary
@@ -145,7 +145,7 @@ def test_execution_default_resolves_active_selector_and_rejects_hold():
     for activity in ("review", "consult"):
         assert activity_role_refusal("gpt-6.1-terra", activity, catalog=catalog)
     assert all(row["model_id"] != "gpt-6.1-terra" for row in catalog["review_candidates"].values())
-    assert catalog["review_scheduler"]["endpoints"]["codex"]["models"] == [CURRENT_SOL, "gpt-6.3-astra"]
+    assert catalog["review_scheduler"]["endpoints"]["codex"]["models"] == ["gpt-6.3-astra"]
     assert catalog["orchestrator_seats"]["codex"]["model_id"] == CURRENT_SOL
     assert require_execution_model("gemini-4-hydrogen-low", transport="agy", catalog=catalog) == "gemini-4-hydrogen"
     catalog["models"]["gemini-4-hydrogen"]["lifecycle"] = "hold"
@@ -325,11 +325,16 @@ def test_fable_is_refused_every_review_and_consult_activity(model, activity):
     assert f"review_scheduler.activity_roles.{activity}" in refusal
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", CURRENT_SOL, "gemini-4-neon-high"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "gpt-6.3-astra", "gemini-4-neon-high"])
 @pytest.mark.parametrize("activity", ["review", "consult"])
-def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
+def test_opus_astra_and_reviewers_are_admitted_every_activity(model, activity):
 
     assert activity_role_refusal(model, activity) is None
+
+
+def test_sol_consults_but_never_reviews():
+    assert activity_role_refusal(CURRENT_SOL, "consult") is None
+    assert "holds no review" in activity_role_refusal(CURRENT_SOL, "review")
 
 
 def test_recon_models_consult_but_never_review():
@@ -492,21 +497,22 @@ def test_catalog_rejects_a_high_ladder_seat_outside_risk_reviewer_models():
     broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("gemini-4-neon")
     with pytest.raises(
         ModelCatalogError,
-        match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by {re.escape(CURRENT_SOL)}, gpt-6\.3-astra, {CURRENT_OPUS}",
+        match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by xai-grok5, gpt-6\.3-astra, {CURRENT_OPUS}",
     ):
         validate_catalog(broken)
 
 
-def test_risk_reviewer_models_names_sol_and_opus_at_high():
-    """The high-risk model allowlist contains all active review peers."""
+def test_risk_reviewer_models_names_active_reviewers_at_high():
+    """The high-risk model allowlist contains all active review peers (no Sol, #4322)."""
     catalog = load_model_catalog()
     assert catalog["review_scheduler"]["risk_reviewer_models"] == {
-        "high": [CURRENT_SOL, "gpt-6.3-astra", CURRENT_OPUS, "gemini-4-neon", "grok-4.7"],
+        "high": ["gemini-4-neon", "xai-grok5", "gpt-6.3-astra", CURRENT_OPUS, "grok-4.7"],
     }
     assert risk_reviewer_refusal("gemini-4-neon-high", "high", catalog) is None
     assert risk_reviewer_refusal("grok-4.7", "high", catalog) is None
     assert risk_reviewer_refusal(CURRENT_OPUS, "high", catalog) is None
-    assert risk_reviewer_refusal(CURRENT_SOL, "HIGH", catalog) is None
+    assert risk_reviewer_refusal("gpt-6.3-astra", "HIGH", catalog) is None
+    assert "performed only by" in risk_reviewer_refusal(CURRENT_SOL, "HIGH", catalog)
     assert "performed only by" in risk_reviewer_refusal("claude-sonnet-5-5", "high", catalog)
     for risk in ("medium", "low"):
         assert risk_reviewer_refusal("claude-sonnet-5-5", risk, catalog) is None
@@ -531,7 +537,7 @@ def test_catalog_rejects_malformed_risk_reviewer_models(value, match):
 def test_catalog_refuses_gemini_on_other_review_transport():
     broken = deepcopy(load_model_catalog())
     broken["review_candidates"]["google_review"] = {
-        **broken["review_candidates"]["openai_frontier"],
+        **broken["review_candidates"]["openai_astra_reviewer"],
         "model_id": "gemini-4-neon",
     }
     with pytest.raises(ModelCatalogError, match="requires the native AGY route"):
@@ -540,7 +546,7 @@ def test_catalog_refuses_gemini_on_other_review_transport():
 
 def test_catalog_rejects_learner_content_as_a_code_closeout_profile():
     broken = deepcopy(load_model_catalog())
-    broken["review_candidates"]["openai_frontier"]["review_profiles"].append("content")
+    broken["review_candidates"]["openai_astra_reviewer"]["review_profiles"].append("content")
     with pytest.raises(ModelCatalogError, match="unsupported review profiles"):
         validate_catalog(broken)
 
@@ -823,6 +829,9 @@ def test_catalog_rejects_cursor_auto_as_formal_review_identity():
 def test_catalog_enforces_quality_floor_and_homogeneous_rungs():
     broken = deepcopy(load_model_catalog())
     broken["models"]["gemini-4-neon"]["tier"] = "economical"
+    with pytest.raises(ModelCatalogError, match="improves quality in a later rung"):
+        validate_catalog(broken)
+    broken["review_ladders"]["critical"] = [["gemini-4-neon-high", CURRENT_OPUS]]
     with pytest.raises(ModelCatalogError, match="mixes quality tiers"):
         validate_catalog(broken)
 
@@ -1399,8 +1408,8 @@ def test_sol_defaults_and_escalations_use_high_across_catalog():
     probe = routing.pop("codex_transport_health")
     assert (probe["model_id"], probe["effort"]) == (CURRENT_SOL, "medium")
     visit({**catalog, "execution_routing": routing}, "catalog")
-    # Seven bindings since the Cursor seat (escalation to Sol) retired with Grok (GROK-CANCEL-1110).
-    assert len(bindings) == 7
+    # Five bindings since Sol left formal review (#4322; advisor, autonomous fallback, escalations, codex driver).
+    assert len(bindings) == 5
 
 
 def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
@@ -1433,9 +1442,9 @@ def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
 
 def test_primary_cannot_follow_last_resort_even_if_quality_is_equal():
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["openai_frontier"]["last_resort"] = True
+    catalog["review_candidates"]["openai_astra_reviewer"]["last_resort"] = True
     for risk in catalog["review_ladders"]:
-        catalog["review_ladders"][risk] = [["openai_frontier"], [CURRENT_OPUS]]
+        catalog["review_ladders"][risk] = [["openai_astra_reviewer"], [CURRENT_OPUS]]
     with pytest.raises(ModelCatalogError, match="improves quality in a later rung"):
         validate_catalog(catalog)
 

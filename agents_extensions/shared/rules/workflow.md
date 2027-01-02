@@ -727,7 +727,7 @@ Strong success criteria enable independent looping. Weak criteria ("make it work
 
 **Adversarial code review command** (steps 2 & 6). Use a current cross-family
 review lane per `model-assignment.md` Code review row and document findings on the GH issue.
-Gemini/AGY joins code and infra review at every risk tier, including critical and security paths, with Neon as a peer of Sol 6.2 and Opus 5.6 (NEON-SOLTIER-1120); for Google-authored code, infra and English lesson pages, GPT-6.3 Astra @ `medium` is selected first and Sol is excluded outside Ukrainian (#4322). Two residuals are accepted there:
+One review rule covers every profile and risk (#4322): Google work goes to GPT-6.3 Astra @ `medium` (Grok 5 takes Astra's place once `models.xai-grok5.observed_name` is set; Google Ukrainian goes to Claude Opus 5.6), everybody else's work goes to Gemini 4 Neon, Claude Opus 5.6 is the reserve, and GPT-6.2 Sol reviews nothing any more. Two residuals are accepted there:
 `--review-profile ukrainian` without `--pr` or `--branch` is a self-assertion
 with no path check, and `delegate --agent agy` with no review-typing flag
 is not gated.

@@ -34,12 +34,20 @@ def _set_grok_review(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
     """
     from dataclasses import replace
 
-    from lu_machinery.review import reviewer_resolver
+    from lu_machinery.review import model_catalog, reviewer_resolver
 
     reason = "" if on else "native Grok formal review is switched off"
     _replace_review_candidate(monkeypatch, replace(reviewer_resolver.REVIEW_CANDIDATES["grok-4.7-native"],
                                                    formal_review_eligible=on, formal_review_exclusion_reason=reason))
     if on:
+        orig_mode_refusal = reviewer_resolver.mode_refusal
+
+        def _grok47_open_mode_refusal(model, mode, catalog=None):
+            if mode == "read-only" and model_catalog.resolve_catalog_model_id(str(model or "").strip(), catalog) == "grok-4.7":
+                return None
+            return orig_mode_refusal(model, mode, catalog)
+
+        monkeypatch.setattr(reviewer_resolver, "mode_refusal", _grok47_open_mode_refusal)
         seat = reviewer_resolver.REVIEW_CANDIDATES["grok-4.7-native"]
         for risk, (first, *rest) in list(reviewer_resolver.REVIEW_LADDERS.items()):
             if seat not in first:

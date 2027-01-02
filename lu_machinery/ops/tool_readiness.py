@@ -932,22 +932,7 @@ def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest],
     """
     if not seat.pr:
         return iter([(pull.number, None) for pull in pulls[:1]])
-    from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
-
-    seat_candidates = [c for c in REVIEW_CANDIDATES.values() if c.route == seat.agent and c.concrete_model == seat.model]
-
-    def allowed_author(other: Seat) -> bool:
-        if other.family == seat.family:
-            return False
-        if not seat_candidates:
-            return True
-        return any(
-            ("code", other.family) not in c.excluded_profile_author_families
-            and (not c.required_profile_author_families or ("code", other.family) in c.required_profile_author_families)
-            for c in seat_candidates
-        )
-
-    authors = {other.agent: other.model for other in config.seats if other.role == "writer" and allowed_author(other)}
+    authors = {other.agent: other.model for other in config.seats if other.role == "writer" and other.family != seat.family}
     fitting = [pull for pull in pulls if pull.author in authors][:MAX_LOOKS]
     return itertools.islice(((pull.number, authors[pull.author]) for pull in fitting if green(pull.number)), MAX_TARGETS)
 

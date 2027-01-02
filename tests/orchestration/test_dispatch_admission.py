@@ -1040,7 +1040,7 @@ def test_exhausted_codex_review_and_dispatch_agree_on_credit_evidence(
     now = datetime.now(UTC)
     second_account = credit_case in {"verified_second_account", "other_accounts_credit"}
     meter = "codex:b" if second_account else "codex:a"
-    candidate = REVIEW_CANDIDATES["openai_frontier_b" if second_account else "openai_frontier"]
+    candidate = REVIEW_CANDIDATES["openai_astra_reviewer_b" if second_account else "openai_astra_reviewer"]
     model = candidate.concrete_model
     budget = _codex_credit_budget(now, meter=meter)
     row = budget["codex_accounts"][meter]

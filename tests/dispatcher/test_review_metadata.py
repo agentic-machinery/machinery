@@ -45,10 +45,11 @@ def dispatch(tmp_path, monkeypatch, hermetic_monitor):
     ))
     monkeypatch.setattr(worker, "start", start)
 
-    def invoke(*flags, agent="sol", model=CURRENT_SOL, expected=0, refusal=None):
+    def invoke(*flags, agent="codex", model="gpt-6.3-astra", expected=0, refusal=None):
         before = {record["task_id"] for record in store.list_tasks()}
+        extra = ("--effort", "medium") if model == "gpt-6.3-astra" and "--effort" not in flags else ()
         assert cli.main(["dispatch", "--agent", agent, "--model", model, "--task-id", "review",
-                         "--prompt", "Review this change", *flags]) == expected
+                         "--prompt", "Review this change", *extra, *flags]) == expected
         if expected:
             start.assert_not_called()
             # A dry run may have asked for the preview, which creates nothing.
@@ -129,7 +130,7 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     )
     monkeypatch.setattr(cf, "evaluate_candidate", lambda *a, **kw: SimpleNamespace(status="eligible"))
     cf._require_qualified_reviewer(facts, task=record,
-                                   model=CURRENT_SOL, family="openai")
+                                   model="gpt-6.3-astra", family="openai")
     assert facts.resolver_inputs.call_args.kwargs["risk"] == "high"
 
 
@@ -237,8 +238,8 @@ def test_review_brief_names_the_authors_automatic_paths(dispatch, monkeypatch, t
 
 
 @pytest.mark.parametrize("agent,model,flag,value", [
-    ("sol", CURRENT_SOL, "--subject-seat", "codex-desktop"),
-    ("sol", CURRENT_SOL, "--subject-family", " OPENAI "),
+    ("codex", "gpt-6.3-astra", "--subject-seat", "codex-desktop"),
+    ("codex", "gpt-6.3-astra", "--subject-family", " OPENAI "),
     ("claude", "claude-opus-5-6", "--subject-seat", "claude-infra"),
     ("cursor", "grok-4.7-high", "--subject-seat", "grok-build"),
     ("cursor", "grok-4.7-high", "--subject-seat", "cursor"),
@@ -248,10 +249,10 @@ def test_review_brief_names_the_authors_automatic_paths(dispatch, monkeypatch, t
     ("cursor", CURRENT_SOL, "--subject-family", "xai"),
     ("sol", "grok-4.7-high", "--subject-seat", "cursor"),
     ("sol", "grok-4.7-high", "--owned-path", "lu_machinery/dispatcher/providers/cursor.py"),
-    ("sol", CURRENT_SOL, "--subject-seat", "unknown-seat"),
-    ("sol", CURRENT_SOL, "--subject-family", "unknown-family"),
+    ("codex", "gpt-6.3-astra", "--subject-seat", "unknown-seat"),
+    ("codex", "gpt-6.3-astra", "--subject-family", "unknown-family"),
     ("cursor", "auto", "--subject-seat", "grok"),
-    ("sol", CURRENT_SOL, "--owned-path", "lu_machinery/dispatcher/providers/codex.py"),
+    ("codex", "gpt-6.3-astra", "--owned-path", "lu_machinery/dispatcher/providers/codex.py"),
     ("cursor", "grok-4.7-high", "--owned-path", "lu_machinery/dispatcher/providers/cursor.py"),
 ])
 @pytest.mark.usefixtures("grok_open")
@@ -319,7 +320,7 @@ def test_required_capability_persisted_and_deduplicated_at_dispatch(dispatch):
 
 @pytest.mark.parametrize("agent,model,capability", [
     ("agy", "gemini-4-neon-high", "browser"),
-    ("sol", CURRENT_SOL, "made-up-capability"),
+    ("codex", "gpt-6.3-astra", "made-up-capability"),
 ])
 def test_required_capability_missing_on_seat_refused_before_launch(dispatch, capsys, agent, model, capability):
     dispatch("--review-profile", "code", "--required-capability", capability,
@@ -338,7 +339,7 @@ def test_required_capability_invalid_options_refused_before_launch(dispatch, cap
 
 @pytest.mark.parametrize("lane", [(), ("--language-lane", "uk")])
 def test_profile_only_ukrainian_review_cannot_bypass_sources_evidence(dispatch, lane):
-    record = dispatch("--review-profile", "ukrainian", *lane)
+    record = dispatch("--review-profile", "ukrainian", *lane, agent="claude", model="claude-opus-5-6")
     assert record["review_profile"] == "ukrainian" and record.get("language_lane") == ("uk" if lane else None)
     assert cf.is_ukrainian_review(record)
     with pytest.raises(cf.RecordError, match="Sources MCP call count unknown"):
@@ -350,7 +351,7 @@ def test_profile_only_ukrainian_review_cannot_bypass_sources_evidence(dispatch, 
 @pytest.mark.parametrize("subject", [("--subject-seat", "grok"), ("--subject-family", "xai"),
                                      ("--owned-path", "lu_machinery/dispatcher/providers/claude.py")])
 def test_unpublishable_language_subject_review_refused_before_launch(dispatch, capsys, language, subject):
-    dispatch(*language, *subject, expected=2)
+    dispatch(*language, *subject, agent="agy", model="gemini-4-neon-high", expected=2)
     assert "protected subject scope needs a code-profile review" in capsys.readouterr().err
 
 
@@ -387,7 +388,7 @@ def test_v2_subject_provider_paths_inferred_from_absolute_and_windows_paths():
         assert classify_owned_path(path).seats == frozenset({"claude"})
 
 
-SOL = ("sol", CURRENT_SOL)
+SOL = ("codex", "gpt-6.3-astra")
 
 
 @pytest.mark.parametrize(
@@ -553,9 +554,9 @@ def test_plain_read_only_branch_reading_skips_independence_and_cannot_record_ver
 
     record = dispatch(
         "--mode", "read-only", "--branch", "review/target", *extra_flags,
-        agent=SOL[0], model=SOL[1],
+        agent="claude", model="claude-opus-5-6",
     )
-    assert record["model"] == CURRENT_SOL
+    assert record["model"] == "claude-opus-5-6"
     assert record["review_branch"] == "review/target"
 
     # Whatever branch it names and even with a valid APPROVED reply, the verdict recorder refuses it.
@@ -570,7 +571,7 @@ def test_plain_read_only_branch_reading_skips_independence_and_cannot_record_ver
         }),
         encoding="utf-8",
     )
-    settled = {**record, "status": "done", "resolved_model": CURRENT_SOL, "resolved_model_known": True}
+    settled = {**record, "status": "done", "resolved_model": "claude-opus-5-6", "resolved_model_known": True}
     store.replace(settled)
     assert not cf.is_pr_review_dispatch(settled)
     with pytest.raises(cf.RecordError, match=cf.NOT_A_PR_REVIEW_DISPATCH):
@@ -585,7 +586,7 @@ def test_typed_dispatch_without_a_reviewed_change_checks_no_branch_authorship(di
         raise AssertionError("branch authorship checked for a dispatch that reviews no change")
 
     monkeypatch.setattr(checks, "check_branch_author_families", unexpected)
-    dispatch("--mode", "read-only", *flags, "--pinned-head", "a" * 40, agent="codex", model=CURRENT_SOL)
+    dispatch("--mode", "read-only", *flags, "--pinned-head", "a" * 40, agent="claude", model="claude-opus-5-6")
 
 
 def test_fourth_default_tier_review_dispatch_is_refused_without_any_recorded_verdict(dispatch, monkeypatch, capsys):
@@ -594,7 +595,7 @@ def test_fourth_default_tier_review_dispatch_is_refused_without_any_recorded_ver
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: next(heads))
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (Path("/nonexistent"), "codex/review", a[3]))
     review = ("--mode", "read-only", "--repo", "public", "--branch", "codex/fix", "--pr", "42", "--risk", "medium",
-              "--require-review-verdict", "--prompt", "Review this change")
+              "--effort", "medium", "--require-review-verdict", "--prompt", "Review this change")
     # GitHub knows the Medium-tier diff, with no recorded verdicts at the third or fourth head.
     current_head = "1" * 40
     monkeypatch.setattr(cf, "_run_json", lambda args, **_k: dict(headRefOid=current_head, headRefName="codex/fix",
@@ -609,10 +610,10 @@ def test_fourth_default_tier_review_dispatch_is_refused_without_any_recorded_ver
     monkeypatch.setattr(cf.GitHubAdapter, "comments", lambda self, repository, number: [])
     for round_number in (1, 2, 3):
         current_head = str(round_number) * 40
-        assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", f"round-{round_number}",
+        assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--task-id", f"round-{round_number}",
                          *review]) == 0
     current_head = "4" * 40
-    assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", "round-4", *review]) == 2
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--task-id", "round-4", *review]) == 2
     assert "review dispatch refused: REVIEW_BUDGET_EXHAUSTED: PR #42 already has verdicts at 3 heads (3 dispatched " \
            "with no recorded verdict" in capsys.readouterr().err
     assert store.read("round-4", missing_ok=True) is None
@@ -678,7 +679,7 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
     ("claude", "claude-opus-5-6", ("--pr", "42", "--pinned-head", "b" * 40), "checkout does not match the PR head SHA"),
     ("claude", "claude-opus-5-6", ("--pr", "42", "--cwd", "/unused"), "--pr cannot borrow an existing worktree"),
     ("agy", "gemini-4-neon-high", ("--pr", "44"), None),
-    ("codex", CURRENT_SOL, ("--pr", "44", "--review-author-model", CURRENT_SOL), None),
+    ("codex", "gpt-6.3-astra", ("--pr", "44", "--review-author-model", "gpt-6.3-astra"), None),
 ])
 @pytest.mark.usefixtures("neon_code_review_on")
 def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, monkeypatch, tmp_path, capsys,
@@ -766,7 +767,7 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
     review = ("--mode", "read-only", "--branch", "review/target", "--review-profile", "infra", "--risk", "critical")
     # Outsider-first: author family is refused while Neon (outside Anthropic+OpenAI) is eligible.
-    dispatch(*review, agent="codex", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal")
+    dispatch(*review, agent="codex", model="gpt-6.3-astra", expected=2, refusal="review_setup_refusal")
     assert "not outside the branch's author families" in capsys.readouterr().err
     BRANCH_AUTHOR_FAMILIES(
         SimpleNamespace(
@@ -822,12 +823,8 @@ def test_medium_pr_refuses_unqualified_agy_account_before_launch(dispatch, monke
     assert record["refusal_reason"] == "review_reviewer_ineligible"
 
 
-def test_catalog_author_exclusion_binds_at_medium_tier_dispatch(dispatch, monkeypatch, tmp_path, capsys):
-    """Defect class: dispatch admits a reviewer the catalog bars from the author family (C-10093).
-
-    Only protected and Low-tier dispatches were qualified, so a medium-risk Sol review of Google-authored
-    code launched and spent a round whose verdict the recorder refuses.
-    """
+def test_sol_refused_and_astra_medium_admitted_at_medium_tier_dispatch(dispatch, monkeypatch, tmp_path, capsys):
+    """Defect class (#4322): dispatch admits Sol for code review or refuses Astra @ medium on Google-authored code."""
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
@@ -850,9 +847,13 @@ def test_catalog_author_exclusion_binds_at_medium_tier_dispatch(dispatch, monkey
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "claude/branch", head))
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     review = ("--mode", "read-only", "--branch", "review/target", "--review-profile", "code", "--risk", "medium")
-    dispatch(*review, expected=2, refusal="review_setup_refusal")
-    assert "catalog excludes this seat from code review of google-authored work" in capsys.readouterr().err
-    # The exclusion names Sol only: an Anthropic seat outside the author family is still admitted.
+    dispatch(*review, agent="codex", model=CURRENT_SOL, expected=2, refusal="route_eligibility")
+    assert "holds no review" in capsys.readouterr().err
+    # GPT-6.3 Astra on medium and Opus 5.6 are both admitted outside the Google author family.
+    assert dispatch(*review, "--effort", "medium", agent="codex", model="gpt-6.3-astra")["pinned_head"] == head
+    for entry in store.tasks_dir().iterdir():
+        if entry.is_file():
+            entry.unlink()
     assert dispatch(*review, agent="claude", model="claude-opus-5-6")["pinned_head"] == head
 
 
@@ -1165,9 +1166,9 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
 
     dispatch(
         *bound(state / "lesson-1.manifest.yaml", "a1-sol"),
-        agent="sol", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal",
+        agent="sol", model=CURRENT_SOL, expected=2, refusal="route_eligibility",
     )
-    assert "lesson writer's family ['openai']" in capsys.readouterr().err
+    assert "holds no review" in capsys.readouterr().err
 
     # AC-2: Opus-written lesson still cannot be reviewed by Opus, even on a multi-family branch.
     dispatch(
@@ -1176,23 +1177,23 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     )
     assert "lesson writer's family ['anthropic']" in capsys.readouterr().err
     assert cli.main([
-        "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", "dry-sol",
-        "--prompt", "Review", *bound(state / "lesson-2.manifest.yaml", "a2-sol", "--dry-run"),
+        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--task-id", "dry-neon",
+        "--prompt", "Review", *bound(state / "lesson-2.manifest.yaml", "a2-neon", "--dry-run"),
     ]) == 0
     capsys.readouterr()
 
     # F2: Writer-canary manifests keep branch-author checks (never read or fail on canonical writer records).
+    for canary_file, attempt_id in ((canary_l1, "c1-opus"), (canary_l3, "c3-opus")):
+        dispatch(
+            *bound(canary_file, attempt_id),
+            agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
+        )
+        assert "['anthropic', 'google']" in capsys.readouterr().err
     dispatch(
-        *bound(canary_l1, "c1-opus"),
-        agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
+        *bound(canary_l1, "c1-neon"),
+        agent="agy", model="gemini-4-neon-high", expected=2, refusal="review_setup_refusal",
     )
     assert "['anthropic', 'google']" in capsys.readouterr().err
-    for canary_file, attempt_id in ((canary_l1, "c1-sol"), (canary_l3, "c3-sol")):
-        assert cli.main([
-            "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", f"dry-{attempt_id}",
-            "--prompt", "Review", *bound(canary_file, attempt_id, "--dry-run"),
-        ]) == 0
-        capsys.readouterr()
 
     # F1: Swapping the manifest file on disk after binding cannot substitute another lesson's writer.
     mutable_manifest = tmp_path / "mutable-lesson.manifest.yaml"
@@ -1335,16 +1336,16 @@ def test_review_dispatch_refuses_safety_refused_family_on_same_pr(dispatch, tmp_
     dispatch(
         "--mode", "read-only", "--repo", "machinery", "--branch", "claude/debt28-guard-reads",
         "--pinned-head", head2, "--review-profile", "infra", "--risk", "high", "--require-review-verdict",
-        agent="sol", model=CURRENT_SOL, expected=2, refusal="review_setup_refusal",
+        agent="codex", model="gpt-6.3-astra", expected=2, refusal="review_setup_refusal",
     )
     assert "provider safety filter already refused this pull request for family openai" in capsys.readouterr().err
     with pytest.raises(checks.RefusalError, match="provider safety filter already refused this pull request for family openai"):
         BRANCH_AUTHOR_FAMILIES(
             SimpleNamespace(
                 agent="codex", task_id="check-pr", review_attempt=None, branch="claude/debt28-guard-reads", pr=3985,
-                review_mode="cross_family", review_profile="infra", trial_role=None, risk="high",
+                review_mode="cross_family", review_profile="infra", trial_role=None, risk="high", effort="medium",
                 review_author_model="claude-opus-5-6", language_lane=None, owned_path=[], require_review_verdict=True,
                 claude_account=None,
             ),
-            repo, dict(key="machinery", github="example/machinery"), head2, CURRENT_SOL,
+            repo, dict(key="machinery", github="example/machinery"), head2, "gpt-6.3-astra",
         )

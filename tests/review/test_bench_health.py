@@ -27,15 +27,15 @@ CURRENT_SOL = current_sol()
 
 # REVIEW-ROTATION-GROK-1127: pinned Cursor Grok sits in the equal peer row at every risk.
 GROK = "grok-4.7-native"
+ASTRA = "openai_astra_reviewer"
 DEFAULT_COUNTS = {
-    "anthropic": [GROK, "openai_frontier"],
-    # C-10093 / #4322: Sol never reviews Google-authored code or infra; Astra @ medium reviews Google.
-    "google": [GROK, "openai_astra_reviewer", CURRENT_OPUS],
+    "anthropic": [GROK, ASTRA],
+    "google": [GROK, ASTRA, CURRENT_OPUS],
     "openai": [GROK, CURRENT_OPUS],
-    "moonshot": [GROK, "openai_frontier", CURRENT_OPUS],
-    "zhipu": [GROK, "openai_frontier", CURRENT_OPUS],
-    "xai": ["openai_frontier", CURRENT_OPUS],
-    "deepseek": [GROK, "openai_frontier", CURRENT_OPUS],
+    "moonshot": [GROK, ASTRA, CURRENT_OPUS],
+    "zhipu": [GROK, ASTRA, CURRENT_OPUS],
+    "xai": [ASTRA, CURRENT_OPUS],
+    "deepseek": [GROK, ASTRA, CURRENT_OPUS],
 }
 
 
@@ -54,7 +54,7 @@ def retired_candidate(name):
         "pool": ("poolside/laguna-s-2.1", "poolside", "pool"),
         "pool-xs": ("poolside/laguna-xs-2.1", "poolside", "pool"),
     }[name]
-    return replace(REVIEW_CANDIDATES["openai_frontier"], name=name, concrete_model=model, family=family, route=route)
+    return replace(REVIEW_CANDIDATES[ASTRA], name=name, concrete_model=model, family=family, route=route)
 
 
 def _findings(captured):
@@ -75,10 +75,10 @@ def test_bench_health_default_snapshot_closes_the_anthropic_shortfall():
         assert all(REVIEW_CANDIDATES[name].family != family for name in results[family])
         assert not set(results[family]) & {"composer-2.5", "pool", "pool-xs"}
     critical = check_bench_health(routing_snapshot=snapshot, data_egress_policy="local_interactive", risk="critical")
-    assert critical["anthropic"] == [GROK, "openai_frontier", "gemini-4-neon-high"]
+    assert critical["anthropic"] == [GROK, ASTRA, "gemini-4-neon-high"]
     assert GROK not in critical["xai"]
     automatic = resolve_reviewer(ResolverInputs(author_model="claude", data_egress_policy="local_interactive", routing_snapshot=snapshot, claude_account=HOST_ACCOUNT))
-    assert automatic.selected.name == "openai_frontier"
+    assert automatic.selected.name == "gemini-4-neon-high"
     assert "glm-5.3" not in {entry.name for entry in automatic.trace}
 
 
@@ -110,14 +110,13 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
         assert set(seats) == {entry.name for entry in resolution.trace if entry.status in {"selected", "eligible"}}
     if risk in {"high", "critical"}:
         assert {family: results[family] for family in ("anthropic", "openai")} == {
-            "anthropic": [GROK, "openai_frontier", *neon],
+            "anthropic": [GROK, ASTRA, *neon],
             "openai": [GROK, CURRENT_OPUS, *neon],
         }
         for family in set(AUTHOR_FAMILIES) - {"anthropic", "openai"}:
-            grok_seat = [] if family == "xai" else [GROK]  # Moonshot shared only Cursor's harness (#2133)
+            grok_seat = [] if family == "xai" else [GROK]
             own = [] if family == "google" else neon
-            openai_seat = ["openai_astra_reviewer"] if family == "google" else ["openai_frontier"]  # C-10093, #4322
-            assert results[family] == [*grok_seat, *openai_seat, CURRENT_OPUS, *own]
+            assert results[family] == [*grok_seat, ASTRA, CURRENT_OPUS, *own]
     if risk == "critical":
         assert set(exclusions["anthropic"]) == set(REVIEW_CANDIDATES) - set(results["anthropic"])
         assert not {"glm-5.3", "composer-2.5", "pool", "pool-xs"} & set(exclusions["anthropic"])
@@ -209,15 +208,15 @@ def test_bench_health_preserves_egress_gate(policy, monkeypatch):
     # An automatic seat with an egress requirement must pass it too.
     monkeypatch.setitem(
         REVIEW_CANDIDATES,
-        "openai_frontier",
+        ASTRA,
         replace(
-            REVIEW_CANDIDATES["openai_frontier"],
+            REVIEW_CANDIDATES[ASTRA],
             requires_data_egress_policy="local_interactive",
         ),
     )
     results = check_bench_health(routing_snapshot={}, data_egress_policy=policy)
     assert all("glm-5.3" not in seats for seats in results.values())
-    assert all("openai_frontier" not in seats for seats in results.values())
+    assert all(ASTRA not in seats for seats in results.values())
     assert results["anthropic"] == [GROK, "gemini-4-neon-high"]
     pinned = evaluate_candidate(
         retired_candidate("glm-5.3"),
@@ -241,7 +240,7 @@ def test_bench_health_preserves_egress_gate(policy, monkeypatch):
 @pytest.mark.parametrize(
     "route,names",
     [
-        ("codex", {"openai_frontier"}),
+        ("codex", {ASTRA}),
         ("claude", {CURRENT_OPUS}),
     ],
 )
@@ -254,18 +253,11 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
         assert all(not names.intersection(seats) for seats in results.values())
     else:
         assert results == DEFAULT_COUNTS
-    # REVIEW-ROTATION-GROK-1127: without Codex, Grok + Neon keep Anthropic at 2 seats (pass).
-    # #4322: Google has Astra (Codex) + Opus (Claude) + Grok, so losing either Claude or Codex still leaves 2 seats.
     short = {}
     assert {family: seats for family, seats in results.items() if len(seats) < 2} == short
     assert main([], routing_snapshot=data) == (1 if short else 0)
-    def reviews(name, family):  # cross-family, and not a catalog author-family exclusion/restriction (C-10093, #4322)
-        candidate = REVIEW_CANDIDATES[name]
-        if candidate.family == family or ("code", family) in candidate.excluded_profile_author_families:
-            return False
-        if candidate.required_profile_author_families:
-            return ("code", family) in candidate.required_profile_author_families
-        return True
+    def reviews(name, family):
+        return REVIEW_CANDIDATES[name].family != family
 
     for finding in _findings(capsys.readouterr()):
         for name in names:
@@ -312,14 +304,10 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
     neon = ["gemini-4-neon-high"] if neon_fills else []
     if status == "near_cap":
         results = check_bench_health(routing_snapshot=data, risk=risk)
-        assert results[family] == ([GROK, "openai_frontier", *neon] if neon_fills else [GROK])
+        assert results[family] == ([GROK, ASTRA, *neon] if neon_fills else [GROK])
         findings = _findings(captured)
         if route == "claude":
-            # Claude's cap drops Opus; non-Claude near_cap leaves native Grok eligible for every
-            # non-xai family (1 seat for openai = accepted single seat; 2 seats for other
-            # families including google with Grok + Astra (#4322); xai keeps openai_frontier
-            # only -> 1 < 2 shortfall). Moonshot shared only Cursor's harness with the former Grok route (#2133).
-            counted = {"xai": ["openai_frontier"]}
+            counted = {"xai": [ASTRA]}
             assert {finding["author_family"] for finding in findings} == set(counted)
             for finding in findings:
                 assert (finding["minimum"], finding["counted_seats"]) == (2, counted[finding["author_family"]])

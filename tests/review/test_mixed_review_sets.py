@@ -255,11 +255,14 @@ def _check_dispatch(
     subject_families: tuple[str, ...] = (),
     required_capabilities: tuple[str, ...] = (),
     require_review_verdict: bool = True,
+    effort: str | None = None,
 ):
     from lu_machinery.dispatcher import store as dispatch_store
 
     monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks_dir)
     extra = {"required_capability": list(required_capabilities)} if required_capabilities else {}
+    if effort is not None:
+        extra["effort"] = effort
     args = SimpleNamespace(
         agent=agent,
         task_id=task_id,
@@ -290,10 +293,11 @@ def test_anthropic_google_falls_back_to_pair_end_to_end(tmp_path: Path, monkeypa
     repo, (anthropic_sha, google_sha), facts, _tasks = _make_branch_repo(
         tmp_path, monkeypatch, (_OPUS_TRAILER, "lu_machinery/a.py"), (_NEON_TRAILER, "lu_machinery/b.py"),
     )
-    # 1. Resolver: OpenAI barred by C-10093 (and safety refusal); Anthropic+Google pair resolves.
+    # 1. Resolver: OpenAI barred as subject family; Anthropic+Google pair resolves.
+    plain_facts = facts
+    facts = replace(facts, subject_families=frozenset({"openai"}))
     inputs = facts.resolver_inputs(
         risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True,
-        safety_refused_families=frozenset({"openai"}),
     )
     resolution = resolve_reviewer(inputs)
     assert resolution.selected is None and resolution.fail_closed_reason is None
@@ -305,32 +309,38 @@ def test_anthropic_google_falls_back_to_pair_end_to_end(tmp_path: Path, monkeypa
     # 2. Admission (target_admission and dispatcher checks): admits both pair seats, refuses OpenAI.
     (admitted_claude,) = resolve_and_admit(
         ("claude",), model="claude-opus-5-6", mode="read-only", review_dispatch=True,
-        review_profile="code", review_risk="high", review_facts=facts, claude_account=HOST_ACCOUNT,
+        review_profile="code", review_risk="high", review_facts=facts,
+        review_subject_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
     )
     (admitted_agy,) = resolve_and_admit(
         ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True,
-        review_profile="code", review_risk="high", review_facts=facts, claude_account=HOST_ACCOUNT,
+        review_profile="code", review_risk="high", review_facts=facts,
+        review_subject_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
     )
     assert (admitted_claude.recipient, admitted_agy.recipient) == ("claude", "agy")
     with pytest.raises(ReviewAdmissionRefused):
         resolve_and_admit(
-            ("codex",), model=current_sol(), mode="read-only", review_dispatch=True, review_attempt=True,
-            review_profile="code", review_risk="high", review_facts=facts, claude_account=HOST_ACCOUNT,
+            ("codex",), model="gpt-6.3-astra", mode="read-only", review_dispatch=True, review_attempt=True,
+            review_profile="code", review_risk="high", review_facts=facts,
+            review_subject_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
         )
 
     tasks, comments, statuses = _bind_record_and_gate(monkeypatch, tmp_path, facts=facts)
     _check_dispatch(
         monkeypatch, repo.root, tasks, google_sha,
         agent="claude", model="claude-opus-5-6", task_id="r-claude", review_profile="infra", risk="high",
+        subject_families=("openai",),
     )
     _check_dispatch(
         monkeypatch, repo.root, tasks, google_sha,
         agent="agy", model="gemini-4-neon-high", task_id="r-agy", review_profile="infra", risk="high",
+        subject_families=("openai",),
     )
     with pytest.raises(dispatch_checks.RefusalError):
         _check_dispatch(
             monkeypatch, repo.root, tasks, google_sha,
-            agent="codex", model=current_sol(), task_id="r-sol", review_profile="infra", risk="high",
+            agent="codex", model="gpt-6.3-astra", effort="medium", task_id="r-astra",
+            review_profile="infra", risk="high", subject_families=("openai",),
         )
 
     # 3. Recorder + landing gate (approved path): 1 approval stays NEEDS_SEAT; both approve -> APPROVED.
@@ -372,64 +382,50 @@ def test_anthropic_google_falls_back_to_pair_end_to_end(tmp_path: Path, monkeypa
         with pytest.raises(publish_github.gate.PublishBlocked):
             publish_github._refuse_incomplete_seats(REPOSITORY, 42, google_sha, None, tmp_path, {})
 
-    # 5. Even without C-10093 (when Sol is otherwise allowed for Google code), a recorded OpenAI
-    # provider safety refusal on the PR still triggers the Anthropic+Google pair across resolver,
+    # 5. With OpenAI eligible as an outsider for Anthropic+Google (Astra @ medium), a recorded OpenAI
+    # provider safety refusal on the PR triggers the Anthropic+Google pair across resolver,
     # dispatch checks, and recorder.
-    from lu_machinery.review import reviewer_resolver as rr
-
-    with monkeypatch.context() as no_c10093:
-        for name in ("openai_frontier", "openai_frontier_b"):
-            no_c10093.setitem(
-                rr.REVIEW_CANDIDATES, name, replace(rr.REVIEW_CANDIDATES[name], excluded_profile_author_families=frozenset())
-            )
-        no_c10093.setattr(
-            rr, "REVIEW_LADDERS",
-            {
-                k: tuple(tuple(rr.REVIEW_CANDIDATES[c.name] for c in rung) for rung in ladder)
-                for k, ladder in rr.REVIEW_LADDERS.items()
-            },
-        )
-        plain = facts.resolver_inputs(risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True)
-        # Without safety refusal, OpenAI is an eligible outsider -> Rule A selects OpenAI.
-        assert resolve_reviewer(plain).selected.family == "openai"
-        # With OpenAI safety-refused on this PR, Rule B falls back to Anthropic+Google pair everywhere.
-        refusal_record = {
-            "schema_version": 2, "task_id": "r-sol-refused", "repository": REPOSITORY, "pr": 42,
-            "review_branch": "feature", "worktree_base_sha": google_sha, "pinned_head": google_sha,
-            "run_nonce": "a" * 32, "mode": "read-only", "agent": "codex", "model": current_sol(),
-            "require_review_verdict": True, "review_profile": "infra",
-            "started_at": "2026-12-28T22:00:00+00:00", "finished_at": "2026-12-28T22:01:00+00:00",
-            "status": "failed", "returncode": 1, "result_sha256": None,
-            "error": "codex: provider_policy_refusal",
-            "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
-        }
-        (tasks / "r-sol-refused.json").write_text(json.dumps(refusal_record), encoding="utf-8")
-        assert {
-            seat.family for seat in resolve_reviewer(replace(plain, safety_refused_families=frozenset({"openai"}))).quorum
-        } == {"anthropic", "google"}
-        (admitted_c_sr,) = resolve_and_admit(
-            ("claude",), model="claude-opus-5-6", mode="read-only", review_dispatch=True,
-            review_profile="code", review_risk="high", review_facts=facts,
-            review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
-        )
-        (admitted_g_sr,) = resolve_and_admit(
-            ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True,
-            review_profile="code", review_risk="high", review_facts=facts,
-            review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
-        )
-        assert (admitted_c_sr.recipient, admitted_g_sr.recipient) == ("claude", "agy")
-        _check_dispatch(
-            no_c10093, repo.root, tasks, google_sha,
-            agent="claude", model="claude-opus-5-6", task_id="r-claude-sr", review_profile="infra", risk="high",
-        )
-        comments.clear()
-        statuses.clear()
-        write_task(
-            tasks, task_id="r-claude-sr", agent="claude", model="claude-opus-5-6",
-            worktree_base_sha=google_sha, review_profile="infra", review_risk="high", reply=APPROVAL_REPLY,
-        )
-        recorder.record("r-claude-sr", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
-        assert statuses == ["pending"] and lookup_verdict(comments, google_sha, "fleet", low_tier=False).state == NEEDS_SEAT
+    plain = plain_facts.resolver_inputs(risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True)
+    # Without safety refusal, OpenAI (Astra @ medium) is an eligible outsider -> Rule A selects OpenAI.
+    assert resolve_reviewer(plain).selected.family == "openai"
+    # With OpenAI safety-refused on this PR, Rule B falls back to Anthropic+Google pair everywhere.
+    refusal_record = {
+        "schema_version": 2, "task_id": "r-astra-refused", "repository": REPOSITORY, "pr": 42,
+        "review_branch": "feature", "worktree_base_sha": google_sha, "pinned_head": google_sha,
+        "run_nonce": "a" * 32, "mode": "read-only", "agent": "codex", "model": "gpt-6.3-astra",
+        "require_review_verdict": True, "review_profile": "infra",
+        "started_at": "2026-12-28T22:00:00+00:00", "finished_at": "2026-12-28T22:01:00+00:00",
+        "status": "failed", "returncode": 1, "result_sha256": None,
+        "error": "codex: provider_policy_refusal",
+        "provider_safety_refusal": {"cause": "provider_policy_refusal", "provider": "openai"},
+    }
+    (tasks / "r-astra-refused.json").write_text(json.dumps(refusal_record), encoding="utf-8")
+    assert {
+        seat.family for seat in resolve_reviewer(replace(plain, safety_refused_families=frozenset({"openai"}))).quorum
+    } == {"anthropic", "google"}
+    (admitted_c_sr,) = resolve_and_admit(
+        ("claude",), model="claude-opus-5-6", mode="read-only", review_dispatch=True,
+        review_profile="code", review_risk="high", review_facts=facts,
+        review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
+    )
+    (admitted_g_sr,) = resolve_and_admit(
+        ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True,
+        review_profile="code", review_risk="high", review_facts=facts,
+        review_safety_refused_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
+    )
+    assert (admitted_c_sr.recipient, admitted_g_sr.recipient) == ("claude", "agy")
+    _check_dispatch(
+        monkeypatch, repo.root, tasks, google_sha,
+        agent="claude", model="claude-opus-5-6", task_id="r-claude-sr", review_profile="infra", risk="high",
+    )
+    comments.clear()
+    statuses.clear()
+    write_task(
+        tasks, task_id="r-claude-sr", agent="claude", model="claude-opus-5-6",
+        worktree_base_sha=google_sha, review_profile="infra", review_risk="high", reply=APPROVAL_REPLY,
+    )
+    recorder.record("r-claude-sr", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert statuses == ["pending"] and lookup_verdict(comments, google_sha, "fleet", low_tier=False).state == NEEDS_SEAT
 
 
 @pytest.mark.usefixtures("neon_code_review_on")
@@ -450,7 +446,7 @@ def test_anthropic_openai_medium_uses_google_outsider_end_to_end(
     )
     assert pinned.selected is not None and pinned.selected.family == "google"
     pinned_inside = resolve_reviewer(
-        replace(inputs, pinned_candidate="openai_frontier", pressure_override_reason="author family pin")
+        replace(inputs, pinned_candidate="openai_astra_reviewer", pressure_override_reason="author family pin")
     )
     assert pinned_inside.selected is None and pinned_inside.fail_closed_reason is not None
 
@@ -474,7 +470,8 @@ def test_anthropic_openai_medium_uses_google_outsider_end_to_end(
     with pytest.raises(dispatch_checks.RefusalError, match=r"not outside the branch's author families|same family"):
         _check_dispatch(
             monkeypatch, repo.root, tasks, openai_sha,
-            agent="codex", model=current_sol(), task_id="kd-l49-5223-r3-sol", review_profile="code", risk="medium",
+            agent="codex", model="gpt-6.3-astra", effort="medium", task_id="kd-l49-5223-r3-astra",
+            review_profile="code", risk="medium",
         )
 
     # 3. Recorder + landing gate (approved path): one Google whole-head approval lands the PR.
@@ -490,11 +487,11 @@ def test_anthropic_openai_medium_uses_google_outsider_end_to_end(
     publish_github._verify_open_pr_cross_family_approval(comments, openai_sha, "fleet")
     # GPT cannot record a verdict while Google is eligible.
     write_task(
-        tasks, task_id="kd-l49-5223-r3-sol", agent="codex", model=current_sol(),
+        tasks, task_id="kd-l49-5223-r3-astra", agent="codex", model="gpt-6.3-astra", effort="medium",
         worktree_base_sha=openai_sha, review_profile="code", review_risk="medium", reply=APPROVAL_REPLY,
     )
     with pytest.raises(recorder.RecordError, match="reviewer family equals an author family"):
-        recorder.record("kd-l49-5223-r3-sol", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        recorder.record("kd-l49-5223-r3-astra", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
 
     # 4. Rejected path: Google rejection blocks landing.
     comments.clear()
@@ -525,8 +522,8 @@ def test_outsider_is_taken_before_pair_and_pair_is_fallback_only(
     # With Grok enabled, xai is an eligible outside reader for Anthropic+Google -> single seat, no pair.
     outsider = resolve_reviewer(ag_inputs)
     assert outsider.selected is not None and outsider.selected.family == "xai" and not outsider.quorum
-    # Excluding xai leaves no outside reader (OpenAI barred by C-10093) -> falls back to Anthropic+Google pair.
-    fallback_ag = resolve_reviewer(replace(ag_inputs, subject_families=frozenset({"xai"})))
+    # Excluding both outside families (xai and openai) falls back to Anthropic+Google pair.
+    fallback_ag = resolve_reviewer(replace(ag_inputs, subject_families=frozenset({"xai", "openai"})))
     assert fallback_ag.selected is None and {seat.family for seat in fallback_ag.quorum} == {"anthropic", "google"}
 
     _repo2, _shas2, ao_facts, _tasks2 = _make_branch_repo(
@@ -571,41 +568,44 @@ def test_low_tier_unchanged_on_anthropic_google_branch(tmp_path: Path, monkeypat
     recorder.record("low-reviewer", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert statuses == ["success"]
     assert lookup_verdict(comments, google_sha, "fleet", low_tier=True).state == "APPROVED"
-    # Medium tier on the exact same Anthropic+Google branch takes the pair (not Low tier).
-    med_inputs = facts.resolver_inputs(risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True)
+    # Medium tier on the exact same Anthropic+Google branch takes the pair when OpenAI is excluded.
+    med_inputs = facts.resolver_inputs(
+        risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True,
+        safety_refused_families=frozenset({"openai"}),
+    )
     assert mixed_family_review(med_inputs)
     assert {seat.family for seat in resolve_reviewer(med_inputs).quorum} == {"anthropic", "google"}
 
 
 @pytest.mark.usefixtures("neon_code_review_on")
 def test_ukrainian_profile_gets_no_new_pair_or_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ukrainian profile and language lane never take the Anthropic+Google pair and keep their existing quorum."""
+    """Ukrainian profile and language lane never take the Anthropic+Google pair and fail closed without an eligible seat."""
     _repo, (_anthropic_sha, google_sha), facts, _tasks = _make_branch_repo(
         tmp_path, monkeypatch, (_OPUS_TRAILER, "lu_machinery/a.py"), (_NEON_TRAILER, "lu_machinery/b.py"),
     )
-    # Plain code profile takes the Anthropic+Google pair (OpenAI excluded by C-10093).
-    code_inputs = facts.resolver_inputs(risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True)
+    # Plain code profile takes the Anthropic+Google pair when OpenAI is excluded.
+    code_inputs = facts.resolver_inputs(
+        risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True,
+        safety_refused_families=frozenset({"openai"}),
+    )
     assert mixed_family_review(code_inputs)
     assert {seat.family for seat in resolve_reviewer(code_inputs).quorum} == {"anthropic", "google"}
 
-    # Language-lane flag disables the pair even when review_profile="code": OpenAI remains the Ukrainian seat.
+    # Language-lane flag disables the pair even when review_profile="code": with Sol out and Astra/Grok
+    # excluded from Ukrainian, Anthropic+Google has no independent Ukrainian seat -> fail closed.
     lane_inputs = facts.resolver_inputs(
         risk="medium", review_profile="code", claude_account=HOST_ACCOUNT, structural=True, language_lane=True,
     )
     assert not mixed_family_review(lane_inputs)
     lane_res = resolve_reviewer(lane_inputs)
-    assert lane_res.selected is not None and lane_res.selected.family == "openai" and not lane_res.quorum
-    # Even if OpenAI is safety-refused, language-lane never falls back to an Anthropic+Google pair.
-    lane_blocked = resolve_reviewer(replace(lane_inputs, safety_refused_families=frozenset({"openai"})))
-    assert lane_blocked.selected is None and not lane_blocked.quorum
+    assert lane_res.selected is None and not lane_res.quorum
 
-    # Ukrainian profile also rejects the pair and fails closed if OpenAI is barred.
+    # Ukrainian profile also rejects the pair and fails closed (no independent Ukrainian seat for Anthropic+Google).
     uk_inputs = facts.resolver_inputs(
         risk="medium", review_profile="ukrainian", claude_account=HOST_ACCOUNT, structural=True,
     )
     assert not mixed_family_review(uk_inputs)
-    assert resolve_reviewer(uk_inputs).selected.family == "openai"
-    assert resolve_reviewer(replace(uk_inputs, safety_refused_families=frozenset({"openai"}))).selected is None
+    assert resolve_reviewer(uk_inputs).selected is None
 
     # Landing gate: code-profile Anthropic+Google pair approvals still cannot satisfy learner_content=True.
     t1 = "2026-11-21T00:00:01.000000+00:00"
@@ -639,8 +639,11 @@ def test_shared_commit_on_anthropic_google_still_requires_outsider(
         tmp_path, monkeypatch, (f"{_OPUS_TRAILER}\nX-Agent: {_NEON_TRAILER}", "lu_machinery/shared.py"),
     )
     assert facts.shared_commit
-    inputs = facts.resolver_inputs(risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True)
-    # With OpenAI barred by C-10093 and Grok off, no outsider exists -> fail closed, never pair.
+    facts = replace(facts, subject_families=frozenset({"openai"}))
+    inputs = facts.resolver_inputs(
+        risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True,
+    )
+    # With OpenAI barred as subject family and Grok off, no outsider exists -> fail closed, never pair.
     res = resolve_reviewer(inputs)
     assert res.selected is None and not res.quorum
     assert "SHARED_COMMIT_NO_ELIGIBLE_OUTSIDER" in (res.fail_closed_reason or "")
@@ -648,7 +651,8 @@ def test_shared_commit_on_anthropic_google_still_requires_outsider(
         with pytest.raises(ReviewAdmissionRefused, match="cannot partition"):
             resolve_and_admit(
                 (agent,), model=model, mode="read-only", review_dispatch=True,
-                review_profile="code", review_risk="high", review_facts=facts, claude_account=HOST_ACCOUNT,
+                review_profile="code", review_risk="high", review_facts=facts,
+                review_subject_families=frozenset({"openai"}), claude_account=HOST_ACCOUNT,
             )
 
 
@@ -663,7 +667,10 @@ def test_verified_bot_commit_works_with_outsider_and_anthropic_google_pair(
     bot_commit = recorder.CommitAttribution("f" * 40, VERIFIED_APP_BOT, VERIFIED_APP_BOT, authorship=VERIFIED_APP_BOT)
     ag_with_bot = replace(ag_facts, commits=(*ag_facts.commits, bot_commit))
     ag_res = resolve_reviewer(
-        ag_with_bot.resolver_inputs(risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True)
+        ag_with_bot.resolver_inputs(
+            risk="high", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True,
+            safety_refused_families=frozenset({"openai"}),
+        )
     )
     assert ag_res.selected is None and {seat.family for seat in ag_res.quorum} == {"anthropic", "google"}
     assert {scope.reviewer_family: scope.commits for scope in ag_res.review_scopes} == {
@@ -761,12 +768,12 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
         review_profile="code", review_risk="medium", review_facts=facts,
         review_required_capabilities=browser, claude_account=HOST_ACCOUNT,
     )
-    (admitted_sol,) = resolve_and_admit(
-        ("codex",), model=current_sol(), mode="read-only", review_dispatch=True,
+    (admitted_astra,) = resolve_and_admit(
+        ("codex",), model="gpt-6.3-astra", mode="read-only", review_dispatch=True,
         review_profile="code", review_risk="medium", review_facts=facts,
         review_required_capabilities=browser, claude_account=HOST_ACCOUNT,
     )
-    assert (admitted_claude.recipient, admitted_sol.recipient) == ("claude", "codex")
+    assert (admitted_claude.recipient, admitted_astra.recipient) == ("claude", "codex")
     with pytest.raises(ReviewAdmissionRefused):
         resolve_and_admit(
             ("agy",), model="gemini-4-neon-high", mode="read-only", review_dispatch=True, review_attempt=True,
@@ -783,7 +790,7 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
     )
     _check_dispatch(
         monkeypatch, repo.root, tasks, openai_sha,
-        agent="codex", model=current_sol(), task_id="r-browser-sol",
+        agent="codex", model="gpt-6.3-astra", effort="medium", task_id="r-browser-astra",
         review_profile="code", risk="medium", required_capabilities=("browser",),
     )
     with pytest.raises(dispatch_checks.RefusalError) as agy_refused:
@@ -805,11 +812,11 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
     assert lookup_verdict(comments, openai_sha, "fleet", low_tier=False).state == NEEDS_SEAT
 
     write_task(
-        tasks, task_id="r-browser-sol", agent="codex", model=current_sol(),
+        tasks, task_id="r-browser-astra", agent="codex", model="gpt-6.3-astra", effort="medium",
         worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
         reply=APPROVAL_REPLY, review_required_capabilities=["browser"],
     )
-    recorder.record("r-browser-sol", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    recorder.record("r-browser-astra", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert statuses == ["pending", "success"]
     verdict = lookup_verdict(comments, openai_sha, "fleet", low_tier=False)
     assert verdict.state == "APPROVED"
@@ -819,7 +826,7 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
     # 2. Opposite: without required capabilities, the same branch selects Google outsider and refuses the pair.
     plain_res = resolve_reviewer(base_inputs)
     assert plain_res.selected is not None and plain_res.selected.family == "google" and not plain_res.quorum
-    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+    for agent, model, effort in (("claude", "claude-opus-5-6", "high"), ("codex", "gpt-6.3-astra", "medium")):
         with pytest.raises(ReviewAdmissionRefused):
             resolve_and_admit(
                 (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
@@ -828,10 +835,11 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
         with pytest.raises(dispatch_checks.RefusalError, match=r"not outside the branch's author families|same family"):
             _check_dispatch(
                 monkeypatch, repo.root, tasks, openai_sha,
-                agent=agent, model=model, task_id=f"r-plain-{agent}", review_profile="code", risk="medium",
+                agent=agent, model=model, effort=effort, task_id=f"r-plain-{agent}",
+                review_profile="code", risk="medium",
             )
         write_task(
-            tasks, task_id=f"r-plain-{agent}", agent=agent, model=model,
+            tasks, task_id=f"r-plain-{agent}", agent=agent, model=model, effort=effort,
             worktree_base_sha=openai_sha, review_profile="code", review_risk="medium", reply=APPROVAL_REPLY,
         )
         with pytest.raises(recorder.RecordError, match="reviewer family equals an author family"):
@@ -851,7 +859,7 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
         agent="agy", model="gemini-4-neon-high", task_id="r-cap-agy",
         review_profile="code", risk="medium", required_capabilities=("code_review",),
     )
-    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+    for agent, model, effort in (("claude", "claude-opus-5-6", "high"), ("codex", "gpt-6.3-astra", "medium")):
         with pytest.raises(ReviewAdmissionRefused):
             resolve_and_admit(
                 (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
@@ -861,11 +869,11 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
         with pytest.raises(dispatch_checks.RefusalError, match=r"not outside the branch's author families|same family"):
             _check_dispatch(
                 monkeypatch, repo.root, tasks, openai_sha,
-                agent=agent, model=model, task_id=f"r-cap-{agent}",
+                agent=agent, model=model, effort=effort, task_id=f"r-cap-{agent}",
                 review_profile="code", risk="medium", required_capabilities=("code_review",),
             )
         write_task(
-            tasks, task_id=f"r-cap-{agent}", agent=agent, model=model,
+            tasks, task_id=f"r-cap-{agent}", agent=agent, model=model, effort=effort,
             worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
             reply=APPROVAL_REPLY, review_required_capabilities=["code_review"],
         )
@@ -875,7 +883,7 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
     # 4. Claiming a capability no seat advertises cannot sneak an author-family seat through.
     bogus_res = resolve_reviewer(replace(base_inputs, required_capabilities=bogus_cap))
     assert bogus_res.selected is None and not bogus_res.quorum
-    for agent, model in (("claude", "claude-opus-5-6"), ("codex", current_sol())):
+    for agent, model, effort in (("claude", "claude-opus-5-6", "high"), ("codex", "gpt-6.3-astra", "medium")):
         with pytest.raises(ReviewAdmissionRefused):
             resolve_and_admit(
                 (agent,), model=model, mode="read-only", review_dispatch=True, review_attempt=True,
@@ -885,12 +893,12 @@ def test_browser_required_keeps_anthropic_openai_pair_end_to_end(
         with pytest.raises(dispatch_checks.RefusalError, match="missing required capabilities"):
             _check_dispatch(
                 monkeypatch, repo.root, tasks, openai_sha,
-                agent=agent, model=model, task_id=f"r-bogus-{agent}",
+                agent=agent, model=model, effort=effort, task_id=f"r-bogus-{agent}",
                 review_profile="code", risk="medium", required_capabilities=("made-up-capability",),
                 require_review_verdict=False,
             )
         write_task(
-            tasks, task_id=f"r-bogus-{agent}", agent=agent, model=model,
+            tasks, task_id=f"r-bogus-{agent}", agent=agent, model=model, effort=effort,
             worktree_base_sha=openai_sha, review_profile="code", review_risk="medium",
             reply=APPROVAL_REPLY, review_required_capabilities=["made-up-capability"],
         )

@@ -188,12 +188,14 @@ def test_packaged_review_selection_by_profile_risk_and_author(tmp_path, monkeypa
 
     monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
     defaults = load_model_catalog()["formal_cf_defaults"]
-    # Structural outcomes at 82e309cc, in author order Codex, Claude, AGY.
+    # Structural outcomes (#4322), in author order Codex, Claude, AGY:
+    # Neon reviews everyone except Google; Astra @ medium reviews Google code/infra; Opus 5.6 reviews Google Ukrainian.
     opus = defaults["claude"]["model_id"]
+    neon = "gemini-4-neon-high"
     for profile, risk in product(("code", "infra", "ukrainian"), ("low", "medium", "high", "critical")):
-        expected = (opus, "openai_frontier", "openai_astra_reviewer")
+        expected = (neon, neon, "openai_astra_reviewer")
         if profile == "ukrainian":
-            expected = (None, None, None) if risk == "critical" else (opus, "openai_frontier", "openai_frontier")
+            expected = (None, None, None) if risk == "critical" else (neon, neon, opus)
         for author, name in zip(("codex", "claude", "agy"), expected, strict=True):
             result = reviewer_resolver.resolve_reviewer(reviewer_resolver.ResolverInputs(
                 author_model=defaults[author]["model_id"], risk=risk, review_profile=profile,
@@ -594,7 +596,7 @@ def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tm
     monkeypatch.setattr(store, "tasks_dir", lambda: ok_tasks)
     monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True: (ok_base, ok_base))
     assert checks.check_branch_author_families(make_args(), ok_repo, kd_repo, ok_head, "gemini-4-neon-high") == "kd-writer-1"
-    with pytest.raises(RefusalError, match="C-10093"):
+    with pytest.raises(RefusalError, match="not a catalog review candidate"):
         checks.check_branch_author_families(
             make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family"),
             ok_repo, kd_repo, ok_head, "gpt-6.2-sol",
@@ -625,8 +627,8 @@ def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tm
             checks.check_branch_author_families(
                 make_args(owned_path=owned), n_repo, kd_repo, n_head, "gemini-4-neon-high",
             )
-        # C-10093 binds on Sol for Google-authored non-qualifying baseline changes; Opus cross-family stays admitted.
-        with pytest.raises(RefusalError, match="C-10093"):
+        # Sol is never a catalog review candidate (#4322); Opus cross-family stays admitted.
+        with pytest.raises(RefusalError, match="not a catalog review candidate"):
             checks.check_branch_author_families(
                 make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=owned),
                 n_repo, kd_repo, n_head, "gpt-6.2-sol",
@@ -638,13 +640,13 @@ def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tm
         with pytest.raises(recorder.RecordError, match="reviewer model equals a branch author model"):
             run_record(n_repo, n_base, n_head, n_tasks, label)
 
-    # Extra non-qualifying owned_path on a lesson-only PR also enforces C-10093 on Sol in checks.py.
+    # Sol is refused on a lesson-only PR too (#4322).
     lesson_only_repo, lo_base, lo_head, lo_tasks = build_case(
         "e2e-lesson-only", {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n"},
     )
     monkeypatch.setattr(store, "tasks_dir", lambda: lo_tasks)
     monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True: (lo_base, lo_base))
-    with pytest.raises(RefusalError, match="C-10093"):
+    with pytest.raises(RefusalError, match="not a catalog review candidate"):
         checks.check_branch_author_families(
             make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=(_EXAM_BASELINE,)),
             lesson_only_repo, kd_repo, lo_head, "gpt-6.2-sol",
@@ -667,11 +669,16 @@ def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tm
         c_head = _git(c_repo, "rev-parse", "HEAD")
         monkeypatch.setattr(store, "tasks_dir", lambda _t=c_tasks: _t)
         monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True, _b=c_base: (_b, _b))
+        # Sol holds no review role anywhere, even if --owned-path names a Ukrainian file.
+        with pytest.raises(ValueError, match="holds no review"):
+            checks.check_model_admission(
+                "codex", "gpt-6.2-sol", "read-only",
+                {"review_profile": "code", "owned_path": ["curriculum/x.md"]}, b"",
+            )
         uk_args = make_args(
             agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=("curriculum/x.md",),
         )
-        uk_args.require_review_verdict = False
-        with pytest.raises(RefusalError, match="C-10093"):
+        with pytest.raises(RefusalError, match="not a catalog review candidate"):
             checks.check_branch_author_families(uk_args, c_repo, repo_meta, c_head, "gpt-6.2-sol")
 
 
@@ -724,9 +731,8 @@ def test_astra_medium_selected_first_for_google_authors_and_falls_back_when_unav
             assert res.selected.concrete_model == "gpt-6.3-astra"
             assert "--codex-account b-sub" in res.selected.invocation
             assert "--effort medium" in res.selected.invocation
-            # AC-02: Sol is excluded for Google authors on code, infra, and English lesson pages.
-            sol_rows = [row for row in res.trace if row.name in {"openai_frontier", "openai_frontier_b"}]
-            assert sol_rows and all(row.status == "excluded" for row in sol_rows)
+            # AC-02: Sol is in no review ladder or candidate table at all.
+            assert not any(row.concrete_model == "gpt-6.2-sol" for row in res.trace)
 
     # Second Codex account (native / codex:a) takes over when codex:b is unhealthy.
     b_down = {
@@ -764,7 +770,7 @@ def test_astra_medium_selected_first_for_google_authors_and_falls_back_when_unav
     )
     assert res_fb.selected is not None and res_fb.selected.concrete_model == "claude-opus-5-6"
 
-    # AC-02: Ukrainian profile keeps Sol for Google authors and excludes Astra.
+    # AC-02: Ukrainian profile selects Claude Opus 5.6 for Google authors and excludes Astra and Sol.
     res_uk = reviewer_resolver.resolve_reviewer(
         reviewer_resolver.ResolverInputs(
             author_model="gemini-4-neon-high", review_profile="ukrainian", risk="medium",
@@ -772,32 +778,47 @@ def test_astra_medium_selected_first_for_google_authors_and_falls_back_when_unav
         ),
         recent_review_counts={},
     )
-    assert res_uk.selected is not None and res_uk.selected.name == "openai_frontier_b"
+    assert res_uk.selected is not None and res_uk.selected.name == "claude-opus-5-6"
+    assert not any(row.concrete_model == "gpt-6.2-sol" for row in res_uk.trace)
     assert all(
         row.status == "excluded"
         for row in res_uk.trace
         if row.name in {"openai_astra_reviewer", "openai_astra_reviewer_b"}
     )
 
-    # AC-04: Non-Google authors never get Astra, and openai_advisor + council remain at high effort.
+    # Rule 2 & 3 (#4322): Non-Google authors get Gemini 4 Neon first; Claude falls back to Astra @ medium
+    # when Neon is unavailable, OpenAI falls back to Opus 5.6 (never Astra), and advisor/council stay @ high.
     for author_model in ("claude-opus-5-6", "gpt-6.2-sol", "gpt-6.3-astra"):
         res_other = reviewer_resolver.resolve_reviewer(
             reviewer_resolver.ResolverInputs(
                 author_model=author_model, review_profile="code", risk="high",
                 routing_snapshot=both_accounts, claude_account=HOST_ACCOUNT,
             ),
-            recent_review_counts={},
+            recent_review_counts={"gemini-4-neon": 99, "gpt-6.3-astra": 0, "claude-opus-5-6": 0},
         )
-        assert res_other.selected is not None and res_other.selected.concrete_model != "gpt-6.3-astra"
-        assert all(
-            row.status == "excluded"
-            for row in res_other.trace
-            if row.name in {"openai_astra_reviewer", "openai_astra_reviewer_b"}
-        )
+        assert res_other.selected is not None and res_other.selected.concrete_model == "gemini-4-neon"
+    no_neon = {**both_accounts, "agents": {**both_accounts["agents"], "agy": {"status": "unhealthy"}, "gemini": {"status": "unhealthy"}}, "agy_accounts": {"agy:gemini:b": {"status": "unhealthy"}}}
+    res_claude_fb = reviewer_resolver.resolve_reviewer(
+        reviewer_resolver.ResolverInputs(
+            author_model="claude-opus-5-6", review_profile="code", risk="high",
+            routing_snapshot=no_neon, claude_account=HOST_ACCOUNT,
+        ),
+        recent_review_counts={},
+    )
+    assert res_claude_fb.selected is not None and res_claude_fb.selected.concrete_model == "gpt-6.3-astra"
+    res_openai_fb = reviewer_resolver.resolve_reviewer(
+        reviewer_resolver.ResolverInputs(
+            author_model="gpt-6.2-sol", review_profile="code", risk="high",
+            routing_snapshot=no_neon, claude_account=HOST_ACCOUNT,
+        ),
+        recent_review_counts={},
+    )
+    assert res_openai_fb.selected is not None and res_openai_fb.selected.concrete_model == "claude-opus-5-6"
     catalog = load_model_catalog()
     advisor_routes = catalog["seats"]["openai_advisor"]["routes"]
     assert advisor_routes["native"]["effort"] == "high" and advisor_routes["native_b"]["effort"] == "high"
     assert catalog["seats"]["openai_advisor"]["bindings"] == ["design_approval"]
+    assert not any(c["model_id"] == "gpt-6.2-sol" for c in catalog["review_candidates"].values())
 
 
 def test_astra_review_of_record_enforces_medium_effort_and_google_author_across_checks_and_recorder(
@@ -864,14 +885,28 @@ def test_astra_review_of_record_enforces_medium_effort_and_google_author_across_
                 model="gpt-6.3-astra", family="openai",
             )
 
-    # OpenAI, Anthropic, and mixed Anthropic+Google authors are refused (at standard and Low tier).
-    for families in ({"openai"}, {"anthropic"}, {"anthropic", "google"}):
-        for low_tier in (False, True):
-            with pytest.raises(recorder.RecordError, match="#4322"):
-                recorder._require_qualified_reviewer(
-                    facts_for(families, changed_paths=("tests/example.py",)), task=low_task,
-                    model="gpt-6.3-astra", family="openai", low_tier=low_tier,
-                )
+    # OpenAI authors are refused by Astra (same family), while Anthropic and Anthropic+Google are admitted as fallback/outsider.
+    with pytest.raises(recorder.RecordError, match="same family"):
+        recorder._require_qualified_reviewer(
+            facts_for({"openai"}, changed_paths=("tests/example.py",)), task=low_task,
+            model="gpt-6.3-astra", family="openai", low_tier=False,
+        )
+    for families in ({"anthropic"}, {"anthropic", "google"}):
+        recorder._require_qualified_reviewer(
+            facts_for(families, changed_paths=("tests/example.py",)), task=low_task,
+            model="gpt-6.3-astra", family="openai", low_tier=False,
+        )
+    # Sol is refused as a new reviewer of record (no review candidate), while historical published Sol verdicts replay cleanly.
+    sol_task = {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high", "review_risk": "high", "claude_account": HOST_ACCOUNT}
+    with pytest.raises(recorder.RecordError, match="not a catalog review candidate"):
+        recorder._require_qualified_reviewer(
+            facts_for({"anthropic"}, changed_paths=("lu_machinery/x.py",)), task=sol_task,
+            model="gpt-6.2-sol", family="openai", published=False,
+        )
+    recorder._require_qualified_reviewer(
+        facts_for({"anthropic"}, changed_paths=("lu_machinery/x.py",)), task=sol_task,
+        model="gpt-6.2-sol", family="openai", published=True,
+    )
 
     # Explicit Ukrainian profile is refused directly by the recorder too (F3 defense in depth).
     uk_task = {
@@ -879,8 +914,66 @@ def test_astra_review_of_record_enforces_medium_effort_and_google_author_across_
         "review_profile": "ukrainian", "review_risk": "medium", "claude_account": HOST_ACCOUNT,
     }
     for families in ({"google"}, {"anthropic"}):
-        with pytest.raises(recorder.RecordError, match="not a Ukrainian review candidate"):
+        with pytest.raises(recorder.RecordError, match="Ukrainian review needs an eligible Sources-enabled seat"):
             recorder._require_qualified_reviewer(
                 facts_for(families, changed_paths=("curriculum/l2-uk-en/a1/test.md",)), task=uk_task,
                 model="gpt-6.3-astra", family="openai",
             )
+
+
+def test_grok5_one_line_observed_name_takes_astras_place_never_ukrainian(tmp_path, monkeypatch):
+    """Defect class (#4322 rule 5): entering models.xai-grok5.observed_name fails to put Grok 5 in Astra's place
+    for Google code/infra reviews, leaks Grok 5 into Ukrainian review, or accidentally reopens closed grok-4.7."""
+    from tests.claude_route_accounts import HOST_ACCOUNT
+
+    override = tmp_path / "model_catalog.yaml"
+    override.write_text(
+        "models:\n  xai-grok5:\n    observed_name: {selector: grok-5-live, reported: grok-5-live}\n",
+        encoding="utf-8",
+    )
+    override.chmod(0o600)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+
+    for profile in ("code", "infra"):
+        for risk in ("low", "medium", "high", "critical"):
+            res = reviewer_resolver.resolve_reviewer(
+                reviewer_resolver.ResolverInputs(
+                    author_model="gemini-4-neon-high", review_profile=profile, risk=risk,
+                    claude_account=HOST_ACCOUNT, structural=True,
+                ),
+                recent_review_counts={"xai-grok5": 99, "gpt-6.3-astra": 0, "claude-opus-5-6": 0},
+            )
+            assert res.selected is not None and res.selected.name == "xai-grok5-native"
+            assert res.selected.concrete_model == "xai-grok5"
+
+    # Grok 5 never judges Ukrainian: Google Ukrainian still goes to Claude Opus 5.6.
+    uk = reviewer_resolver.resolve_reviewer(
+        reviewer_resolver.ResolverInputs(
+            author_model="gemini-4-neon-high", review_profile="ukrainian", risk="high",
+            claude_account=HOST_ACCOUNT, structural=True,
+        ),
+        recent_review_counts={},
+    )
+    assert uk.selected is not None and uk.selected.name == "claude-opus-5-6"
+
+    # Everybody else still goes to Gemini 4 Neon first.
+    for author in ("gpt-6.2-sol", "claude-opus-5-6", "xai-grok5"):
+        res_other = reviewer_resolver.resolve_reviewer(
+            reviewer_resolver.ResolverInputs(
+                author_model=author, review_profile="code", risk="high",
+                claude_account=HOST_ACCOUNT, structural=True,
+            ),
+            recent_review_counts={"gemini-4-neon": 99, "xai-grok5": 0},
+        )
+        assert res_other.selected is not None and res_other.selected.concrete_model == "gemini-4-neon"
+
+    # Closed grok-4.7 stays refused even while Grok 5 is open.
+    pinned = reviewer_resolver.resolve_reviewer(
+        reviewer_resolver.ResolverInputs(
+            author_model="gemini-4-neon-high", review_profile="code", risk="high",
+            pinned_candidate="grok-4.7-native", pressure_override_reason="closed-model probe",
+            claude_account=HOST_ACCOUNT, structural=True,
+        ),
+    )
+    assert pinned.selected is None
+    assert any(row.name == "grok-4.7-native" and "is closed" in (row.reason or "") for row in pinned.trace)

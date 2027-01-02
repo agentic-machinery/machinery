@@ -128,7 +128,13 @@ def test_capacity_reads_one_fresh_policy_per_call(monkeypatch):
     assert second.freshness == credit_lane.FRESH and second.near_cap
 
 
-@pytest.mark.parametrize("data", [snapshot(stale=True, remaining=0), {"agents": {"claude": {"status": "near_cap"}}}])
+@pytest.mark.parametrize(
+    "data",
+    [
+        snapshot(stale=True, remaining=0),
+        {"agents": {"agy": {"status": "unhealthy"}, "claude": {"status": "near_cap"}}},
+    ],
+)
 def test_stale_or_missing_allowance_is_advisory_and_recorded(data):
     result = resolve_reviewer(inputs(data))
     assert result.selected.concrete_model == CURRENT_OPUS
@@ -186,15 +192,14 @@ def test_10016_usage_snapshot_does_not_rank_reviewers():
     data["agents"]["claude"]["codexbar"]["weekly_pace_delta_pct"] = 1
     result = resolve_reviewer(ResolverInputs(author_model="grok-4.7", risk="critical", routing_snapshot=data, claude_account=HOST_ACCOUNT))
 
-    # REVIEW-ROTATION-GROK-1127: tied recent counts break by catalog order (Sol before Opus),
-    # never by usage pace; both remain eligible with identical workload/inflight/failure prefixes.
-    assert result.selected.concrete_model == CURRENT_SOL
+    # Usage pace never ranks reviewers: Astra's ladder rung beats Opus's cool/healthy snapshot.
+    assert result.selected.concrete_model == "gpt-6.3-astra"
     assert result.selected.capacity.remaining_pct is None
     assert result.selected.capacity.freshness == credit_lane.UNKNOWN
     opus = next(item for item in result.trace if item.name == CURRENT_OPUS)
     assert opus.status == "eligible"
     assert opus.health == "healthy"
-    assert result.selected.selection_score[:-2] == opus.selection_score[:-2]
+    assert result.selected.selection_score[0] < opus.selection_score[0]
 
 
 @pytest.mark.parametrize(
@@ -307,7 +312,7 @@ def test_legacy_normalization_keeps_writer_policy_but_review_ignores_hot():
     data = {"claude": "hot", "codex": "healthy"}
     assert normalize_routing_snapshot(data) == {"claude": "near_cap", "codex": "healthy"}
     result = resolve_reviewer(ResolverInputs(author_model="grok-4.7", risk="critical", routing_snapshot=data, claude_account=HOST_ACCOUNT))
-    assert result.selected.concrete_model == CURRENT_SOL
+    assert result.selected.concrete_model == "gemini-4-neon"
     assert next(item for item in result.trace if item.concrete_model == CURRENT_OPUS).status == "eligible"
 
 
@@ -612,7 +617,6 @@ def _claude_author_cli(tmp_path, capsys, data, *, risk="critical", profile="code
             profile,
             "--owned-path",
             "ordinary.py",
-            "--language-lane",
             "--routing-snapshot-file",
             str(path),
         ]
@@ -648,9 +652,9 @@ def test_stale_routing_withdrawal_reports_retry_instead_of_silent_exclusion(tmp_
     assert "retryable=true" in detail and "data_age_s=901" in detail and "stale_threshold_s=900" in detail
     attempt = datetime.fromisoformat(detail.split("next_refresh_attempt_at=")[1].split()[0])
     assert attempt == now + timedelta(seconds=37)
-    sol = [seat for seat in result["trace"] if seat["concrete_model"] == CURRENT_SOL]
-    assert len(sol) == 2
-    for seat in sol:
+    astra = [seat for seat in result["trace"] if seat["concrete_model"] == "gpt-6.3-astra"]
+    assert len(astra) == 2
+    for seat in astra:
         assert seat["name"] in detail and "stale" in seat["reason"]
     assert CURRENT_OPUS not in detail
     assert json.loads((tmp_path / "state.json").read_text())["resolved_reviewer"] == result
@@ -674,7 +678,7 @@ def test_stale_snapshot_does_not_make_an_operational_block_retryable(block):
 
 
 def test_unrelated_stale_seat_does_not_mask_a_same_family_pin():
-    request = replace(inputs(snapshot(stale=True, eligible=False)), pinned_candidate="openai_frontier",
+    request = replace(inputs(snapshot(stale=True, eligible=False)), pinned_candidate="openai_astra_reviewer",
                       pressure_override_reason="exercise the family gate")
     result = resolve_reviewer(request, recent_review_counts={})
     assert result.selected is None and result.reason_code is None
@@ -685,12 +689,13 @@ def test_unresolved_default_account_removes_only_claude_seats(tmp_path, capsys, 
     """A broken default-account file must not block a reviewer that never runs as a claude account."""
     _default_account(tmp_path, monkeypatch, "c")
     data = snapshot()
+    data["agents"]["grok"] = {"status": "unhealthy"}
     data["agents"]["codex"] = {"status": "cool", "remaining_pct": 40}
 
     code, result = _claude_author_cli(tmp_path, capsys, data)
 
     assert code == 0
-    assert result["selected"]["concrete_model"] == CURRENT_SOL
+    assert result["selected"]["concrete_model"] == "gpt-6.3-astra"
     assert result["claude_account_unresolved"] == "claude_account_default_file_invalid"
     assert result["fail_closed_reason"] is None
     # The default-account output keys are untouched: no claude_account block.
@@ -701,12 +706,13 @@ def test_unbound_default_account_removes_only_claude_seats(tmp_path, capsys, mon
     """#10733: the default file names b, but b has no binding: claude seats are removed before selection."""
     _default_account(tmp_path, monkeypatch, "b", bound=False)
     data = snapshot(remaining=90) | {"claude_accounts": {"claude:b": _account_row(89.0)}}
+    data["agents"]["grok"] = {"status": "unhealthy"}
     data["agents"]["codex"] = {"status": "cool", "remaining_pct": 40}
 
     code, result = _claude_author_cli(tmp_path, capsys, data)
 
     assert code == 0
-    assert result["selected"]["concrete_model"] == CURRENT_SOL
+    assert result["selected"]["concrete_model"] == "gpt-6.3-astra"
     assert result["claude_account_unresolved"] == "claude_account_binding_missing"
     assert "claude_account" not in result
 

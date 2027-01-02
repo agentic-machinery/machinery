@@ -29,6 +29,7 @@ def raw_catalog():
     "seat,new_id",
     [
         ("openai_frontier", "gpt-99-sol"),
+        ("openai_astra_reviewer", "gpt-99-astra"),
         ("anthropic_authority", "claude-opus-99"),
         ("xai_reviewer", "grok-99"),
         ("bounded_worker", "gpt-99-luna"),
@@ -87,11 +88,15 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
             yield after
 
     sections = (
-        "execution_routing",
-        "orchestrator_seats",
-        "formal_cf_defaults",
-        "review_candidates",
-        "review_scheduler",
+        ("formal_cf_defaults", "review_candidates", "review_scheduler")
+        if seat == "openai_astra_reviewer"
+        else (
+            "execution_routing",
+            "orchestrator_seats",
+            "formal_cf_defaults",
+            "review_candidates",
+            "review_scheduler",
+        )
     )
     moved = [value for section in sections for value in changed_ids(baseline[section], result[section])]
     assert moved, "holder edit did not reach any consumer"
@@ -105,9 +110,12 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
         policy = bounded_execution_policy(result)
         assert policy.advisor_model_id == new_id
         assert result["execution_routing"]["sol_advised_bounded"]["preferred_worker"]["escalate_to"] == new_id
-        assert result["formal_cf_defaults"]["codex"]["model_id"] == new_id
-        assert result["review_scheduler"]["endpoints"]["codex"]["models"] == [new_id, "gpt-6.3-astra"]
+        assert result["formal_cf_defaults"]["codex"]["model_id"] == "gpt-6.3-astra"
+        assert result["review_scheduler"]["endpoints"]["codex"]["models"] == ["gpt-6.3-astra"]
         assert result["budget_substitution_models"]["codex"][old_id] == new_id
+    if seat == "openai_astra_reviewer":
+        assert result["formal_cf_defaults"]["codex"]["model_id"] == new_id
+        assert result["review_scheduler"]["endpoints"]["codex"]["models"] == [new_id]
     if seat == "bounded_worker":
         assert bounded_execution_policy(result).bounded_worker_model_id == new_id
     if seat == "google_bounded":

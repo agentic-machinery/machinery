@@ -66,6 +66,7 @@ FINDING = {
 
 def run_record(*, sha=EARLIER, reply=None, **updates):
     reply = structured() if reply is None else reply
+    ukrainian = updates.get("review_profile") == "ukrainian"
     record = {
         "task_id": "review-blocked",
         "repository": "owner/repo",
@@ -73,8 +74,8 @@ def run_record(*, sha=EARLIER, reply=None, **updates):
         "schema_version": 2,
         "worktree_base_sha": sha,
         "pinned_head": sha,
-        "model": CURRENT_SOL,
-        "agent": "codex",
+        "model": "gemini-4-neon-high" if ukrainian else "gpt-6.3-astra",
+        "agent": "agy" if ukrainian else "codex",
         "review_mode": "cross_family",
         "started_at": STARTED,
         "run_nonce": "nonce-one",
@@ -82,6 +83,8 @@ def run_record(*, sha=EARLIER, reply=None, **updates):
         "status": "done",
     }
     record.update(updates)
+    if record.get("model") == "gpt-6.3-astra" and "effort" not in record:
+        record["effort"] = "medium"
     return record, reply
 
 
@@ -114,7 +117,7 @@ def test_a_structured_blocked_with_zero_findings_and_a_declared_capability_quali
         sha=EARLIER,
         result_sha256=record["result_sha256"],
         capability="test-execution",
-        model=CURRENT_SOL,
+        model="gpt-6.3-astra",
         family="openai",
         authority="claude-cto",
     )

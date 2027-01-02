@@ -336,7 +336,7 @@ def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
         model_id = resolve_catalog_model_id(model, catalog)
         if model_id is None:
             return False
-        if recorded and model_id == "gemini-3.8-flash-high":  # not-a-parameter: pre-migration Flash approvals only
+        if recorded and model_id in {"gemini-3.8-flash-high", "gpt-6.2-sol"}:  # not-a-parameter: pre-migration approvals only
             return True
         review = set(catalog["review_scheduler"]["activity_roles"]["review"]) - {"second_review"}
         spec = catalog["models"][model_id]

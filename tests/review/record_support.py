@@ -55,16 +55,23 @@ def recorder_matcher(synthetic_opsec):
 
 
 def task(**updates):
+    ukrainian = (
+        updates.get("review_profile") == "ukrainian"
+        or updates.get("language_lane") == "ukrainian"
+        or updates.get("review_language_lane") is True
+    )
     data = {
         "repository": REPOSITORY,
         "worktree_branch": BRANCH,
         "worktree_base_sha": SHA,
-        "model": CURRENT_SOL,
-        "agent": "codex",
+        "model": "gemini-4-neon-high" if ukrainian else "gpt-6.3-astra",
+        "agent": "agy" if ukrainian else "codex",
         "started_at": "2026-09-23T12:00:00.000001+00:00",
         "status": "done",
     }
     data.update(updates)
+    if data.get("model") == "gpt-6.3-astra" and "effort" not in data:
+        data["effort"] = "medium"
     return data
 
 
