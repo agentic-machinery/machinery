@@ -1,0 +1,39 @@
+{
+  "text": "OK-1",
+  "stopReason": "end_turn",
+  "sessionId": "session-2-0-31-resumed",
+  "requestId": "uuid-placeholder-1",
+  "cwd": "<workdir>/w1",
+  "thought": "The user is asking what exact code I replied with earlier.\n\nThe exact code was \"OK-1\".",
+  "usage": {
+    "input_tokens": 15156,
+    "cache_read_input_tokens": 2560,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 53,
+    "reasoning_tokens": 50,
+    "total_tokens": 17769,
+    "inputTokens": 15156,
+    "outputTokens": 53,
+    "cacheReadTokens": 2560,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 50
+  },
+  "num_turns": 1,
+  "modelUsage": {
+    "grok-4.7": {
+      "inputTokens": 15156,
+      "outputTokens": 53,
+      "cacheReadInputTokens": 2560,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1
+    }
+  },
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 2953,
+  "duration_api_ms": 2953,
+  "result": "OK-1",
+  "session_id": "session-2-0-31-resumed",
+  "request_id": "uuid-placeholder-1"
+}

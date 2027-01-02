@@ -456,8 +456,8 @@ def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, mo
     monkeypatch.setattr(worker.git, "pin_settlement_registry", lambda: None)
     monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a, **_k: {})
 
-    legacy_version = "2026.12.02-5c6ebdc"
-    unified_banner = "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]"
+    unified_banner = "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"
+    unknown_banner = "grok 1.0.122 (6601fc1d2a9d) [stable]"
     first_reply = "I finished checking the diff.\n\n" + json.dumps(rejected_findings)
     init_event = json.dumps({"type": "system", "subtype": "init", "model": "grok-4.7-high"})
     result_event = json.dumps({
@@ -470,28 +470,28 @@ def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, mo
         bin_dir.mkdir(parents=True)
         unified_dir = root / "unified"
         unified_dir.mkdir()
-        agent_host = unified_dir / "agent-host"
-        agent_host.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(unified_banner)}\n", encoding="utf-8")
-        agent_host.chmod(0o755)
+        agent_host = unified_dir / "agent-host-2.0.31-linux-x86_64"
         alias = bin_dir / "cursor-agent"
         if mode == "initial-unqualified":
+            agent_host.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(unified_banner)}\n", encoding="utf-8")
+            agent_host.chmod(0o755)
             alias.symlink_to(agent_host)
             return bin_dir
-        legacy_dir = root / "versions" / legacy_version
-        legacy_dir.mkdir(parents=True)
-        entry = legacy_dir / "cursor-agent"
+        bad_entry = unified_dir / "cursor-agent"
+        bad_entry.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(unified_banner)}\n", encoding="utf-8")
+        bad_entry.chmod(0o755)
         marker = root / "ran-once"
         if mode == "relaunch-ambiguous":
+            after = f"ln -sfn {shlex.quote(str(bad_entry))} {shlex.quote(str(alias))}"
+            version_branch = f"printf '%s\\n' {shlex.quote(unified_banner)}"
+        else:  # relaunch-unknown: banner switches to legacy 1.x after launch 1
             after = f"printf '1\\n' > {shlex.quote(str(marker))}"
             version_branch = (
                 f"if [ -f {shlex.quote(str(marker))} ]; then "
-                f"printf '%s\\n' {shlex.quote(unified_banner)}; "
-                f"else printf '%s\\n' {shlex.quote(legacy_version)}; fi"
+                f"printf '%s\\n' {shlex.quote(unknown_banner)}; "
+                f"else printf '%s\\n' {shlex.quote(unified_banner)}; fi"
             )
-        else:  # relaunch-unqualified: alias repoints to unified agent-host after launch 1
-            after = f"ln -sfn {shlex.quote(str(agent_host))} {shlex.quote(str(alias))}"
-            version_branch = f"printf '%s\\n' {shlex.quote(legacy_version)}"
-        entry.write_text(
+        agent_host.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
             f'if [ "${{1:-}}" = "--version" ]; then {version_branch}; exit 0; fi\n'
@@ -500,15 +500,19 @@ def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, mo
             f"printf '%s\\n' {shlex.quote(result_event)}\n",
             encoding="utf-8",
         )
-        entry.chmod(0o755)
-        alias.symlink_to(entry)
+        agent_host.chmod(0o755)
+        alias.symlink_to(agent_host)
         return bin_dir
 
-    def run_cursor(task_id: str, bin_dir: Path) -> dict:
+    def run_cursor(task_id: str, bin_dir: Path, *, formal: bool) -> dict:
         monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")))
         prompt = tmp_path / f"{task_id}.prompt"
         prompt.write_bytes(b"Review this change.")
-        options = {"branch": "agy/review-target", "require_review_verdict": "True", "review_profile": "code"}
+        options = (
+            {"branch": "agy/review-target", "require_review_verdict": "True", "review_profile": "code"}
+            if formal
+            else {"pinned_head": "a" * 40, "require_review_verdict": "True", "review_profile": "code"}
+        )
         spec = TaskSpec(task_id, "cursor", "grok-4.7-high", None, "read-only", worktree, prompt,
                         tasks / f"{task_id}.result", options=options)
         record = store.new_record(
@@ -520,12 +524,12 @@ def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, mo
         worker.supervise(path, options, 10)
         return json.loads(path.read_text())
 
-    # 1. Correction relaunch hits CliBuildError (both ambiguous and unqualified build transitions).
+    # 1. Correction relaunch hits CliBuildError (both ambiguous entry-point and unknown banner transitions).
     for case, expected_code in (
         ("relaunch-ambiguous", "cursor_cli_build_ambiguous"),
-        ("relaunch-unqualified", "cursor_cli_build_unqualified"),
+        ("relaunch-unknown", "cursor_cli_build_unknown"),
     ):
-        settled = run_cursor(case, make_cursor_bin(case, mode=case))
+        settled = run_cursor(case, make_cursor_bin(case, mode=case), formal=False)
         assert settled["status"] == "failed", settled
         assert settled["error"] == f"provider_setup_refused: {expected_code} (CliBuildError)"
         assert settled["never_started_reason"] is None
@@ -535,8 +539,8 @@ def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, mo
         assert Path(settled["result_file"]).read_text() == first_reply
         assert str(tmp_path) not in settled["error"]
 
-    # 2. Initial-launch refusal path is unchanged (pre-start setup_refusal).
-    initial = run_cursor("initial-unqualified", make_cursor_bin("initial-unqualified", mode="initial-unqualified"))
+    # 2. Initial-launch formal-review refusal on unified build stays pre-start setup_refusal.
+    initial = run_cursor("initial-unqualified", make_cursor_bin("initial-unqualified", mode="initial-unqualified"), formal=True)
     assert initial["status"] == "failed", initial
     assert initial["error"] == "provider_setup_refused: cursor_cli_build_unqualified (CliBuildError)"
     assert initial["never_started_reason"] == "setup_refusal"

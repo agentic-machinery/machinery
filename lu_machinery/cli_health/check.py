@@ -125,6 +125,7 @@ class AuthSource:
     allow_nonzero_for_signed_out: bool = False
     path: str = ""
     missing_means: Literal["unknown", "signed_out"] = "unknown"
+    provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,9 +144,9 @@ class CliSpec:
     latest: LatestSource
     auth: AuthSource
     env_passthrough: tuple[str, ...] = ()
-    # With channels, the installed banner selects exactly one channel, whose ``latest`` applies (machinery-infra
-    # #1777: the cursor-agent and grok aliases can name the legacy build or the unified Grok Build 2.x).
+    # With channels, the installed banner selects exactly one channel, whose ``latest`` applies.
     channels: tuple[Channel, ...] = ()
+    app: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,8 @@ class CliHealthResult:
     latest_reason: str
     auth_reason: str
     channel: str | None = None  # the selected channel of a CLI with channels; "unknown" when none is
+    app: str | None = None
+    auth_provider: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -175,6 +178,10 @@ class CliHealthResult:
         }
         if self.channel is not None:
             row["channel"] = self.channel
+        if self.app is not None:
+            row["app"] = self.app
+        if self.auth_provider is not None:
+            row["auth_provider"] = self.auth_provider
         return row
 
 
@@ -280,9 +287,15 @@ def _parse_auth(raw: object, cli: str) -> AuthSource:
         return AuthSource(kind="none")
     if not isinstance(raw, Mapping):
         raise CliHealthConfigError(f"cli {cli!r} auth section must be a mapping")
+    provider_raw = raw.get("provider")
+    provider: str | None = None
+    if provider_raw is not None:
+        if not isinstance(provider_raw, str) or not _CLI_NAME_RE.fullmatch(provider_raw.strip()):
+            raise CliHealthConfigError(f"cli {cli!r} auth.provider must be a valid provider name")
+        provider = provider_raw.strip()
     kind = raw.get("kind")
     if kind == "none":
-        return AuthSource(kind="none")
+        return AuthSource(kind="none", provider=provider)
     if kind == "command":
         argv = _validate_argv(raw.get("argv"), label=f"cli {cli!r} auth.argv")
         parser = raw.get("parser")
@@ -299,6 +312,7 @@ def _parse_auth(raw: object, cli: str) -> AuthSource:
                 parser="json_bool",
                 field=field,
                 allow_nonzero_false=allow_nz,
+                provider=provider,
             )
         if parser == "text_match":
             in_pat = _validate_regex(raw.get("signed_in_pattern"), label=f"cli {cli!r} auth.signed_in_pattern")
@@ -313,9 +327,10 @@ def _parse_auth(raw: object, cli: str) -> AuthSource:
                 signed_in_pattern=in_pat,
                 signed_out_pattern=out_pat,
                 allow_nonzero_for_signed_out=allow_nz_out,
+                provider=provider,
             )
         if parser == "credential_count":
-            return AuthSource(kind="command", argv=argv, parser="credential_count")
+            return AuthSource(kind="command", argv=argv, parser="credential_count", provider=provider)
         raise CliHealthConfigError(f"cli {cli!r} has unsupported auth.parser")
     if kind == "status_file":
         raw_path = raw.get("path")
@@ -335,6 +350,7 @@ def _parse_auth(raw: object, cli: str) -> AuthSource:
             field=field,
             path=cleaned_path,
             missing_means=missing_means,
+            provider=provider,
         )
     raise CliHealthConfigError(f"cli {cli!r} has unsupported auth.kind")
 
@@ -389,8 +405,19 @@ def _parse_cli_entry(entry: Mapping[str, Any], *, fallback_name: str | None = No
         latest = _parse_latest(entry.get("latest"), cli)
     auth = _parse_auth(entry.get("auth"), cli)
     env_passthrough = _validate_env_passthrough(entry.get("env_passthrough"), cli=cli)
+    raw_app = entry.get("app")
+    app: str | None = None
+    if raw_app is not None:
+        if (
+            not isinstance(raw_app, str)
+            or not 0 < len(raw_app.strip()) <= 64
+            or not raw_app.isprintable()
+            or "@" in raw_app
+        ):
+            raise CliHealthConfigError(f"cli {cli!r} app must be a short printable app name")
+        app = raw_app.strip()
     return CliSpec(cli=cli, version_argv=version_argv, latest=latest, auth=auth, env_passthrough=env_passthrough,
-                   channels=channels)
+                   channels=channels, app=app)
 
 
 def default_config_path() -> Path:
@@ -965,6 +992,8 @@ def check_cli(
         latest_reason=latest_reason,
         auth_reason=auth_reason,
         channel=(channel.name if channel is not None else "unknown") if spec.channels else None,
+        app=spec.app,
+        auth_provider=spec.auth.provider,
     )
 
 

@@ -192,71 +192,6 @@ def test_permission_cancelled_is_distinct_and_does_not_fail_over(tmp_path, struc
     ) is None
 
 
-def _session_plan(tmp_path, events, *, sid="11111111-1111-4111-8111-111111111111", snapshot=()):
-    from lu_machinery.agent_runtime.adapters.grok_build import grok_session_dir
-
-    home = tmp_path / "grok-home"
-    plan = InvocationPlan(
-        cmd=["grok"], cwd=tmp_path, env_overrides={"GROK_HOME": str(home)},
-        metadata={"liveness_session_dir_snapshot": list(snapshot)},
-    )
-    trace = grok_session_dir(home, tmp_path, sid) / "events.jsonl"
-    trace.parent.mkdir(parents=True)
-    trace.write_text(events, encoding="utf-8")
-    return plan, sid
-
-
-@pytest.mark.parametrize("structured", [False, True])
-def test_permission_category_comes_from_exact_session_last_terminal(tmp_path, structured):
-    event = {"type": "turn_ended", "outcome": "cancelled", "cancellation_category": "permission_cancelled",
-             "ts": "2026-10-07T18:00:00Z"}
-    plan, sid = _session_plan(tmp_path, json.dumps(event))
-    if structured:
-        plan.metadata["output_schema"] = {"type": "object"}
-    result = _parse({"stopReason": "cancelled", "sessionId": sid, "text": "partial"}, plan=plan,
-                    call_start_time=1791395999)
-    assert result.failure_code == "permission_cancelled"
-    assert "permission_cancelled" in result.stderr_excerpt
-    assert str(tmp_path) not in result.stderr_excerpt
-
-
-@pytest.mark.parametrize("trace", [
-    "broken json", "[]", "", "\n", "{",
-    json.dumps({"type": "tool_output", "cancellation_category": "permission_cancelled"}),
-    json.dumps({"type": "turn_ended", "outcome": "completed", "cancellation_category": "permission_cancelled"}),
-    json.dumps({"type": "turn_ended", "outcome": "cancelled", "cancellation_category": "user_cancelled"}),
-    json.dumps({"type": "turn_ended", "outcome": "cancelled", "cancellation_category": "permission_cancelled"})
-    + "\n" + json.dumps({"type": "turn_ended", "outcome": "completed"}),
-])
-def test_untrusted_or_superseded_trace_does_not_classify_permission(tmp_path, trace):
-    plan, sid = _session_plan(tmp_path, trace)
-    result = _parse({"stopReason": "cancelled", "sessionId": sid, "text": "permission_cancelled"}, plan=plan)
-    assert result.failure_code == "provider_stream_incomplete"
-
-
-@pytest.mark.parametrize("case", ["missing", "preexisting", "peer", "stale", "bad_timestamp", "naive_timestamp", "traversal"])
-def test_permission_trace_requires_current_bound_session(tmp_path, case):
-    from lu_machinery.agent_runtime.adapters.grok_build import grok_session_dir
-
-    event = {"type": "turn_ended", "outcome": "cancelled", "cancellation_category": "permission_cancelled",
-             "ts": "2026-10-07T18:00:00Z"}
-    sid = "11111111-1111-4111-8111-111111111111"
-    if case == "bad_timestamp":
-        event["ts"] = "bad"
-    if case == "naive_timestamp":
-        event["ts"] = "2026-10-07T18:00:00"
-    plan, sid = _session_plan(tmp_path, json.dumps(event), snapshot=[sid] if case == "preexisting" else [])
-    if case == "missing":
-        grok_session_dir(tmp_path / "grok-home", tmp_path, sid).joinpath("events.jsonl").unlink()
-    if case == "peer":
-        sid = "22222222-2222-4222-8222-222222222222"
-    if case == "traversal":
-        sid = "../" + sid
-    result = _parse({"stopReason": "cancelled", "sessionId": sid}, plan=plan,
-                    call_start_time=1791396001 if case == "stale" else 1791395999)
-    assert result.failure_code == "provider_stream_incomplete"
-
-
 @pytest.mark.parametrize("reason", ["end_turn", "max_tokens"])
 def test_permission_category_does_not_override_other_terminal_reason(reason):
     result = _parse({"stopReason": reason, "cancellation_category": "permission_cancelled", "text": "report"})
@@ -341,53 +276,6 @@ def test_messages_stream_stop_reason_matches_old_format(case, stop_reason, subty
             kill_reason=None,
             stdout_text="",
             stderr_text="",
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize("returncode", [0, 1])
-def test_messages_stream_permission_cancelled_matches_old_format(tmp_path, returncode):
-    event = {
-        "type": "turn_ended",
-        "outcome": "cancelled",
-        "cancellation_category": "permission_cancelled",
-        "ts": "2026-10-07T18:00:00Z",
-    }
-    plan, sid = _session_plan(tmp_path, json.dumps(event))
-    partial = "partial report"
-    new = _parse_messages(
-        [
-            _assistant_frame(partial, session_id=sid),
-            _error_result(
-                stop_reason="cancelled",
-                subtype="error",
-                errors=["permission cancelled"],
-                session_id=sid,
-            ),
-        ],
-        plan=plan,
-        call_start_time=1791395999,
-        returncode=returncode,
-    )
-    old = _parse(
-        {"stopReason": "cancelled", "sessionId": sid, "text": partial},
-        plan=plan,
-        call_start_time=1791395999,
-        returncode=returncode,
-    )
-    assert new.failure_code == old.failure_code == "permission_cancelled"
-    assert new.response == "" and new.rate_limited is False
-    assert "permission_cancelled" in new.stderr_excerpt
-    assert 'stopReason="cancelled"' in new.stderr_excerpt
-    assert str(tmp_path) not in new.stderr_excerpt
-    assert (
-        classify_failover_trigger(
-            parse=new,
-            returncode=returncode,
-            kill_reason=None,
-            stdout_text="HTTP 429 narration",
-            stderr_text="HTTP 429 narration",
         )
         is None
     )

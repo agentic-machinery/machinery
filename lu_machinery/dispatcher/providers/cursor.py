@@ -1,16 +1,21 @@
-"""Cursor print-mode execution and assistant stream extraction."""
+"""Cursor print-mode execution via the unified Grok Build 2.x CLI and assistant stream extraction."""
 
 import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import stat
 import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from lu_machinery.agent_runtime.adapters.grok_build import (
+    GROK_APP_NAME,
+    UNIFIED_GROK_BANNER_RE,
+    UNIFIED_GROK_ENTRY_RE,
+    refuse_paid_third_party_model,
+)
 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
@@ -25,15 +30,7 @@ MODEL_SOURCE = "cursor-stream-json"
 _LOG = logging.getLogger(__name__)
 
 CLI = "cursor-agent"
-# The two builds ``cursor-agent`` can name (machinery-infra #1777). The legacy Cursor CLI prints its date-and-commit
-# version, which also names its ``versions/<version>/cursor-agent`` entry point. The unified Grok Build CLI (2.x)
-# prints ``grok X.Y.Z (<commit>[, public A.B.C]) [unified]`` from its ``agent-host`` entry point
-# (https://docs.grok.com/build/whats-new#faq; the bracket marker is an observed banner, 2026-12-01).
-LEGACY, UNIFIED = "legacy", "unified"
-_LEGACY_VERSION = re.compile(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7,40}")
-_UNIFIED_BANNER = re.compile(
-    r"grok (2\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}(?:, public [0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?\) \[unified\]")
-_UNIFIED_ENTRY = re.compile(r"agent-host(?:-(2\.[0-9]{1,4}\.[0-9]{1,4}))?")
+UNIFIED = "unified"
 _VERSION_TIMEOUT = 30
 _MAX_BANNER = 4096
 
@@ -64,12 +61,6 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
     return lines[0].strip()
 
 
-_MAX_BUILD_FILES = 20_000
-_SINGLE_TURN_FLAG = "--single-turn"
-_SINGLE_TURN_TOKENS = (b'"--single-turn"', b"'--single-turn'")
-_MAX_CLI_SCRIPT_BYTES = 32 * 1024 * 1024
-
-
 def _file_digest(path: str) -> str:
     """One regular file's SHA-256, never following a link and never blocking on a FIFO or device."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -84,97 +75,45 @@ def _file_digest(path: str) -> str:
             os.close(fd)
 
 
-def _validate_run_markers(path: str) -> None:
-    """Check the marker directory without following links or reading live marker bodies."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    # Cursor can unlink a marker after enumeration when its process exits.
-                    continue
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
-                        or not re.fullmatch(r"[1-9][0-9]*", entry.name)):
-                    raise CliBuildError("cursor_cli_build_unknown", "the .running directory holds an invalid PID marker")
-    finally:
-        os.close(fd)
-
-
-def _tree_digest(root: Path) -> str:
-    """The SHA-256 of a whole build directory: each regular file's relative path and digest, in sorted order.
-
-    The legacy launcher is a shell script that runs the ``node`` and JavaScript beside it, so only the whole
-    ``versions/<version>`` directory names the build that runs. The top-level ``.running`` directory is excluded
-    after validating the PID marker entries that Cursor writes at startup and unlinks on exit. Symlinks and special
-    files in the build are refused.
-    """
-    def refuse(exc: OSError) -> None:
-        raise exc
-
-    root_str = os.fspath(root)
-    rows: list[str] = []
-    for directory, subdirectories, files in os.walk(root_str, onerror=refuse):
-        for name in subdirectories:
-            if os.path.islink(os.path.join(directory, name)):
-                raise CliBuildError("cursor_cli_build_unknown", "the build directory holds a link")
-        if directory == root_str and ".running" in subdirectories:
-            _validate_run_markers(os.path.join(directory, ".running"))
-            subdirectories.remove(".running")
-        for name in files:
-            path = os.path.join(directory, name)
-            rows.append(f"{os.path.relpath(path, root_str)}\0{_file_digest(path)}")
-            if len(rows) > _MAX_BUILD_FILES:
-                raise CliBuildError("cursor_cli_build_unknown", "the build directory holds too many files")
-    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", errors="surrogateescape")).hexdigest()
-
-
 def entry_point_digest(executable: str) -> tuple[str, str]:
-    """The entry point ``executable`` resolves to and the SHA-256 of the build it runs; any failure is a refusal.
-
-    A legacy entry point in its ``versions/<version>`` directory is that whole directory; any other is its own file.
-    """
+    """The entry point ``executable`` resolves to and its SHA-256; any failure is a refusal."""
     entry = os.path.realpath(executable)
-    path = Path(entry)
     try:
-        if path.name == CLI and path.parent.parent.name == "versions":
-            # The launcher file itself must be a regular file; the tree digest then covers it and its payload.
-            _file_digest(entry)
-            return entry, _tree_digest(path.parent)
         return entry, _file_digest(entry)
     except OSError as exc:
         raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
 
 
 def cli_build(executable: str, env: Mapping[str, str]) -> dict[str, str]:
-    """Which ``cursor-agent`` build ``executable`` is, from its version banner and entry point, or a refusal.
+    """Identify the unified Grok Build 2.x binary behind ``cursor-agent``, or refuse any other build.
 
-    The banner and the entry point must name the same build. A legacy banner whose entry point is ``agent-host``,
-    a unified banner from any other entry point, a versioned entry point that names another version, and a banner
-    neither build prints are refused (``cursor_cli_build_ambiguous``, ``cursor_cli_build_unknown``).
+    The banner must match Grok Build 2.x ``[unified]`` and the resolved entry point must be ``agent-host``
+    (optionally versioned and platform-suffixed, e.g. ``agent-host-2.0.31-linux-x86_64``). Legacy 2026.x Cursor
+    builds, 1.x Grok builds, and mismatched entry points are refused.
     """
     entry, digest = entry_point_digest(executable)
     banner = _version_banner(executable, env)
     if entry_point_digest(executable) != (entry, digest):
         raise CliBuildError("cursor_cli_build_ambiguous", "the entry point changed while its version was read")
-    path = Path(entry)
-    unified = _UNIFIED_BANNER.fullmatch(banner)
-    if _LEGACY_VERSION.fullmatch(banner):
-        channel, version = LEGACY, banner
-        versions_dir = path.parent.parent.name == "versions"
-        if path.name != CLI or (versions_dir and path.parent.name != version):
-            raise CliBuildError("cursor_cli_build_ambiguous",
-                                f"legacy version {version} from an entry point named {path.name!r} in {path.parent.name!r}")
-    elif unified is not None:
-        channel, version = UNIFIED, unified.group(1)
-        named = _UNIFIED_ENTRY.fullmatch(path.name)
-        if named is None or named.group(1) not in (None, version):
-            raise CliBuildError("cursor_cli_build_ambiguous",
-                                f"unified version {version} from an entry point named {path.name!r}")
-    else:
-        raise CliBuildError("cursor_cli_build_unknown", "the version banner names neither the legacy nor the unified build")
-    return {"channel": channel, "version": version, "banner": banner, "entry_point": entry, "sha256": digest}
+    unified = UNIFIED_GROK_BANNER_RE.fullmatch(banner)
+    if unified is None:
+        raise CliBuildError("cursor_cli_build_unknown", "the version banner is not the unified Grok Build 2.x CLI's")
+    version = unified.group(1)
+    entry_name = Path(entry).name
+    named = UNIFIED_GROK_ENTRY_RE.fullmatch(entry_name)
+    if named is None or named.group(1) not in (None, version):
+        raise CliBuildError(
+            "cursor_cli_build_ambiguous",
+            f"unified version {version} from an entry point named {entry_name!r}",
+        )
+    return {
+        "channel": UNIFIED,
+        "app": GROK_APP_NAME,
+        "version": version,
+        "banner": banner,
+        "entry_point": entry,
+        "sha256": digest,
+    }
 
 
 # The dispatch options that make a read-only run a review the verdict recorder can publish: a review branch or PR,
@@ -191,46 +130,12 @@ def formal_review(spec: TaskSpec) -> bool:
 
 
 def admit_build(build: Mapping[str, str], *, formal: bool) -> None:
-    """Refuse a formal review on a build no qualification admits: only the legacy build reviews (phase 1 of #1777)."""
-    if formal and build.get("channel") != LEGACY:
-        raise CliBuildError("cursor_cli_build_unqualified",
-                            f"{build.get('channel')} build {build.get('version')} is not qualified for formal review")
-
-
-def supports_single_turn(build: Mapping[str, str]) -> bool:
-    """Whether an identified legacy ``cursor-agent`` build registers ``--single-turn`` (#1933).
-
-    Legacy installs execute ``<versions>/<version>/index.js`` beside the launcher script. Reading that
-    regular file without following symlinks and under a byte cap verifies the hidden ``--single-turn``
-    option exists before ``build()`` passes it; any other layout, unreadable file, or build without the
-    option returns ``False`` so callers keep today's argv and strict attestation governs.
-    """
-    if build.get("channel") != LEGACY:
-        return False
-    entry_point = build.get("entry_point")
-    if not isinstance(entry_point, str) or not entry_point:
-        return False
-    entry = Path(entry_point)
-    if not entry.is_absolute() or entry.name != CLI or entry.parent.parent.name != "versions":
-        return False
-    script = entry.parent / "index.js"
-    fd = -1
-    try:
-        fd = os.open(os.fspath(script), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CLI_SCRIPT_BYTES:
-            return False
-        handle, fd = os.fdopen(fd, "rb"), -1
-        with handle:
-            payload = handle.read(_MAX_CLI_SCRIPT_BYTES + 1)
-    except OSError:
-        return False
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(payload) > _MAX_CLI_SCRIPT_BYTES:
-        return False
-    return any(token in payload for token in _SINGLE_TURN_TOKENS)
+    """Refuse formal review on the Cursor route: Cursor pins no formal reviewer and unified builds are unqualified."""
+    if formal:
+        raise CliBuildError(
+            "cursor_cli_build_unqualified",
+            f"{build.get('channel')} build {build.get('version')} is not qualified for formal review",
+        )
 
 
 def _init_model(event: object) -> str | None:
@@ -378,13 +283,16 @@ def _workspace_config_dir(spec: TaskSpec, env: Mapping[str, str], *, require_ser
 
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
+    if refusal := fast_variant_refusal(CLI, spec.model):
+        raise ValueError(refusal)
+    if refusal := refuse_paid_third_party_model(spec.model):
+        raise ValueError(refusal)
     argv = [CLI, "-p", "--model", spec.model, "--output-format", "stream-json", "--trust"]
     argv += ["--workspace", str(spec.worktree)]
     child_env = env.copy()
     if spec.mode == "read-only":
-        # The rules are read_only_cli_config's, never a workspace's own .cursor/cli.json. --approve-mcps loads the
-        # projected Sources relay; only the tools that file allows run.
-        argv += ["--disable-project-configs", "--approve-mcps"]
+        # Grok Build 2.x rejects --disable-project-configs; approve MCPs for the projected Sources relay.
+        argv += ["--approve-mcps"]
     elif spec.mode == "workspace-write":
         if refusal := workspace_sources_refusal(spec, env):
             raise ValueError(refusal)
@@ -402,16 +310,12 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     else:
         raise ValueError(f"cursor: unsupported mode {spec.mode!r}")
     if spec.options.get("dry_run") != "True":
-        # Before the provider starts: an unrecognised build never runs, and only the legacy build reviews. The
-        # write boundary identifies again the executable it starts and records that build in its receipt.
         found = shutil.which(CLI, path=child_env.get("PATH", os.defpath))
         if found is None:
             raise CliBuildError("cursor_cli_build_unknown", f"{CLI} is not on PATH")
         formal = formal_review(spec)
         identified = cli_build(found, child_env)
         admit_build(identified, formal=formal)
-        if formal and supports_single_turn(identified):
-            argv.append(_SINGLE_TURN_FLAG)
     return Invocation(argv, spec.prompt_file.read_bytes(), child_env, None)
 
 

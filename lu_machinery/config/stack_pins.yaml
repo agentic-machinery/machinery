@@ -68,17 +68,12 @@ pins:
     owner: Infra
     review_by: "2026-10-30"
     note: >-
-      No CLI version pin. Admitted model grok-4.7 is in scripts/agent_runtime/adapters/grok_build.py.
-      The banner selects the build (machinery-infra #1777): the legacy Grok CLI (npm) or the unified Grok Build 2.x.
+      No CLI version pin. Unified Grok Build 2.x (~/.grok/bin/agent-host), signed in with Cursor.
     cli_health:
       cli: grok
+      app: "Grok Build"
       version_argv: ["grok", "--version"]
       channels:
-        - name: legacy
-          version_pattern: 'grok (1\.[0-9]+\.[0-9]+) \([0-9a-f]{7,40}\)(?: \[(?:stable|alpha)\])?'
-          latest:
-            kind: npm
-            package: "@xai-official/grok"
         - name: unified
           version_pattern: 'grok (2\.[0-9]+\.[0-9]+) \([0-9a-f]{7,40}(?:, public [0-9]+\.[0-9]+\.[0-9]+)?\) \[unified\]'
           latest:
@@ -87,30 +82,23 @@ pins:
             pattern: '\A\s*([0-9]+\.[0-9]+\.[0-9]+)\s*\Z'
       auth:
         kind: command
-        argv: ["grok", "models"]
-        parser: text_match
-        signed_in_pattern: "You are logged in"
-        signed_out_pattern: "You are not authenticated"
-        allow_nonzero_for_signed_out: true
+        provider: cursor
+        argv: ["grok", "status", "--format", "json"]
+        parser: json_bool
+        field: isAuthenticated
+        allow_nonzero_false: true
   - name: cursor-agent
     pinned: unknown
     source: host
     owner: Infra
     review_by: "2026-10-30"
     note: >-
-      Executable name only, in scripts/orchestration/worker_leftovers.py. The install version is not pinned.
-      The banner selects the build (machinery-infra #1777): the legacy Cursor CLI, or the unified Grok Build 2.x
-      a migration points the alias at. Only the legacy build may run formal reviews until a build is qualified.
+      Alias to the unified Grok Build 2.x (~/.grok/bin/agent-host), signed in with Cursor.
     cli_health:
       cli: cursor-agent
+      app: "Grok Build"
       version_argv: ["cursor-agent", "--version"]
       channels:
-        - name: legacy
-          version_pattern: '([0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7,40})'
-          latest:
-            kind: url_regex
-            url: "https://cursor.com/install"
-            pattern: 'https://downloads\.cursor\.com/lab/([0-9]{4}\.[0-9]{2}\.[0-9]{2}-[A-Za-z0-9]+)/'
         - name: unified
           version_pattern: 'grok (2\.[0-9]+\.[0-9]+) \([0-9a-f]{7,40}(?:, public [0-9]+\.[0-9]+\.[0-9]+)?\) \[unified\]'
           latest:
@@ -119,6 +107,7 @@ pins:
             pattern: '\A\s*([0-9]+\.[0-9]+\.[0-9]+)\s*\Z'
       auth:
         kind: command
+        provider: cursor
         argv: ["cursor-agent", "status", "--format", "json"]
         parser: json_bool
         field: isAuthenticated

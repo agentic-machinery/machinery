@@ -22,10 +22,15 @@ from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
 def _cursor_agent(directory):
-    """A cursor-agent stand-in that reports the legacy build for --version (the launch identifies its build)."""
+    """A cursor-agent stand-in symlinked to agent-host-2.0.31 reporting the unified Grok Build 2.x banner."""
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
-    (directory / "cursor-agent").chmod(0o755)
+    host_bin = directory / "agent-host-2.0.31-linux-x86_64"
+    host_bin.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n")
+    host_bin.chmod(0o755)
+    alias = directory / "cursor-agent"
+    if alias.exists() or alias.is_symlink():
+        alias.unlink()
+    alias.symlink_to(host_bin)
     return str(directory)
 
 
@@ -41,7 +46,11 @@ def spec_at(tmp_path, provider):
     checkout.mkdir(parents=True)
     brief = tmp_path / "brief"
     brief.write_bytes(b"Original brief\r\n")
-    model = "xai-grok5" if provider == "grok" else "stub"  # the native Grok CLI runs only its admitted model
+    model = (
+        "xai-grok5" if provider == "grok"
+        else "grok-4.7-high" if provider == "cursor"
+        else "stub"
+    )  # native Grok and unified Grok Build 2.x Cursor refuse third-party models by default
     return TaskSpec("delivery", provider, model, "high", "workspace-write", checkout, brief, tmp_path / "result")
 
 

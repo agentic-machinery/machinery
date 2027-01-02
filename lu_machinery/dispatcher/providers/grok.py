@@ -1,36 +1,38 @@
-"""xAI's native ``grok`` CLI run headless: one single-turn prompt, streaming JSON out (#2133).
+"""Unified Grok Build 2.x CLI (``grok``) run headless: one single-turn prompt, streaming JSON out (#2133).
 
-The flags, model and effort vocabulary, and the stream parser are the native adapter's
-(``agent_runtime.adapters.grok_build``); this module only maps a dispatcher task onto them. The prompt is a file
+The flags, model and effort vocabulary, and the stream parser are the unified adapter's
+(``agent_runtime.adapters.grok_build``); this module maps a dispatcher task onto them. The prompt is a file
 (``--prompt-file``) that ``runtime_context`` writes beside the task record, so it never reaches argv. Every run
 approves its own tools (``bypassPermissions`` with ``--always-approve``), so a headless run never waits on a prompt.
 
 A read-only run is contained by the write boundary, which projects a task-local copy of the ``~/.grok`` login (a
 login the run refreshed is saved back only once ``verify_login`` accepts it, one saver at a time, after the host's
 previous login is kept as ``auth.json.known-good``) and records the build it starts (``cli_build``): the entry
-point, its SHA-256 and version banner, and the model and effort the run requested. The CLI reports the model it ran (``modelUsage``) but not its effort, so the effort is
-the requested one (``effort_source: requested``), never a runtime report; a review of record therefore requires
-the native review seat's effort.
+point, its SHA-256 and version banner, and the model and effort the run requested. The CLI reports the model it ran
+(``modelUsage``) but not its effort, so the effort is the requested one (``effort_source: requested``), never a
+runtime report; a review of record therefore requires the native review seat's effort.
 """
 
 from __future__ import annotations
 
-import http.client
 import os
-import re
 import shutil
-import urllib.error
-import urllib.request
+import tempfile
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from lu_machinery.agent_runtime.adapters.grok_build import (
     _GROK_MESSAGE_STREAM_TYPES,
     _READ_ONLY_DENY_RULES,
+    GROK_APP_NAME,
+    UNIFIED_GROK_BANNER_RE,
+    UNIFIED_GROK_ENTRY_RE,
     GrokBuildAdapter,
     _complete_json_objects,
     _grok_stream_envelope,
     _messages_stream_envelope,
     _updates_stream_envelope,
+    refuse_paid_third_party_model,
     validate_grok_effort,
 )
 from lu_machinery.common import json_depth
@@ -41,10 +43,6 @@ from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 # The verdict recorder admits a native Grok reviewer only from this runtime-report source (record_cf_verdict).
 MODEL_SOURCE = "grok-model-usage"
 CLI = "grok"
-# The native CLI's own banner, ``grok 1.0.104 (c886b8920efa)``, with the update channel (`` [stable]``) only when the
-# user's configuration names one. The unified 2.x build runs Cursor's harness under the same name and is the Cursor
-# provider's (``providers.cursor``), never this one.
-_BANNER = re.compile(r"grok (1\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}\)(?: \[[a-z]{1,16}\])?")
 EFFORT_SOURCE = "requested"
 # Read-only runs deny file writes and Claude's Git and GitHub write commands (``providers.claude._READ_DENIES``),
 # whose ``Bash(cmd sub *)`` form Grok accepts unchanged; deny beats ``--always-approve``. Grok's editor tool id is
@@ -53,9 +51,6 @@ _NO_EDIT_TOOL = "search_replace"
 # Tools no headless run keeps: a question to a user who is not there, and work scheduled to outlive the single
 # turn (the counterpart of Claude's background denies, ``providers.claude._BACKGROUND_DENIES``).
 _HEADLESS_REMOVED = ("ask_user_question", "scheduler_create", "monitor", "workflow")
-# The CLI's default chat proxy (its README: the ``base_url`` every built-in model defaults to) and its model list,
-# which answers 401 to a token xAI does not accept: the check a refreshed login passes before it is saved.
-AUTH_CHECK_URL = "https://cli-chat-proxy.grok.com/v1/models"
 AUTH_CHECK_TIMEOUT_S = 20.0
 
 
@@ -74,10 +69,11 @@ def _requested(argv: Sequence[str], flag: str) -> str | None:
 
 
 def cli_build(executable: str, env: Mapping[str, str], argv: Sequence[str] = ()) -> dict[str, str]:
-    """Which native ``grok`` build ``executable`` is, or a typed refusal; ``argv`` adds the requested model and effort.
+    """Which unified Grok Build 2.x binary ``executable`` is, or a typed refusal; ``argv`` adds requested model/effort.
 
     The entry point is the file the executable resolves to, read once before and once after its version: a build
-    that changed between the two, or a banner that is not the native 1.x CLI's, is refused.
+    that changed between the two, an entry point that is not ``agent-host``, or a banner that is not the unified
+    Grok Build 2.x CLI's is refused.
     """
     try:
         entry, digest = cursor.entry_point_digest(executable)
@@ -87,10 +83,25 @@ def cli_build(executable: str, env: Mapping[str, str], argv: Sequence[str] = ())
         raise CliBuildError("grok_cli_build_unknown", str(exc).partition(": ")[2]) from None
     if again != (entry, digest):
         raise CliBuildError("grok_cli_build_ambiguous", "the entry point changed while its version was read")
-    match = _BANNER.fullmatch(banner)
+    match = UNIFIED_GROK_BANNER_RE.fullmatch(banner)
     if match is None:
-        raise CliBuildError("grok_cli_build_unknown", "the version banner is not the native grok 1.x CLI's")
-    build = {"channel": "native", "version": match.group(1), "banner": banner, "entry_point": entry, "sha256": digest}
+        raise CliBuildError("grok_cli_build_unknown", "the version banner is not the unified Grok Build 2.x CLI's")
+    version = match.group(1)
+    entry_name = Path(entry).name
+    named = UNIFIED_GROK_ENTRY_RE.fullmatch(entry_name)
+    if named is None or named.group(1) not in (None, version):
+        raise CliBuildError(
+            "grok_cli_build_ambiguous",
+            f"unified version {version} from an entry point named {entry_name!r}",
+        )
+    build = {
+        "channel": "unified",
+        "app": GROK_APP_NAME,
+        "version": version,
+        "banner": banner,
+        "entry_point": entry,
+        "sha256": digest,
+    }
     if argv:
         build["requested_model"] = _requested(argv, "-m") or ""
         build["effort"] = _requested(argv, "--effort") or ""
@@ -98,39 +109,48 @@ def cli_build(executable: str, env: Mapping[str, str], argv: Sequence[str] = ())
     return build
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the bearer token to whatever host it names: it is a failed check instead."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def verify_login(data: bytes) -> str | None:
-    """None when the login ``data`` (an ``auth.json`` the write boundary read) is accepted by xAI now, else a fixed
-    reason, never content.
+    """None when the login ``data`` (an ``auth.json`` the write boundary read) is accepted by Grok Build 2.x now,
+    else a fixed reason, never content.
 
-    The check is one authenticated model-list request with the login's access token, as the CLI's own README shows
-    for an ``auth.json`` login ("Using auth.json for API Access"): no model call, no refresh, nothing written. A
-    refreshed login that fails it is never saved over the host's (``write_boundary._save_login``).
+    Validates JSON structure, stages ``data`` inside a private 0700 temporary ``GROK_HOME`` (mode 0600), and runs
+    ``grok status --format json`` with bounded output and timeout. Never logs or prints ``data``.
     """
+    from lu_machinery.cli_health.check import _run_bounded_command
+
     try:
-        login = json_depth.loads(data, max_depth=64)
+        login = json_depth.loads(data, max_depth=64)  # not-a-parameter: JSON parse safety bound
     except (ValueError, RecursionError):
         return "not_json"
-    entries = [entry for entry in login.values() if isinstance(entry, dict)] if isinstance(login, dict) else []
-    tokens = [entry.get("key") for entry in entries]
-    if len(tokens) != 1 or not isinstance(tokens[0], str) or not tokens[0]:
-        return "no_single_access_token"
-    request = urllib.request.Request(AUTH_CHECK_URL, headers={
-        "Authorization": f"Bearer {tokens[0]}", "X-XAI-Token-Auth": "xai-grok-cli"})
+    if not isinstance(login, dict) or not login:
+        return "not_json"
+    if shutil.which(CLI) is None:
+        return "grok_cli_not_found"
+    with tempfile.TemporaryDirectory(prefix="lu-grok-auth-") as tmp:
+        auth_file = Path(tmp) / "auth.json"
+        fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL") if os.environ.get(key)}
+        env["GROK_HOME"] = tmp
+        result, reason = _run_bounded_command(
+            (CLI, "status", "--format", "json"),
+            env=env,
+            extra_env_keys=("GROK_HOME",),
+            timeout=AUTH_CHECK_TIMEOUT_S,
+            combine_stderr=False,
+        )
+    if result is None:
+        return f"status_{reason}"
+    if result.returncode != 0:
+        return f"status_exit_{result.returncode}"
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=AUTH_CHECK_TIMEOUT_S) as response:
-            status = response.status
-    except urllib.error.HTTPError as exc:
-        return f"http_{exc.code}"
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        return f"unreachable_{type(exc).__name__}"
-    return None if status == 200 else f"http_{status}"
+        payload = json_depth.loads(result.text, max_depth=64)  # not-a-parameter: JSON parse safety bound
+    except (ValueError, RecursionError):
+        return "status_not_json"
+    if isinstance(payload, dict) and payload.get("isAuthenticated") is True:
+        return None
+    return "unauthenticated"
 
 
 def _read_only_denies() -> list[str]:
@@ -165,6 +185,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     from lu_machinery.config_layer.agent_defaults import grok_allowed_models
     from lu_machinery.review.model_catalog import canonical_model_id, fast_variant_refusal, grok_wire_model
 
+    if refusal := refuse_paid_third_party_model(spec.model):
+        raise ValueError(refusal)
     if refusal := fast_variant_refusal(CLI, spec.model):
         raise ValueError(refusal)
     allowed = grok_allowed_models()

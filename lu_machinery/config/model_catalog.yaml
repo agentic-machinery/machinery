@@ -33,6 +33,11 @@ policy:
     - bridge_routes
     - cursor_model_catalog
     - codexbar_health_and_quota
+  grok_app_third_party_grant:
+    # Third-party models on Grok Build 2.x are refused by default. Only models
+    # listed here before the inclusive UTC end date may start on a credit grant.
+    models: []
+    until: "2027-02-01"
   notes:
     - CodexBar is a health and quota signal, not a complete model inventory.
     - >-

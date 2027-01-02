@@ -1243,6 +1243,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 "refuses; not eligible for review of record, advice or driving until a measured canary.",
                 "refuses. On those endpoints Sol can review and advise in read-only mode only and cannot drive (#4308).",
             )
+            # #4323 adds the Grok Build 2.x third-party credit-grant lock under policy.
+            assert "grok_app_third_party_grant" not in expected["policy"]
+            expected["policy"]["grok_app_third_party_grant"] = live["policy"]["grok_app_third_party_grant"]
         assert value == expected, f"current surface differs: {surface}"
 
 

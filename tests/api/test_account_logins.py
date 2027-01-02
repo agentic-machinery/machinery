@@ -1821,3 +1821,47 @@ def test_provider_silence_starts_with_the_first_observation_not_the_age_of_the_l
     assert fleet.run() == 0
     assert fleet.run(29) == 0
     assert fleet.run(1) == 1
+
+
+def test_grok_2_0_31_sign_in_reader_names_app_version_cursor_state_without_leaking_address(tmp_path, monkeypatch):
+    """Defect class (AC-03 / Grok Build 2.0.31): account_logins expects grok.com in `grok models` and omits app/version/Cursor sign-in state."""
+    fixture_dir = Path(__file__).resolve().parents[1] / "agent_runtime" / "fixtures" / "grok"
+    status_ok = (fixture_dir / "status_authenticated_2_0_31.json").read_bytes()
+    status_out = (fixture_dir / "status_unauthenticated_2_0_31.json").read_bytes()
+    models_cursor = (fixture_dir / "models_cursor_2_0_31.txt").read_bytes()
+
+    # 1. _grok_login accepts both `grok status --format json` and `grok models` (cursor.com).
+    assert account_logins._grok_login(0, status_ok) is True
+    assert account_logins._grok_login(0, status_out) is False
+    assert account_logins._grok_login(0, models_cursor) is True
+
+    # 2. Full _grok_logins probe reports app, version, auth_provider and redacts address/userInfo.
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: True)
+    monkeypatch.setattr(account_logins, "_grok_checked_at", 0.0)
+    monkeypatch.setattr(account_logins, "_grok_cached", None)
+    monkeypatch.setattr(account_logins, "_cli", lambda name: "/usr/local/bin/grok" if name == "grok" else None)
+
+    def fake_run(argv, _env, _cwd, *, with_stderr):
+        del with_stderr
+        if argv[1:] == ["--version"]:
+            return 0, b"grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]\n"
+        if argv[1:] == ["status", "--format", "json"]:
+            return 0, status_ok
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(account_logins, "_run", fake_run)
+    rows = account_logins._grok_logins("grok")
+    assert len(rows) == 1
+    row = account_logins._login_row(rows[0])
+    pub = runtime_router._public_logins({"state": "ok", "accounts": [row], "servers": []}, {})
+    grok_pub = pub["accounts"][0]
+    rendered = json.dumps({"rows": rows, "row": row, "pub": pub})
+    assert "redacted@example.invalid" not in rendered
+    assert "Redacted" not in rendered
+    assert (grok_pub["logged_in"], grok_pub["app"], grok_pub["version"], grok_pub["auth_provider"]) == (
+        True, "Grok Build", "2.0.31", "cursor",
+    )
+

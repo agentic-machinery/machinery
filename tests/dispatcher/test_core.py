@@ -437,7 +437,11 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
     """C-2916 P6 removed the lexical refusal; read-only is now held by each CLI's own write lock or refused."""
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("Fix the bug in X.\n")
-    model = "xai-grok5" if agent == "grok" else "vendor/model"  # the native CLI runs only its allowed model
+    model = (
+        "xai-grok5" if agent == "grok"
+        else "grok-4.7-high" if agent == "cursor"
+        else "vendor/model"
+    )  # native Grok and unified Grok Build 2.x Cursor refuse third-party models by default
     spec = TaskSpec("ro", agent, model, None, "read-only", tmp_path, prompt, tmp_path / "final", "a")
     if agent == "muse":
         workspace = sandbox.repo / ".worktrees/dispatch/muse/ro"
@@ -460,16 +464,14 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
             providers.load(agent).build(spec, {})
         monkeypatch.setattr("lu_machinery.dispatcher.agy_sandbox.unavailable", lambda: None)
     env = {}
-    if agent == "cursor":  # a stand-in reporting the legacy build: a Cursor launch identifies its build first
-        (tmp_path / "bin").mkdir()
-        (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
-        (tmp_path / "bin/cursor-agent").chmod(0o755)
-        env = {"PATH": str(tmp_path / "bin")}
-    if agent == "grok":  # a stand-in reporting the native build: a grok launch identifies its build first
-        (tmp_path / "bin").mkdir()
-        (tmp_path / "bin/grok").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 1.0.104 (c886b8920efa) [stable]'\n")
-        (tmp_path / "bin/grok").chmod(0o755)
-        env = {"PATH": str(tmp_path / "bin")}
+    if agent in {"cursor", "grok"}:  # unified Grok Build 2.x stand-in: both binaries symlink to agent-host-2.0.31
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        host_bin = bin_dir / "agent-host-2.0.31-linux-x86_64"
+        host_bin.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]'\n")
+        host_bin.chmod(0o755)
+        (bin_dir / ("cursor-agent" if agent == "cursor" else "grok")).symlink_to(host_bin)
+        env = {"PATH": str(bin_dir)}
     invocation = providers.load(agent).build(spec, env)
     argv = invocation.argv
     if agent == "agy":
@@ -484,7 +486,8 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
         assert "--dangerously-bypass-approvals-and-sandbox" in argv  # supervisor's read-only OS mounts hold the policy
     elif agent == "cursor":
         # The read-only permission profile the write boundary projects holds the policy, never a bypass flag.
-        assert "--disable-project-configs" in argv and not {"--mode", "--force", "--yolo", "--sandbox"} & set(argv)
+        # Grok Build 2.x rejects --disable-project-configs.
+        assert "--approve-mcps" in argv and "--disable-project-configs" not in argv and not {"--mode", "--force", "--yolo", "--sandbox"} & set(argv)
     elif agent == "muse":
         assert {"--disable-write", "--disable-shell"} <= set(argv)
     elif agent == "grok":

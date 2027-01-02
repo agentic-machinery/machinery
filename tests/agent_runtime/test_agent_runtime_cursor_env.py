@@ -29,9 +29,8 @@ def adapter() -> CursorAdapter:
     return CursorAdapter()
 
 
-# Cursor has no approved model pin while Grok is retired (GROK-CANCEL-1110). Env plumbing is
-# independent of the pin, so these tests install a stand-in as the only approved pin.
-STAND_IN_PIN = "stand-in-cursor-pin-high"
+# Stand-in Grok pin for env-plumbing tests (only Grok and Composer models are permitted on Grok Build 2.x).
+STAND_IN_PIN = "grok-5-stand-in-high"
 
 
 @pytest.fixture(autouse=True)

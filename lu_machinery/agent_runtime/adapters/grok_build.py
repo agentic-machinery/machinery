@@ -1,9 +1,8 @@
-"""GrokBuildAdapter — wraps the native ``grok`` CLI headless.
+"""GrokBuildAdapter — wraps the unified Grok Build 2.x CLI (``grok``) headless.
 
 Registry seat id is canonical ``grok`` (historical alias ``grok-build``).
-This adapter drives
-the local ``grok`` CLI binary (``~/.local/bin/grok``) in
-single-turn headless mode:
+This adapter drives the unified Grok Build 2.x CLI binary (``~/.local/bin/grok``
+-> ``~/.grok/bin/agent-host``) in single-turn headless mode:
 
     grok -p "<prompt>" --output-format streaming-messages-json [-m MODEL] [--effort LEVEL] \
          --permission-mode <mode> --cwd <dir> --no-alt-screen
@@ -11,59 +10,29 @@ single-turn headless mode:
 A prompt that starts with ``-``, an isolated review, or a prompt whose UTF-8
 size is above ``_INLINE_PROMPT_LIMIT_BYTES`` uses ``--prompt-file`` instead of
 ``-p`` (#10522). The file is mode 0600. ``cleanup_invocation`` removes it
-after a successful build. If construction raises after the prompt file or the
-guard-agent file is created, that file is removed and the original exception
-propagates.
+after a successful build. If construction raises after the prompt file is
+created, that file is removed and the original exception propagates.
 
 Headless text is one assistant message per model response. Messages are joined
 with a newline so a later ``VERDICT:`` line stays a line (#10005). Chunks
-inside one message are concatenated. ``--json-schema`` keeps
-``--output-format json`` (the flag implies json). That object is
-``{text, stopReason, sessionId, ...}`` and the schema path reads
-``structuredOutput``, not ``text``.
-The CLI uses its own stored auth under ``~/.grok`` (OAuth), so no API key is
-injected — HOME (already allow-listed by env_sanitize) is sufficient.
+inside one message are concatenated. Token counts are parsed from the terminal
+``usage`` or ``modelUsage`` report. Grok Build 2.x runs on the background
+``agent-host`` service, which rejects ``--agent`` and stores sessions under
+``~/.grok/agent-host/sessions/<session-id>/`` (``meta.json``, ``usage.json``,
+``grok-session-model``, ``grok-session-effort``, ``session.sqlite``).
+
+The CLI uses its Cursor sign-in stored in ``~/.grok/auth.json``; no API key is
+injected. Third-party models on this app bill from the first request, so only
+Grok and Composer models are permitted to start.
 
 Mode → ``--permission-mode``:
 - ``read-only``       → ``auto`` + unconditional ``Bash``, ``Write`` and ``Edit``
-  denies. Reviewers have no shell; only tracked checkout read tools are exposed.
-  Fleet and publish PreToolUse guards plus the tracked-read hook provide a
-  second layer for reads only, never a replacement for native denies (#9987).
+  denies plus ``--disallowed-tools search_replace``.
 - ``workspace-write`` → ``bypassPermissions`` + ``--always-approve``
-  (unattended tool execution and file edits within the dispatch worktree)
-  plus the tracked fleet PreToolUse guards through the hook bridge
 - ``danger``          → the same argv as ``workspace-write`` (#9008)
 
-Issue #7583: On native Grok 1.0.x CLI, ``acceptEdits --always-approve`` still prompts
-for approval on shell commands and terminates headless turns (``stopReason=cancelled``),
-while ``plan`` blocks all tool calls outright. Write dispatches map to
-``bypassPermissions`` with ``--always-approve``. Ordinary ``read-only``
-maps to ``auto`` so non-shell read tools can run. Opted-in reviewers retain
-the Bash, Write and Edit denies and expose only tracked-file reads (#9987).
-
-Issue #8965: Grok 1.0.41 treats an explicit ``--permission-mode auto`` as winning
-over ``--always-approve``, so ``yolo_mode`` stays false and the auto classifier
-refuses ``git push`` before the command runs. ``workspace-write`` therefore uses
-``bypassPermissions``, the same mode ``danger`` already uses successfully.
-Write sessions install the fleet PreToolUse guards (primary-checkout write,
-secret-print, merge, and the rest of the tracked worker set) through the same
-hook bridge. They do not load the reviewer publish guard or the read-only Git
-push rewrite. Read-only reviewers have no shell and use the hook as a second
-layer for tracked reads only (#9987).
-
-Issue #9008: ``danger`` keeps that argv. Claude loads the same fleet guards
-on both write modes; ``workspace-write`` is ``dontAsk`` plus an allow list and
-``danger`` is ``--dangerously-skip-permissions``. Grok 1.0.41 has no
-skip-permissions flag. ``bypassPermissions`` is its always-approve mode, and
-hooks still run there. ``dontAsk`` allows only pre-approved tools, and
-``auto`` leaves ``yolo_mode`` false, so a headless worker cannot push.
-The operator-accepted bypass therefore stays the write mode for both, and
-``danger`` keeps ``lu-write-worker`` so the fleet guards stay on. The shared
-argv is pinned by ``test_danger_argv_matches_workspace_write``.
-
 ``resume_policy`` is ``never`` in the registry: the CLI's ``--resume`` +
-cross-session memory risk worktree contamination — the same footgun as Codex.
-The grok CLI is Claude-Code-shaped, so this mirrors ``claude.py`` closely.
+cross-session memory risk worktree contamination.
 """
 
 from __future__ import annotations
@@ -73,15 +42,13 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
-import sys
+import stat
 import tempfile
+from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from urllib.parse import quote
-from uuid import UUID
 
 from lu_machinery.common import json_depth
 from lu_machinery.config_layer import agent_defaults
@@ -216,16 +183,172 @@ _MCP_REVIEW_DENY_RULES: tuple[str, ...] = (
 GROK_BUILD_DEFAULT_MODEL = _grok_default_model()
 GROK_BUILD_DEFAULT_EFFORT = _grok_default_effort()
 
+GROK_APP_NAME = "Grok Build"
+UNIFIED_GROK_BANNER_RE = re.compile(
+    r"grok (2\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}(?:, public [0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?\) \[unified\]"
+)
+UNIFIED_GROK_ENTRY_RE = re.compile(r"agent-host(?:-(2\.[0-9]{1,4}\.[0-9]{1,4})(?:-[a-z0-9_-]+)?)?")
+_GROK_APP_OWN_MODEL_PREFIXES = ("grok-", "xai-grok", "composer-")
+_GROK_APP_PROVIDER_PREFIXES = ("cursor:", "grok:", "xai/")
+
+
+def parse_grok_build_version(banner: str) -> str | None:
+    """Return the Grok Build 2.x version from a unified ``--version`` banner, else ``None``."""
+    match = UNIFIED_GROK_BANNER_RE.fullmatch(banner.strip())
+    return match.group(1) if match is not None else None
+
+
+def _normalize_grok_app_model(model: str) -> str:
+    normalized = model.strip().casefold()
+    for prefix in _GROK_APP_PROVIDER_PREFIXES:
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :].strip()
+            break
+    return normalized
+
+
+def _grok_app_third_party_grant() -> tuple[frozenset[str], date | None]:
+    """Read optional ``policy.grok_app_third_party_grant`` from ``model_catalog.yaml``.
+
+    Fails closed (empty allowlist, no end date) when the catalog cannot be read
+    or the setting is absent or malformed.
+    """
+    try:
+        from lu_machinery.review.model_catalog import load_model_catalog
+
+        catalog = load_model_catalog()
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
+        return (frozenset(), None)
+    policy = catalog.get("policy")
+    if not isinstance(policy, Mapping):
+        return (frozenset(), None)
+    grant = policy.get("grok_app_third_party_grant")
+    if not isinstance(grant, Mapping):
+        return (frozenset(), None)
+    raw_until = grant.get("until")
+    end_date: date | None = None
+    if isinstance(raw_until, datetime):
+        end_date = raw_until.date()
+    elif isinstance(raw_until, date) and not isinstance(raw_until, bool):
+        end_date = raw_until
+    elif isinstance(raw_until, str) and raw_until.strip():
+        try:
+            end_date = date.fromisoformat(raw_until.strip())
+        except ValueError:
+            end_date = None
+    raw_models = grant.get("models")
+    if not isinstance(raw_models, list):
+        return (frozenset(), end_date)
+    allowed: set[str] = set()
+    for entry in raw_models:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        normalized = _normalize_grok_app_model(entry)
+        if normalized and normalized not in {"auto", "default"}:
+            allowed.add(normalized)
+    return (frozenset(allowed), end_date)
+
+
+def grok_app_third_party_grant_state(model: str | None, *, today: date | None = None) -> str:
+    """Return ``'active'``, ``'expired'``, or ``'none'`` for a model under ``policy.grok_app_third_party_grant``."""
+    if not isinstance(model, str) or not model.strip():
+        return "none"
+    normalized = _normalize_grok_app_model(model)
+    if normalized in {"auto", "default"}:
+        return "none"
+    if any(normalized.startswith(allowed) for allowed in _GROK_APP_OWN_MODEL_PREFIXES):
+        return "none"
+    granted_models, until = _grok_app_third_party_grant()
+    if normalized not in granted_models or until is None:
+        return "none"
+    current_day = today if today is not None else datetime.now(UTC).date()
+    return "active" if current_day <= until else "expired"
+
+
+def refuse_paid_third_party_model(model: str | None, *, today: date | None = None) -> str | None:
+    """Refuse third-party models on Grok Build 2.x unless covered by an active credit grant.
+
+    Grok and Composer models are always permitted by this guard. Any other model
+    (including ``auto``/``default``) is refused by default, and is allowed only when
+    explicitly listed in ``policy.grok_app_third_party_grant.models`` on or before
+    its inclusive UTC ``until`` date. Missing, empty, malformed, or expired settings
+    refuse with one clear sentence.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return (
+            "PAID_THIRD_PARTY_MODEL_REFUSED: explicit Grok or Composer model required on "
+            "Grok Build 2.x; third-party models are refused by default unless listed in "
+            "policy.grok_app_third_party_grant before its end date."
+        )
+    normalized = _normalize_grok_app_model(model)
+    if any(normalized.startswith(allowed) for allowed in _GROK_APP_OWN_MODEL_PREFIXES):
+        return None
+    if normalized not in {"auto", "default"}:
+        granted_models, until = _grok_app_third_party_grant()
+        current_day = today if today is not None else datetime.now(UTC).date()
+        if normalized in granted_models and until is not None:
+            if current_day <= until:
+                return None
+            return (
+                f"PAID_THIRD_PARTY_MODEL_REFUSED: third-party model {model!r} is refused on "
+                f"Grok Build 2.x because policy.grok_app_third_party_grant ended on {until.isoformat()}."
+            )
+    return (
+        f"PAID_THIRD_PARTY_MODEL_REFUSED: third-party model {model!r} is refused by default on "
+        "Grok Build 2.x unless listed in policy.grok_app_third_party_grant before its end date."
+    )
+
+
+def _nonneg_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def extract_usage_tokens(usage: object, model_usage: object = None) -> int | None:
+    """Extract total token count from Grok Build 2.x ``usage`` or ``modelUsage`` dicts."""
+    if isinstance(usage, Mapping):
+        for total_key in ("total_tokens", "totalTokens"):
+            total = _nonneg_int(usage.get(total_key))
+            if total is not None and total > 0:
+                return total
+        inp = _nonneg_int(usage.get("input_tokens"))
+        if inp is None:
+            inp = _nonneg_int(usage.get("inputTokens"))
+        out = _nonneg_int(usage.get("output_tokens"))
+        if out is None:
+            out = _nonneg_int(usage.get("outputTokens"))
+        cache_read = _nonneg_int(usage.get("cache_read_input_tokens"))
+        if cache_read is None:
+            cache_read = _nonneg_int(usage.get("cacheReadInputTokens"))
+        if cache_read is None:
+            cache_read = _nonneg_int(usage.get("cacheReadTokens"))
+        cache_create = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        if cache_create is None:
+            cache_create = _nonneg_int(usage.get("cacheCreationInputTokens"))
+        if cache_create is None:
+            cache_create = _nonneg_int(usage.get("cacheWriteTokens"))
+        if inp is not None or out is not None:
+            return (inp or 0) + (cache_read or 0) + (cache_create or 0) + (out or 0)
+    if isinstance(model_usage, Mapping) and model_usage:
+        total_sum = 0
+        found = False
+        for entry in model_usage.values():
+            entry_total = extract_usage_tokens(entry, None)
+            if entry_total is not None:
+                total_sum += entry_total
+                found = True
+        if found:
+            return total_sum
+    return None
+
+
 # plan.metadata keys for liveness bind (#6935). Snapshot is the set of
-# cwd-scoped session *directory names* that already existed at
-# build_invocation; once a post-snapshot child is discovered, its id is
-# pinned so later same-cwd peers cannot steal the bind and a plan-only
-# poller can reproduce it without adapter instance state.
+# session *directory names* under ``~/.grok/agent-host/sessions/`` that already
+# existed at build_invocation; once a post-snapshot child matching this cwd is
+# discovered, its id is pinned so later peers cannot steal the bind and a
+# plan-only poller can reproduce it without adapter instance state.
 _META_RESUME_SESSION_ID = "resume_session_id"
 _META_LIVENESS_SESSION_ID = "liveness_session_id"
 _META_LIVENESS_SNAPSHOT = "liveness_session_dir_snapshot"
-_META_REVIEWER_AGENT_FILE = "reviewer_agent_file"
-_META_WRITE_GUARD_AGENT_FILE = "write_guard_agent_file"
 _META_PROMPT_FILE = "grok_prompt_file"
 # Private prompt-file suffix. The only copy of this label carries a leading
 # dot: NamedTemporaryFile needs it, and the bare basename is read as a model
@@ -239,117 +362,6 @@ _ISOLATED_PROMPT_FILENAME = _PROMPT_FILE_SUFFIX.removeprefix(".")
 # Cyrillic text crosses the kernel limit while still under 100_000 characters
 # (#10522). A prompt of exactly this many bytes stays inline.
 _INLINE_PROMPT_LIMIT_BYTES = 100_000
-
-# Claude matchers auto-expand to some Grok ids. These are the model-facing
-# ids that expansion does not cover, so a write session's guards still see
-# the shell and file tools the model actually calls.
-_WRITE_MATCHER_ALIASES: dict[str, tuple[str, ...]] = {
-    "Bash": ("run_terminal_command", "run_terminal_cmd"),
-    "Write|Edit|MultiEdit": ("write", "search_replace", "hashline_edit"),
-}
-
-
-def _grok_matcher(matcher: str, *, native_aliases: bool) -> str:
-    extras = _WRITE_MATCHER_ALIASES.get(matcher) if native_aliases else None
-    if not extras:
-        return matcher
-    return "|".join((matcher, *extras))
-
-
-def _guard_agent_definition(
-    *,
-    name: str,
-    description: str,
-    body: str,
-    publish_guard: bool,
-    native_aliases: bool,
-) -> str:
-    """Build a per-invocation Grok agent whose hooks call the fleet guards.
-
-    Grok has no ``--settings`` flag. Its ``--agent`` definition supports
-    PreToolUse hooks for the primary session, as verified against the native
-    CLI. The wrapper translates Grok's camelCase event into the Claude-shaped
-    payload consumed by the existing guards. ``promptMode`` stays at its
-    default (extend), so the body is appended to the base system prompt.
-    """
-    from lu_machinery.common.repo_root import machinery_path
-
-    from .claude import _worker_guard_settings
-
-    wrapper = machinery_path("agent_runtime/grok_hook_bridge.py")
-    if not wrapper.is_file():
-        raise RuntimeError(f"Grok hook bridge unavailable: {wrapper}")
-    # Launched through this process's interpreter: an installed package has no execute bit on the bridge.
-    launcher = shlex.join([sys.executable, "-I", "-m", "lu_machinery.agent_runtime.grok_hook_bridge"])
-    groups = json_depth.loads(_worker_guard_settings(publish_guard=publish_guard), max_depth=512)["hooks"]["PreToolUse"]
-    lines = [
-        "---",
-        f"name: {name}",
-        f"description: {description}",
-        "hooks:",
-        "  PreToolUse:",
-    ]
-    for group in groups:
-        matcher = _grok_matcher(str(group["matcher"]), native_aliases=native_aliases)
-        lines.extend([f"    - matcher: {json.dumps(matcher)}", "      hooks:"])
-        for hook in group["hooks"]:
-            words = shlex.split(hook["command"])
-            guard = words[2:] if words[:2] == [sys.executable, "-I"] else words
-            command = f"{launcher} {shlex.quote(shlex.join(guard))}"
-            lines.extend(
-                [
-                    "        - type: command",
-                    f"          command: {json.dumps(command)}",
-                    f"          timeout: {max(15, int(hook.get('timeout', 5)))}",
-                ]
-            )
-    lines.extend(["---", body, ""])
-    return "\n".join(lines)
-
-
-def _reviewer_agent_definition(cwd: Path) -> str:
-    """Read-only reviewer agent: fleet guards plus the publish guard."""
-    from lu_machinery.common.repo_root import machinery_path
-
-    guard = machinery_path("agent_runtime/grok_reviewer_permissions.py")
-    if not guard.is_file():
-        raise RuntimeError("Grok reviewer permission guard unavailable")
-    definition = _guard_agent_definition(
-        name="lu-read-only-reviewer",
-        description="Read-only reviewer with fleet PreToolUse guards",
-        body=(
-            "Review the requested work using tracked-file reads only. "
-            "Approval-requiring tools are denied without prompting. Continue with permitted "
-            "read tools on tracked files inside this checkout (grep requires a file path); "
-            "do not retry a denied action through a wrapper. "
-            "Shell execution is unavailable: auto mode retains the native Bash, Write and "
-            "Edit denies. The hook is a second layer for reads only (#9987). "
-            "Report any execution evidence you could not obtain."
-        ),
-        publish_guard=True,
-        native_aliases=False,
-    )
-    guard_command = shlex.join([sys.executable, "-I", str(guard), "--review-root", str(cwd)])
-    # This guard consumes native Grok events directly, before native approval.
-    hook = (
-        '    - matcher: ".*"\n'
-        "      hooks:\n"
-        "        - type: command\n"
-        f"          command: {json.dumps(guard_command)}\n"
-        "          timeout: 15\n"
-    )
-    return definition.replace("\n---\n", "\n" + hook + "---\n", 1)
-
-
-def _write_guard_agent_definition() -> str:
-    """Write-worker agent: fleet guards, no publish guard, no push rewrite."""
-    return _guard_agent_definition(
-        name="lu-write-worker",
-        description="Write worker with fleet PreToolUse guards",
-        body="",
-        publish_guard=False,
-        native_aliases=True,
-    )
 
 
 def validate_grok_effort(effort: str | None) -> str | None:
@@ -417,67 +429,84 @@ def resolve_grok_home(*, env: dict[str, str] | None = None) -> Path:
     return Path.home() / ".grok"
 
 
-def grok_cwd_sessions_dir(grok_home: Path, cwd: Path) -> Path:
-    """Return the cwd-keyed sessions parent under ``grok_home``.
+def grok_sessions_root(grok_home: Path) -> Path:
+    """Return the Grok Build 2.x sessions directory under ``grok_home``.
 
-    Native Grok stores one directory per session beneath
-    ``sessions/<urlquoted-resolved-cwd>/``. Peer sessions that share a cwd
-    still get distinct child directories; the shared ``GROK_HOME`` root must
-    never be treated as a liveness signal (#6933).
+    Unified Grok Build 2.x stores one directory per session directly beneath
+    ``agent-host/sessions/<session-id>/`` (with ``meta.json``, ``usage.json``,
+    ``grok-session-model``, ``grok-session-effort``, and ``session.sqlite``).
     """
-    return grok_home / "sessions" / quote(str(cwd.resolve()), safe="")
+    return grok_home / "agent-host" / "sessions"
 
 
-def grok_session_dir(grok_home: Path, cwd: Path, session_id: str) -> Path:
-    """Return Grok's session directory for ``cwd`` and ``session_id``.
+def grok_session_dir(grok_home: Path, cwd: Path | None, session_id: str) -> Path:
+    """Return Grok Build 2.x's session directory for ``session_id``.
 
-    Native Grok keys sessions by the symlink-resolved working directory.  This
-    matters on macOS, where ``/tmp`` normally resolves below ``/private``.
-    Keep this in the adapter so bridge callers and trace validators use the
-    identical, documented lookup rule.
+    ``cwd`` is retained in the signature for callers that pass the workspace
+    context; Grok Build 2.x keys sessions flat by session UUID under
+    ``agent-host/sessions/<session-id>/`` and records ``workspacePaths`` inside
+    ``meta.json``.
     """
-    return grok_cwd_sessions_dir(grok_home, cwd) / session_id
+    _ = cwd
+    return grok_sessions_root(grok_home) / session_id
+
+
+def _session_matches_cwd(session_dir: Path, cwd: Path) -> bool:
+    """True when ``session_dir/meta.json`` records ``cwd`` in ``workspacePaths``."""
+    meta_path = session_dir / "meta.json"
+    try:
+        fd = os.open(meta_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return False
+            raw = handle.read(256 * 1024 + 1)
+    except OSError:
+        return False
+    if len(raw) > 256 * 1024:
+        return False
+    try:
+        meta = json_depth.loads(raw.decode("utf-8"), max_depth=32)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    paths = meta.get("workspacePaths")
+    if not isinstance(paths, list):
+        return False
+    resolved_cwd = str(cwd.resolve())
+    for item in paths:
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            if item == resolved_cwd or str(Path(item).resolve()) == resolved_cwd:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _session_liveness_files(session_dir: Path) -> tuple[Path, ...]:
+    """The 2.x session directory and files bumped during an active run."""
+    return (
+        session_dir,
+        session_dir / "usage.json",
+        session_dir / "grok-last-active-at",
+        session_dir / "session.sqlite",
+    )
 
 
 def _permission_cancellation(envelope: dict | None, plan: InvocationPlan | None, call_start_time: float | None) -> bool:
-    """Classify only typed cancellation evidence for this exact native turn."""
+    """Classify only typed cancellation evidence on the terminal envelope."""
+    _ = plan, call_start_time
     if envelope is None or envelope.get("stopReason") != "cancelled":
         return False
     for key in ("cancellation_category", "cancellationCategory"):
         if envelope.get(key) in ("permission_cancelled", "PermissionCancelled"):
             return True
-    # Native JSON may omit the category. Never scan peers or infer it from
-    # assistant/tool text; bind the last terminal event to the returned UUID.
-    sid = envelope.get("sessionId") or envelope.get("session_id")
-    if plan is None or not isinstance(sid, str):
-        return False
-    try:
-        if str(UUID(sid)) != sid:
-            return False
-        if sid in plan.metadata.get(_META_LIVENESS_SNAPSHOT, ()):
-            return False
-        events = grok_session_dir(resolve_grok_home(env=plan.env_overrides), plan.cwd, sid) / "events.jsonl"
-        terminal = None
-        with events.open(encoding="utf-8") as stream:
-            for line in stream:
-                if not line.strip():
-                    continue
-                event = json_depth.loads(line, max_depth=512)
-                if not isinstance(event, dict):
-                    return False
-                if event.get("type") == "turn_ended":
-                    terminal = event
-        if terminal is None:
-            return False
-        if call_start_time is not None:
-            stamp = datetime.fromisoformat(terminal["ts"].replace("Z", "+00:00"))
-            if stamp.tzinfo is None or stamp.timestamp() < call_start_time:
-                return False
-        return (
-            terminal.get("outcome") == "cancelled" and terminal.get("cancellation_category") == "permission_cancelled"
-        )
-    except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-        return False
+    return False
 
 
 class GrokBuildAdapter:
@@ -531,6 +560,8 @@ class GrokBuildAdapter:
                 "(historical alias: `grok-build`)."
             )
         requested_model = model or self.default_model
+        if refusal := refuse_paid_third_party_model(requested_model):
+            raise ValueError(f"GrokBuildAdapter: {refusal}")
         from lu_machinery.review.model_catalog import fast_variant_refusal, grok_wire_model
 
         if refusal := fast_variant_refusal("grok", requested_model):
@@ -546,36 +577,15 @@ class GrokBuildAdapter:
         cmd: list[str] = [grok_bin]
         mcp_servers_requested = set(tc.get("mcp_server_names") or [])
         mcp_read_only = bool(mcp_servers_requested) and mcp_servers_requested <= _READ_ONLY_MCP_SERVERS
-        guard_agent_file: str | None = None
-        guard_agent_key: str | None = None
-        guard_agent_suffix: str | None = None
-        guard_definition: str | None = None
-        if reviewer_tools:
-            guard_definition = _reviewer_agent_definition(cwd)
-            guard_agent_suffix = ".grok-reviewer-agent.md"
-            guard_agent_key = _META_REVIEWER_AGENT_FILE
-        elif mode in _UNATTENDED_WRITE_MODES and not review_isolation and not mcp_read_only:
-            # Same tracked PreToolUse set Claude workers load, without the
-            # reviewer publish guard. The push rewrite is env-only and stays
-            # off this path.
-            guard_definition = _write_guard_agent_definition()
-            guard_agent_suffix = ".grok-write-agent.md"
-            guard_agent_key = _META_WRITE_GUARD_AGENT_FILE
         # #10522: schema, deny rules, and effort are checked before any temp
         # file exists. Anything raised after a file is recorded still deletes
-        # the guard-agent file and the prompt file, then re-raises.
+        # the prompt file, then re-raises.
+        # Grok Build 2.x runs through its background agent-host service, which
+        # rejects ``--agent`` ("Grok's background service does not support --agent yet").
         output_schema = load_output_schema(tc)
         review_deny_rules = _review_isolation_deny_rules(tc) if review_isolation else ()
         effective_effort = validate_grok_effort(effort or self.default_effort)
         with _unlink_owned_files_on_error() as owned_temp_files:
-            if guard_definition is not None and guard_agent_suffix is not None:
-                with tempfile.NamedTemporaryFile(
-                    "w", suffix=guard_agent_suffix, delete=False, encoding="utf-8"
-                ) as handle:
-                    owned_temp_files.append(handle.name)
-                    handle.write(guard_definition)
-                    guard_agent_file = handle.name
-                cmd.extend(["--agent", guard_agent_file])
             execution_cwd = cwd
             # Prompt: inline via -p when it fits in one argv element. A hyphen-leading
             # prompt is a clap flag, and a prompt above _INLINE_PROMPT_LIMIT_BYTES
@@ -717,8 +727,6 @@ class GrokBuildAdapter:
                 # state (#6935).
                 _META_LIVENESS_SNAPSHOT: sorted(path.name for path in snapshot),
             }
-            if guard_agent_file is not None and guard_agent_key is not None:
-                metadata[guard_agent_key] = guard_agent_file
             if prompt_path is not None:
                 metadata[_META_PROMPT_FILE] = prompt_path
             liveness_paths, _discovered = self._liveness_paths_for_cwd(
@@ -740,14 +748,7 @@ class GrokBuildAdapter:
             )
 
     def cleanup_invocation(self, plan: InvocationPlan) -> None:
-        """Remove the guard agent definition and prompt file created for this plan."""
-        for key, suffix in (
-            (_META_REVIEWER_AGENT_FILE, ".grok-reviewer-agent.md"),
-            (_META_WRITE_GUARD_AGENT_FILE, ".grok-write-agent.md"),
-        ):
-            path = plan.metadata.get(key)
-            if isinstance(path, str) and path.endswith(suffix):
-                Path(path).unlink(missing_ok=True)
+        """Remove the prompt file created for this plan."""
         prompt_file = plan.metadata.get(_META_PROMPT_FILE)
         if isinstance(prompt_file, str):
             owned = Path(prompt_file)
@@ -776,13 +777,14 @@ class GrokBuildAdapter:
         if permission_cancelled:
             obj = {**obj, "cancellation_category": "permission_cancelled"}
         usage = obj.get("modelUsage") if obj else None
+        tokens = extract_usage_tokens(obj.get("usage") if obj else None, usage)
         runtime_model = next(iter(usage)) if isinstance(usage, dict) and len(usage) == 1 else None
         if not isinstance(runtime_model, str) or not runtime_model.strip():
             runtime_model = None
         requested_model = self.default_model
         if plan is not None and "-m" in plan.cmd:
             requested_model = plan.cmd[plan.cmd.index("-m") + 1]
-        from lu_machinery.review.model_catalog import runtime_model_matches_requested
+        from lu_machinery.review.model_catalog import fast_variant_refusal, runtime_model_matches_requested
 
         attribution = {
             "requested_provider": "grok",
@@ -795,6 +797,23 @@ class GrokBuildAdapter:
             "marker": None,
         }
         sid = (obj.get("sessionId") or obj.get("session_id")) if obj else None
+        fast_reported = (
+            next((str(name) for name in usage if fast_variant_refusal("grok", str(name))), None)
+            if isinstance(usage, dict)
+            else None
+        )
+        if fast_reported is not None:
+            return ParseResult(
+                ok=False,
+                response="",
+                stderr_excerpt=f"grok: fast_model_reported: the run used {fast_reported!r}, which the fleet never accepts (#3980)",
+                rate_limited=False,
+                failure_code="provider_error",
+                provider_error_text="",
+                session_id=sid if isinstance(sid, str) and sid else None,
+                tokens=tokens,
+                substitution=attribution,
+            )
         provider_error = provider_stderr_error(stderr or "")
         provider_failed = obj is not None and obj.get("type") == "error"
         if provider_failed:
@@ -841,6 +860,7 @@ class GrokBuildAdapter:
                 parsed,
                 failure_code="permission_cancelled" if permission_cancelled else parsed.failure_code,
                 provider_error_text=provider_error,
+                tokens=tokens,
                 substitution=attribution,
                 stderr_excerpt=(
                     _stop_diagnostic(envelope, stderr)
@@ -893,7 +913,7 @@ class GrokBuildAdapter:
             failure_code=failure_code,
             provider_error_text=provider_error,
             session_id=session_id,
-            tokens=None,  # grok JSON does not report token counts
+            tokens=tokens,
             tool_calls=[],
             substitution=attribution,
         )
@@ -956,14 +976,14 @@ class GrokBuildAdapter:
         """Resolve the build-time session-dir snapshot for this plan.
 
         Prefer ``plan.metadata`` so a fresh adapter instance can still exclude
-        pre-existing same-cwd peers; fall back to instance state for callers
-        that have not yet stamped the plan.
+        pre-existing peers; fall back to instance state for callers that have
+        not yet stamped the plan.
         """
         metadata = plan.metadata if isinstance(plan.metadata, dict) else {}
         raw = metadata.get(_META_LIVENESS_SNAPSHOT)
         if isinstance(raw, (list, tuple)):
             grok_home = resolve_grok_home(env=plan.env_overrides or {})
-            sessions_root = grok_cwd_sessions_dir(grok_home, plan.cwd)
+            sessions_root = grok_sessions_root(grok_home)
             names = [name for name in raw if isinstance(name, str) and name]
             return {sessions_root / name for name in names}
         return set(getattr(self, "_session_dir_snapshot", set()) or set())
@@ -974,7 +994,7 @@ class GrokBuildAdapter:
         cwd: Path,
         env_overrides: dict[str, str],
     ) -> set[Path]:
-        """Snapshot pre-existing cwd-scoped session dirs before launch."""
+        """Snapshot pre-existing session dirs before launch."""
         self._session_dir_snapshot = self._snapshot_preexisting_session_dirs(cwd, env_overrides=env_overrides)
         return self._session_dir_snapshot
 
@@ -984,7 +1004,8 @@ class GrokBuildAdapter:
         *,
         env_overrides: dict[str, str],
     ) -> set[Path]:
-        sessions_root = grok_cwd_sessions_dir(resolve_grok_home(env=env_overrides), cwd)
+        _ = cwd
+        sessions_root = grok_sessions_root(resolve_grok_home(env=env_overrides))
         try:
             if not sessions_root.is_dir():
                 return set()
@@ -1003,24 +1024,20 @@ class GrokBuildAdapter:
         """Return ``(liveness_paths, newly_discovered_session_id_or_None)``.
 
         When ``bound_session_id`` is set (resume or a prior #6935 pin), watch
-        only that session dir + ``events.jsonl``. Otherwise watch
-        ``sessions_root`` as a startup signal and, once a post-snapshot child
-        appears, bind the newest one — the caller must pin that id onto
-        ``plan.metadata`` so a later same-cwd sibling cannot steal it.
+        only that session dir and its 2.x usage/heartbeat files. Otherwise
+        watch ``agent-host/sessions`` as a startup signal and, once a
+        post-snapshot child whose ``meta.json`` ``workspacePaths`` matches
+        ``cwd`` appears, bind the newest one — the caller must pin that id onto
+        ``plan.metadata`` so a later sibling cannot steal it.
         """
         overrides = env_overrides or {}
         grok_home = resolve_grok_home(env=overrides)
-        sessions_root = grok_cwd_sessions_dir(grok_home, cwd)
+        sessions_root = grok_sessions_root(grok_home)
 
         if bound_session_id:
             session_dir = grok_session_dir(grok_home, cwd, bound_session_id)
-            return (session_dir, session_dir / "events.jsonl"), None
+            return _session_liveness_files(session_dir), None
 
-        # Startup signal: a new child session directory bumps this parent.
-        # Never return ``grok_home`` itself — that is the #6933 contamination
-        # channel (logs/, active_sessions.json, peer sessions, …).
-        # Until the child mkdir, an already-existing sessions_root is a
-        # stale-only signal against the stall timer (#6935 startup window).
         paths: list[Path] = [sessions_root]
 
         known: set[Path] = (
@@ -1031,7 +1048,7 @@ class GrokBuildAdapter:
         except OSError:
             children = []
 
-        new_sessions = [path for path in children if path not in known]
+        new_sessions = [path for path in children if path not in known and _session_matches_cwd(path, cwd)]
         discovered_id: str | None = None
         if new_sessions:
 
@@ -1042,8 +1059,7 @@ class GrokBuildAdapter:
                     return 0.0
 
             newest = max(new_sessions, key=_mtime)
-            paths.append(newest)
-            paths.append(newest / "events.jsonl")
+            paths.extend(_session_liveness_files(newest))
             discovered_id = newest.name
 
         # Preserve order while dropping duplicates.
@@ -1156,15 +1172,19 @@ def _remember_terminal(
     stop_reason: str | None,
     session_id: str | None,
     model_usage: dict | None,
-) -> tuple[str | None, str | None, dict | None]:
+    usage: dict | None = None,
+) -> tuple[str | None, str | None, dict | None, dict | None]:
     stop = _frame_stop_reason(obj)
     if stop is not None:
         stop_reason = stop
     session_id = _remember_session(obj, session_id)
-    usage = obj.get("modelUsage")
-    if isinstance(usage, dict):
-        model_usage = usage
-    return stop_reason, session_id, model_usage
+    mu = obj.get("modelUsage")
+    if isinstance(mu, dict):
+        model_usage = mu
+    raw_usage = obj.get("usage")
+    if isinstance(raw_usage, dict):
+        usage = raw_usage
+    return stop_reason, session_id, model_usage, usage
 
 
 def _stream_error_message(obj: dict) -> str:
@@ -1224,6 +1244,7 @@ def _stream_envelope(
     model_usage: dict | None,
     error_message: str | None,
     detail_message: str | None = None,
+    usage: dict | None = None,
 ) -> dict:
     if error_message is not None:
         envelope: dict = {"type": "error", "message": error_message, "text": text}
@@ -1239,6 +1260,8 @@ def _stream_envelope(
         envelope["sessionId"] = session_id
     if model_usage is not None:
         envelope["modelUsage"] = model_usage
+    if usage is not None:
+        envelope["usage"] = usage
     return envelope
 
 
@@ -1264,6 +1287,7 @@ def _messages_stream_envelope(objects: list[dict]) -> dict:
     stop_reason: str | None = None
     session_id: str | None = None
     model_usage: dict | None = None
+    usage: dict | None = None
     error_message: str | None = None
     detail_message: str | None = None
 
@@ -1307,8 +1331,8 @@ def _messages_stream_envelope(objects: list[dict]) -> dict:
             rec["saw_frame"] = True
             rec["frame"] = _message_text_blocks(message)
         elif kind == "result":
-            stop_reason, session_id, model_usage = _remember_terminal(
-                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage
+            stop_reason, session_id, model_usage, usage = _remember_terminal(
+                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage, usage=usage
             )
             # A named stop_reason keeps cancelled and max-turns turns on the
             # ordinary final path (#9987). Null or missing stop_reason is the
@@ -1323,8 +1347,8 @@ def _messages_stream_envelope(objects: list[dict]) -> dict:
                 result_text = obj["result"]
         elif kind == "error" and error_message is None:
             error_message = _stream_error_message(obj)
-            stop_reason, session_id, model_usage = _remember_terminal(
-                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage
+            stop_reason, session_id, model_usage, usage = _remember_terminal(
+                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage, usage=usage
             )
 
     parts = [rec["frame"] if rec["saw_frame"] else "".join(rec["deltas"]) for rec in (slots[mid] for mid in order)]
@@ -1338,6 +1362,7 @@ def _messages_stream_envelope(objects: list[dict]) -> dict:
         model_usage=model_usage,
         error_message=error_message,
         detail_message=None if error_message is not None else detail_message,
+        usage=usage,
     )
 
 
@@ -1354,6 +1379,7 @@ def _updates_stream_envelope(objects: list[dict]) -> dict:
     stop_reason: str | None = None
     session_id: str | None = None
     model_usage: dict | None = None
+    usage: dict | None = None
     error_message: str | None = None
 
     def flush() -> None:
@@ -1379,13 +1405,13 @@ def _updates_stream_envelope(objects: list[dict]) -> dict:
         elif kind == "usage":
             flush()
         elif kind == "end":
-            stop_reason, session_id, model_usage = _remember_terminal(
-                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage
+            stop_reason, session_id, model_usage, usage = _remember_terminal(
+                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage, usage=usage
             )
         elif kind == "error" and error_message is None:
             error_message = _stream_error_message(obj)
-            stop_reason, session_id, model_usage = _remember_terminal(
-                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage
+            stop_reason, session_id, model_usage, usage = _remember_terminal(
+                obj, stop_reason=stop_reason, session_id=session_id, model_usage=model_usage, usage=usage
             )
     flush()
     return _stream_envelope(
@@ -1394,6 +1420,7 @@ def _updates_stream_envelope(objects: list[dict]) -> dict:
         session_id=session_id,
         model_usage=model_usage,
         error_message=error_message,
+        usage=usage,
     )
 
 
