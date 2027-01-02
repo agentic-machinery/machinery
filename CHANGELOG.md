@@ -9,6 +9,20 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.196"></a>
+## [0.1.196] - 2027-01-02
+
+### Changed
+
+- Replace frozen lock and detach waits with event sync ([#4315](https://github.com/agentic-machinery/machinery/pull/4315))
+- Pass explicit check=False on PLW1510 test subprocess calls ([#4317](https://github.com/agentic-machinery/machinery/pull/4317))
+
+### Fixed
+
+- Guard unhashable JSON fields in runtime_router membership checks ([#4313](https://github.com/agentic-machinery/machinery/pull/4313))
+- Narrow provider response and cache data in subscription_usage ([#4314](https://github.com/agentic-machinery/machinery/pull/4314))
+- Narrow optional plan and occupant kind in occupancy and fleet_workers_collect ([#4316](https://github.com/agentic-machinery/machinery/pull/4316))
+
 <a id="v0.1.195"></a>
 ## [0.1.195] - 2027-01-02
 
@@ -4828,7 +4842,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.195...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.196...HEAD
+[0.1.196]: https://github.com/agentic-machinery/machinery/compare/v0.1.195...v0.1.196
 [0.1.195]: https://github.com/agentic-machinery/machinery/compare/v0.1.194...v0.1.195
 [0.1.194]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...v0.1.194
 [0.1.193]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...v0.1.193
