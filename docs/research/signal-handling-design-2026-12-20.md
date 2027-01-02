@@ -64,8 +64,7 @@ generic "this job did not run" signal covers most timers.
 ### What already works and stays
 
 - `lu_machinery/fleet/account_watch.py` forecasts unspent allowance, starts prepared work and sends each notice once.
-- `lu_machinery/fleet_comms/coordinator_watch.py` and `bottleneck_alerts.py` deduplicate, re-arm, and treat an unreadable
-  source as unknown instead of clear.
+- `lu_machinery/fleet_comms/coordinator_watch.py` deduplicates, re-arms, and treats unreadable sources as unknown.
 - `lu_machinery/orchestration/stalled_work.py` returns stranded work to its lane.
 - The project journal (`driver_state.journal_entries`) is append-only in the database.
 

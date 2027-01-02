@@ -2898,11 +2898,6 @@
       "message": "Returning Any from function declared to return \"Row\""
     },
     {
-      "path": "lu_machinery/fleet_comms/bottleneck_alerts.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"None | Row\""
-    },
-    {
       "path": "lu_machinery/fleet_comms/cli.py",
       "code": "return-value",
       "message": "Incompatible return value type (got \"Any | Connection\", expected \"SQLiteConnection\")"
