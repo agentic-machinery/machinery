@@ -652,6 +652,13 @@ METADATA_ONLY_RELEASE_MANIFESTS = frozenset(
         # Schema, digests, counts and membership of already-built Atlas artifacts.
         # No learner-visible Ukrainian text.
         "registry/lexicon/atlas-runtime-release.json",
+        # Foundry UA-GEC split manifest from
+        # scripts/projects/open_model_data/review_build/components/ua_gec_split.py:
+        # schema version, upstream corpus pin/digest, author/document IDs,
+        # sentence SHA-256 digests, and split/overlap counts. Verified text-free
+        # by roles.verify_split_manifest; no learner-visible text and no site
+        # page renders it (LU #15355).
+        "registry/projects/open_model_data/splits/ua_gec_split_manifest_v1.json",
         # Freshness sidecar from scripts/lexicon/manifest_fingerprint.py: schema
         # version, scope, and the path and SHA-256 of each scripts/lexicon/*.py
         # file. No learner-visible text, and no site code renders it; only build
