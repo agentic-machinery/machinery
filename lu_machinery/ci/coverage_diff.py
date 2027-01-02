@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from itertools import batched
 from pathlib import Path, PurePosixPath
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
@@ -20,6 +21,7 @@ from lu_machinery.lib.readonly_sqlite import open_readonly
 SOURCES = tuple(dict.fromkeys((package_dir_name(), "scripts", ".mcp", "agents_extensions", "packages")))
 # pytest-cov --cov-context=test records "<nodeid>|<phase>", not a bare node ID.
 TEST_PHASES = {"setup", "run", "teardown"}
+_ARC_FILE_BATCH_SIZE = 500  # not-a-parameter: below SQLite's historical limit of 999 bind parameters
 
 
 def test_node(context: str) -> str:
@@ -162,7 +164,7 @@ def arc_context_map(filename: Path, losses: list[dict]) -> dict[tuple[str, int, 
 
     CoverageData queries arcs one context at a time. That would issue hundreds of
     thousands of reads for a whole-suite baseline, so read the documented
-    per-context arc table once and filter to lost identities in Python.
+    per-context arc table in batches of affected files and match exact arc pairs in Python.
     """
     wanted = {item["file"]: {tuple(arc) for arc in item["lost_arcs"]} for item in losses if item["lost_arcs"]}
     if not wanted:
@@ -170,14 +172,19 @@ def arc_context_map(filename: Path, losses: list[dict]) -> dict[tuple[str, int, 
     connection = None
     try:
         connection = open_readonly(filename)
-        rows = connection.execute(
-            "SELECT file.path, context.context, arc.fromno, arc.tono "
-            "FROM arc JOIN file ON file.id = arc.file_id JOIN context ON context.id = arc.context_id"
-        )
         result: dict[tuple[str, int, int], set[str]] = {}
-        for name, context, fromno, tono in rows:
-            if context and (fromno, tono) in wanted.get(name, set()):
-                result.setdefault((name, fromno, tono), set()).add(context)
+        for names in batched(wanted, _ARC_FILE_BATCH_SIZE, strict=False):
+            # Only placeholder tokens enter the SQL text. Paths are bound below.
+            placeholders = ",".join("?" for _ in names)
+            rows = connection.execute(
+                "SELECT file.path, context.context, arc.fromno, arc.tono "  # noqa: S608, RUF100
+                "FROM arc JOIN file ON file.id = arc.file_id JOIN context ON context.id = arc.context_id "
+                f"WHERE file.path IN ({placeholders})",
+                names,
+            )
+            for name, context, fromno, tono in rows:
+                if context and (fromno, tono) in wanted[name]:
+                    result.setdefault((name, fromno, tono), set()).add(context)
         return {key: test_nodes(contexts) for key, contexts in result.items()}
     except sqlite3.Error as error:
         raise ValueError(f"{filename}: cannot read per-context arcs: {error}") from error
