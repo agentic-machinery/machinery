@@ -106,7 +106,7 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
         assert policy.advisor_model_id == new_id
         assert result["execution_routing"]["sol_advised_bounded"]["preferred_worker"]["escalate_to"] == new_id
         assert result["formal_cf_defaults"]["codex"]["model_id"] == new_id
-        assert result["review_scheduler"]["endpoints"]["codex"]["models"] == [new_id]
+        assert result["review_scheduler"]["endpoints"]["codex"]["models"] == [new_id, "gpt-6.3-astra"]
         assert result["budget_substitution_models"]["codex"][old_id] == new_id
     if seat == "bounded_worker":
         assert bounded_execution_policy(result).bounded_worker_model_id == new_id

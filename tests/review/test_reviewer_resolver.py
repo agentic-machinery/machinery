@@ -872,3 +872,15 @@ def test_astra_review_of_record_enforces_medium_effort_and_google_author_across_
                     facts_for(families, changed_paths=("tests/example.py",)), task=low_task,
                     model="gpt-6.3-astra", family="openai", low_tier=low_tier,
                 )
+
+    # Explicit Ukrainian profile is refused directly by the recorder too (F3 defense in depth).
+    uk_task = {
+        "agent": "codex", "model": "gpt-6.3-astra", "effort": "medium",
+        "review_profile": "ukrainian", "review_risk": "medium", "claude_account": HOST_ACCOUNT,
+    }
+    for families in ({"google"}, {"anthropic"}):
+        with pytest.raises(recorder.RecordError, match="not a Ukrainian review candidate"):
+            recorder._require_qualified_reviewer(
+                facts_for(families, changed_paths=("curriculum/l2-uk-en/a1/test.md",)), task=uk_task,
+                model="gpt-6.3-astra", family="openai",
+            )

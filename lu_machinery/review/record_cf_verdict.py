@@ -2583,6 +2583,8 @@ def _require_qualified_reviewer(
                     f"got {actual_effort}"
                 )
     if profile == "ukrainian":
+        if not published and not any("ukrainian" in candidate.review_profiles for candidate in candidates):
+            raise RecordError(f"reviewer not qualified: {agent}/{model} is not a Ukrainian review candidate")
         if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
         required = _task_required_capabilities(task)

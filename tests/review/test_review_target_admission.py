@@ -1124,9 +1124,9 @@ def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_b
         assert (substituted.recipient, substituted.model) == ("codex", "gpt-6.3-astra")
 
 
-def test_astra_medium_target_admission_enforces_effort_and_google_author():
-    """Defect class (#4322 AC-01/AC-03): target admission allowing Astra at non-medium effort or for
-    OpenAI/Anthropic authors, or refusing Astra @ medium for Google-authored code/lesson reviews."""
+def test_astra_target_admission_enforces_google_author_and_excludes_ukrainian():
+    """Defect class (#4322 AC-01/AC-03): target admission allowing Astra for OpenAI/Anthropic/Ukrainian
+    reviews, or refusing Astra for Google-authored code/lesson reviews."""
     (admitted,) = resolve_and_admit(
         ("codex",),
         model="gpt-6.3-astra",
@@ -1134,29 +1134,12 @@ def test_astra_medium_target_admission_enforces_effort_and_google_author():
         review_dispatch=True,
         review_profile="code",
         review_risk="high",
-        review_effort="medium",
         review_author_model="gemini-4-neon-high",
         review_facts=_kubedojo_facts(),
         review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
         claude_account=HOST_ACCOUNT,
     )
     assert (admitted.recipient, admitted.model) == ("codex", "gpt-6.3-astra")
-
-    for bad_effort in ("low", "high", "xhigh", "max"):
-        with pytest.raises(ReviewAdmissionRefused, match="requires effort 'medium'"):
-            resolve_and_admit(
-                ("codex",),
-                model="gpt-6.3-astra",
-                mode="read-only",
-                review_dispatch=True,
-                review_profile="code",
-                review_risk="high",
-                review_effort=bad_effort,
-                review_author_model="gemini-4-neon-high",
-                review_facts=_kubedojo_facts(),
-                review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
-                claude_account=HOST_ACCOUNT,
-            )
 
     for author_family, author_model in (("openai", CURRENT_SOL), ("openai", "gpt-6.3-astra"), ("anthropic", "claude-opus-5-6")):
         with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
@@ -1168,7 +1151,6 @@ def test_astra_medium_target_admission_enforces_effort_and_google_author():
                 review_attempt=True,
                 review_profile="code",
                 review_risk="medium",
-                review_effort="medium",
                 review_author_model=author_model,
                 review_facts=_kubedojo_facts(family=author_family, model=author_model),
                 review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
@@ -1182,7 +1164,6 @@ def test_astra_medium_target_admission_enforces_effort_and_google_author():
             mode="read-only",
             review_dispatch=True,
             review_profile="ukrainian",
-            review_effort="medium",
             claude_account=HOST_ACCOUNT,
         )
 
