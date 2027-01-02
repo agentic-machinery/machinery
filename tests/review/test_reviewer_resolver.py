@@ -216,7 +216,7 @@ _BASE_YAML = (
 def _git(repo, *args: str) -> str:
     import subprocess
 
-    proc = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    proc = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, timeout=30)
     return proc.stdout.strip()
 
 
@@ -642,3 +642,27 @@ def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tm
             make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=(_EXAM_BASELINE,)),
             lesson_only_repo, kd_repo, lo_head, "gpt-6.2-sol",
         )
+
+    # Regression (F1): caller-declared --owned-path under UKRAINIAN_CONTENT_PATHS must never
+    # switch off C-10093 on a Google-authored code PR (with or without --require-review-verdict).
+    for slug_label, repo_meta in (
+        ("kd-code-uk-owned", kd_repo),
+        ("mach-code-uk-owned", {"key": "machinery", "github": "agentic-machinery/machinery"}),
+    ):
+        c_repo, c_base, c_tasks = _init_kubedojo_repo(
+            tmp_path, slug_label, base_yaml=_BASE_YAML.encode("utf-8"), repo_slug=repo_meta["github"],
+        )
+        code_file = c_repo / "scripts/tool.py"
+        code_file.parent.mkdir(parents=True, exist_ok=True)
+        code_file.write_text("print('hi')\n", encoding="utf-8")
+        _git(c_repo, "add", ".")
+        _git(c_repo, "commit", "-q", "-m", "code edit\n\nX-Agent: agy/kd-writer-1")
+        c_head = _git(c_repo, "rev-parse", "HEAD")
+        monkeypatch.setattr(store, "tasks_dir", lambda _t=c_tasks: _t)
+        monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True, _b=c_base: (_b, _b))
+        uk_args = make_args(
+            agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=("curriculum/x.md",),
+        )
+        uk_args.require_review_verdict = False
+        with pytest.raises(RefusalError, match="C-10093"):
+            checks.check_branch_author_families(uk_args, c_repo, repo_meta, c_head, "gpt-6.2-sol")

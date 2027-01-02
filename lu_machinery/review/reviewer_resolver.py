@@ -738,7 +738,10 @@ def catalog_author_exclusion(
     """
     if not candidate.excluded_profile_author_families:
         return None
-    if is_ukrainian_content_change(inputs):
+    # When verified changed_paths exist, caller-declared owned_paths must never
+    # turn a non-Ukrainian diff into Ukrainian content and switch off C-10093.
+    ukrainian_inputs = replace(inputs, owned_paths=()) if inputs.changed_paths else inputs
+    if is_ukrainian_content_change(ukrainian_inputs):
         profile = "ukrainian"
     elif is_lesson_content_change(inputs):
         profile = "lesson"

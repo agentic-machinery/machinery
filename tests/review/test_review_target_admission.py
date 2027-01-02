@@ -1079,9 +1079,9 @@ def test_red_team_same_model_kubedojo_exam_version_baseline_admission_refusals(o
 
 
 def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_baseline():
-    """Defect class (#4300 follow-up): target admission dropping review_owned_paths when building
-    ResolverInputs from facts, letting Sol bypass C-10093 on a Google-authored lesson PR that also
-    declares exam-version-literal-baseline.yaml in review_owned_paths without verified diff proof."""
+    """Defect class (#4300 follow-up, F1): target admission dropping review_owned_paths when building
+    ResolverInputs from facts (letting Sol bypass C-10093 on an unverified baseline owned_path), or
+    letting a caller-declared Ukrainian owned_path switch off C-10093 on a Google-authored code diff."""
     with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
         resolve_and_admit(
             ("codex",),
@@ -1095,6 +1095,23 @@ def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_b
             review_author_model="gemini-4-neon-high",
             review_facts=_kubedojo_facts(changed_paths=("src/content/docs/k8s/pods.md",)),
             review_owned_paths=(_KUBEDOJO_EXAM_BASELINE,),
+            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            claude_account=HOST_ACCOUNT,
+        )
+    # Regression (F1): declared Ukrainian owned_path must never disable C-10093 on a code-only PR.
+    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
+        resolve_and_admit(
+            ("codex",),
+            model=CURRENT_SOL,
+            mode="read-only",
+            review_dispatch=True,
+            review_profile="code",
+            review_risk="medium",
+            review_mode="cross_family",
+            review_task_id="kd-reviewer-sol",
+            review_author_model="gemini-4-neon-high",
+            review_facts=_kubedojo_facts(changed_paths=("scripts/tool.py",)),
+            review_owned_paths=("curriculum/x.md",),
             review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
             claude_account=HOST_ACCOUNT,
         )

@@ -2307,6 +2307,24 @@ def test_resolver_inputs_rejects_non_bool_baseline_deletion_flag():
         )
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_declared_ukrainian_owned_path_never_disables_c10093_on_code_diff():
+    """Defect class (F1): caller-declared Ukrainian owned_paths switching off C-10093 on a verified code diff."""
+    inputs = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        risk="medium",
+        review_profile="code",
+        repository="kube-dojo/kube-dojo.github.io",
+        changed_paths=("scripts/tool.py",),
+        owned_paths=("curriculum/x.md",),
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot={"codex": "healthy"},
+    )
+    sol = evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family")
+    assert sol.status == "excluded"
+    assert "C-10093" in str(sol.reason)
+
+
 _AUTHORITY_DOWN = {
     "agy": "unhealthy",
     "agy:gemini:b": "unhealthy",
