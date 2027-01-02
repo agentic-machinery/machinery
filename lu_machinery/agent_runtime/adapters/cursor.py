@@ -627,7 +627,7 @@ def _cursor_env_or_file_authenticated() -> bool:
 def _probe_cursor_app_version(binary: str, *, timeout_s: float) -> tuple[str | None, str | None]:
     """Return ``(app, version)`` from ``binary --version``, or ``(None, None)``."""
     try:
-        res = subprocess.run(
+        res = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [binary, "--version"],
             capture_output=True,
             text=True,

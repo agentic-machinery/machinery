@@ -127,7 +127,6 @@ def verify_login(data: bytes) -> str | None:
     if shutil.which(CLI) is None:
         return "grok_cli_not_found"
     with tempfile.TemporaryDirectory(prefix="lu-grok-auth-") as tmp:
-        os.chmod(tmp, 0o700)
         auth_file = Path(tmp) / "auth.json"
         fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "wb") as handle:
