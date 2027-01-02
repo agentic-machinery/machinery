@@ -566,17 +566,18 @@ def _opencode_api_run_cost(
     """Price one OpenCode API credit run from per-step usage, or safe flat usage for clean ``done`` runs.
 
     A clean ``done`` run's usage is complete unless its ``step_usage`` records unmeasured requests
-    (such as a dropped stream silently retried by OpenCode). A provider terminal failure that
-    recorded non-zero ``step_usage`` and a proven ``unmeasured_requests`` count of at most 1 (derived
-    from OpenCode's ``--print-logs --log-level INFO`` stderr and stdout JSONL in ``opencode.parse``)
-    counts with a proven upper bound: the list price of the finished steps plus the maximum possible
-    price of one unfinished request. As an explicit time-bounded exception for records settled before
-    2027-01-02T12:00Z (before ``--print-logs`` was enabled), a provider terminal failure without
-    ``unmeasured_requests`` whose retained stdout log proves equal started/finished steps and a
-    terminal HTTP 429 counts with the ceiling of two unfinished requests. Any other failed run—no
-    recorded steps, missing/invalid proof, post-cutoff without stderr proof, more than one unmeasured
-    request, unpriceable or all-zero steps, missing catalog limits, or a crash, timeout, or kill—
-    returns ``None`` so dispatch refuses.
+    (such as a dropped stream or retry). A provider terminal failure that recorded non-zero
+    ``step_usage`` and a proven ``unmeasured_requests`` count ``N`` (derived from OpenCode's
+    ``--print-logs --log-level INFO`` stderr and stdout JSONL in ``opencode.parse``, counting every
+    ``message=stream`` attempt without non-zero ``step_finish`` tokens regardless of error label)
+    counts with a proven upper bound: the list price of the finished steps plus ``max(1, N)`` times
+    the maximum possible price of one unfinished request. As an explicit time-bounded exception for
+    records settled before 2027-01-02T12:00Z (before ``--print-logs`` was enabled), a provider
+    terminal failure without ``unmeasured_requests`` whose retained stdout log proves equal
+    started/finished steps and a terminal HTTP 429 counts with the ceiling of two unfinished
+    requests. Any other failed run—no recorded steps, missing/invalid proof, post-cutoff without
+    stderr proof, unpriceable or all-zero steps, missing catalog limits, or a crash, timeout, or
+    kill—returns ``None`` so dispatch refuses.
     """
     clean_done = (
         record.get("status") == "done"
@@ -609,7 +610,7 @@ def _opencode_api_run_cost(
             return None
         max_step = _opencode_max_step_cost(rates, long_tier, limit)
         if unmeasured is not None:
-            return None if unmeasured > 1 else total + max_step
+            return total + max(1, unmeasured) * max_step
         if _audit_legacy_opencode_429_stdout(record, measured_steps, tasks_dir=tasks_dir):
             return total + _LEGACY_OPENCODE_429_UNMEASURED_MULTIPLIER * max_step
         return None
@@ -660,7 +661,7 @@ def _openai_api_run_cost(
 
     When ``step_usage`` is recorded, each request is priced against the model's configured context threshold.
     Provider terminal failures with recorded non-zero ``step_usage`` and a proven ``unmeasured_requests``
-    count of at most 1 add one worst-case unfinished request from the model's catalog limits and price
+    count ``N`` add ``max(1, N)`` worst-case unfinished requests from the model's catalog limits and price
     table; pre-2027-01-02T12:00Z legacy 429 records proven by their retained stdout log add two. Historical
     ``done`` records carrying only summed ``usage`` are priced only when total input is at or below that
     threshold; otherwise they return ``None`` (incomplete/unpriced) rather than undercounting spend.

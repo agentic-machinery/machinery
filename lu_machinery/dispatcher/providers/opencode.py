@@ -1249,7 +1249,6 @@ _OPENCODE_STREAM_ERROR_RE = re.compile(
     r'^timestamp=\S+\s+level=ERROR\s+run=(\S+)\s+message="stream error"(?:\s|$)'
 )
 _OPENCODE_SESSION_ID_RE = re.compile(r"(?:^|\s)session\.id=(\S+)")
-_OPENCODE_HTTP_ERROR_RE = re.compile(r'(?:^|\s)error\.error="AI_APICallError:')
 
 
 @dataclass(frozen=True)
@@ -1262,8 +1261,7 @@ class StreamAccounting:
     finished_steps: int
     unmeasured_finish_steps: int
     stream_attempts: int
-    http_stream_errors: int
-    non_http_stream_errors: int
+    stream_errors: int
     stderr_proven: bool
     unmeasured_requests: int | None
     truncated_json_lines: int
@@ -1305,9 +1303,9 @@ def _is_measured_token_map(tokens: object) -> bool:
     return sum(counts) > 0
 
 
-def _parse_stderr_stream_log(stderr: str) -> tuple[int, int, int, set[str], set[str], bool]:
-    """Count OpenCode ``--print-logs --log-level INFO`` stream attempts and stream error causes on stderr."""
-    attempts = http_errors = non_http_errors = 0
+def _parse_stderr_stream_log(stderr: str) -> tuple[int, int, set[str], set[str], bool]:
+    """Count OpenCode ``--print-logs --log-level INFO`` stream attempts and stream error lines on stderr."""
+    attempts = stream_errors = 0
     run_ids: set[str] = set()
     session_ids: set[str] = set()
     missing_session_id = False
@@ -1320,16 +1318,13 @@ def _parse_stderr_stream_log(stderr: str) -> tuple[int, int, int, set[str], set[
             else:
                 missing_session_id = True
         elif match := _OPENCODE_STREAM_ERROR_RE.match(line):
+            stream_errors += 1
             run_ids.add(match.group(1))
             if sid := _OPENCODE_SESSION_ID_RE.search(line):
                 session_ids.add(sid.group(1))
             else:
                 missing_session_id = True
-            if _OPENCODE_HTTP_ERROR_RE.search(line):
-                http_errors += 1
-            else:
-                non_http_errors += 1
-    return attempts, http_errors, non_http_errors, run_ids, session_ids, missing_session_id
+    return attempts, stream_errors, run_ids, session_ids, missing_session_id
 
 
 def parse_stream_accounting(
@@ -1340,12 +1335,13 @@ def parse_stream_accounting(
 ) -> tuple[ParsedResult, StreamAccounting]:
     """Parse one OpenCode run's stdout JSONL and ``--print-logs --log-level INFO`` stderr log.
 
-    Every ``message=stream`` attempt on stderr that neither completed with non-zero ``step_finish``
-    tokens nor failed with an HTTP error response (``AI_APICallError:``) is counted as an unmeasured
-    request, alongside unmatched ``step_start`` events, missing/all-zero ``step_finish`` maps, and
-    non-HTTP stream errors (such as pre-output ``ECONNRESET`` resets). When ``--print-logs`` stderr
-    evidence is absent or inconsistent, ``unmeasured_requests`` stays ``None`` for failed runs so
-    the credit meter fails closed (except under the time-bounded legacy pre-repair 429 audit).
+    Every ``message=stream`` attempt on stderr that did not complete with non-zero ``step_finish``
+    tokens is counted as an unmeasured request regardless of error label (OpenCode 1.19.6 reuses
+    ``AI_APICallError:`` for pre-header resets, HTTP 502s, and in-stream 200 SSE error events as
+    well as 429s), alongside unmatched ``step_start`` events, missing/all-zero ``step_finish``
+    maps, and ``message="stream error"`` lines. When ``--print-logs`` stderr evidence is absent or
+    inconsistent, ``unmeasured_requests`` stays ``None`` for failed runs so the credit meter fails
+    closed (except under the time-bounded legacy pre-repair 429 audit).
     """
     text, chunks, usage, reason = None, [], None, None
     measured_steps: list[dict[str, Any]] = []
@@ -1410,7 +1406,7 @@ def parse_stream_accounting(
     final_error = error or (None if text else "opencode missing final response")
     dropped_starts = max(0, started_steps - finished_steps)
     stdout_unmeasured = dropped_starts + unmeasured_finish_steps
-    attempts, http_errors, non_http_errors, run_ids, stderr_sessions, missing_sid = _parse_stderr_stream_log(stderr)
+    attempts, stream_errors, run_ids, stderr_sessions, missing_sid = _parse_stderr_stream_log(stderr)
     single_stdout_session = len(stdout_sessions) <= 1
     sessions_consistent = (
         single_stdout_session
@@ -1425,16 +1421,15 @@ def parse_stream_accounting(
         and truncated_json_lines == 0
         and started_steps >= finished_steps
         and attempts >= started_steps
-        and attempts >= len(measured_steps) + http_errors
+        and attempts >= len(measured_steps) + stream_errors
     )
     unmeasured_requests: int | None
     if stderr_proven:
-        stderr_unmeasured = attempts - len(measured_steps) - http_errors
-        unmeasured_paid = max(stderr_unmeasured, stdout_unmeasured, non_http_errors)
+        unmeasured_paid = max(attempts - len(measured_steps), stdout_unmeasured, stream_errors)
         if final_error is not None:
             unmeasured_requests = max(
                 unmeasured_paid,
-                1 if (saw_error or returncode != 0 or http_errors > 0) else 0,
+                1 if (saw_error or returncode != 0 or stream_errors > 0) else 0,
             )
         else:
             unmeasured_requests = unmeasured_paid
@@ -1443,8 +1438,8 @@ def parse_stream_accounting(
         # dropped/zero/truncated steps or if --print-logs stderr was present yet inconsistent.
         if stdout_unmeasured > 0:
             unmeasured_requests = stdout_unmeasured
-        elif truncated_json_lines > 0 or attempts > 0 or http_errors > 0 or non_http_errors > 0:
-            unmeasured_requests = max(1, non_http_errors)
+        elif truncated_json_lines > 0 or attempts > 0 or stream_errors > 0:
+            unmeasured_requests = max(1, stream_errors)
         else:
             unmeasured_requests = None
     else:
@@ -1476,8 +1471,7 @@ def parse_stream_accounting(
         finished_steps=finished_steps,
         unmeasured_finish_steps=unmeasured_finish_steps,
         stream_attempts=attempts,
-        http_stream_errors=http_errors,
-        non_http_stream_errors=non_http_errors,
+        stream_errors=stream_errors,
         stderr_proven=stderr_proven,
         unmeasured_requests=unmeasured_requests,
         truncated_json_lines=truncated_json_lines,

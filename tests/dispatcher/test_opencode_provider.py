@@ -2144,27 +2144,38 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
         path.write_text(json.dumps(record), encoding="utf-8")
         return path
 
-    # 1. Two pre-output ECONNRESET drops (NO step_start on stdout!) followed by terminal 429: must refuse.
+    # 1. Two pre-header resets (AI_APICallError: Cannot connect to API: ...), two in-stream 200 SSE
+    # error events (AI_APICallError: ...), and two HTTP 502s (AI_APICallError: Bad Gateway), each
+    # followed by 400: NEVER subtract AI_APICallError — every unmeasured attempt is counted (3 total),
+    # charging step1 + 3 * max_step (never 1 * max_step!).
+    step_cost = 0.30 if provider.startswith("openai") else 0.45
+    max_step = 7.17 if provider.startswith("openai") else 4.128768
     clean_429_stdout = [
         {"type": "step_start", "part": {"type": "step-start"}},
         {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
         {"type": "error", "error": {"name": "APIError"}},
     ]
-    two_resets_then_429_stderr = [
-        log_stream(),  # measured step 1
-        log_stream(), log_err("TypeError: ECONNRESET: The socket connection was closed unexpectedly."),
-        log_stream(), log_err("TypeError: ECONNRESET: The socket connection was closed unexpectedly."),
-        log_stream(), log_err("AI_APICallError: Rate limit reached"),
-    ]
-    p = write_parsed("two-resets-429", clean_429_stdout, two_resets_then_429_stderr,
-                     returncode=1, status="failed", ptf=True, pts="failed")
-    row = estimate(tasks, now=now, account=account)
-    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
-        "incomplete_estimate", 1, None,
-    )
-    p.unlink()
+    for case_name, err_label in (
+        ("pre-header-reset", "AI_APICallError: Cannot connect to API: ECONNRESET: socket closed"),
+        ("sse-error-event", "AI_APICallError: The server had an error processing your request"),
+        ("http-502-relay", "AI_APICallError: Bad Gateway"),
+        ("post-header-reset", "TypeError: ECONNRESET: The socket connection was closed unexpectedly."),
+    ):
+        multi_stderr = [
+            log_stream(),  # measured step 1
+            log_stream(), log_err(err_label),
+            log_stream(), log_err(err_label),
+            log_stream(), log_err("AI_APICallError: Bad request"),
+        ]
+        p = write_parsed(case_name, clean_429_stdout, multi_stderr,
+                         returncode=1, status="failed", ptf=True, pts="failed")
+        row = estimate(tasks, now=now, account=account)
+        assert row["balance_probe_state"] == "ok", case_name
+        assert row["usage_usd"] == pytest.approx(step_cost + 3 * max_step), case_name
+        p.unlink()
 
-    # 2. One pre-output reset in turn 1 (recovered) + one in turn 2 (recovered) + terminal 400: must refuse.
+    # 2. One pre-output reset in turn 1 (recovered) + one in turn 2 (recovered) + terminal 400:
+    # 5 attempts, 2 measured -> 3 unmeasured -> charges 2 * step_cost + 3 * max_step.
     two_turn_stdout = [
         {"type": "step_start", "part": {"type": "step-start"}},
         {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
@@ -2173,7 +2184,7 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
         {"type": "error", "error": {"name": "APIError"}},
     ]
     two_turn_resets_stderr = [
-        log_stream(), log_err("TypeError: ECONNRESET: drop 1"),
+        log_stream(), log_err("AI_APICallError: Cannot connect to API: ECONNRESET"),
         log_stream(),  # turn 1 recovered
         log_stream(), log_err("TypeError: ECONNRESET: drop 2"),
         log_stream(),  # turn 2 recovered
@@ -2181,10 +2192,13 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     ]
     p = write_parsed("two-turn-resets", two_turn_stdout, two_turn_resets_stderr,
                      returncode=1, status="failed", ptf=True, pts="failed")
-    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(2 * step_cost + 3 * max_step)
     p.unlink()
 
-    # 3. Silent pre-output resets with NO stream error line (Gemini RST / response.failed shape) + 400: must refuse.
+    # 3. Silent pre-output resets with NO stream error line (Gemini RST / response.failed shape) + 400:
+    # 4 attempts, 1 measured -> 3 unmeasured -> charges step_cost + 3 * max_step.
     silent_resets_stderr = [
         log_stream(),  # measured step 1
         log_stream(),  # silent drop 1
@@ -2193,23 +2207,31 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     ]
     p = write_parsed("silent-resets", clean_429_stdout, silent_resets_stderr,
                      returncode=1, status="failed", ptf=True, pts="failed")
-    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + 3 * max_step)
     p.unlink()
 
-    # 4. Pre-output reset that recovered and settled clean done: must refuse (unmeasured attempt hidden).
+    # 4. Pre-header reset (labelled AI_APICallError) or post-header reset that recovered and settled
+    # clean done: must FAIL CLOSED (unmeasured attempt hidden in a done run).
     clean_done_stdout = [
         {"type": "step_start", "part": {"type": "step-start"}},
         OC_TEXT_EVENT,
         {"type": "step_finish", "part": {"reason": "stop", "tokens": measured}},
     ]
-    recovered_reset_stderr = [
-        log_stream(), log_err("TypeError: ECONNRESET: drop before output"),
-        log_stream(),  # recovered step
-    ]
-    p = write_parsed("recovered-reset-done", clean_done_stdout, recovered_reset_stderr,
-                     returncode=0, status="done", ptf=False, pts=None)
-    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
-    p.unlink()
+    for done_case, err_label in (
+        ("recovered-pre-hdr-done", "AI_APICallError: Cannot connect to API: ECONNRESET"),
+        ("recovered-post-hdr-done", "TypeError: ECONNRESET: drop before output"),
+    ):
+        recovered_reset_stderr = [
+            log_stream(), log_err(err_label),
+            log_stream(), log_err(err_label),
+            log_stream(),  # recovered step
+        ]
+        p = write_parsed(done_case, clean_done_stdout, recovered_reset_stderr,
+                         returncode=0, status="done", ptf=False, pts=None)
+        assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate", done_case
+        p.unlink()
 
     # 4b. Inconsistent --print-logs stderr on a clean done run (e.g., wrong session ID): must refuse.
     p = write_parsed("inconsistent-stderr-done", clean_done_stdout, [log_stream(session_id="ses_other")],
@@ -2217,7 +2239,8 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
     p.unlink()
 
-    # 5. Repeated all-zero "unknown" step_finish events (truncated streams) followed by recovery: must refuse.
+    # 5. Repeated all-zero "unknown" step_finish events (truncated streams) followed by recovery:
+    # 4 attempts, 2 measured -> 2 unmeasured -> charges 2 * step_cost + 2 * max_step.
     trunc_events = [
         {"type": "step_start", "part": {"type": "step-start"}},
         {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
@@ -2231,10 +2254,13 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     ]
     p = write_parsed("trunc-unknown", trunc_events, [log_stream()] * 4,
                      returncode=0, status="failed", ptf=True, pts="failed")
-    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(2 * step_cost + 2 * max_step)
     p.unlink()
 
-    # 6. Repeated unmatched step_start events (mid-stream drops) then terminal error: must refuse.
+    # 6. Repeated unmatched step_start events (mid-stream drops) then terminal error:
+    # 3 attempts, 1 measured -> 2 unmeasured -> charges step_cost + 2 * max_step.
     dropped_events = [
         {"type": "step_start", "part": {"type": "step-start"}},
         {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
@@ -2244,7 +2270,9 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     ]
     p = write_parsed("dropped-starts", dropped_events, [log_stream()] * 3,
                      returncode=1, status="failed", ptf=True, pts="failed")
-    assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate"
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + 2 * max_step)
     p.unlink()
 
     # 7. Missing, missing-session-id, mismatched-session, or mixed-run stderr on a failed run: must refuse.
@@ -2260,14 +2288,23 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
                            log_err("AI_APICallError: Rate limit reached", session_id="ses_other")]),
         ("mixed-runs", [log_stream(run_id="r1"), log_stream(run_id="r2"),
                         log_err("AI_APICallError: Rate limit reached", run_id="r2")]),
-        ("truncated-stderr", [log_stream(), log_err("AI_APICallError: Rate limit reached")]),  # 1 < 1 measured + 1 http
+        ("truncated-stderr", [log_stream(), log_err("AI_APICallError: Rate limit reached")]),  # 1 < 1 measured + 1 err
     ):
         p = write_parsed(bad_name, clean_429_stdout, bad_stderr,
                          returncode=1, status="failed", ptf=True, pts="failed")
         assert estimate(tasks, now=now, account=account)["balance_probe_state"] == "incomplete_estimate", bad_name
         p.unlink()
 
-    # 8. Control: 1 measured step + 6x HTTP 429 retries (AI_APICallError) with consistent --print-logs stderr: admitted!
+    # 8. Control: 1 measured step + 1x terminal failure charges step_cost + 1 * max_step;
+    # 1 measured step + 6x HTTP 429 retries charges step_cost + 6 * max_step (every attempt bounded!).
+    single_err_stderr = [log_stream(), log_stream(), log_err("AI_APICallError: Bad request")]
+    p = write_parsed("single-err", clean_429_stdout, single_err_stderr,
+                     returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok"
+    assert row["usage_usd"] == pytest.approx(step_cost + max_step)
+    p.unlink()
+
     clean_429_stderr = [
         log_stream(),  # measured step 1
         *[line for _ in range(6) for line in (log_stream(), log_err("AI_APICallError: Rate limit reached"))],
@@ -2275,7 +2312,8 @@ def test_opencode_parse_to_estimate_refuses_silent_resets_truncated_streams_and_
     write_parsed("clean-429", clean_429_stdout, clean_429_stderr,
                  returncode=1, status="failed", ptf=True, pts="failed")
     row = estimate(tasks, now=now, account=account)
-    assert row["balance_probe_state"] == "ok" and row["unpriced_runs"] == 0 and row["estimated_remaining_usd"] is not None
+    assert row["balance_probe_state"] == "ok" and row["unpriced_runs"] == 0
+    assert row["usage_usd"] == pytest.approx(step_cost + 6 * max_step)
 
 
 def test_openrouter_checks_the_same_config_it_launches(spec, funded, tmp_path, monkeypatch):

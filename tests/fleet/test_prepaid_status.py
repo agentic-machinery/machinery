@@ -420,6 +420,23 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
     assert spends[("opencode", "b")] == (pytest.approx(9.12), False)
     assert spends[("codex", "api")] == (pytest.approx(7.47), False)
 
+    # OpenAI gpt-6.2-sol with 3 unmeasured attempts (e.g. 2 pre-header resets + 400): charges 3 * $7.17 = $21.51
+    # on top of finished steps ($0.30 + $21.51 = $21.81) — multiple requests can never pass as one.
+    _write_json(tasks / "sol-multi-unmeasured.json", {
+        "task_id": "sol-multi-unmeasured", "run_nonce": "s3", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_steps[0], "step_usage": [sol_steps[0], {"unmeasured_requests": 3}],
+    })
+    ts_multi = now.timestamp()
+    os.utime(tasks / "sol-multi-unmeasured.json", (ts_multi, ts_multi))
+    multi_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert multi_oai["balance_probe_state"] == "ok"
+    assert multi_oai["usage_usd"] == pytest.approx(9.12 + 21.81)
+    assert multi_oai["estimated_remaining_usd"] == pytest.approx(500.0 - 9.12 - 21.81)
+    (tasks / "sol-multi-unmeasured.json").unlink()
+
     # Live catalog limit override immediately updates the upper bound and invalidates scan caches.
     override_dir = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
@@ -525,6 +542,22 @@ def test_legacy_pre_cutoff_429_uses_stdout_audit_with_two_request_ceiling(tmp_pa
         mon_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
         assert mon_spends[("opencode", "b")] == (pytest.approx(16.29), False)
 
+    # Pre-cutoff record that already carries explicit unmeasured_requests=3 must charge 3 ceilings
+    # ($1.95 + 3 * $7.17 = $23.46), never falling back to the 2-request legacy stdout exception.
+    _write_json(tasks / "explicit-pre-cutoff.json", {
+        "task_id": "explicit-pre-cutoff", "run_nonce": "epc1", "status": "failed", "returncode": 1,
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "log_paths": {"stdout": str(sol_log)},
+        "usage": sol_usage, "step_usage": [*sol_steps, {"unmeasured_requests": 3}],
+    })
+    os.utime(tasks / "explicit-pre-cutoff.json", (ts, ts))
+    explicit_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert explicit_oai["balance_probe_state"] == "ok"
+    assert explicit_oai["usage_usd"] == pytest.approx(16.29 + 23.46)
+    (tasks / "explicit-pre-cutoff.json").unlink()
+
     # Removing the stdout log without touching the .json file must immediately fail closed (no stale cache).
     sol_log.unlink()
     missing_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
@@ -553,7 +586,6 @@ def test_legacy_pre_cutoff_429_uses_stdout_audit_with_two_request_ceiling(tmp_pa
     "truncated_json_line",
     "mixed_sessions",
     "mismatched_usage",
-    "explicit_unmeasured_two_before_cutoff",
 ])
 def test_legacy_429_exception_refuses_post_cutoff_and_invalid_stdout_logs(
     tmp_path: Path, provider: str, model: str, estimate, account: str, legacy_bad_case: str,
@@ -627,9 +659,6 @@ def test_legacy_429_exception_refuses_post_cutoff_and_invalid_stdout_logs(
     elif legacy_bad_case == "mismatched_usage":
         other = {"input": 200_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
         log_text = _legacy_429_stdout([other])
-    elif legacy_bad_case == "explicit_unmeasured_two_before_cutoff":
-        # Even before the cutoff, a record with proven unmeasured_requests=2 must NEVER fall back to legacy!
-        record["step_usage"] = [step, {"unmeasured_requests": 2}]
 
     if legacy_bad_case != "missing_log":
         log_path.write_text(log_text, encoding="utf-8")
@@ -652,7 +681,6 @@ def test_legacy_429_exception_refuses_post_cutoff_and_invalid_stdout_logs(
     "missing_steps",
     "empty_steps",
     "only_unmeasured_marker",
-    "unmeasured_above_one",
     "duplicate_unmeasured_marker",
     "bool_unmeasured_marker",
     "missing_unmeasured_marker",
@@ -695,8 +723,6 @@ def test_failed_opencode_run_without_valid_steps_or_killed_keeps_refusing(
         record["step_usage"] = []
     elif bad_case == "only_unmeasured_marker":
         record["step_usage"] = [{"unmeasured_requests": 1}]
-    elif bad_case == "unmeasured_above_one":
-        record["step_usage"] = [step, {"unmeasured_requests": 2}]
     elif bad_case == "duplicate_unmeasured_marker":
         record["step_usage"] = [step, {"unmeasured_requests": 1}, {"unmeasured_requests": 0}]
     elif bad_case == "bool_unmeasured_marker":
