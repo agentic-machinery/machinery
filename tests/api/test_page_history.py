@@ -512,3 +512,70 @@ def test_unchanged_message_is_scanned_once_and_rechecked_after_change(
     ]})
     assert _page(ctx, tmp_path)["history"]["messages"][0]["text_withheld"] == "server_details"
     assert seen == [text]
+
+
+def test_comparisons_list_is_append_only_sanitized_and_reads_older_history_files(tmp_path: Path) -> None:
+    """Defect class: an older history file without comparisons fails as damaged, a second comparison overwrites
+    the first, or a server path or prompt text enters the permanent record."""
+    legacy = {
+        "schema_version": page_history.SCHEMA_VERSION,
+        "page": PAGE,
+        "kind": "bio",
+        "slug": "oleksa-dovbush",
+        "updated_at": "2026-12-25T10:00:00Z",
+        "tasks": [],
+        "verdicts": [],
+        "fleet_messages": [],
+    }
+    path = tmp_path / "page-history/bio/oleksa-dovbush.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    before = path.read_bytes()
+    assert page_history.read(tmp_path, PAGE)["comparisons"] == []
+    # Adding nothing new does not rewrite an older stored file.
+    page_history.add(tmp_path, PAGE, {})
+    assert path.read_bytes() == before
+
+    def row(cid: str, **extra: Any) -> dict[str, Any]:
+        return page_history.comparison_row({
+            "comparison_id": cid,
+            "recorded_at": "2026-12-26T10:00:00Z",
+            "writer_run": "writer-1",
+            "writer_model": "gpt-6.3-astra",
+            "writer_started_at": "2026-12-26T09:00:00Z",
+            "writer_finished_at": "2026-12-26T09:10:00Z",
+            "prompt_sha256": "a" * 64,
+            "prompt_words": {"cyrillic": 50, "latin": 2},
+            "prompt_language": "uk",
+            "new_sha256": "b" * 64,
+            "old_sha256": "c" * 64,
+            "winner": "new",
+            **extra,
+        })
+
+    first = row("1" * 64)
+    page_history.add(tmp_path, PAGE, {"comparisons": [first]})
+    # Same comparison_id with later timestamp or altered winner must NEVER overwrite the recorded row.
+    page_history.add(tmp_path, PAGE, {"comparisons": [row("1" * 64, recorded_at="2026-12-27T10:00:00Z", winner="old")]})
+    # Different comparison_id becomes a second row without removing the first.
+    second = row("2" * 64, writer_run="writer-2", recorded_at="2026-12-27T10:00:00Z")
+    page_history.add(tmp_path, PAGE, {"comparisons": [second]})
+    kept = page_history.read(tmp_path, PAGE)["comparisons"]
+    assert [(r["comparison_id"], r["winner"], r["recorded_at"]) for r in kept] == [
+        ("1" * 64, "new", "2026-12-26T10:00:00Z"),
+        ("2" * 64, "new", "2026-12-27T10:00:00Z"),
+    ]
+    # Sanitizer drops any server path or free prompt text.
+    dirty = page_history.comparison_row({
+        "comparison_id": "3" * 64,
+        "writer_run": "/home/secret/writer",
+        "prompt_text": "SECRET PROMPT WORDS",
+        "prompt_sha256": "not-a-sha",
+    })
+    assert "writer_run" not in dirty and "prompt_text" not in dirty and "prompt_sha256" not in dirty
+
+    # Damaged comparisons field still fails closed as record_damaged.
+    path.write_text(json.dumps({**legacy, "comparisons": "bad"}), encoding="utf-8")
+    with pytest.raises(page_history.HistoryError, match="record_damaged"):
+        page_history.read(tmp_path, PAGE)
+

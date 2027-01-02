@@ -56,7 +56,9 @@ _LISTS: dict[str, tuple[tuple[str, ...], str]] = {
     "tasks": (("task_id", "run_nonce"), "finished_at"),
     "verdicts": (("pr", "reviewed_sha", "task_id", "review_round"), "recorded_at"),
     "fleet_messages": (("message_id",), "created_at"),
+    "comparisons": (("comparison_id",), "recorded_at"),
 }
+_REQUIRED_LISTS = ("tasks", "verdicts", "fleet_messages")
 # All that is kept of a private task or of a message a private task sent or received.
 _PRIVATE_FIELDS = frozenset({
     "task_id", "run_nonce", "status", "mode", "started_at", "finished_at", "match_kind", "private",
@@ -68,7 +70,9 @@ _PRIVATE_TEXT_MARKERS = ("PRIVATE_TUTOR_PROMPT", "private-tutor", "tutor-prompt"
 _PAGE = re.compile(r"([a-z0-9][a-z0-9_-]{0,63})/([a-z0-9][a-z0-9_-]{0,127})")
 _PAGE_IN_TEXT = re.compile(rf"(?<![A-Za-z0-9_-]){_PAGE.pattern}(?![A-Za-z0-9_-])")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
+_RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SHA = re.compile(r"[0-9a-f]{7,64}")
+_SHA64 = re.compile(r"[0-9a-f]{64}")
 _FILE_NAME = re.compile(r"[\w][\w. +-]{0,159}")
 
 
@@ -245,6 +249,55 @@ def _family(model: str | None) -> str | None:
         return None
 
 
+def _nonneg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def comparison_row(data: Mapping[str, Any]) -> dict[str, Any]:
+    """One recorded comparison or clean-start writer check: fingerprints, run names, models, times and choice only."""
+    words_raw = data.get("prompt_words")
+    words = (
+        {"cyrillic": cyr, "latin": lat}
+        if isinstance(words_raw, Mapping)
+        and (cyr := _nonneg_int(words_raw.get("cyrillic"))) is not None
+        and (lat := _nonneg_int(words_raw.get("latin"))) is not None
+        else None
+    )
+    raw_judges = data.get("judges")
+    judges: list[dict[str, Any]] = []
+    if isinstance(raw_judges, list):
+        for item in raw_judges:
+            if not isinstance(item, Mapping):
+                continue
+            judges.append(_visible({
+                "task_id": _text(item.get("task_id"), _RUN_NAME),
+                "run_nonce": _text(item.get("run_nonce"), _RUN_NAME),
+                "model": _text(item.get("model"), _LABEL),
+                "started_at": _when(item.get("started_at")),
+                "finished_at": _when(item.get("finished_at")),
+                "prompt_sha256": _text(item.get("prompt_sha256"), _SHA64),
+                "result_sha256": _text(item.get("result_sha256"), _SHA64),
+                "choice": item.get("choice") if item.get("choice") in ("new", "old") else None,
+                "choice_sha256": _text(item.get("choice_sha256"), _SHA64),
+            }))
+    return _visible({
+        "comparison_id": _text(data.get("comparison_id"), _SHA64),
+        "recorded_at": _when(data.get("recorded_at")),
+        "writer_run": _text(data.get("writer_run"), _RUN_NAME),
+        "writer_model": _text(data.get("writer_model"), _LABEL),
+        "writer_started_at": _when(data.get("writer_started_at")),
+        "writer_finished_at": _when(data.get("writer_finished_at")),
+        "prompt_sha256": _text(data.get("prompt_sha256"), _SHA64),
+        "instructions_sha256": _text(data.get("instructions_sha256"), _SHA64),
+        "prompt_words": words,
+        "prompt_language": data.get("prompt_language") if data.get("prompt_language") in ("uk", "en", "unknown") else None,
+        "new_sha256": _text(data.get("new_sha256"), _SHA64),
+        "old_sha256": _text(data.get("old_sha256"), _SHA64),
+        "judges": judges,
+        "winner": data.get("winner") if data.get("winner") in ("new", "old", "split") else None,
+    })
+
+
 def _visible(row: Mapping[str, Any]) -> dict[str, Any]:
     """The row without empty values and, when it is private, without all that describes the work."""
     return {name: value for name, value in row.items()
@@ -282,8 +335,12 @@ def _load(batch_state: Path, page: str) -> dict[str, Any] | None:
     if (not isinstance(document, dict) or document.get("schema_version") != SCHEMA_VERSION
             or document.get("page") != page
             or not all(isinstance(document.get(name), list) and all(isinstance(row, dict) for row in document[name])
-                       for name in _LISTS)):
+                       for name in _REQUIRED_LISTS)
+            or any(name in document and not (isinstance(document[name], list) and all(isinstance(row, dict) for row in document[name]))
+                   for name in _LISTS)):
         raise HistoryError("record_damaged")
+    for name in _LISTS:
+        document.setdefault(name, [])
     return document
 
 
@@ -331,12 +388,17 @@ def merged(document: Mapping[str, Any], rows: Mapping[str, Iterable[Mapping[str,
     """The record with ``rows`` (by list name) added; equal to ``document`` when they say nothing new."""
     result = dict(document)
     for name, (key_fields, time_field) in _LISTS.items():
-        by_key = {tuple(row.get(field) for field in key_fields): dict(row) for row in document[name]}
+        by_key = {tuple(row.get(field) for field in key_fields): dict(row) for row in (document.get(name) or ())}
         for row in rows.get(name, ()):
             key = tuple(row.get(field) for field in key_fields)
             if not any(key):
                 continue  # its source names no event
-            by_key[key] = _merge_row(by_key[key], row, time_field) if key in by_key else _visible(dict(row))
+            if key in by_key:
+                if name == "comparisons":
+                    continue  # A recorded comparison is permanent and never overwritten.
+                by_key[key] = _merge_row(by_key[key], row, time_field)
+            else:
+                by_key[key] = _visible(dict(row))
         result[name] = sorted(by_key.values(), key=lambda row: (str(row.get(time_field) or ""),
                                                                 [str(row.get(field)) for field in key_fields]))
     return result
