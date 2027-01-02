@@ -413,6 +413,7 @@ def test_launch_explicitly_pins_current_review_models():
     launched = resolve_role("legacy_reviewers", purpose="launch")
     assert {row.model_id for row in launched.candidates} == {
         CURRENT_SOL,
+        "gpt-6.3-astra",
         CURRENT_OPUS,
         "gemini-4-neon",
         "grok-4.7",
@@ -637,11 +638,12 @@ def test_neon_account_b_seat_counts_only_its_own_pool_in_flight():
 @pytest.mark.usefixtures("account_b_usable")
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_astra_authored_machinery_security_code_needs_an_independent_critical_seat(catalog, profile):
-    """Defect classes (#2699): Astra losing the write role its Machinery author rule needs; Astra or another OpenAI
-    seat formally reviewing an Astra-authored critical change (self-review); no qualified cross-family seat left."""
+    """Defect classes (#2699, #4322): Astra losing the write role its Machinery author rule needs; Astra or another
+    OpenAI seat formally reviewing an Astra-authored critical change (self-review); no qualified cross-family seat left."""
     astra = catalog["models"]["gpt-6.3-astra"]
     assert "implementation" in astra["roles"] and "workspace-write" in astra["modes"]
-    assert not set(astra["roles"]) & set(catalog["review_scheduler"]["activity_roles"]["review"])
+    assert {"standard_review", "critical_review"} <= set(astra["roles"])
+    assert "ukrainian_review" not in astra["roles"]
     snapshot = {
         "diagnostics": {"stale": False},
         "agents": {"gemini": {"status": "cool", "remaining_pct": 90.0, **_NEON_FRESH}},
@@ -650,7 +652,10 @@ def test_astra_authored_machinery_security_code_needs_an_independent_critical_se
     inputs = ResolverInputs(author_model="gpt-6.3-astra", review_profile=profile, domain=profile, risk="critical",
                             routing_snapshot=snapshot, claude_account=HOST_ACCOUNT)
     judged = {name: evaluate_candidate(seat, inputs) for name, seat in REVIEW_CANDIDATES.items()}
-    assert all(seat.concrete_model != "gpt-6.3-astra" for seat in REVIEW_CANDIDATES.values())
+    astra_seats = {name: seat for name, seat in REVIEW_CANDIDATES.items() if seat.concrete_model == "gpt-6.3-astra"}
+    assert set(astra_seats) == {"openai_astra_reviewer", "openai_astra_reviewer_b"}
+    assert all(seat.required_effort == "medium" for seat in astra_seats.values())
+    assert all(judged[name].status == "excluded" for name in astra_seats)
     openai = {name: result.status for name, result in judged.items() if REVIEW_CANDIDATES[name].family == "openai"}
     assert openai and set(openai.values()) <= {"advisory_only", "excluded"}, openai
     assert judged["gemini-4-neon-high-b"].status == "eligible", judged["gemini-4-neon-high-b"].reason
@@ -948,7 +953,8 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     expected_cycle = {
         "anthropic": ["openai_frontier_b", "gemini-4-neon-high", "grok-4.7-native"],
         "openai": [CURRENT_OPUS, "gemini-4-neon-high", "grok-4.7-native"],
-        "google": [CURRENT_OPUS, "grok-4.7-native"],  # Sol never reviews Google-authored code (C-10093)
+        # #4322: GPT-6.3 Astra @ medium is selected first for Google authors at every risk/profile.
+        "google": ["openai_astra_reviewer_b"],
         "xai": ["openai_frontier_b", CURRENT_OPUS, "gemini-4-neon-high"],
     }
     authors = {
@@ -1051,8 +1057,11 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         "codex_accounts": {"codex:b": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 63}}},
     }
     # Grok has the fewest recent reviews among the rotation peers.
-    counts = {CURRENT_SOL: 9, CURRENT_OPUS: 9, "gemini-4-neon": 9, "grok-4.7": 0}
+    # For Google authors (#4322), Astra @ medium is selected first while healthy; Grok/Opus follow when Codex is down.
+    counts = {CURRENT_SOL: 9, CURRENT_OPUS: 9, "gemini-4-neon": 9, "gpt-6.3-astra": 9, "grok-4.7": 0}
     for author in (CURRENT_OPUS, CURRENT_SOL, "gemini-4-neon"):
+        expected_name = "openai_astra_reviewer_b" if author == "gemini-4-neon" else "grok-4.7-native"
+        expected_family = "openai" if author == "gemini-4-neon" else "xai"
         res = resolve_reviewer(
             ResolverInputs(
                 author_model=author,
@@ -1067,7 +1076,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         )
         assert res.selected is not None, (author, res.fail_closed_reason)
         assert res.resolved_risk == "critical"
-        assert res.selected.name == "grok-4.7-native", (author, requested_risk)
+        assert res.selected.name == expected_name, (author, requested_risk)
         # An ordinary path retains the requested risk and picks the same peer.
         plain = resolve_reviewer(
             ResolverInputs(
@@ -1081,7 +1090,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
             ),
             recent_review_counts=counts,
         )
-        assert plain.selected is not None and plain.selected.family == "xai", (author, requested_risk)
+        assert plain.selected is not None and plain.selected.family == expected_family, (author, requested_risk)
         assert plain.resolved_risk == requested_risk
 
 

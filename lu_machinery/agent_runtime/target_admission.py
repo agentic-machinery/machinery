@@ -281,6 +281,7 @@ def resolve_and_admit(
     review_author_model: str | None = None,
     review_risk: str | None = None,
     review_profile: str | None = None,
+    review_effort: str | None = None,
     review_attempt: bool = False,
     review_alias_model_resolver: Callable[[str, str | None], tuple[str, str]] | None = None,
     review_owned_paths: tuple[str, ...] = (),
@@ -470,10 +471,11 @@ def resolve_and_admit(
                 author_model=review_author_model,
                 risk=review_risk,
                 profile=review_profile or "code",
+                effort=review_effort,
                 ukrainian_review=ukrainian_review,
                 attempt=review_attempt,
                 snapshot=snapshot if snapshot is not None else initial_snapshot,
-                budget_seat=budget_seat,
+                budget_seat=budget_seat if snapshot is not None else "",
                 budget_model=admitted_models.get(budget_seat),
                 budget_substitute=fallbacks.get(budget_seat),
                 owned_paths=review_owned_paths,
@@ -675,6 +677,7 @@ def _resolve_review_target(
     author_model: str | None,
     risk: str | None,
     profile: str,
+    effort: str | None = None,
     ukrainian_review: bool = False,
     attempt: bool,
     snapshot: Mapping[str, Any] | None,
@@ -906,6 +909,18 @@ def _resolve_review_target(
             return transport_model(dispatch_model) == transport_model(requested_model)
         # Cursor passes the actual slug unchanged, including any suffix.
         return dispatch_model == (requested_model if candidate.transport == "cursor" else concrete)
+
+    if effort is not None:
+        matching_candidates = [candidate for candidate in REVIEW_CANDIDATES.values() if matches_requested_selector(candidate)]
+        required_efforts = {candidate.required_effort for candidate in matching_candidates}
+        if matching_candidates and None not in required_efforts:
+            normalized_effort = effort.strip().casefold() if isinstance(effort, str) and effort.strip() else None
+            if normalized_effort not in required_efforts:
+                code = "REVIEW_ATTEMPT_IDENTITY_REFUSED" if attempt else "REVIEW_ROUTE_REFUSED"
+                expected = ", ".join(sorted(item for item in required_efforts if item is not None))
+                raise ReviewAdmissionRefused(
+                    f"{code}: requested model {concrete!r} requires effort {expected!r}, got {normalized_effort!r}"
+                )
 
     if ukrainian_review and not any(
         "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)

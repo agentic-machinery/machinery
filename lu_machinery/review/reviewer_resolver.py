@@ -730,25 +730,34 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
 def catalog_author_exclusion(
     candidate: ReviewerCandidate, inputs: ResolverInputs, author_families: Iterable[str]
 ) -> str | None:
-    """Why the catalog bars ``candidate`` from reviewing work by ``author_families``, or None (C-10093).
+    """Why the catalog bars ``candidate`` from reviewing work by ``author_families``, or None (C-10093, #4322).
 
-    ``excluded_author_families_by_profile`` is a catalog rule, not family independence, so no review mode or
-    tier waives it. Ukrainian and lesson content keep their seats whatever the requested profile (C-10094);
-    "lesson" is no catalog profile, so no route exclusion names it.
+    ``excluded_author_families_by_profile`` and ``required_author_families_by_profile`` are catalog rules,
+    not family independence, so no review mode or tier waives them. Ukrainian content keeps its seats
+    whatever the requested profile (C-10094).
     """
-    if not candidate.excluded_profile_author_families:
+    if not candidate.excluded_profile_author_families and not candidate.required_profile_author_families:
         return None
     # When verified changed_paths exist, caller-declared owned_paths must never
     # turn a non-Ukrainian diff into Ukrainian content and switch off C-10093.
     ukrainian_inputs = replace(inputs, owned_paths=()) if inputs.changed_paths else inputs
-    if is_ukrainian_content_change(ukrainian_inputs):
-        profile = "ukrainian"
-    elif is_lesson_content_change(inputs):
-        profile = "lesson"
-    else:
-        profile = inputs.review_profile.strip().casefold()
+    profile = "ukrainian" if is_ukrainian_content_change(ukrainian_inputs) else inputs.review_profile.strip().casefold()
     family = next((f for f in sorted(author_families) if (profile, f) in candidate.excluded_profile_author_families), None)
-    return f"catalog excludes this seat from {profile} review of {family}-authored work (C-10093)" if family else None
+    if family:
+        return f"catalog excludes this seat from {profile} review of {family}-authored work (C-10093)"
+    if candidate.required_profile_author_families:
+        allowed = {f for p, f in candidate.required_profile_author_families if p == profile}
+        if not allowed:
+            return f"catalog restricts this seat to other review profiles, not {profile} (#4322)"
+        non_bot = {f for f in author_families if f != VERIFIED_APP_BOT}
+        if not non_bot or not (non_bot <= allowed):
+            allowed_str = ", ".join(sorted(allowed))
+            actual_str = ", ".join(sorted(non_bot)) or "none"
+            return (
+                f"catalog restricts this seat's {profile} review to {allowed_str}-authored work, "
+                f"not {actual_str} (#4322)"
+            )
+    return None
 
 
 # --- family resolution -------------------------------------------------------
@@ -838,6 +847,11 @@ class ReviewerCandidate:
     # (review profile, author family) pairs this candidate never formally reviews (C-10093: Sol on Google
     # code/infra); a frozenset of pairs keeps the frozen candidate hashable.
     excluded_profile_author_families: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    # When non-empty, this candidate reviews only the listed (review profile, author family) pairs (#4322:
+    # Astra on Google code/infra/English lessons). Every non-bot author family on the branch must be in it.
+    required_profile_author_families: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    # When set, reviews of record using this seat must run at this exact reasoning effort (#4322).
+    required_effort: str | None = None
     endpoint: str = ""
     formal_review_eligible: bool = False
     formal_review_exclusion_reason: str = ""
@@ -921,6 +935,12 @@ def _catalog_candidate(name: str, catalog: Mapping[str, Any] | None = None) -> R
             for profile, families in raw.get("excluded_author_families_by_profile", {}).items()
             for family in families
         ),
+        required_profile_author_families=frozenset(
+            (profile, family)
+            for profile, families in raw.get("required_author_families_by_profile", {}).items()
+            for family in families
+        ),
+        required_effort=raw.get("required_effort"),
         endpoint=raw["route"],
         formal_review_eligible=endpoint_formal and model_formal,
         formal_review_exclusion_reason=exclusion_reason,
@@ -2572,7 +2592,7 @@ def _billing_note(seats: Iterable[CandidateResult]) -> str | None:
 
 def _best_eligible(
     eligible_by_fit_and_tier: dict[
-        tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
+        tuple[bool, int, bool, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
     ],
     *,
     exclude_families: frozenset[str] = frozenset(),
@@ -2948,7 +2968,7 @@ def resolve_reviewer(
     # A credit-backed near-cap seat (#9517) ranks after every plan-backed seat
     # of equal standing (same last-resort flag, suitability and tier).
     eligible_by_fit_and_tier: dict[
-        tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
+        tuple[bool, int, bool, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
     ] = {}
     tier_for_candidate = {
         name: quality_tiers[candidate.quality_tier] for name, candidate in candidates_view.items()
@@ -3024,6 +3044,7 @@ def resolve_reviewer(
                 fit_key = (
                     candidate.last_resort,
                     0 if prioritized else (1 if tier_for_candidate[candidate.name] <= 2 else 2),
+                    not candidate.required_profile_author_families,
                     result.suitability_rank or 0,
                     tier_for_candidate[candidate.name],
                     result.credit is not None and codex_account_key(candidate) != "codex:a",

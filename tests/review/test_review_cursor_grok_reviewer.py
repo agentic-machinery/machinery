@@ -150,8 +150,8 @@ def test_catalog_keeps_the_closed_grok_seat_off_every_ladder(risk):
     ladder = catalog["review_ladders"][risk]
     first_rung = ladder[0]
     peers = [
-        "openai_frontier_b", "openai_frontier", "claude-opus-5-6", "gemini-4-neon-high",
-        "gemini-4-neon-high-b",
+        "openai_frontier_b", "openai_frontier", "openai_astra_reviewer_b", "openai_astra_reviewer",
+        "claude-opus-5-6", "gemini-4-neon-high", "gemini-4-neon-high-b",
     ]
     assert first_rung == peers
     assert not [name for rung in ladder for name in rung if name in GROK_SEATS]

@@ -2572,6 +2572,16 @@ def _require_qualified_reviewer(
     candidates = _review_candidates(task, model, published=published)
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
+    if not published:
+        required_efforts = {candidate.required_effort for candidate in candidates}
+        if None not in required_efforts:
+            actual_effort = _task_effort(task)
+            if actual_effort not in required_efforts:
+                expected = ", ".join(sorted(effort for effort in required_efforts if effort is not None))
+                raise RecordError(
+                    f"reviewer not qualified: {agent}/{model} review of record requires effort {expected}, "
+                    f"got {actual_effort}"
+                )
     if profile == "ukrainian":
         if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
@@ -2586,11 +2596,14 @@ def _require_qualified_reviewer(
     if low_tier:
         # Only family independence is waived. The original facts still prove
         # non-authorship; model, risk, subject and harness qualification bind,
-        # and so do the catalog's author-family exclusions (C-10093).
+        # and so do the catalog's author-family exclusions/restrictions (C-10093, #4322).
         refusals = {
             candidate.name: catalog_author_exclusion(candidate, inputs, inputs.author_families) for candidate in candidates
         }
-        candidates = [candidate for candidate in candidates if not refusals[candidate.name]]
+        candidates = [
+            replace(candidate, excluded_profile_author_families=frozenset(), required_profile_author_families=frozenset())
+            for candidate in candidates if not refusals[candidate.name]
+        ]
         if not candidates:
             reasons = "; ".join(sorted({reason for reason in refusals.values() if reason}))
             raise RecordError(f"reviewer not qualified for this branch: {reasons}")
