@@ -1,7 +1,9 @@
 # Grok 5
 
-Grok 5 does coding, second reviews of code and infrastructure, research, recon and advice, and is a member of the
-approval council ([#3980](https://github.com/agentic-machinery/machinery/issues/3980)). The fleet calls it `xai-grok5`.
+Grok 5 does coding, formal code and infrastructure reviews (first reviewer for Google-authored code and infrastructure,
+and reserve for other authors when Gemini 4 Neon is unavailable; never Ukrainian), research, recon and advice, and is a
+member of the approval council ([#3980](https://github.com/agentic-machinery/machinery/issues/3980),
+[#4322](https://github.com/agentic-machinery/machinery/issues/4322)). The fleet calls it `xai-grok5`.
 That is our own name. xAI's name for it is entered in one place once a real run has shown it.
 
 ## The day the access opens
@@ -33,9 +35,12 @@ Until then every start is refused with a message that names this page, and the c
    observed_name: {selector: "<name from step 1>", reported: "<name from step 2>"}
    ```
 
-   A name with `fast` in it, or one that another model has already, does not load.
+   This same line also opens Grok 5 for formal code and infrastructure review (taking Astra's place first for Google
+   code/infra and serving as reserve when Neon is unavailable; Ukrainian remains excluded). A name with `fast` in it,
+   or one that another model has already, does not load.
 4. Land that line like every change and install the release on each server that starts Grok.
-5. Start the first real order, and compare the model in its record with the name from step 2:
+5. Start the first real coding order and the first recorded formal code/infra review of a Google-authored PR, and
+   compare the attested model in each record with the name from step 2:
 
    ```bash
    "$PY" -I -m lu_machinery.dispatch dispatch --agent grok --model xai-grok5 --mode workspace-write \
@@ -66,7 +71,7 @@ The text of a brief is not searched for Ukrainian. Whoever writes the order keep
 | Job | Effort |
 | --- | --- |
 | All writing and coding, hard and security code too | medium |
-| Second reviews, advice, council | high |
+| Formal code/infra reviews, advice, council | high |
 
 Leave `--effort` out: dispatch takes it from the job kind (`job_routing.yaml`, route `xai-grok5`).
 

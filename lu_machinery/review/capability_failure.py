@@ -174,13 +174,21 @@ def obstruction_refusal(reply: str) -> str | None:
 
 
 def classify(
-    task_id: str, record: Mapping[str, Any], reply: str, *, capability: str, authority: str
+    task_id: str,
+    record: Mapping[str, Any],
+    reply: str,
+    *,
+    capability: str,
+    authority: str,
+    published_model: str | None = None,
 ) -> CapabilityFailure:
     """The run's capability-failure classification, or the refusal naming the unmet condition.
 
     ``reply`` is the run's reply as its reader returned it: both readers
     (``review_lineage._read_run`` and ``record_cf_verdict._task``) refuse a
     reply that does not match the recorded digest, and this rule requires one.
+    Only :func:`require_bound` passes ``published_model``, to re-derive an
+    already-posted trusted event of a historical reviewer model.
     """
     if authority not in AUTHORITIES:
         raise CapabilityFailureRefused(AUTHORITY, f"{authority!r} is not a recording authority ({sorted(AUTHORITIES)})")
@@ -198,7 +206,7 @@ def classify(
         raise CapabilityFailureRefused(RUN, f"review task {task_id} has no recorded reply digest")
     try:
         verdict, count = recorder._review_verdict_and_count(reply)
-        model, family = recorder.reviewer_identity(record)
+        model, family = recorder.reviewer_identity(record, published_model=published_model)
     except recorder.RecordError as exc:
         raise CapabilityFailureRefused(RUN, f"review task {task_id} evidence refused: {exc}") from None
     if verdict != "BLOCKED":
@@ -317,7 +325,9 @@ def run_events(found: Sequence[CapabilityFailure], task: str, started: str | Non
 
 def require_bound(event: CapabilityFailure, task_id: str, record: Mapping[str, Any], reply: str) -> None:
     """Refuse an event that the run's record and reply do not re-derive exactly."""
-    derived = classify(task_id, record, reply, capability=event.capability, authority=event.authority)
+    derived = classify(
+        task_id, record, reply, capability=event.capability, authority=event.authority, published_model=event.model,
+    )
     if derived != event:
         raise CapabilityFailureRefused(
             PUBLICATION, f"capability-failure event of {task_id} conflicts with its task record"

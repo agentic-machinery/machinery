@@ -68,6 +68,7 @@ from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import VARIANT_SUFFIX
 from lu_machinery.review.ukrainian_seats import (
     NO_INDEPENDENT_UKRAINIAN_SEAT,
+    SOL,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_marker,
@@ -336,7 +337,7 @@ def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
         model_id = resolve_catalog_model_id(model, catalog)
         if model_id is None:
             return False
-        if recorded and model_id in {"gemini-3.8-flash-high", "gpt-6.2-sol"}:  # not-a-parameter: pre-migration approvals only
+        if recorded and model_id in {"gemini-3.8-flash-high", "gpt-6.1-sol", "gpt-6.2-sol"}:  # not-a-parameter: pre-migration approvals only
             return True
         review = set(catalog["review_scheduler"]["activity_roles"]["review"]) - {"second_review"}
         spec = catalog["models"][model_id]
@@ -765,7 +766,7 @@ def _coverage_decision(
     winner = next(item for item in pool if item[0] == latest)
     authors = attested_author_families(profiled)
     quorum_refusal = ukrainian_quorum_refusal(authors) if (bool(profiled) or learner_content) else None
-    if quorum_refusal is not None:
+    if quorum_refusal is not None and ukrainian_quorum(authors, seats)[1]:
         return ("unknown", winner[2], (), quorum_refusal, winner[1][1], winner[0])
     if union != denominator:
         state = NEEDS_COVERAGE
@@ -1029,7 +1030,7 @@ def lookup_verdict(
     if not standing and needs_seats:
         authors = attested_author_families(profiled)
         quorum_refusal = ukrainian_quorum_refusal(authors)
-        if quorum_refusal is not None:
+        if quorum_refusal is not None and ukrainian_quorum(authors, seats)[1]:
             return unknown(quorum_refusal, winner[1][1], comments[winner[1][1]])
         if ukrainian_quorum(authors, seats)[1]:
             # A Ukrainian head is approved only once every required seat has approved it. With no
@@ -1062,6 +1063,8 @@ def _comment_page_url(comment: Mapping[str, Any]) -> str:
 def _seat_harness(family: str, chunks: Iterable[Mapping[str, Any]]) -> str | None:
     """The harness, or harnesses, these chunks ran on. A chunk that names no route ran on its family's own harness."""
     own = {harness for harness, seat_family in UKRAINIAN_SEAT_ROUTES if seat_family == family} - {GEMINI_API_ROUTE}
+    if not own and family == SOL:
+        own = {"codex"}
     if len(own) != 1:
         return None
     return ",".join(sorted({chunk.get("route") or next(iter(own)) for chunk in chunks}))
@@ -1138,9 +1141,9 @@ def contributing_ukrainian_chunks(
     if not families or not families.isdisjoint(UNRESOLVED_AUTHOR_FAMILIES | {UNKNOWN_AUTHOR_FAMILY}):
         return {"refused": "author-models-unresolved", "author_models": (), "author_families": (), "seats": ()}
     quorum_refusal = ukrainian_quorum_refusal(families)
-    if quorum_refusal is not None:
-        return {"refused": quorum_refusal, "author_models": (), "author_families": (), "seats": ()}
     contributing, remaining = ukrainian_quorum(families, verdict.ukrainian_seats)
+    if quorum_refusal is not None and remaining:
+        return {"refused": quorum_refusal, "author_models": (), "author_families": (), "seats": ()}
     if remaining:
         return {"refused": "seat-quorum", "author_models": (), "author_families": (), "seats": ()}
 

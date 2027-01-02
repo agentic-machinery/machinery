@@ -3394,7 +3394,7 @@ def test_consumer_without_admission_policy_uses_fail_closed_machinery_default(tm
     assert not any(adm.ukrainian_content_family_allowed(f) for f in ("anthropic", "google", "openai"))
     assert not adm.is_ukrainian_review_seat("agy", "google")
     assert not adm.requires_ukrainian_review(["curriculum/l2-uk-en/a1/lesson.md", "src/index.ts"])
-    assert adm.required_review_receipts(["google"]) == frozenset({"google", "openai"})
+    assert adm.required_review_receipts(["google"]) == frozenset({"google", "anthropic"})
     assert adm.precheck("workspace-write", thresholds=_LIMITS) is None
     assert adm.evaluate("workspace-write", tmp_path / "tasks", thresholds=_LIMITS).admitted
 
@@ -4031,9 +4031,9 @@ def _v1_policy_doc() -> dict:
                 "learner_payload_paths": sorted(product_policy._V1_LEARNER_PAYLOAD_FLOOR),
                 "review_receipts_by_author_family": {
                     author: sorted(families)
-                    for author, families in sorted(product_policy._V1_RECEIPTS_BY_AUTHOR_FLOOR.items())
+                    for author, families in sorted(product_policy._EARLIER_RECEIPTS_BY_AUTHOR_FLOOR.items())
                 },
-                "review_receipts_default": sorted(product_policy._V1_RECEIPTS_DEFAULT_FLOOR),
+                "review_receipts_default": sorted(product_policy._EARLIER_RECEIPTS_DEFAULT_FLOOR),
             },
         }
     )
@@ -4045,6 +4045,11 @@ def _v2_policy_doc(*, seats: list[dict] | None = None) -> dict:
     doc = _v1_policy_doc()
     doc["schema_version"] = product_policy.SCHEMA_VERSION_V2
     doc["origin"] = product_policy.POLICY_REL_V2
+    doc["receipts"]["review_receipts_by_author_family"] = {
+        author: sorted(families)
+        for author, families in sorted(product_policy._V1_RECEIPTS_BY_AUTHOR_FLOOR.items())
+    }
+    doc["receipts"]["review_receipts_default"] = sorted(product_policy._V1_RECEIPTS_DEFAULT_FLOOR)
     doc["seats"]["ukrainian_review_seats"] = (
         seats
         if seats is not None
@@ -4255,38 +4260,67 @@ def test_a_v2_policy_written_for_opus_55_still_loads_and_names_the_current_seat(
     assert admitted == {"claude-opus-5-6": True, "claude-opus-5-5": False}
 
 
+def test_a_v2_policy_written_with_earlier_openai_receipts_loads_and_follows_ukrainian_seats():
+    """Defect class (#4322): updating the receipt floor makes the product's existing v2 file unreadable before release."""
+    from lu_machinery.orchestration import product_policy
+    from lu_machinery.review.ukrainian_seats import ukrainian_quorum
+
+    earlier_v2 = _v2_policy_doc()
+    earlier_v2["receipts"]["review_receipts_by_author_family"] = {
+        "google": ["openai"],
+        "openai": ["google"],
+    }
+    earlier_v2["receipts"]["review_receipts_default"] = ["google", "openai"]
+    policy = product_policy.parse_policy(_signed_policy(earlier_v2), file_name="admission_policy.v2.json")
+    assert policy.is_content_seat("curriculum-orchestrator") is True
+    assert policy.required_review_receipts(["google"]) == frozenset({"anthropic"})
+    assert policy.required_review_receipts(["anthropic"]) == frozenset({"google"})
+    assert policy.required_review_receipts(["openai"]) == frozenset({"google"})
+    assert policy.required_review_receipts(["unknown"]) == frozenset({"google", "anthropic"})
+    for authors in (["google"], ["anthropic"], ["openai"], ["unknown"]):
+        expected = policy.required_review_receipts(authors)
+        contributing, remaining = ukrainian_quorum(authors, expected)
+        assert remaining == 0
+        assert frozenset(contributing) == expected
+
+    # Removing claude/anthropic prevents migrating the earlier receipts and fails closed.
+    no_claude_seats = [
+        seat for seat in earlier_v2["seats"]["ukrainian_review_seats"] if seat["family"] != "anthropic"
+    ]
+    earlier_no_claude = {**earlier_v2, "seats": {**earlier_v2["seats"], "ukrainian_review_seats": no_claude_seats}}
+    with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+        product_policy.parse_policy(_signed_policy(earlier_no_claude), file_name="admission_policy.v2.json")
+    assert exc_info.value.code == "policy_outside_v2_envelope"
+
+
 def test_a_v2_policy_with_any_other_new_seat_is_refused():
     """Defect class: schema v2 widens the safety envelope beyond the single operator-ordered Opus seat."""
     from lu_machinery.orchestration import product_policy
 
-    base_v1_seats_in_v2 = [
+    active_v2_seats = [
         {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": True},
-        {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": True},
+        {
+            "route": "claude",
+            "family": "anthropic",
+            "model": "claude-opus-5-6",
+            "transport": "native_claude",
+            "requires_sources": True,
+        },
     ]
 
-    # Positive tightening control: v2 with only the v1 seats (without anthropic) is admitted,
-    # and still rejects cross-family models (including claude-opus-5-6) supplied to unpinned seats.
-    tight_v2 = product_policy.parse_policy(_v2_policy_doc(seats=base_v1_seats_in_v2), file_name="admission_policy.v2.json")
+    # Positive tightening control: v2 with only the active Ukrainian seats (without retired codex/openai) is admitted,
+    # and still rejects cross-family models supplied to unpinned seats.
+    tight_v2 = product_policy.parse_policy(_v2_policy_doc(seats=active_v2_seats), file_name="admission_policy.v2.json")
     assert tight_v2.schema_version == 2
-    assert not any(seat.family == "anthropic" for seat in tight_v2.ukrainian_review_seats)
-    assert (
-        tight_v2.is_ukrainian_review_seat(
-            "codex", "openai", model="claude-opus-5-6", transport="native_codex", sources_available=True
-        )
-        is False
-    )
-    assert (
-        tight_v2.is_ukrainian_review_seat(
-            "codex", "openai", model="claude-sonnet-5-5", transport="native_codex", sources_available=True
-        )
-        is False
-    )
+    assert not any(seat.family == "openai" for seat in tight_v2.ukrainian_review_seats)
     assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol", transport="agy", sources_available=True) is False
+    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True) is True
     assert (
-        tight_v2.is_ukrainian_review_seat("codex", "openai", model="gpt-6.2-sol", transport="native_codex", sources_available=True)
+        tight_v2.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-6", transport="native_claude", sources_available=True
+        )
         is True
     )
-    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True) is True
 
     # Any other Anthropic model, transport, route, or Sources bypass is refused by the v2 envelope.
     forbidden_extra_seats = [
@@ -4301,24 +4335,25 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
         {"route": "cursor", "family": "openai", "model": None, "transport": "cursor", "requires_sources": True},
     ]
     for bad_seat in forbidden_extra_seats:
-        doc = _v2_policy_doc(seats=[*base_v1_seats_in_v2, bad_seat])
+        doc = _v2_policy_doc(seats=[active_v2_seats[0], bad_seat])
         with pytest.raises(product_policy.ProductPolicyError) as exc_info:
             product_policy.parse_policy(doc, file_name="admission_policy.v2.json")
-        assert exc_info.value.code in {"policy_outside_v2_envelope", "policy_lookalike_entries"}, bad_seat
+        assert exc_info.value.code in {"policy_outside_v2_envelope", "policy_lookalike_entries", "policy_field_invalid"}, bad_seat
 
     # Dropping requires_sources on an existing seat or pinning an unapproved model on agy/google is refused.
     for mutated_v2_seats in (
         [
             {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": False},
-            base_v1_seats_in_v2[1],
+            active_v2_seats[1],
         ],
         [
-            base_v1_seats_in_v2[0],
+            active_v2_seats[0],
+            active_v2_seats[1],
             {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": False},
         ],
         [
             {"route": "agy", "family": "google", "model": "gemini-4-neon", "transport": "agy", "requires_sources": True},
-            base_v1_seats_in_v2[1],
+            active_v2_seats[1],
         ],
     ):
         with pytest.raises(product_policy.ProductPolicyError) as exc_info:
@@ -4329,7 +4364,7 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
     for route, family, transport in (("cursor", "xai", "cursor"), ("opencode", "deepseek", "opencode")):
         doc = _v2_policy_doc(
             seats=[
-                *base_v1_seats_in_v2,
+                *active_v2_seats,
                 {"route": route, "family": family, "model": None, "transport": transport, "requires_sources": True},
             ]
         )
@@ -4353,13 +4388,13 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
             product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
         assert exc_info.value.code == "policy_field_invalid"
 
-    # Dropping any v1 floor under v2 (learner payload, content agent type, receipt floor) is refused.
+    # Dropping any v1/v2 floor under v2 (learner payload, content agent type, receipt floor) is refused.
     dropped_payload = _v2_policy_doc()
     dropped_payload["receipts"]["learner_payload_paths"].remove("curriculum/")
     dropped_agent = _v2_policy_doc()
     dropped_agent["seats"]["content_agent_types"] = ["other-orchestrator"]
     dropped_receipt = _v2_policy_doc()
-    dropped_receipt["receipts"]["review_receipts_by_author_family"]["google"] = ["anthropic"]
+    dropped_receipt["receipts"]["review_receipts_by_author_family"]["google"] = ["google"]
     for doc in (dropped_payload, dropped_agent, dropped_receipt):
         with pytest.raises(product_policy.ProductPolicyError) as exc_info:
             product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")

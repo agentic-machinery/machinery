@@ -269,6 +269,26 @@ def test_a_published_capability_failure_lets_the_lineage_pass_and_fills_no_seat(
     blocked, failure = blocked_run()
     assert lineage(approve, blocked, comments=[verdict, event_comment(failure)]) == ["anthropic"]
 
+    # Historical already-posted Sol capability-failure event still re-derives cleanly in check_lineage,
+    # while new classifications of a Sol run stay strictly refused.
+    sol_record, sol_reply = run_record(task_id="review-sol-blocked", model=CURRENT_SOL)
+    sol_record.pop("effort", None)
+    with pytest.raises(cf.CapabilityFailureRefused, match="reviewer model refused"):
+        cf.classify("review-sol-blocked", sol_record, sol_reply, capability="test-execution", authority="claude-cto")
+    historical_event = cf.CapabilityFailure(
+        task="review-sol-blocked",
+        started=STARTED,
+        run="nonce-one",
+        sha=EARLIER,
+        result_sha256=sol_record["result_sha256"],
+        capability="test-execution",
+        model=CURRENT_SOL,
+        family="openai",
+        authority="claude-cto",
+    )
+    sol_run = ReviewRun("review-sol-blocked", sol_record, sol_reply)
+    assert lineage(approve, sol_run, comments=[verdict, event_comment(historical_event)]) == ["anthropic"]
+
 
 def provider_crash(task_id, head, hour, **updates):
     record, _ = run_record(

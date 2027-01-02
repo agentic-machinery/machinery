@@ -623,7 +623,7 @@ def test_stale_local_ref_never_yields_read_only_checkout_at_stale_commit(sandbox
     run_git(sandbox.repo, "push", "origin", f"{remote_head}:refs/heads/review-stale")
     assert run_git(sandbox.repo, "rev-parse", "refs/heads/review-stale") == stale
     record = sandbox.settle(sandbox.dispatch(
-        "echo", "--task-id", "stale-local-ref", "--mode", "read-only",
+        "echo", "--task-id", "stale-local-ref", "--mode", "read-only", "--effort", "medium",
         "--branch", "review-stale", "--base", remote_head,
     ))
     assert record["status"] == "done"

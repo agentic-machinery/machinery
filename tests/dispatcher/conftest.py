@@ -278,8 +278,8 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
     )
     shutil.copy(SOURCE / "lu_machinery/config/model_catalog.yaml", config / "model_catalog.yaml")
     catalog_copy = yaml.safe_load((config / "model_catalog.yaml").read_text())
-    sol = catalog_copy["models"][CURRENT_SOL]
-    sol["aliases"] = [*(sol.get("aliases") or []), *STUB_MODELS]
+    astra = catalog_copy["models"]["gpt-6.3-astra"]
+    astra["aliases"] = [*(astra.get("aliases") or []), *STUB_MODELS]
     (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog_copy, sort_keys=False))
     shutil.copy(SOURCE / "lu_machinery/config/credit_lanes.yaml", config / "credit_lanes.yaml")
     # Sandbox runs against hermetic_monitor (unreachable Monitor, no routing-budget snapshot).
@@ -398,8 +398,10 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
     def review_models(*models):
         """File the stub reviewer ``models`` under OpenAI in the sandbox catalog copy only."""
         catalog = yaml.safe_load((config / "model_catalog.yaml").read_text())
-        catalog["models"][CURRENT_SOL].setdefault("runtime_model_ids", []).extend(models)
-        (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog, sort_keys=False))
+        extra = [m for m in models if m not in catalog["models"]]
+        if extra:
+            catalog["models"]["gpt-6.3-astra"].setdefault("runtime_model_ids", []).extend(extra)
+            (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog, sort_keys=False))
 
     def review_target(*models):
         """Arguments for a read-only review of one Anthropic-authored commit by the stub ``models``.
@@ -409,7 +411,7 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
         review_models(*models)
         head = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m",
                        "authored change\n\nX-Agent: claude/claude-opus-5-5")
-        return "--base", "main", "--pinned-head", head
+        return "--effort", "medium", "--base", "main", "--pinned-head", head
 
     box = SimpleNamespace(repo=repo, tasks=tasks, remote=remote, env=env, python=python, cli=cli, dispatch=dispatch,
                           settle=settle, sweep=sweep, review_models=review_models, review_target=review_target,

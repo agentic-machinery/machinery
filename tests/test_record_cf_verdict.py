@@ -3583,13 +3583,24 @@ def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_s
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize("governed", [False, True], ids=["independent", "governs-its-harness"])
-@pytest.mark.parametrize("agent", ["claude", "agy"])
-def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypatch, tmp_path, agent, governed):
-    """Defect class: moving the Claude seat voids a sign-off Opus 5.5 published, which blocks every later approval."""
+@pytest.mark.parametrize("agent,former_model,former_family", [
+    ("claude", "claude-opus-5-5", "anthropic"),
+    ("agy", "claude-opus-5-5", "anthropic"),
+    ("codex", CURRENT_SOL, "openai"),
+])
+def test_signoff_published_by_the_model_that_left_the_seat_still_counts(
+    monkeypatch, tmp_path, agent, former_model, former_family, governed,
+):
+    """Defect class: moving a review seat voids a published sign-off from Opus 5.5 or Sol, blocking later approvals."""
     tasks, comments, calls, _ = _security_rounds(monkeypatch, tmp_path)
-    comments[-1]["body"] = comments[-1]["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    comments[-1]["body"] = (
+        comments[-1]["body"]
+        .replace("claude-opus-5-6", former_model)
+        .replace("family=anthropic", f"family={former_family}")
+        .replace("Reviewer family: anthropic", f"Reviewer family: {former_family}")
+    )
     path = tasks / "critical-review.json"
-    task = {**json.loads(path.read_text()), "agent": agent, "model": "claude-opus-5-5"}
+    task = {**json.loads(path.read_text()), "agent": agent, "model": former_model}
     if governed:
         task["review_subject_seats"] = [agent]
     path.write_text(json.dumps(task))
@@ -3603,15 +3614,26 @@ def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypa
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("agent,former_model,former_family,refusal_pattern", [
+    ("claude", "claude-opus-5-5", "anthropic", "claude/claude-opus-5-5 is not a catalog review candidate"),
+    ("codex", CURRENT_SOL, "openai", "reviewer model refused"),
+], ids=["opus-5.5", "sol"])
 @pytest.mark.parametrize("case", ["posted", "never-posted", "edited", "outside-login", "other-run"])
-def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(monkeypatch, tmp_path, case):
+def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(
+    monkeypatch, tmp_path, agent, former_model, former_family, refusal_pattern, case,
+):
     """Defect class: after a seat move an interrupted publication cannot restore its commit status or receipt,
     or the exception for it admits a first publication by the former seat."""
     tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
     path = tasks / "critical-review.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "model": "claude-opus-5-5"}))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "agent": agent, "model": former_model}))
     comment = comments[-1]
-    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    comment["body"] = (
+        comment["body"]
+        .replace("claude-opus-5-6", former_model)
+        .replace("family=anthropic", f"family={former_family}")
+        .replace("Reviewer family: anthropic", f"Reviewer family: {former_family}")
+    )
     if case == "never-posted":
         comments.pop()
     elif case == "edited":
@@ -3622,7 +3644,7 @@ def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(mon
         comment["body"] = comment["body"].replace("11:40:00", "11:41:00")
     statuses.clear()
     if case != "posted":
-        with pytest.raises(recorder.RecordError, match="claude/claude-opus-5-5 is not a catalog review candidate"):
+        with pytest.raises(recorder.RecordError, match=refusal_pattern):
             recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
         assert calls["posts"] == 1 and not statuses
         return
@@ -4578,7 +4600,7 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
         {"author_models": False},
     )
     for blank in blanks:
-        assert ukrainian_quorum(attested_author_families([blank, known]), {"openai", "google", "anthropic"}) == (("google",), 1)
+        assert ukrainian_quorum(attested_author_families([blank, known]), {"google", "anthropic"}) == (("google",), 1)
 
     def comment(body, number):
         stamp = "2026-09-23T13:00:00Z"
@@ -4608,15 +4630,16 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_ukrainian_quorum_denominator_and_multifamily_pairs():
     """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable (#4322)."""
-    # Active Ukrainian seats are Google (Neon) and Anthropic (Opus 5.6); Sol no longer reviews Ukrainian.
+    # Active Ukrainian seats are Google (Neon) and Anthropic (Opus 5.6); pre-#4322 published
+    # Sol approvals admitted by eligible_ukrainian_marker still satisfy recorded verdicts.
     assert ukrainian_quorum({"openai"}, {"anthropic"}) == (("anthropic",), 0)
     assert ukrainian_quorum({"openai"}, {"google"}) == (("google",), 0)
     assert ukrainian_quorum({"openai"}, {"openai"}) == ((), 1)
     assert ukrainian_quorum({"google"}, {"anthropic"}) == (("anthropic",), 0)
-    assert ukrainian_quorum({"google"}, {"openai"}) == ((), 1)
+    assert ukrainian_quorum({"google"}, {"openai"}) == (("openai",), 0)
     assert ukrainian_quorum({"google"}, {"google"}) == ((), 1)
     assert ukrainian_quorum({"anthropic"}, {"google"}) == (("google",), 0)
-    assert ukrainian_quorum({"anthropic"}, {"openai"}) == ((), 1)
+    assert ukrainian_quorum({"anthropic"}, {"openai"}) == (("openai",), 0)
     assert ukrainian_quorum({"xai"}, {"google"}) == (("google",), 0)
     assert ukrainian_quorum({"xai"}, {"anthropic"}) == (("anthropic",), 0)
 
@@ -4656,7 +4679,8 @@ def test_ukrainian_quorum_denominator_and_multifamily_pairs():
         expected = ((), 2) if "anthropic" in unresolved else (("anthropic",), 1)
         assert ukrainian_quorum(unresolved, {"anthropic"}) == expected
     assert ukrainian_quorum(frozenset({"unknown"}), {"google", "anthropic"}) == (("google", "anthropic"), 0)
-    assert ukrainian_quorum(frozenset({"unknown"}), {"google", "openai"}) == (("google",), 1)
+    assert ukrainian_quorum(frozenset({"unknown"}), {"google", "openai"}) == (("google", "openai"), 0)
+    assert ukrainian_quorum(frozenset({"unknown"}), {"google"}) == (("google",), 1)
 
     # Policy table in ukrainian.md matches AC-01.
     policy_doc = (
@@ -4668,6 +4692,99 @@ def test_ukrainian_quorum_denominator_and_multifamily_pairs():
     assert "Two-family authorship" in normalized
     assert NO_INDEPENDENT_UKRAINIAN_SEAT in normalized
     assert "never from live route health" in normalized
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.parametrize("historical_sol", ["gpt-6.1-sol", "gpt-6.2-sol"])
+def test_published_historical_sol_ukrainian_approvals_stay_valid_while_astra_and_new_sol_stay_refused(
+    historical_sol,
+):
+    """Rule 4 (#4322): already-published Sol Ukrainian verdicts stay readable and valid; Astra and new Sol do not."""
+    from lu_machinery.review.ukrainian_seats import eligible_ukrainian_seat
+
+    stamp = "2026-09-23T13:00:00Z"
+
+    def make_comment(
+        *,
+        model: str,
+        authors: tuple[str, ...],
+        task_id: str = "review-sol",
+        denominator: tuple[str, ...] | None = None,
+        coverage: tuple[str, ...] | None = None,
+        number: int = 1,
+    ) -> dict:
+        body = recorder.build_comment(
+            sha=SHA,
+            task_id=task_id,
+            started=f"2026-09-23T12:00:0{number}.000001+00:00",
+            verdict="APPROVED",
+            model=model,
+            family="openai",
+            reply="VERDICT: APPROVE",
+            review_profile="ukrainian",
+            sources_mcp_call_count=3,
+            author_models=authors,
+            denominator=denominator,
+            coverage=coverage,
+        )
+        return {
+            "id": number,
+            "url": f"https://github.com/agentic-machinery/machinery/pull/1#issuecomment-{number}",
+            "body": body,
+            "user": {"login": "fleet"},
+            "author_association": "MEMBER",
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+
+    # Complete historical Sol approval with item coverage stays APPROVED and readable by chunks.
+    complete = [
+        make_comment(
+            model=historical_sol,
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a", "item-b"),
+        )
+    ]
+    verdict = sweep.lookup_verdict(complete, SHA, "fleet", learner_content=True)
+    assert verdict.state == "APPROVED"
+    assert verdict.ukrainian_seats == ("openai",)
+    chunks = sweep.contributing_ukrainian_chunks(complete, SHA, "fleet", learner_content=True)
+    assert chunks["refused"] is None
+    assert chunks["seats"][0]["family"] == "openai"
+    assert chunks["seats"][0]["harness"] == "codex"
+
+    # Historical Sol approval on a pre-#4322 google+anthropic head also stays APPROVED.
+    two_family = [
+        make_comment(model=historical_sol, authors=("gemini-4-neon-high", "claude-opus-5-6"))
+    ]
+    assert sweep.lookup_verdict(two_family, SHA, "fleet", learner_content=True).state == "APPROVED"
+
+    # Partial item coverage still needs coverage; self-review still needs an independent seat.
+    partial = [
+        make_comment(
+            model=historical_sol,
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a",),
+        )
+    ]
+    assert sweep.lookup_verdict(partial, SHA, "fleet", learner_content=True).state == sweep.NEEDS_COVERAGE
+    self_review = [make_comment(model=historical_sol, authors=(historical_sol,))]
+    assert sweep.lookup_verdict(self_review, SHA, "fleet", learner_content=True).state == sweep.NEEDS_SEAT
+
+    # Astra never judges Ukrainian, even if a comment claims it did; new Sol seat dispatch stays refused.
+    astra = [
+        make_comment(
+            model="gpt-6.3-astra",
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a", "item-b"),
+        )
+    ]
+    assert sweep.lookup_verdict(astra, SHA, "fleet", learner_content=True).state == "needs-CF"
+    assert eligible_ukrainian_seat("codex", "openai", historical_sol) is False
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")

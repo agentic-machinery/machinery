@@ -921,10 +921,16 @@ def test_astra_review_of_record_enforces_medium_effort_and_google_author_across_
             )
 
 
-def test_grok5_one_line_observed_name_takes_astras_place_never_ukrainian(tmp_path, monkeypatch):
+def test_grok5_one_line_observed_name_takes_astras_place_never_ukrainian(tmp_path, monkeypatch, synthetic_opsec):
     """Defect class (#4322 rule 5): entering models.xai-grok5.observed_name fails to put Grok 5 in Astra's place
     for Google code/infra reviews, leaks Grok 5 into Ukrainian review, or accidentally reopens closed grok-4.7."""
     from tests.claude_route_accounts import HOST_ACCOUNT
+    from tests.opsec_fixtures import synthetic_rules
+
+    (synthetic_opsec / "rules.json").write_text(
+        json.dumps(synthetic_rules(rule="3-absolute-path", level=3, pattern=r"(?<![<\w:])/[A-Za-z][^\s`'\"<>),;\]}|*]*")),
+        encoding="utf-8",
+    )
 
     override = tmp_path / "model_catalog.yaml"
     override.write_text(
@@ -968,6 +974,41 @@ def test_grok5_one_line_observed_name_takes_astras_place_never_ukrainian(tmp_pat
         assert res_other.selected is not None and res_other.selected.concrete_model == "gemini-4-neon"
 
     # Closed grok-4.7 stays refused even while Grok 5 is open.
+    from lu_machinery.dispatcher.checks import check_model_admission
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.review.record_support import APPROVAL_REPLY, setup_record, write_task
+
+    grok5_record = {
+        "agent": "grok",
+        "model": "xai-grok5",
+        "resolved_model": "grok-5-live",
+        "resolved_model_known": True,
+        "resolved_model_source": "grok-model-usage",
+        "review_profile": "infra",
+        "review_mode": "cross_family",
+    }
+    check_model_admission("grok", "xai-grok5", "read-only", {"review_profile": "infra", "effort": "high"}, b"Review")
+    assert recorder.reviewer_identity(grok5_record) == ("xai-grok5", "xai")
+    with pytest.raises(recorder.RecordError, match="not a formal reviewer"):
+        recorder.reviewer_identity({**grok5_record, "model": "grok-4.7", "resolved_model": "grok-4.7-build"})
+
+    # End-to-end record() succeeds for an open Grok 5 review of Google-authored work.
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path / "rec", families={"google"})
+    write_task(
+        tasks,
+        task_id="review-grok5",
+        agent="grok",
+        model="xai-grok5",
+        effort="high",
+        resolved_model="grok-5-live",
+        resolved_model_known=True,
+        resolved_model_source="grok-model-usage",
+        review_profile="code",
+        reply=APPROVAL_REPLY,
+    )
+    recorded = recorder.record("review-grok5", pr_number=42, task_root=tasks, lock_root=tmp_path / "rec-locks")
+    assert recorded["verdict"] == "APPROVED" and len(comments) == 1 and calls["posts"] == 1
+    assert "model=xai-grok5 family=xai" in comments[0]["body"]
     pinned = reviewer_resolver.resolve_reviewer(
         reviewer_resolver.ResolverInputs(
             author_model="gemini-4-neon-high", review_profile="code", risk="high",

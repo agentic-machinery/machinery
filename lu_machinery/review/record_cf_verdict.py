@@ -729,7 +729,7 @@ def _require_independent_signoff(
         if not _security_signals(sealed).declarations:
             continue
         task = dict(record)
-        review = _task_verdict(task, sealed)
+        review = _task_verdict(task, sealed, published_model=marker["model"])
         if (
             review.branch != branch or review.sha != facts.head_sha or review.verdict != "APPROVED"
             or (review.model, review.family) != (marker["model"], marker["family"])
@@ -4294,11 +4294,20 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
         raise RecordError("RED_TEAM_REFUSED: task ledger unavailable") from exc
 
 
-def _native_grok_reviewer_identity() -> tuple[str, list[str]]:
-    """Resolve the native review holder and its own runtime attestations."""
+def _native_grok_reviewer_identities() -> list[tuple[str, list[str]]]:
+    """Resolve native Grok review holders and their runtime attestations."""
     catalog = load_model_catalog()
-    holder = resolve_routing_reference({"role": "legacy_reviewers", "seat": "xai_reviewer"}, catalog)
-    return holder, catalog["models"][holder].get("runtime_model_ids", [])
+    holders: list[str] = []
+    for item in REVIEW_CANDIDATES.values():
+        if item.route == "grok" and item.concrete_model not in holders:
+            holders.append(item.concrete_model)
+    legacy = resolve_routing_reference({"role": "legacy_reviewers", "seat": "xai_reviewer"}, catalog)
+    if legacy not in holders:
+        holders.append(legacy)
+    return [
+        (holder, list(catalog["models"].get(holder, {}).get("runtime_model_ids", ())))
+        for holder in holders
+    ]
 
 
 def _require_formal_reviewer(
@@ -4320,14 +4329,22 @@ def _require_formal_reviewer(
     On every harness the model must also
     hold a catalog review role (#9583), so Fable and retired models never approve.
     """
+    from lu_machinery.review import reviewer_resolver
+
     if cursor:
         admitted = model in FORMAL_CURSOR_REVIEW_MODELS and reported != model
     else:
         admitted = family not in NATIVE_NON_REVIEWER_FAMILIES or (
-            native_grok and model == _native_grok_reviewer_identity()[0]
-            # #2133: only while the catalog's one switch (review_scheduler.endpoints.grok.formal_review_eligible)
-            # admits the grok route, which the resolver's candidates carry.
-            and any(item.route == "grok" and item.formal_review_eligible for item in REVIEW_CANDIDATES.values())
+            native_grok
+            # #2133 / #4322: native Grok requires an open, formal-review-eligible grok candidate
+            # whose model admits read-only mode (xai-grok5 once observed_name is set; grok-4.7 only if switched on).
+            and any(
+                item.route == "grok"
+                and item.concrete_model == model
+                and item.formal_review_eligible
+                and reviewer_resolver.mode_refusal(item.concrete_model, "read-only") is None
+                for item in REVIEW_CANDIDATES.values()
+            )
         )
     if not admitted:
         raise RecordError(f"reviewer model unknown: {model!r} is not a formal reviewer on this harness")
@@ -4376,10 +4393,14 @@ def reviewer_identity(
     # Only Cursor's runtime reports display names; record its catalog id.
     model = canonical_cursor_model(reported) if cursor and isinstance(reported, str) else reported
     if native_grok:
-        holder, admitted_runtime_ids = _native_grok_reviewer_identity()
-        if not isinstance(reported, str) or reported not in admitted_runtime_ids:
+        matched = [
+            holder
+            for holder, admitted_runtime_ids in _native_grok_reviewer_identities()
+            if isinstance(reported, str) and reported in admitted_runtime_ids
+        ]
+        if len(matched) != 1:
             raise RecordError("native Grok reviewer model unknown: runtime model is not admitted")
-        model = holder
+        model = matched[0]
     if not isinstance(model, str) or not model or re.search(r"\s", model):
         raise RecordError("reviewer model unknown")
     family = resolve_family(model)
@@ -6071,7 +6092,23 @@ def record(
     completion_refusal = (
         None if is_ukrainian_review(task) else _completion_refusal(reply, allow_p3_only=True, carry_p2=carry_p2)
     )
-    review = _task_verdict(task, reply)
+    historical_refusal: RecordError | None = None
+    try:
+        review = _task_verdict(task, reply)
+    except RecordError as exc:
+        historical_model = (
+            task["model"]
+            if task.get("agent") not in ("cursor", "grok", "grok-build")
+            and isinstance(task.get("model"), str)
+            and reviews_of_record(task["model"], recorded=True)
+            else None
+        )
+        if historical_model is None:
+            raise
+        # A retry may finish a verdict already posted by a former formal reviewer (e.g. gpt-6.2-sol);
+        # _verdict_already_posted below must prove the exact trusted comment or historical_refusal is re-raised.
+        review = _task_verdict(task, reply, published_model=historical_model)
+        historical_refusal = exc
     repository, branch, sha = review.repository, review.branch, review.sha
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
     ukrainian, sources_count, started = review.ukrainian, review.sources_count, review.started
@@ -6097,6 +6134,18 @@ def record(
     number = pr.get("number")
     if not isinstance(number, int) or number < 1:
         raise RecordError("PR number unavailable")
+    if historical_refusal is not None:
+        check_adapter = GitHubAdapter(Path.cwd())
+        try:
+            already = _verdict_already_posted(
+                check_adapter.comments(github.active, number),
+                check_adapter.identity(),
+                sha=sha, task_id=task_id, started=started, model=model,
+            )
+        except SweepError as exc:
+            raise RecordError(f"comment lookup failed: {exc}") from exc
+        if not already:
+            raise historical_refusal
     from lu_machinery.review.review_lineage import (
         LineageRefused,
         lineage_member,

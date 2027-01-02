@@ -1356,10 +1356,10 @@ def test_read_only_admission_ignores_load_or_strands_review(admission_dispatch, 
     blocked = dataclasses.replace(healthy, load1=load1)
     samples = iter([healthy, blocked] if load1 is not None else [blocked])
     monkeypatch.setattr(dispatch_admission, "probe_host", lambda: next(samples, healthy))
-    flags = ("--require-review-verdict", *admission_dispatch.box.review_target(CURRENT_SOL))
+    flags = ("--require-review-verdict", *admission_dispatch.box.review_target("gpt-6.3-astra"))
 
     def review():
-        return admission_dispatch.dispatch(*flags, model=CURRENT_SOL, mode="read-only")
+        return admission_dispatch.dispatch(*flags, model="gpt-6.3-astra", mode="read-only")
 
     assert review() == 3
     message = capsys.readouterr().err
