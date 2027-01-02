@@ -917,13 +917,16 @@ def test_grok_usage_reads_documented_records_and_rejects_fast_in_every_file(tmp_
     session = "11111111-1111-4111-8111-111111111111"
     start = datetime.now(UTC) - timedelta(seconds=5)
 
-    # 1. Healthy mid-turn updates.jsonl envelope (no usage.json yet) -> recovers.
+    # 1. Healthy mid-turn updates.jsonl envelope (params._meta.totalTokens on agent_message_chunk, no usage.json yet) -> recovers.
     d1 = tmp_path / "case1" / session
     d1.mkdir(parents=True)
     (d1 / "updates.jsonl").write_text(json.dumps({
         "timestamp": 1798877000,
         "method": "session/update",
-        "params": {"update": {"sessionUpdate": "turn_usage", "usage": {"inputTokens": 120, "outputTokens": 30}}},
+        "params": {
+            "_meta": {"totalTokens": 1245},
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Checking inbox."}},
+        },
     }) + "\n", encoding="utf-8")
     assert svc._grok_usage(d1 / "usage.json", session, start) is True
 

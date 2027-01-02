@@ -420,7 +420,7 @@ def _grok_has_fast_model(obj: Any) -> bool:
         value = obj.get(key)
         if isinstance(value, str) and "fast" in value.casefold():
             return True
-    for key in ("params", "update", "session", "usage", "turn_usage", "payload", "message"):
+    for key in ("params", "_meta", "update", "session", "usage", "turn_usage", "payload", "message"):
         nested = obj.get(key)
         if isinstance(nested, dict) and _grok_has_fast_model(nested):
             return True
@@ -438,7 +438,7 @@ def _grok_positive_tokens(obj: Any) -> bool:
         value = obj.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return True
-    for key in ("session", "params", "update", "usage", "turn_usage", "payload", "message"):
+    for key in ("session", "params", "_meta", "update", "usage", "turn_usage", "payload", "message"):
         nested = obj.get(key)
         if isinstance(nested, dict) and _grok_positive_tokens(nested):
             return True
