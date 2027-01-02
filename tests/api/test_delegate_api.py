@@ -1359,6 +1359,27 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
 
     async def scenario():
         loop = asyncio.get_running_loop()
+        scenario_task = asyncio.current_task()
+        pending_writer_timers: set[asyncio.TimerHandle] = set()
+        real_call_at = loop.call_at
+
+        def observe_call_at(when, callback, *args, context=None):
+            if asyncio.current_task() is not scenario_task:
+                handle_box: list[asyncio.TimerHandle] = []
+
+                def tracked(*cb_args):
+                    if handle_box:
+                        pending_writer_timers.discard(handle_box[0])
+                    return callback(*cb_args)
+
+                handle = real_call_at(when, tracked, *args, context=context)
+                handle_box.append(handle)
+                pending_writer_timers.add(handle)
+                return handle
+            return real_call_at(when, callback, *args, context=context)
+
+        monkeypatch.setattr(loop, "call_at", observe_call_at)
+
         fourth_started = asyncio.Event()
         fourth_started_ref.append((loop, fourth_started))
         dormant_checked = asyncio.Event()
@@ -1407,6 +1428,10 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
                         for task in (wait_dormant, wait_fourth):
                             with suppress(asyncio.CancelledError):
                                 await task
+                    live_writer_timers = [h for h in pending_writer_timers if not h.cancelled()]
+                    assert not live_writer_timers, (
+                        "dormant snapshot armed a timer instead of waiting untimed on wake"
+                    )
                     assert not fourth_started.is_set(), "an unread snapshot kept refreshing"
                     assert wait_dormant in done, f"an unread snapshot never went dormant (count={count()})"
                     assert not wake.is_set(), "dormant wake event was set without a reader"
