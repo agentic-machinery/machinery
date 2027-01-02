@@ -5,6 +5,8 @@ import signal
 import sys
 from datetime import UTC, datetime
 
+import pytest
+
 from lu_machinery.review import reviewer_resolver
 
 
@@ -199,3 +201,444 @@ def test_packaged_review_selection_by_profile_risk_and_author(tmp_path, monkeypa
             ), recent_review_counts={})
             assert result.resolved_risk == risk
             assert (result.selected.name if result.selected else None) == name, (profile, risk, author)
+
+
+_EXAM_BASELINE = "scripts/quality/exam-version-literal-baseline.yaml"
+_KUBEDOJO_REPO = "kube-dojo/kube-dojo.github.io"
+_BASE_YAML = (
+    "entries:\n"
+    "  - src/content/docs/k8s/pods.md:12\n"
+    "  - src/content/docs/k8s/services.md:18\n"
+    "  - src/content/docs/k8s/ingress.md:24\n"
+)
+
+
+def _git(repo, *args: str) -> str:
+    import subprocess
+
+    proc = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def _init_kubedojo_repo(tmp_path, name: str, *, base_yaml: bytes | None = None, repo_slug: str = _KUBEDOJO_REPO):
+    root = tmp_path / name
+    repo, origin, tasks = root / "repo", root / "origin.git", root / "tasks"
+    repo.mkdir(parents=True)
+    tasks.mkdir(parents=True)
+    (tasks / "kd-writer-1.json").write_text(
+        json.dumps({
+            "task_id": "kd-writer-1",
+            "agent": "agy",
+            "model": "gemini-4-neon-high",
+            "repository": repo_slug,
+            "status": "done",
+        }),
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test")
+    lesson = repo / "src/content/docs/k8s/pods.md"
+    lesson.parent.mkdir(parents=True, exist_ok=True)
+    lesson.write_text("# Pods\nKubernetes 1.30\n", encoding="utf-8")
+    if base_yaml is not None:
+        baseline = repo / _EXAM_BASELINE
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_bytes(base_yaml)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "clone", "-q", "--bare", str(repo), str(origin))
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "fetch", "-q", "origin")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    return repo, base_sha, tasks
+
+
+def test_collect_branch_review_facts_verifies_exact_base_head_deletion_only_baseline(tmp_path, monkeypatch):
+    """Defect class (#4300 follow-up): exact-base..head baseline proof accepting additions,
+    replacements, net-shorter delete+add, reordering, duplication, line-ending mutations, file
+    add/delete, mode/symlink changes, binary/non-UTF-8, ambiguous criss-cross merge-base,
+    unavailable diff, reversed direction, standalone baseline, or non-KubeDojo repositories."""
+    import os
+
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.claude_route_accounts import HOST_ACCOUNT
+
+    # 1. Positive: deletion-only baseline lines alongside a changed actual lesson page.
+    repo, base_sha, tasks = _init_kubedojo_repo(tmp_path, "positive", base_yaml=_BASE_YAML.encode("utf-8"))
+    (repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nCurrent Kubernetes\n", encoding="utf-8")
+    (repo / _EXAM_BASELINE).write_bytes(
+        b"entries:\n  - src/content/docs/k8s/services.md:18\n  - src/content/docs/k8s/ingress.md:24\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "update lesson and prune baseline\n\nX-Agent: agy/kd-writer-1")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=repo, base_tip_sha=base_sha, head_sha=head_sha,
+        task_root=tasks, authorship_exclude_sha=base_sha,
+    )
+    assert facts.exam_version_baseline_deletion_only is True
+    inputs = facts.resolver_inputs(risk="medium", claude_account=HOST_ACCOUNT)
+    assert reviewer_resolver.is_lesson_content_change(inputs, require_changed_paths=True) is True
+    assert reviewer_resolver.same_model_lesson_red_team_allowed(inputs, require_changed_paths=True) is True
+
+    # 1b. Positive: deleting trailing unterminated last line while keeping earlier LF lines intact.
+    repo_nl, base_nl, tasks_nl = _init_kubedojo_repo(tmp_path, "pos-no-eol", base_yaml=b"entries:\n  - a\n  - b")
+    (repo_nl / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (repo_nl / _EXAM_BASELINE).write_bytes(b"entries:\n  - a\n")
+    _git(repo_nl, "add", ".")
+    _git(repo_nl, "commit", "-q", "-m", "prune trailing line\n\nX-Agent: agy/kd-writer-1")
+    facts_nl = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=repo_nl, base_tip_sha=base_nl,
+        head_sha=_git(repo_nl, "rev-parse", "HEAD"), task_root=tasks_nl, authorship_exclude_sha=base_nl,
+    )
+    assert facts_nl.exam_version_baseline_deletion_only is True
+
+    # 2. Negative diff mutations (all paired with a real changed lesson page).
+    mutations = {
+        "addition": _BASE_YAML.encode("utf-8") + b"  - src/content/docs/k8s/new.md:9\n",
+        "replacement": (
+            b"entries:\n  - src/content/docs/k8s/pods.md:99\n"
+            b"  - src/content/docs/k8s/services.md:18\n  - src/content/docs/k8s/ingress.md:24\n"
+        ),
+        "delete-two-add-one": b"entries:\n  - src/content/docs/k8s/injected.md:1\n",
+        "delete-and-modify-ws": b"entries:\n  - src/content/docs/k8s/services.md:18 \n",
+        "delete-and-reorder": (
+            b"entries:\n  - src/content/docs/k8s/ingress.md:24\n  - src/content/docs/k8s/services.md:18\n"
+        ),
+        "delete-and-duplicate": (
+            b"entries:\n  - src/content/docs/k8s/services.md:18\n  - src/content/docs/k8s/services.md:18\n"
+        ),
+        "crlf-mutation": b"entries:\r\n  - src/content/docs/k8s/services.md:18\r\n",
+        "drop-trailing-lf": b"entries:\n  - src/content/docs/k8s/services.md:18",
+        "binary-nul": b"entries:\n  - \x00src/content/docs/k8s/services.md:18\n",
+        "invalid-utf8": b"entries:\n  - \xff\xfe\n",
+    }
+    for label, mutated_bytes in mutations.items():
+        m_repo, m_base, m_tasks = _init_kubedojo_repo(tmp_path, f"mut-{label}", base_yaml=_BASE_YAML.encode("utf-8"))
+        (m_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+        (m_repo / _EXAM_BASELINE).write_bytes(mutated_bytes)
+        _git(m_repo, "add", ".")
+        _git(m_repo, "commit", "-q", "-m", f"{label}\n\nX-Agent: agy/kd-writer-1")
+        m_facts = recorder.collect_branch_review_facts(
+            repository=_KUBEDOJO_REPO, repo_root=m_repo, base_tip_sha=m_base,
+            head_sha=_git(m_repo, "rev-parse", "HEAD"), task_root=m_tasks, authorship_exclude_sha=m_base,
+        )
+        assert m_facts.exam_version_baseline_deletion_only is False, label
+        m_inputs = m_facts.resolver_inputs(risk="medium", claude_account=HOST_ACCOUNT)
+        assert reviewer_resolver.same_model_lesson_red_team_allowed(m_inputs, require_changed_paths=True) is False, label
+        assert reviewer_resolver.is_lesson_content_change(m_inputs, require_changed_paths=True) is False, label
+
+    # 3. File added (not in base) and whole-file deleted (not in head).
+    add_repo, add_base, add_tasks = _init_kubedojo_repo(tmp_path, "file-added", base_yaml=None)
+    (add_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (add_repo / _EXAM_BASELINE).parent.mkdir(parents=True, exist_ok=True)
+    (add_repo / _EXAM_BASELINE).write_bytes(b"entries:\n")
+    _git(add_repo, "add", ".")
+    _git(add_repo, "commit", "-q", "-m", "add baseline\n\nX-Agent: agy/kd-writer-1")
+    add_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=add_repo, base_tip_sha=add_base,
+        head_sha=_git(add_repo, "rev-parse", "HEAD"), task_root=add_tasks, authorship_exclude_sha=add_base,
+    )
+    assert add_facts.exam_version_baseline_deletion_only is False
+
+    del_repo, del_base, del_tasks = _init_kubedojo_repo(tmp_path, "file-deleted", base_yaml=_BASE_YAML.encode("utf-8"))
+    (del_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (del_repo / _EXAM_BASELINE).unlink()
+    _git(del_repo, "add", "-A")
+    _git(del_repo, "commit", "-q", "-m", "delete baseline\n\nX-Agent: agy/kd-writer-1")
+    del_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=del_repo, base_tip_sha=del_base,
+        head_sha=_git(del_repo, "rev-parse", "HEAD"), task_root=del_tasks, authorship_exclude_sha=del_base,
+    )
+    assert del_facts.exam_version_baseline_deletion_only is False
+
+    # 4. Mode change (100644 -> 100755) and symlink typechange (100644 -> 120000).
+    mode_repo, mode_base, mode_tasks = _init_kubedojo_repo(tmp_path, "mode-change", base_yaml=_BASE_YAML.encode("utf-8"))
+    (mode_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (mode_repo / _EXAM_BASELINE).write_bytes(b"entries:\n  - src/content/docs/k8s/services.md:18\n")
+    _git(mode_repo, "add", ".")
+    _git(mode_repo, "update-index", "--chmod=+x", _EXAM_BASELINE)
+    _git(mode_repo, "commit", "-q", "-m", "chmod baseline\n\nX-Agent: agy/kd-writer-1")
+    mode_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=mode_repo, base_tip_sha=mode_base,
+        head_sha=_git(mode_repo, "rev-parse", "HEAD"), task_root=mode_tasks, authorship_exclude_sha=mode_base,
+    )
+    assert mode_facts.exam_version_baseline_deletion_only is False
+
+    sym_repo, sym_base, sym_tasks = _init_kubedojo_repo(tmp_path, "symlink", base_yaml=_BASE_YAML.encode("utf-8"))
+    (sym_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (sym_repo / _EXAM_BASELINE).unlink()
+    os.symlink("other.yaml", sym_repo / _EXAM_BASELINE)
+    _git(sym_repo, "add", ".")
+    _git(sym_repo, "commit", "-q", "-m", "symlink baseline\n\nX-Agent: agy/kd-writer-1")
+    sym_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=sym_repo, base_tip_sha=sym_base,
+        head_sha=_git(sym_repo, "rev-parse", "HEAD"), task_root=sym_tasks, authorship_exclude_sha=sym_base,
+    )
+    assert sym_facts.exam_version_baseline_deletion_only is False
+
+    # 5. Criss-cross merge (two distinct merge-bases between authorship_exclude_sha and head_sha):
+    # ambiguous diff fails closed even when one merge-base -> head looks deletion-only.
+    cc_repo, cc_root, cc_tasks = _init_kubedojo_repo(tmp_path, "crisscross", base_yaml=_BASE_YAML.encode("utf-8"))
+    _git(cc_repo, "checkout", "-q", "-b", "branch-a", cc_root)
+    (cc_repo / "src/content/docs/k8s/a.md").write_text("# A\n", encoding="utf-8")
+    _git(cc_repo, "add", ".")
+    _git(cc_repo, "commit", "-q", "-m", "m1\n\nX-Agent: agy/kd-writer-1")
+    m1 = _git(cc_repo, "rev-parse", "HEAD")
+
+    _git(cc_repo, "checkout", "-q", "-b", "branch-b", cc_root)
+    (cc_repo / "src/content/docs/k8s/b.md").write_text("# B\n", encoding="utf-8")
+    _git(cc_repo, "add", ".")
+    _git(cc_repo, "commit", "-q", "-m", "m2\n\nX-Agent: agy/kd-writer-1")
+    m2 = _git(cc_repo, "rev-parse", "HEAD")
+
+    _git(cc_repo, "checkout", "-q", "branch-a")
+    _git(cc_repo, "merge", "-q", "--no-ff", m2, "-m", "merge m2 into a\n\nX-Agent: agy/kd-writer-1")
+    main_tip = _git(cc_repo, "rev-parse", "HEAD")
+
+    _git(cc_repo, "checkout", "-q", "branch-b")
+    _git(cc_repo, "merge", "-q", "--no-ff", m1, "-m", "merge m1 into b\n\nX-Agent: agy/kd-writer-1")
+    (cc_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (cc_repo / _EXAM_BASELINE).write_bytes(b"entries:\n  - src/content/docs/k8s/services.md:18\n")
+    _git(cc_repo, "add", ".")
+    _git(cc_repo, "commit", "-q", "-m", "prune baseline\n\nX-Agent: agy/kd-writer-1")
+    cc_head = _git(cc_repo, "rev-parse", "HEAD")
+    assert len(_git(cc_repo, "merge-base", "--all", main_tip, cc_head).split()) == 2
+    cc_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=cc_repo, base_tip_sha=m1, head_sha=cc_head,
+        task_root=cc_tasks, authorship_exclude_sha=main_tip,
+    )
+    assert cc_facts.exam_version_baseline_deletion_only is False
+
+    # 6. Unavailable diff (Git read failure during baseline verification) fails closed without crashing.
+    real_facts_git = recorder._facts_git
+
+    def fail_on_ls_tree(repo_root, args, **kwargs):
+        if args and args[0] == "ls-tree":
+            raise recorder.BranchFactsError(recorder.FACTS_SCOPE_UNKNOWN, "ls-tree unavailable")
+        return real_facts_git(repo_root, args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(recorder, "_facts_git", fail_on_ls_tree)
+        unavail_facts = recorder.collect_branch_review_facts(
+            repository=_KUBEDOJO_REPO, repo_root=repo, base_tip_sha=base_sha, head_sha=head_sha,
+            task_root=tasks, authorship_exclude_sha=base_sha,
+        )
+    assert unavail_facts.exam_version_baseline_deletion_only is False
+
+    # 7. Reversed direction (base_tip_sha has addition, head_sha is ancestor) never qualifies.
+    rev_repo, rev_base, rev_tasks = _init_kubedojo_repo(tmp_path, "reversed", base_yaml=_BASE_YAML.encode("utf-8"))
+    (rev_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (rev_repo / _EXAM_BASELINE).write_bytes(_BASE_YAML.encode("utf-8") + b"  - src/content/docs/k8s/added.md:1\n")
+    _git(rev_repo, "add", ".")
+    _git(rev_repo, "commit", "-q", "-m", "add line\n\nX-Agent: agy/kd-writer-1")
+    added_tip = _git(rev_repo, "rev-parse", "HEAD")
+    rev_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=rev_repo, base_tip_sha=added_tip, head_sha=rev_base, task_root=rev_tasks,
+    )
+    assert rev_facts.changed_paths == ()
+    assert rev_facts.exam_version_baseline_deletion_only is False
+
+    # 8. Standalone baseline (deletion-only, no lesson page) and non-KubeDojo repo fail closed.
+    alone_repo, alone_base, alone_tasks = _init_kubedojo_repo(tmp_path, "standalone", base_yaml=_BASE_YAML.encode("utf-8"))
+    (alone_repo / _EXAM_BASELINE).write_bytes(b"entries:\n  - src/content/docs/k8s/services.md:18\n")
+    _git(alone_repo, "add", ".")
+    _git(alone_repo, "commit", "-q", "-m", "baseline only\n\nX-Agent: agy/kd-writer-1")
+    alone_facts = recorder.collect_branch_review_facts(
+        repository=_KUBEDOJO_REPO, repo_root=alone_repo, base_tip_sha=alone_base,
+        head_sha=_git(alone_repo, "rev-parse", "HEAD"), task_root=alone_tasks, authorship_exclude_sha=alone_base,
+    )
+    assert alone_facts.exam_version_baseline_deletion_only is True
+    alone_inputs = alone_facts.resolver_inputs(risk="medium", claude_account=HOST_ACCOUNT)
+    assert reviewer_resolver.is_lesson_content_change(alone_inputs, require_changed_paths=True) is False
+    assert reviewer_resolver.same_model_lesson_red_team_allowed(alone_inputs, require_changed_paths=True) is False
+
+    other_repo, other_base, other_tasks = _init_kubedojo_repo(
+        tmp_path, "other-repo", base_yaml=_BASE_YAML.encode("utf-8"), repo_slug="agentic-machinery/machinery",
+    )
+    (other_repo / "src/content/docs/k8s/pods.md").write_text("# Pods\nUpdated\n", encoding="utf-8")
+    (other_repo / _EXAM_BASELINE).write_bytes(b"entries:\n  - src/content/docs/k8s/services.md:18\n")
+    _git(other_repo, "add", ".")
+    _git(other_repo, "commit", "-q", "-m", "prune baseline in other repo\n\nX-Agent: agy/kd-writer-1")
+    other_facts = recorder.collect_branch_review_facts(
+        repository="agentic-machinery/machinery", repo_root=other_repo, base_tip_sha=other_base,
+        head_sha=_git(other_repo, "rev-parse", "HEAD"), task_root=other_tasks, authorship_exclude_sha=other_base,
+    )
+    assert other_facts.exam_version_baseline_deletion_only is False
+
+
+def test_dispatcher_checks_and_recorder_gate_exam_version_baseline_end_to_end(tmp_path, monkeypatch, synthetic_opsec):
+    """Defect class (#4300 follow-up): dispatcher checks or verdict recorder admitting a non-qualifying
+    exam-version-literal-baseline.yaml change (added/modified lines, baseline alone, self-reported
+    owned_path, adjacent path), or refusing a qualifying deletion-only baseline with a changed lesson page."""
+    import hashlib
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks, store
+    from lu_machinery.dispatcher.store import RefusalError
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.opsec_fixtures import synthetic_rules
+    from tests.review.record_support import write_task
+
+    (synthetic_opsec / "rules.json").write_text(json.dumps(synthetic_rules(
+        rule="3-absolute-path", level=3, pattern=r"(?<![<\w:])/[A-Za-z][^\s`'\"<>),;\]}|*]*",
+    )), encoding="utf-8")
+    monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, _repo, _pr: [])
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda self, _repo, _pr: [])
+
+    def build_case(name: str, files: dict[str, bytes]):
+        repo, base_sha, tasks = _init_kubedojo_repo(tmp_path, name, base_yaml=_BASE_YAML.encode("utf-8"))
+        for rel, content in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", f"{name}\n\nX-Agent: agy/kd-writer-1")
+        head_sha = _git(repo, "rev-parse", "HEAD")
+        return repo, base_sha, head_sha, tasks
+
+    def make_args(*, agent="agy", model="gemini-4-neon-high", review_mode="red_team", owned_path=()):
+        return SimpleNamespace(
+            agent=agent,
+            model=model,
+            task_id="kd-reviewer-2",
+            branch="agy/kd-lesson",
+            pr=5208,
+            risk="medium",
+            review_profile="code",
+            review_mode=review_mode,
+            review_author_model="gemini-4-neon-high",
+            require_review_verdict=True,
+            language_lane=None,
+            research_track=None,
+            owned_path=list(owned_path),
+            subject_seat=[],
+            subject_family=[],
+            required_capability=[],
+            trial_role=None,
+            review_attempt=None,
+            claude_account=None,
+        )
+
+    def run_record(repo, base_sha, head_sha, tasks, sub: str):
+        prompt = tmp_path / f"{sub}-prompt.md"
+        prompt.write_text(f"Adversarial red-team review of {head_sha}\n", encoding="utf-8")
+        reply = json.dumps({
+            "schema_version": "code-review-findings.v1",
+            "findings": [],
+            "overall": {
+                "correctness": "correct",
+                "confidence": 0.9,
+                "explanation": "Verified lesson and deletion-only baseline.",
+                "review_complete": True,
+            },
+        })
+        write_task(
+            tasks,
+            task_id="kd-reviewer-2",
+            repository=_KUBEDOJO_REPO,
+            agent="agy",
+            model="gemini-4-neon-high",
+            resolved_model="gemini-4-neon-high",
+            status="done",
+            review_mode="red_team",
+            review_profile="code",
+            review_risk="medium",
+            review_author_model="gemini-4-neon-high",
+            pinned_head=head_sha,
+            worktree_base_sha=head_sha,
+            review_branch="agy/kd-lesson",
+            prompt_file=str(prompt),
+            prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest(),
+            reply=reply,
+            claude_account="a",
+            schema_version=2,
+            pr=5208,
+        )
+        comments: list[dict] = []
+        statuses: list[dict] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True: (base_sha, base_sha))
+            mp.setattr(recorder, "_review_repository_root", lambda _repo, _root: repo)
+            mp.setattr(recorder, "_pr", lambda _r, _b, _n: {
+                "number": 5208, "headRefOid": head_sha, "headRefName": "agy/kd-lesson",
+                "createdAt": "2027-01-01T00:00:00Z", "state": "OPEN",
+            })
+            mp.setattr(recorder, "_run_json", lambda _cmd: {"headRefOid": head_sha})
+            mp.setattr(recorder, "_pages", lambda _req: [{"sha": head_sha}])
+            mp.setattr(recorder.GitHubAdapter, "comments", lambda self, _r, _n: list(comments))
+            mp.setattr(recorder, "_post_verdict", lambda _r, _n, body, _login: (comments.append({"body": body}) or {"id": 1, "body": body}))
+            mp.setattr(recorder, "post_commit_status", lambda **kw: statuses.append(kw))
+            result = recorder.record(
+                "kd-reviewer-2",
+                pr_number=5208,
+                task_root=tasks,
+                lock_root=tmp_path / f"{sub}-locks",
+                review_mode="red_team",
+                red_team_prompt=prompt,
+            )
+        return result, comments, statuses
+
+    kd_repo = {"key": "kube-dojo", "github": _KUBEDOJO_REPO}
+    deleted_yaml = b"entries:\n  - src/content/docs/k8s/services.md:18\n"
+
+    # Positive: changed actual lesson page + deletion-only baseline passes checks, C-10094 Sol, and recorder.
+    ok_repo, ok_base, ok_head, ok_tasks = build_case(
+        "e2e-ok",
+        {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n", _EXAM_BASELINE: deleted_yaml},
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: ok_tasks)
+    monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True: (ok_base, ok_base))
+    assert checks.check_branch_author_families(make_args(), ok_repo, kd_repo, ok_head, "gemini-4-neon-high") == "kd-writer-1"
+    assert checks.check_branch_author_families(
+        make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family"),
+        ok_repo, kd_repo, ok_head, "gpt-6.2-sol",
+    ) == "kd-writer-1"
+    result, comments, statuses = run_record(ok_repo, ok_base, ok_head, ok_tasks, "e2e-ok")
+    assert result["verdict"] == "APPROVED"
+    assert result["review_mode"] == "red_team"
+    assert result["same_model"] is True
+    assert len(comments) == 1 and len(statuses) == 1
+
+    # Negative cases: addition, replacement, standalone baseline (even with self-reported owned_path), adjacent path.
+    neg_cases = [
+        ("e2e-add", {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n", _EXAM_BASELINE: _BASE_YAML.encode("utf-8") + b"  - extra\n"}, ()),
+        ("e2e-replace", {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n", _EXAM_BASELINE: b"entries:\n  - modified\n"}, ()),
+        ("e2e-standalone", {_EXAM_BASELINE: deleted_yaml}, ("src/content/docs/k8s/pods.md",)),
+        ("e2e-adjacent", {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n", "scripts/quality/exam-version-literal-baseline.yml": deleted_yaml}, ()),
+    ]
+    for label, files, owned in neg_cases:
+        n_repo, n_base, n_head, n_tasks = build_case(label, files)
+        monkeypatch.setattr(store, "tasks_dir", lambda _t=n_tasks: _t)
+        monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True, _b=n_base: (_b, _b))
+        with pytest.raises(RefusalError, match="reviewer model equals a branch author model"):
+            checks.check_branch_author_families(
+                make_args(owned_path=owned), n_repo, kd_repo, n_head, "gemini-4-neon-high",
+            )
+        # C-10093 binds on Sol for Google-authored non-qualifying baseline changes; Opus cross-family stays admitted.
+        with pytest.raises(RefusalError, match="C-10093"):
+            checks.check_branch_author_families(
+                make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=owned),
+                n_repo, kd_repo, n_head, "gpt-6.2-sol",
+            )
+        assert checks.check_branch_author_families(
+            make_args(agent="claude", model="claude-opus-5-6", review_mode="cross_family", owned_path=owned),
+            n_repo, kd_repo, n_head, "claude-opus-5-6",
+        ) == "kd-writer-1"
+        with pytest.raises(recorder.RecordError, match="reviewer model equals a branch author model"):
+            run_record(n_repo, n_base, n_head, n_tasks, label)
+
+    # Extra non-qualifying owned_path on a lesson-only PR also enforces C-10093 on Sol in checks.py.
+    lesson_only_repo, lo_base, lo_head, lo_tasks = build_case(
+        "e2e-lesson-only", {"src/content/docs/k8s/pods.md": b"# Pods\nUpdated\n"},
+    )
+    monkeypatch.setattr(store, "tasks_dir", lambda: lo_tasks)
+    monkeypatch.setattr(recorder, "default_branch_review_base", lambda _r, _h, fetch=True: (lo_base, lo_base))
+    with pytest.raises(RefusalError, match="C-10093"):
+        checks.check_branch_author_families(
+            make_args(agent="codex", model="gpt-6.2-sol", review_mode="cross_family", owned_path=(_EXAM_BASELINE,)),
+            lesson_only_repo, kd_repo, lo_head, "gpt-6.2-sol",
+        )

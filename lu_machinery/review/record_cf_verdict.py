@@ -148,6 +148,7 @@ from lu_machinery.review.review_contract import (
     validate_ukrainian_reply_claims,
 )
 from lu_machinery.review.reviewer_resolver import (
+    EXAM_VERSION_BASELINE_PATH,
     FORMAL_CURSOR_REVIEW_MODELS,
     REVIEW_CANDIDATES,
     UNKNOWN_AUTHOR_FAMILY,
@@ -158,6 +159,7 @@ from lu_machinery.review.reviewer_resolver import (
     evaluate_candidate,
     has_shared_author_commit,
     is_mixed_family_set,
+    lesson_content_globs,
     mixed_family_review,
     mixed_family_scope,
     normalize_review_task_id,
@@ -1499,6 +1501,7 @@ class BranchReviewFacts:
     subject_seats: frozenset[str]
     subject_families: frozenset[str]
     subject_evidence: tuple[str, ...]
+    exam_version_baseline_deletion_only: bool = False
 
     @property
     def unknown_history(self) -> tuple[str, ...]:
@@ -1620,6 +1623,7 @@ class BranchReviewFacts:
             subject_families=self.subject_families,
             subject_evidence=self.subject_evidence,
             repository=self.repository,
+            exam_version_baseline_deletion_only=self.exam_version_baseline_deletion_only,
             **overrides,
         )
 
@@ -1749,6 +1753,108 @@ def incoming_writer_family(agent: str, model: str | None) -> str:
     return family
 
 
+_MAX_BASELINE_BLOB_BYTES = 10 * 1024 * 1024  # not-a-parameter: fixed safety bound for reading baseline YAML blobs
+
+
+def _lf_lines(data: bytes) -> tuple[bytes, ...]:
+    """Split bytes strictly on LF (matching Git line boundaries), preserving trailing LFs."""
+    if not data:
+        return ()
+    parts = data.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return tuple(lines)
+
+
+def _is_deletion_only_lines(base_bytes: bytes, head_bytes: bytes) -> bool:
+    """True iff ``head_bytes`` is valid UTF-8 text obtained from ``base_bytes`` solely by deleting >=1 whole LF line."""
+    if b"\x00" in base_bytes or b"\x00" in head_bytes:
+        return False
+    try:
+        base_bytes.decode("utf-8")
+        head_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    base_lines = _lf_lines(base_bytes)
+    head_lines = _lf_lines(head_bytes)
+    if not base_lines or len(head_lines) >= len(base_lines):
+        return False
+    base_iter = iter(base_lines)
+    return all(line in base_iter for line in head_lines)
+
+
+def _regular_blob_oid(repo_root: Path, commit_sha: str, path: str, *, deadline: float) -> str | None:
+    """Return the blob OID iff ``path`` is a regular 100644 blob at ``commit_sha``, else None."""
+    raw = _facts_git(
+        repo_root, ["ls-tree", "-z", commit_sha, "--", path], deadline=deadline, code=FACTS_SCOPE_UNKNOWN
+    )
+    entries = [entry for entry in raw.split(b"\x00") if entry]
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        return None
+    meta, entry_path = entries[0].split(b"\t", 1)
+    if entry_path != path.encode("utf-8"):
+        return None
+    parts = meta.decode("ascii", errors="strict").split(" ")
+    if len(parts) != 3 or parts[0] != "100644" or parts[1] != "blob" or not SHA.fullmatch(parts[2]):
+        return None
+    return parts[2]
+
+
+def _read_bounded_blob(repo_root: Path, oid: str, *, deadline: float) -> bytes | None:
+    size_raw = _facts_git(repo_root, ["cat-file", "-s", oid], deadline=deadline, code=FACTS_SCOPE_UNKNOWN)
+    size = int(size_raw.decode("ascii", errors="strict").strip())
+    if size < 0 or size > _MAX_BASELINE_BLOB_BYTES:
+        return None
+    data = _facts_git(repo_root, ["cat-file", "blob", oid], deadline=deadline, code=FACTS_SCOPE_UNKNOWN)
+    return data if len(data) == size else None
+
+
+def _verified_deletion_only_baseline(
+    repo_root: Path,
+    *,
+    base_tip_sha: str,
+    merge_base_sha: str,
+    head_sha: str,
+    authorship_exclude_sha: str | None,
+    path: str,
+    deadline: float,
+) -> bool:
+    """Verify from exact-base and head Git objects that ``path`` changed by deleting whole lines only.
+
+    Fails closed (returns False) on missing/ambiguous merge-base, file addition or deletion,
+    mode or type change (e.g., symlink or executable bit), binary/non-UTF-8 content, added,
+    modified, reordered or duplicated lines, or any Git read failure.
+    """
+    if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in (base_tip_sha, merge_base_sha, head_sha)):
+        return False
+    base_refs = (base_tip_sha,) if authorship_exclude_sha is None else (base_tip_sha, authorship_exclude_sha)
+    try:
+        for base_ref in base_refs:
+            if not isinstance(base_ref, str) or not SHA.fullmatch(base_ref):
+                return False
+            bases = (
+                _facts_git(
+                    repo_root, ["merge-base", "--all", base_ref, head_sha], deadline=deadline, code=FACTS_SCOPE_UNKNOWN
+                )
+                .decode("ascii", errors="strict")
+                .split()
+            )
+            if bases != [merge_base_sha]:
+                return False
+        base_oid = _regular_blob_oid(repo_root, merge_base_sha, path, deadline=deadline)
+        head_oid = _regular_blob_oid(repo_root, head_sha, path, deadline=deadline)
+        if base_oid is None or head_oid is None or base_oid == head_oid:
+            return False
+        base_bytes = _read_bounded_blob(repo_root, base_oid, deadline=deadline)
+        head_bytes = _read_bounded_blob(repo_root, head_oid, deadline=deadline)
+    except (BranchFactsError, OSError, ValueError, UnicodeDecodeError):
+        return False
+    if base_bytes is None or head_bytes is None:
+        return False
+    return _is_deletion_only_lines(base_bytes, head_bytes)
+
+
 def collect_branch_review_facts(
     *,
     repository: str,
@@ -1841,6 +1947,7 @@ def collect_branch_review_facts(
         incoming_family = incoming_writer_family(incoming_agent, incoming_model)
     merge_base = None
     changed: tuple[str, ...] = ()
+    exam_version_baseline_deletion_only = False
     if base_tip_sha != head_sha:
         merge_base = (
             _facts_git(repo_root, ["merge-base", base_tip_sha, head_sha], deadline=deadline, code=FACTS_SCOPE_UNKNOWN)
@@ -1851,6 +1958,19 @@ def collect_branch_review_facts(
             changed = git_changed_paths(repo_root, merge_base, head_sha)
         except TargetResolutionError as exc:
             raise BranchFactsError(FACTS_SCOPE_UNKNOWN, str(exc)) from exc
+        if (
+            EXAM_VERSION_BASELINE_PATH in changed
+            and EXAM_VERSION_BASELINE_PATH in lesson_content_globs(repository)
+        ):
+            exam_version_baseline_deletion_only = _verified_deletion_only_baseline(
+                repo_root,
+                base_tip_sha=base_tip_sha,
+                merge_base_sha=merge_base,
+                head_sha=head_sha,
+                authorship_exclude_sha=authorship_exclude_sha,
+                path=EXAM_VERSION_BASELINE_PATH,
+                deadline=deadline,
+            )
     owned = tuple(str(path) for path in owned_paths)
     prepared = prepare_subject_exclusion(
         subject_seats=frozenset(subject_seats),
@@ -1874,6 +1994,7 @@ def collect_branch_review_facts(
         subject_seats=prepared.seats,
         subject_families=prepared.families,
         subject_evidence=prepared.evidence,
+        exam_version_baseline_deletion_only=exam_version_baseline_deletion_only,
     )
 
 

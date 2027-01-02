@@ -1373,3 +1373,19 @@ def test_gemini_helium_trial_admission_and_routing_exclusion():
         ):
             with pytest.raises(ValueError, match="holds no review"):
                 checks.check_model_admission("agy", selector, "read-only", review_opts, b"")
+
+
+def test_kubedojo_lesson_content_paths_lists_exact_exam_version_baseline():
+    """Defect class (#4300 follow-up): review_scheduler.lesson_content_paths missing the exact
+    scripts/quality/exam-version-literal-baseline.yaml entry for kube-dojo/kube-dojo.github.io,
+    matching adjacent scripts/quality/ paths with a wildcard, or exposing it on another repository."""
+    catalog = load_model_catalog()
+    lesson_paths = catalog["review_scheduler"]["lesson_content_paths"]
+    kd_globs = lesson_paths["kube-dojo/kube-dojo.github.io"]
+    exact = "scripts/quality/exam-version-literal-baseline.yaml"
+    assert exact in kd_globs
+    assert [g for g in kd_globs if g.startswith("scripts/quality/")] == [exact]
+    for repo, globs in lesson_paths.items():
+        if repo.casefold() != "kube-dojo/kube-dojo.github.io":
+            assert exact not in globs
+            assert not any(g.startswith("scripts/quality/") for g in globs)

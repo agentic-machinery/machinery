@@ -805,6 +805,8 @@ def _refuse_catalog_author_exclusion(args, facts, reviewer_model: str) -> None:
         risk=args.risk or "medium", review_profile="infra" if profile == "security" else profile,
         claude_account=account_from_record(task, agent=task["agent"]), language_lane=is_ukrainian_review(task),
     )
+    if getattr(args, "owned_path", None):
+        inputs = replace(inputs, owned_paths=tuple(dict.fromkeys((*inputs.owned_paths, *args.owned_path))))
     refusals = [catalog_author_exclusion(candidate, inputs, inputs.author_families)
                 for candidate in _review_candidates(task, reviewer_model)]
     if refusals and all(refusals):
