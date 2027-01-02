@@ -336,12 +336,8 @@ def _safe_plane_status(ctx: MonitorContext | None = None) -> dict[str, Any]:
     status = read_plane_status(repo_root=resolved_ctx.roots.state_root, recent_limit=0)
     mode = _safe_text(status.get("mode"), fallback="invalid")
     authority_active = mode == "authority"
-    schema = status.get("schema") if isinstance(status.get("schema"), dict) else {}
-    telemetry = (
-        status.get("parity_telemetry")
-        if isinstance(status.get("parity_telemetry"), dict)
-        else {}
-    )
+    schema = panel_values.mapping(status.get("schema"))
+    telemetry = panel_values.mapping(status.get("parity_telemetry"))
     return {
         "mode": mode,
         "enabled": bool(status.get("enabled")),
@@ -540,7 +536,7 @@ def fleet_health(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
                 "dead_letters": 0,
             }
         )
-    window = authority_health.get("window") or {}
+    window = panel_values.mapping(authority_health.get("window"))
     since = window.get("since")
     if not isinstance(since, str):
         since = (datetime.now(UTC) - timedelta(hours=AUTHORITY_HEALTH_WINDOW_HOURS)).strftime(
@@ -1187,7 +1183,8 @@ def fleet_reviews(
 
 
 def _acp_item(item: dict[str, Any]) -> dict[str, Any]:
-    participants = item.get("participants") if isinstance(item.get("participants"), list) else []
+    raw_participants = item.get("participants")
+    participants = raw_participants if isinstance(raw_participants, list) else []
     agent = " / ".join(_safe_text(value, fallback="") for value in participants if value) or "unknown"
     return {
         **item,
@@ -1224,7 +1221,8 @@ def fleet_acp_conversations(
     }
     payload = list_acp_conversations(limit=MAX_ACP_SCAN, ctx=ctx)
     availability = _safe_text(payload.get("availability"), fallback="unavailable")
-    records = payload.get("conversations") if isinstance(payload.get("conversations"), list) else []
+    raw_records = payload.get("conversations")
+    records = raw_records if isinstance(raw_records, list) else []
     filtered: list[dict[str, Any]] = []
     for raw in records:
         if not isinstance(raw, dict):
