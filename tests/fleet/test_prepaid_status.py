@@ -332,3 +332,163 @@ def test_healed_orphan_hold_releases_credit_only_without_launch_evidence(tmp_pat
     _write_json(path, dict(healed, provider_started_at=healed["started_at"]))
     with CollectorTaskBatch(index).use() if monitor else nullcontext():
         assert estimate(tasks, now=now, account=account, environ=env)["estimated_remaining_usd"] is None
+
+
+def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respects_live_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#4308 AC-06): a provider-failed OpenCode run with recorded step_usage marks the whole
+    credit estimate incomplete instead of counting finished steps plus one worst-case unfinished request."""
+    now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
+    started = now - timedelta(minutes=10)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+
+    # OpenAI gpt-6.2-sol: 1 short step ($0.30) + 1 long step ($1.65) = $1.95 finished;
+    # worst-case unfinished request: 1,050,000 * $5/M (long-context cache_write) + 128,000 * $15/M = $7.17.
+    # Total upper bound = $9.12.
+    sol_steps = [
+        {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    ]
+    sol_usage = {"input": 400_000, "output": 40_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    _write_json(tasks / "sol-429.json", {
+        "task_id": "sol-429", "run_nonce": "s1", "status": "failed",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_usage, "step_usage": sol_steps,
+    })
+    # Rescued workspace-write provider failure (status promoted to done, flags kept) with step_usage
+    # must also include the unfinished-request upper bound, never price finished steps alone.
+    _write_json(tasks / "sol-rescued.json", {
+        "task_id": "sol-rescued", "run_nonce": "s2", "status": "done",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "openai-a", "model": "gpt-6.2-sol", "mode": "workspace-write",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": sol_steps[0], "step_usage": [sol_steps[0]],
+    })
+    # Gemini gemini-4-neon: 1 finished step (100k input = $0.30, 10k output = $0.15 => $0.45);
+    # worst-case unfinished request: 1,048,576 * $3/M + 65,536 * $15/M = $4.128768.
+    # Total upper bound = $4.578768.
+    gem_step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    _write_json(tasks / "gem-429.json", {
+        "task_id": "gem-429", "run_nonce": "g1", "status": "failed",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high", "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": gem_step, "step_usage": [gem_step],
+    })
+    ts = now.timestamp()
+    for p in tasks.glob("*.json"):
+        os.utime(p, (ts, ts))
+
+    oai_row = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert oai_row["balance_probe_state"] == "ok"
+    assert oai_row["unpriced_runs"] == 0
+    assert oai_row["usage_usd"] == pytest.approx(9.12)
+    assert oai_row["estimated_remaining_usd"] == pytest.approx(490.88)
+
+    codex_row = prepaid_status.codex_api_credit_estimate(tasks, now=now, environ=env)
+    assert codex_row["balance_probe_state"] == "ok"
+    assert codex_row["usage_usd"] == pytest.approx(7.47)
+    assert codex_row["estimated_remaining_usd"] == pytest.approx(492.53)
+
+    gem_row = prepaid_status.gemini_api_credit_estimate(tasks, now=now, account="a", environ=env)
+    assert gem_row["balance_probe_state"] == "ok"
+    assert gem_row["unpriced_runs"] == 0
+    assert gem_row["usage_usd"] == pytest.approx(4.578768)
+    assert gem_row["estimated_remaining_usd"] == pytest.approx(500.0 - 4.578768)
+
+    # Monitor pace (api_credit_cycle_spends) counts the upper bound without marking spend_lower_bound.
+    starts = {("opencode", "b"): date(2027, 1, 1), ("codex", "api"): date(2027, 1, 1)}
+    spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+    assert spends[("opencode", "b")] == (pytest.approx(9.12), False)
+    assert spends[("codex", "api")] == (pytest.approx(7.47), False)
+
+    # Live catalog limit override immediately updates the upper bound and invalidates scan caches.
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    catalog_override = override_dir / "model_catalog.yaml"
+    catalog_override.write_text(
+        "models:\n  gpt-6.2-sol:\n    opencode_api:\n      limit: {context: 200000, output: 50000}\n",
+        encoding="utf-8",
+    )
+    catalog_override.chmod(0o644)
+    # New limit (200k <= 272k threshold): standard tier only -> 200k * $2.50/M + 50k * $10/M = $0.50 + $0.50 = $1.00.
+    # Total for sol-429: $1.95 + $1.00 = $2.95.
+    updated_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+    assert updated_oai["usage_usd"] == pytest.approx(2.95)
+    updated_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+    assert updated_spends[("opencode", "b")] == (pytest.approx(2.95), False)
+
+
+@pytest.mark.parametrize(("provider", "model", "estimate", "account"), [
+    ("openai-b", "gpt-6.2-sol", prepaid_status.openai_api_credit_estimate, "b"),
+    ("gemini-a", "gemini-4-neon-high", prepaid_status.gemini_api_credit_estimate, "a"),
+])
+@pytest.mark.parametrize("bad_case", [
+    "missing_steps",
+    "empty_steps",
+    "unpriceable_step",
+    "bool_token",
+    "oom_killed",
+    "not_provider_failure",
+    "missing_terminal_status",
+    "crashed",
+    "timeout",
+    "cancelled",
+    "rate_limited",
+    "no_deliverable",
+    "model_without_catalog_limit",
+])
+def test_failed_opencode_run_without_valid_steps_or_killed_keeps_refusing(
+    tmp_path: Path, provider: str, model: str, estimate, account: str, bad_case: str,
+) -> None:
+    """Defect class (#4308 AC-02/AC-06): a failed run without recorded steps, with unpriceable steps,
+    killed mid-stream, or without catalog limits must stay incomplete and refuse dispatch."""
+    now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
+    started = now - timedelta(minutes=10)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+
+    step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    record: dict[str, object] = {
+        "task_id": "bad-fail", "run_nonce": "b1", "status": "failed",
+        "provider_terminal_failure": True, "provider_terminal_status": "failed",
+        "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
+        "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "usage": step, "step_usage": [step],
+    }
+    if bad_case == "missing_steps":
+        record.pop("step_usage")
+    elif bad_case == "empty_steps":
+        record["step_usage"] = []
+    elif bad_case == "unpriceable_step":
+        record["step_usage"] = [step, {"input": -1, "output": 10}]
+    elif bad_case == "bool_token":
+        record["step_usage"] = [{"input": True, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}]
+    elif bad_case == "oom_killed":
+        record["kill_reason"] = "worker_memory_cap_oom"
+    elif bad_case == "not_provider_failure":
+        record["provider_terminal_failure"] = False
+    elif bad_case == "missing_terminal_status":
+        record.pop("provider_terminal_status")
+    elif bad_case in ("crashed", "timeout", "cancelled", "rate_limited", "no_deliverable"):
+        record["status"] = bad_case
+    elif bad_case == "model_without_catalog_limit":
+        # Priced in model_prices.yaml (with cache_write for OpenAI), but has no opencode_api.limit in model_catalog.yaml.
+        record["model"] = "gpt-6.3-astra"
+
+    path = _write_json(tasks / "bad-fail.json", record)
+    ts = now.timestamp()
+    os.utime(path, (ts, ts))
+
+    row = estimate(tasks, now=now, account=account, environ=env)
+    assert row["balance_probe_state"] == "incomplete_estimate"
+    assert row["unpriced_runs"] == 1
+    assert row["estimated_remaining_usd"] is None
+    assert row["usage_usd"] is None
+

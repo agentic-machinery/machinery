@@ -1989,6 +1989,67 @@ def test_opencode_parse_records_step_usage_and_openai_prices_long_context_per_st
     )
 
 
+def test_failed_openai_and_gemini_runs_with_step_usage_preserve_credit_floor_and_resolver(
+    spec, openai_bound, gemini_bound,
+):
+    """Defect class (#4308 AC-06): two 429-failed read-only runs with recorded step_usage block the whole
+    API credit with balance_unknown instead of admitting further runs while still enforcing the floor."""
+    from lu_machinery.fleet import prepaid_status
+    from lu_machinery.fleet.claude_account_lane import ClaudeAccount
+    from lu_machinery.review import reviewer_resolver
+
+    now = datetime.now(UTC)
+    _bind_openai(openai_bound, budget_usd=70)
+    # Two read-only OpenAI runs fail mid-work (429) after two short steps each ($0.60 finished + $7.17 bound = $7.77 each).
+    step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    summed = {"input": 200_000, "output": 20_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    for name in ("ro-429-1", "ro-429-2"):
+        _openai_run(
+            openai_bound.tasks, name, now, mode="read-only", status="failed",
+            provider_terminal_failure=True, provider_terminal_status="failed",
+            error="opencode terminal error", usage=summed, step_usage=[step, step],
+        )
+    # $70 - 2 * $7.77 = $54.46 left >= $5 floor + $8 read-only reserve -> admitted.
+    assert opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec)) is None
+
+    # Tight budget ($28.50 - $15.54 = $12.96 < $13 floor + read-only reserve) -> refused by floor protection.
+    _bind_openai(openai_bound, budget_usd=28.50)
+    refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
+    assert refusal is not None and refusal.startswith("opencode_endpoint_below_floor:")
+
+    # Adding a failed run without step_usage immediately restores balance_unknown refusal.
+    _bind_openai(openai_bound, budget_usd=70)
+    _openai_run(
+        openai_bound.tasks, "ro-no-steps", now, mode="read-only", status="failed",
+        provider_terminal_failure=True, provider_terminal_status="failed",
+        usage=None, step_usage=None,
+    )
+    refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
+    assert refusal is not None and refusal.startswith("opencode_endpoint_balance_unknown:")
+
+    # Gemini API route + reviewer_resolver consumer: failed run with step_usage counts with upper bound ($0.45 + $4.128768).
+    _bind(gemini_bound, budget_usd=20)
+    _gemini_run(
+        gemini_bound.tasks, "gem-429", now, mode="read-only", status="failed",
+        provider_terminal_failure=True, provider_terminal_status="failed",
+        error="opencode terminal error", usage=step, step_usage=[step],
+    )
+    assert opencode.endpoint_refusal("gemini-a", spec=_gemini_spec(spec, mode="read-only")) is None
+    gem_row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=now, account="a")
+    inputs = reviewer_resolver.ResolverInputs(
+        author_model="claude-opus-5-6", review_profile="code", risk="high",
+        claude_account=ClaudeAccount("a", "explicit"), repository="agentic-machinery/machinery",
+        routing_snapshot={"gemini_api_credit": {"a": gem_row}},
+    )
+    assert reviewer_resolver._gemini_api_refusal("gemini-a", inputs) is None
+    # Below floor + reserve ($17 - $4.578768 = $12.42 < $13): resolver refuses.
+    _bind(gemini_bound, budget_usd=17)
+    tight_row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=now, account="a")
+    tight_inputs = replace(inputs, routing_snapshot={"gemini_api_credit": {"a": tight_row}})
+    resolver_refusal = reviewer_resolver._gemini_api_refusal("gemini-a", tight_inputs)
+    assert resolver_refusal is not None and resolver_refusal.startswith("opencode_endpoint_below_floor:")
+
+
 def test_openrouter_checks_the_same_config_it_launches(spec, funded, tmp_path, monkeypatch):
     """Defect class: the probe checks the old provider list after a live edit, so launch uses unchecked settings."""
     directory = tmp_path / "config"

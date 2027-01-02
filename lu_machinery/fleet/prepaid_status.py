@@ -33,6 +33,7 @@ from lu_machinery.dispatcher.store import ACTIVE, TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
 MODEL_PRICES_CONFIG = "model_prices.yaml"
+MODEL_CATALOG_CONFIG = "model_catalog.yaml"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
 GEMINI_API_ESTIMATE_SOURCE = CODEX_API_ESTIMATE_SOURCE
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -191,8 +192,63 @@ def _parse_model_prices(data: Mapping[str, Any], cache_key: tuple[Any, ...]) -> 
     )
 
 
+@dataclass(frozen=True)
+class _OpencodeModelLimit:
+    context: int
+    output: int
+
+
+@dataclass(frozen=True)
+class _ModelLimitsSnapshot:
+    cache_key: tuple[Any, ...]
+    fingerprint: str
+    by_model: Mapping[str, _OpencodeModelLimit]
+
+
 _prices_lock = threading.RLock()
 _cached_prices: _ModelPricesSnapshot | None = None
+_limits_lock = threading.RLock()
+_cached_limits: _ModelLimitsSnapshot | None = None
+
+
+def _parse_model_limits(data: Mapping[str, Any], cache_key: tuple[Any, ...]) -> _ModelLimitsSnapshot:
+    by_model: dict[str, _OpencodeModelLimit] = {}
+    models = data.get("models")
+    if isinstance(models, Mapping):
+        for model_id, raw in models.items():
+            if not isinstance(raw, Mapping):
+                continue
+            api = raw.get("opencode_api")
+            limit = api.get("limit") if isinstance(api, Mapping) else None
+            if not isinstance(limit, Mapping):
+                continue
+            context, output = limit.get("context"), limit.get("output")
+            if type(context) is int and context > 0 and type(output) is int and output > 0:
+                by_model[str(model_id)] = _OpencodeModelLimit(context=context, output=output)
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {mid: [lim.context, lim.output] for mid, lim in sorted(by_model.items())},
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return _ModelLimitsSnapshot(cache_key=cache_key, fingerprint=fingerprint, by_model=by_model)
+
+
+def load_opencode_model_limits(*, env: Mapping[str, str] | None = None) -> _ModelLimitsSnapshot:
+    """Return the validated live ``opencode_api.limit`` map from ``lu_machinery/config/model_catalog.yaml``."""
+    global _cached_limits
+    directory, _ = resolve_override_dir(env=env)
+    if env is None and directory is None:
+        key = config_cache_key(MODEL_CATALOG_CONFIG)
+        with _limits_lock:
+            if _cached_limits is not None and _cached_limits.cache_key == key:
+                return _cached_limits
+            res = load_runtime_config(MODEL_CATALOG_CONFIG)
+            snapshot = _parse_model_limits(res.data, key)
+            _cached_limits = snapshot
+            return snapshot
+    res = load_runtime_config(MODEL_CATALOG_CONFIG, env=env)
+    return _parse_model_limits(res.data, config_cache_key(MODEL_CATALOG_CONFIG, env=env))
 
 
 def load_model_prices(*, env: Mapping[str, str] | None = None) -> _ModelPricesSnapshot:
@@ -332,26 +388,106 @@ def _opencode_step_cost(
     return cost, total_input
 
 
-def _opencode_step_tokens_cost(record: Mapping[str, Any], rates: _StepRates) -> Decimal | None:
-    """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
+def _tier_max_step_cost(rates: _StepRates, max_input: int, max_output: int) -> Decimal:
+    cache_write_rate = rates.input if rates.cache_write is None else rates.cache_write
+    max_input_rate = max(rates.input, rates.cached_input, cache_write_rate)
+    return (max_input * max_input_rate + max_output * rates.output) / 1_000_000
 
-    Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
-    ended any other way may have paid for a request whose step never finished. It reads unpriced. So does a
-    provider failure that merged delivery settled as ``done``: the worker keeps ``provider_terminal_failure``
-    true (and ``provider_terminal_status``) on it, and its usage is the same partial subtotal.
+
+def _opencode_max_step_cost(
+    rates: _StepRates,
+    long_tier: _LongContextTier | None,
+    limit: _OpencodeModelLimit,
+) -> Decimal:
+    """Upper bound on one OpenCode request from the model's catalog limits and price table.
+
+    Every input token up to ``limit.context`` is priced at the highest input-side rate (uncached
+    input, cached read, or cache write), and output plus reasoning is bounded by ``limit.output``.
+    When ``limit.context`` exceeds a configured ``long_context`` threshold, both tiers are evaluated
+    and the larger ceiling is returned.
     """
-    if _never_started(record):
-        return Decimal(0)
-    if record.get("status") != "done":
+    std_input = min(limit.context, long_tier.threshold_input_tokens) if long_tier is not None else limit.context
+    ceiling = _tier_max_step_cost(rates, std_input, limit.output)
+    if long_tier is not None and limit.context > long_tier.threshold_input_tokens:
+        ceiling = max(ceiling, _tier_max_step_cost(long_tier.rates, limit.context, limit.output))
+    return ceiling
+
+
+def _is_bounded_provider_failure(record: Mapping[str, Any]) -> bool:
+    """Whether an OpenCode record is a provider terminal failure whose finished steps are intact.
+
+    Matches both a failed run (``status == "failed"``) and a provider failure promoted to ``done`` by
+    merged delivery (which preserves ``provider_terminal_failure=True`` and
+    ``provider_terminal_status="failed"``). Excludes killed runs (``kill_reason`` set, e.g. OOM or
+    runaway), where buffered output may have lost finished ``step_finish`` events.
+    """
+    return (
+        record.get("status") in ("failed", "done")
+        and record.get("provider_terminal_failure") is True
+        and record.get("provider_terminal_status") == "failed"
+        and record.get("kill_reason") is None
+    )
+
+
+def _opencode_api_run_cost(
+    record: Mapping[str, Any],
+    entry: _ModelPrice,
+    rates: _StepRates,
+    *,
+    long_tier: _LongContextTier | None = None,
+    limits: _ModelLimitsSnapshot | None = None,
+) -> Decimal | None:
+    """Price one OpenCode API credit run from per-step usage, or safe flat usage for clean ``done`` runs.
+
+    A clean ``done`` run's usage is complete. A provider terminal failure that recorded ``step_usage``
+    counts with a proven upper bound: the list price of the finished steps plus the maximum possible
+    price of the one unfinished request (from the model's catalog limits and price table). A failed
+    run without recorded steps, with unpriceable steps, without catalog limits, or ended by a crash,
+    timeout, or kill still returns ``None`` so the estimate stays incomplete and dispatch refuses.
+    """
+    clean_done = (
+        record.get("status") == "done"
+        and record.get("provider_terminal_failure") is False
+        and "provider_terminal_status" not in record
+    )
+    bounded_failure = False if clean_done else _is_bounded_provider_failure(record)
+    if not clean_done and not bounded_failure:
         return None
-    if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
         return None
-    priced = _opencode_step_cost(record.get("usage"), rates)
-    return None if priced is None else priced[0]
+    steps = record.get("step_usage")
+    if steps is not None:
+        if not isinstance(steps, list) or not steps:
+            return None
+        total = Decimal(0)
+        for step in steps:
+            priced = _opencode_step_cost(step, rates, long_tier)
+            if priced is None:
+                return None
+            total += priced[0]
+        if bounded_failure:
+            snap_limits = load_opencode_model_limits() if limits is None else limits
+            limit = snap_limits.by_model.get(entry.model_id)
+            if limit is None:
+                return None
+            total += _opencode_max_step_cost(rates, long_tier, limit)
+        return total
+    if bounded_failure:
+        return None
+    flat = _opencode_step_cost(usage, rates)
+    if flat is None:
+        return None
+    if long_tier is not None and flat[1] > long_tier.threshold_input_tokens:
+        return None  # summed totals above the per-request threshold cannot establish which requests crossed it
+    return flat[0]
 
 
 def _gemini_api_run_cost(
-    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+    record: Mapping[str, Any],
+    *,
+    prices: _ModelPricesSnapshot | None = None,
+    limits: _ModelLimitsSnapshot | None = None,
 ) -> Decimal | None:
     if _never_started(record):
         return Decimal(0)
@@ -369,25 +505,25 @@ def _gemini_api_run_cost(
         output=entry.output,
         cache_write=entry.cache_write,
     )
-    return _opencode_step_tokens_cost(record, rates)
+    return _opencode_api_run_cost(record, entry, rates, long_tier=None, limits=limits)
 
 
 def _openai_api_run_cost(
-    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+    record: Mapping[str, Any],
+    *,
+    prices: _ModelPricesSnapshot | None = None,
+    limits: _ModelLimitsSnapshot | None = None,
 ) -> Decimal | None:
     """Price an OpenCode OpenAI API run per request (step) before summing, honoring long-context tiers.
 
     When ``step_usage`` is recorded, each request is priced against the model's configured context threshold.
-    Historical records carrying only summed ``usage`` are priced only when total input is at or below that
-    threshold (so no individual request could have crossed it); otherwise they return ``None``
+    Provider terminal failures with recorded ``step_usage`` add one worst-case unfinished request from
+    the model's catalog limits and price table. Historical ``done`` records carrying only summed ``usage``
+    are priced only when total input is at or below that threshold; otherwise they return ``None``
     (incomplete/unpriced) rather than undercounting spend.
     """
     if _never_started(record):
         return Decimal(0)
-    if record.get("status") != "done":
-        return None
-    if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
-        return None
     snap = load_model_prices() if prices is None else prices
     entry = snap.lookup(_record_model(record))
     if entry is None or entry.cached_input is None or entry.cache_write is None:
@@ -398,27 +534,7 @@ def _openai_api_run_cost(
         output=entry.output,
         cache_write=entry.cache_write,
     )
-    long_tier = entry.long_context
-    usage = record.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    if "step_usage" in record and record["step_usage"] is not None:
-        steps = record["step_usage"]
-        if not isinstance(steps, list) or not steps:
-            return None
-        total = Decimal(0)
-        for step in steps:
-            priced = _opencode_step_cost(step, rates, long_tier)
-            if priced is None:
-                return None
-            total += priced[0]
-        return total
-    flat = _opencode_step_cost(usage, rates)
-    if flat is None:
-        return None
-    if long_tier is not None and flat[1] > long_tier.threshold_input_tokens:
-        return None  # summed totals above the per-request threshold cannot establish which requests crossed it
-    return flat[0]
+    return _opencode_api_run_cost(record, entry, rates, long_tier=entry.long_context, limits=limits)
 
 
 def _metered_run(
@@ -439,7 +555,11 @@ def _metered_run(
 
 
 def _codex_api_run(
-    path: Path, record: Mapping[str, Any] | None, *, prices: _ModelPricesSnapshot | None = None,
+    path: Path,
+    record: Mapping[str, Any] | None,
+    *,
+    prices: _ModelPricesSnapshot | None = None,
+    limits: _ModelLimitsSnapshot | None = None,
 ) -> _CodexApiRun:
     """The run one record version contributes to account a's OpenAI API credit estimate, or None."""
     if not record:
@@ -449,7 +569,7 @@ def _codex_api_run(
     if record.get("agent") == route.agent and record.get("codex_account") in route.recorded_accounts:
         return _metered_run(path, record, _codex_api_run_cost(record, prices=snap), snap)
     if record.get("agent") == "opencode" and record.get("provider") == route.shared_opencode_provider:
-        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap), snap)
+        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap, limits=limits), snap)
     return None
 
 
@@ -585,6 +705,7 @@ def codex_api_credit_estimate(
     env = os.environ if environ is None else environ
     now = now.astimezone(UTC)
     prices = load_model_prices()
+    limits = load_opencode_model_limits()
     price_date = _price_date_for_model(prices, agent_default_model(prices.codex_route.agent))
     row = _credit_row(CODEX_API_ESTIMATE_SOURCE, price_date, now)
     try:
@@ -608,8 +729,9 @@ def codex_api_credit_estimate(
         return row
     return _estimate_spend(
         row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
-        budget=budget, alert_fraction=alert_fraction, price_fingerprint=prices.fingerprint,
-        run_of=lambda path, record: _codex_api_run(path, record, prices=prices),
+        budget=budget, alert_fraction=alert_fraction,
+        price_fingerprint=f"{prices.fingerprint}\0{limits.fingerprint}",
+        run_of=lambda path, record: _codex_api_run(path, record, prices=prices, limits=limits),
     )
 
 
@@ -621,6 +743,7 @@ def _bound_opencode_credit_estimate(
     meter_prefix: str,
     price_date: str | None,
     prices: _ModelPricesSnapshot,
+    limits: _ModelLimitsSnapshot,
     alert_fraction: Decimal,
     load_binding: Callable[[str, Mapping[str, str] | None], Any],
     match_cost: Callable[[Mapping[str, Any]], tuple[bool, Decimal | None]],
@@ -665,7 +788,8 @@ def _bound_opencode_credit_estimate(
         meter += f":launch:{launching_task_id}"
     return _estimate_spend(
         row, meter, tasks_dir, now=now, since=since,
-        budget=binding.budget_usd, alert_fraction=alert_fraction, price_fingerprint=prices.fingerprint,
+        budget=binding.budget_usd, alert_fraction=alert_fraction,
+        price_fingerprint=f"{prices.fingerprint}\0{limits.fingerprint}",
         run_of=run_of, always_read=lambda: _active_records(tasks_dir),
     )
 
@@ -689,6 +813,7 @@ def gemini_api_credit_estimate(
     from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
 
     prices = load_model_prices()
+    limits = load_opencode_model_limits()
     endpoints = [name for name, label in GEMINI_ENDPOINTS.items() if label == account]
     if len(endpoints) != 1:
         row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, None, now.astimezone(UTC))
@@ -699,12 +824,12 @@ def gemini_api_credit_estimate(
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _gemini_api_run_cost(record, prices=prices)
+            return True, _gemini_api_run_cost(record, prices=prices, limits=limits)
         return False, None
 
     return _bound_opencode_credit_estimate(
         tasks_dir, now=now, account=account, meter_prefix="gemini", price_date=price_date,
-        prices=prices, alert_fraction=prices.gemini_alert_fraction,
+        prices=prices, limits=limits, alert_fraction=prices.gemini_alert_fraction,
         load_binding=gemini_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 
@@ -721,6 +846,7 @@ def openai_api_credit_estimate(
     from lu_machinery.dispatcher.providers.opencode import OPENAI_ENDPOINTS, openai_api_binding
 
     prices = load_model_prices()
+    limits = load_opencode_model_limits()
     endpoints = [name for name, label in OPENAI_ENDPOINTS.items() if label == account]
     if len(endpoints) != 1:
         row = _credit_row(CODEX_API_ESTIMATE_SOURCE, None, now.astimezone(UTC))
@@ -732,7 +858,7 @@ def openai_api_credit_estimate(
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _openai_api_run_cost(record, prices=prices)
+            return True, _openai_api_run_cost(record, prices=prices, limits=limits)
         if (
             account == route.shared_openai_account
             and record.get("agent") == route.agent
@@ -743,7 +869,7 @@ def openai_api_credit_estimate(
 
     return _bound_opencode_credit_estimate(
         tasks_dir, now=now, account=account, meter_prefix="openai", price_date=price_date,
-        prices=prices, alert_fraction=prices.gemini_alert_fraction,
+        prices=prices, limits=limits, alert_fraction=prices.gemini_alert_fraction,
         load_binding=openai_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 
@@ -841,7 +967,11 @@ def _claude_api_run_cost(
 
 
 def _credit_run(
-    path: Path, record: Mapping[str, Any] | None, *, prices: _ModelPricesSnapshot | None = None,
+    path: Path,
+    record: Mapping[str, Any] | None,
+    *,
+    prices: _ModelPricesSnapshot | None = None,
+    limits: _ModelLimitsSnapshot | None = None,
 ) -> _CreditRun:
     """The settled API-key run one record version adds to a credit pool, or None."""
     if not record or record.get("status") not in TERMINAL:
@@ -855,7 +985,7 @@ def _credit_run(
         if started is None or mapped is None:
             return None
         run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
-        return mapped[0], mapped[1], started, run, _openai_api_run_cost(record, prices=snap), False
+        return mapped[0], mapped[1], started, run, _openai_api_run_cost(record, prices=snap, limits=limits), False
     accounts = snap.credit_pool_accounts.get(agent) if isinstance(agent, str) else None
     recorded = record.get(f"{agent}_account") if accounts else None
     label = next((label for label, names in (accounts or {}).items()
@@ -890,6 +1020,7 @@ def api_credit_cycle_spends(
     if not starts:
         return {}
     prices = load_model_prices()
+    limits = load_opencode_model_limits()
     oldest = datetime.combine(min(starts.values()), time.min, tzinfo=UTC).timestamp()
     read_errors = 0
     root_error: OSError | None = None
@@ -900,7 +1031,7 @@ def api_credit_cycle_spends(
         if path == tasks_dir:
             root_error = error
 
-    directory_key = f"{os.fspath(tasks_dir)}\0{prices.fingerprint}"
+    directory_key = f"{os.fspath(tasks_dir)}\0{prices.fingerprint}\0{limits.fingerprint}"
     previous = _last_credit_runs[1] if _last_credit_runs[0] == directory_key else {}
     current: dict[str, tuple[_Stamp, _CreditRun]] = {}
     seen: set[tuple[str, str]] = set()
@@ -918,7 +1049,7 @@ def api_credit_cycle_spends(
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
             credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
-                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices)
+                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices, limits=limits)
         except (OSError, ValueError):
             read_errors += 1
             continue

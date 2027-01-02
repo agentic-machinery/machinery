@@ -131,9 +131,12 @@ estimate: `budget_usd` minus the priced token usage of that endpoint's runs star
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
 when the account is unbound (`binding_unavailable`), when any settled run lacks complete usage
-(`incomplete_estimate`; only a `done` run's usage is complete, because OpenCode reports a step's
-tokens when the step finishes, and a provider failure that a merged pull request settled as `done`
-stays unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
+(`incomplete_estimate`; only a clean `done` run's usage is complete, while a provider terminal failure
+with `provider_terminal_failure: true`, `provider_terminal_status: failed`, no `kill_reason`, and
+recorded `step_usage` counts at its finished steps plus one worst-case unfinished request from
+`model_catalog.yaml` and `model_prices.yaml` — USD 4.128768 for `gemini-4-neon`, 1,048,576 input at
+USD 3/M plus 65,536 output at USD 15/M — and any failed, rescued, or killed run without priceable
+`step_usage` stays unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
 snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
 Each live run without usage holds USD 8 for reading or USD 30 for writing, as configured by
 `credit_estimates.reserve_usd` in `model_prices.yaml`. The hold reduces available credit until

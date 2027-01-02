@@ -130,6 +130,12 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
   new job's own reserve. For example, one writer and two readers need USD 51 before any of them starts.
   Settlement replaces the reserve with priced usage. Only settled spend counts toward Monitor pace.
 - Unknown credit (`opencode_endpoint_balance_unknown`) and insufficient credit
-  (`opencode_endpoint_below_floor`) both stop dispatch. Unreadable records, unpriced settlements and
-  runs spanning the billing observation keep the balance unknown. Refresh the binding only once all
-  jobs on the account have settled and Billing has caught up.
+  (`opencode_endpoint_below_floor`) both stop dispatch. A provider terminal failure (`status: failed`,
+  or merged-delivery `done`, with `provider_terminal_failure: true`, `provider_terminal_status: failed`,
+  and no `kill_reason`) that recorded `step_usage` counts at the list price of its finished steps plus
+  an upper bound for the one unfinished request derived from `model_catalog.yaml` (`opencode_api.limit`)
+  and `model_prices.yaml` (USD 7.17 for `gpt-6.2-sol`: 1,050,000 input tokens at the USD 5/M long-context
+  cache-write rate plus 128,000 output tokens at USD 15/M). Failed runs without `step_usage`, with
+  unpriceable steps, without catalog limits, or ended by a crash/timeout/kill, as well as unreadable
+  records and runs spanning the billing observation, keep the balance unknown. Refresh the binding only
+  once all jobs on the account have settled and Billing has caught up.
