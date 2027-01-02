@@ -124,6 +124,40 @@ def test_unreadable_sources_degrade_to_unknown(tmp_path: Path, monkeypatch: pyte
     assert _block(_decoded(runtime_context.build(_spec(tmp_path, "codex", "gpt-6.3-astra"), {}), "codex")) == [runtime_limits.HEADER, "- Memory: unknown scope limit, unknown free now", "- Processors: unknown", "- Worktree disk: unknown", "- Tools: unknown"]
 
 
+@pytest.mark.parametrize(("root", "pool", "scope", "expected"), [
+    (None, "1200000 100000", "max 100000", "12"),
+    (None, "1200000 100000", None, "12"),
+    (None, "1200000 100000", "400000 100000", "4"),
+    (None, "max 100000", None, "24"),
+    ("200000 100000", "max 100000", "max 100000", "2"),
+    (None, "broken", "400000 100000", "unknown"),
+    (None, "1200000 100000", "no such cgroup", "unknown"),
+])
+def test_processors_respect_quotas_of_parent_cgroups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str | None, pool: str, scope: str | None, expected: str) -> None:
+    """Defect class: a quota on a parent cgroup is ignored, so the worker is told of processors it cannot use, or of none."""
+    mount, proc = tmp_path / "cgroup", tmp_path / "proc_cgroup"
+    worker = mount / "lu.slice/worker.scope"
+    (worker.parent if scope == "no such cgroup" else worker).mkdir(parents=True)
+    for directory, body in ((mount, root), (worker.parent, pool), (worker, scope)):
+        if body is not None and directory.is_dir():
+            (directory / "cpu.max").write_text(f"{body}\n", encoding="ascii")
+    proc.write_text("0::/lu.slice/worker.scope\n", encoding="utf-8")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(24)))
+    block = runtime_limits.format_limits(tmp_path, {"PATH": ""}, cgroup_mount=mount, proc_cgroup=proc)
+    assert f"- Processors: {expected}" in block.splitlines()
+
+
+def test_shims_do_not_count_as_installed_tools(tmp_path: Path) -> None:
+    """Defect class: an agent shim on PATH is reported as npm or gh although the program behind it is not installed."""
+    package, real_bin = Path(runtime_limits.__file__).parents[1], tmp_path / "bin"
+    shims = [str(package / "dispatcher/npm_shims"), str(package / "agent_runtime/shims")]
+    real_bin.mkdir()
+    (real_bin / "npm").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    (real_bin / "npm").chmod(0o700)
+    for entries, expected in ((shims, "none"), ([*shims, str(real_bin)], "npm")):
+        assert f"- Tools: {expected}" in runtime_limits.format_limits(tmp_path, {"PATH": os.pathsep.join(entries)}).splitlines()
+
+
 def test_relative_and_empty_path_entries_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: empty or relative PATH entries resolve tools from supervisor cwd instead of being ignored."""
     rel_dir, abs_bin, denied_rel = tmp_path / "tools", tmp_path / "abs-bin", tmp_path / "denied-rel"
