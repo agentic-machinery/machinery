@@ -31,6 +31,11 @@
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
+
+  function sharedAccountLabel(account, sharedUse = null) {
+    if (sharedUse && typeof sharedUse.label === "string" && sharedUse.label) return sharedUse.label;
+    return poolDisplayLabel(account);
+  }
   // Shared top navigation bar definition: rendered identically across all Monitor pages.
   // Server-rendered __MACHINERY_NAV__ remains as no-JS fallback inside #machinery-nav.
   const TOPBAR_GROUPS = Object.freeze([
@@ -861,6 +866,7 @@
     ["Gemini account b (Gemini)", "AGY b"],
     ["Gemini account b (Claude/GPT)", "AGY b"],
     ["Grok bot", "Grok"],
+    ["Grok bot & agents", "Grok"],
   ]);
 
   const signInAccount = account => SIGN_IN_ACCOUNTS.get(account) ?? account;
@@ -880,6 +886,7 @@
       if (signInEnded(login)) return [`${start}SIGNED OUT · ended ${relative(login.expires_at)}`, "bad"];
       if (login.logged_in === false) return [`${start}SIGNED OUT`, "bad"];
       const expires = toDate(login.expires_at), ends = expires ? ` · ends ${relative(login.expires_at)}` : "";
+      if (login.logged_in !== true && login.reason_code === "not_checked") return [`${start}not checked`, "muted"];
       if (login.logged_in !== true) return [`${start}UNKNOWN${why}${ends}`, "bad"];
       const daysLeft = expires ? (expires.getTime() - Date.now()) / 86400000 : Infinity;
       return [`${start}signed in${why}${ends}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok"];
@@ -906,8 +913,11 @@
       else if (headroom.status === "runs_out") runsOut += 1;
       else unknownCount += 1;
     }
+    const grokOpen = accounts.some(row => signInAccount(row.account) === "Grok" && row.watch_only === false);
+    const watchOnlyLogins = new Set(accounts.filter(row => row.watch_only).map(row => signInAccount(row.account)));
+    if (!grokOpen) watchOnlyLogins.add("Grok");
     const signedOut = [logins?.accounts, logins?.servers].flatMap(rows => Array.isArray(rows) ? rows : [])
-      .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // no work runs on it
+      .filter(row => (row.logged_in === false || signInEnded(row)) && !watchOnlyLogins.has(row.account)).length;
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 
@@ -2016,11 +2026,22 @@
         }];
       }
       const planProblem = Object.hasOwn(PLAN_PROBLEMS, acct.plan_problem || "") ? PLAN_PROBLEMS[acct.plan_problem] : null;
+      const ownerReservePct = validPct(acct.owner_reserve_pct) ? acct.owner_reserve_pct : null;
+      const rawShared = acct.shared_use && typeof acct.shared_use === "object" ? acct.shared_use : null;
+      const sharedUse = rawShared && acct.watch_only === false ? {
+        label: typeof rawShared.account_label === "string" && rawShared.account_label ? rawShared.account_label : null,
+        totalUsedPct: fresh && !resetPassed && validPct(rawShared.total_used_pct) ? rawShared.total_used_pct : usedPct,
+        reservePct: validPct(rawShared.owner_reserve_pct) ? rawShared.owner_reserve_pct : ownerReservePct,
+        agentsPct: fresh && !resetPassed && rawShared.status === "ok" && validPct(rawShared.agents_used_pct) ? rawShared.agents_used_pct : null,
+        botPct: fresh && !resetPassed && rawShared.status === "ok" && validPct(rawShared.bot_and_others_used_pct) ? rawShared.bot_and_others_used_pct : null,
+      } : null;
       rows.push({
         kind: "subscription",
         pool: acct.pool || "",
         account: acct.account || acct.pool || "Unknown",
-        watchOnly: acct.watch_only === true,
+        watchOnly: acct.watch_only === true || (acct.account === "Grok bot" && acct.watch_only !== false),
+        ownerReservePct,
+        sharedUse,
         reading: {
           status: readingStatus,
           ageS: baseAge,
@@ -2060,7 +2081,8 @@
         : buildSignInServersFromPace(item.sign_in);
       rows.push(signInOnlyAccountRow(item.account, si, boundS));
     }
-    rows.sort((a, b) => String(poolDisplayLabel(a.account)).localeCompare(String(poolDisplayLabel(b.account))));
+    rows.sort((a, b) => String(sharedAccountLabel(a.account, a.sharedUse))
+      .localeCompare(String(sharedAccountLabel(b.account, b.sharedUse))));
     // ageS already includes elapsedS up to now, so the one-second tick anchors at now (not reading.receivedAt).
     return {rows, boundS, snapshotStale: sectionStale, receivedAt: now};
   }
@@ -2080,15 +2102,27 @@
   function renderAccountWeeklyCell(row) {
     if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") return text("credit only", "muted");
-    if (row.reading.status === "stale") return text("stale", "warn");
-    if (row.reading.status === "missing") return text("no reading", "bad");
-    if (row.resetPassed) return text("awaiting reading", "warn");
-    if (!validPct(row.leftPct)) return text("unknown", "warn");
+    let sharedHtml = "";
+    if (row.sharedUse) {
+      const su = row.sharedUse;
+      const totalTxt = validPct(su.totalUsedPct) ? `${Math.round(su.totalUsedPct)}% used in all` : "total unknown";
+      const topParts = [totalTxt];
+      if (validPct(su.reservePct) && su.reservePct > 0) topParts.push(`${Math.round(su.reservePct)}% reserved for Grok bot`);
+      const agentsTxt = validPct(su.agentsPct) ? `Our agents: ${Math.round(su.agentsPct)}%` : "Our agents: unknown";
+      const botTxt = validPct(su.botPct) ? `Grok bot and others: ~${Math.round(su.botPct)}% (estimate)` : "Grok bot and others: unknown (estimate)";
+      sharedHtml = `<div class="acct-sub muted">${escapeHtml(topParts.join(" · "))}</div>`
+        + `<div class="acct-sub muted">${escapeHtml(`${agentsTxt} · ${botTxt}`)}</div>`;
+    }
+    const statusCell = (label, cls) => sharedHtml ? td(`<div class="acct-main ${cls}">${escapeHtml(label)}</div>${sharedHtml}`, "num") : text(label, cls);
+    if (row.reading.status === "stale") return statusCell("stale", "warn");
+    if (row.reading.status === "missing") return statusCell("no reading", "bad");
+    if (row.resetPassed) return statusCell("awaiting reading", "warn");
+    if (!validPct(row.leftPct)) return statusCell("unknown", "warn");
     const leftText = row.leftPct > 0 && row.leftPct < 1 ? "under 1% left" : `${Math.round(row.leftPct)}% left`;
     const shouldText = validPct(row.shouldBeLeftPct) ? `should be ${Math.round(row.shouldBeLeftPct)}%` : "target unknown";
     const behind = validPct(row.shouldBeLeftPct) && row.leftPct < row.shouldBeLeftPct - 1;
     return td(`<div class="acct-main${behind ? " warn" : ""}">${escapeHtml(leftText)}</div>`
-      + `<div class="acct-sub muted">${escapeHtml(shouldText)}</div>`, "num");
+      + `<div class="acct-sub muted">${escapeHtml(shouldText)}</div>${sharedHtml}`, "num");
   }
 
   function renderAccountResetCell(row, now) {
@@ -2224,10 +2258,12 @@
       const exp = accountReportedDate(s.expiresAt);
       const ended = Boolean(exp && exp.getTime() <= now);
       const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
-      if (ended) return [`⚠ ${prefix}SIGNED OUT · ended ${relative(s.expiresAt)}`, "bad"];
-      if (s.loggedIn === false) return [`⚠ ${prefix}SIGNED OUT`, "bad"];
+      const warn = !row.watchOnly, badCls = warn ? "bad" : "muted", warnMark = warn ? "⚠ " : "";
+      if (ended) return [`${warnMark}${prefix}SIGNED OUT · ended ${relative(s.expiresAt)}`, badCls];
+      if (s.loggedIn === false) return [`${warnMark}${prefix}SIGNED OUT`, badCls];
       const ends = exp ? ` · ${formatAccountTimeLeft((exp.getTime() - now) / 1000)}` : "";
-      if (s.loggedIn !== true) return [`⚠ ${prefix}unknown${why}${ends}`, "bad"];
+      if (s.loggedIn !== true && s.reasonCode === "not_checked") return [`${prefix}not checked`, "muted"];
+      if (s.loggedIn !== true) return [`${warnMark}${prefix}unknown${why}${ends}`, badCls];
       const daysLeft = exp ? (exp.getTime() - now) / 86400000 : Infinity;
       const cls = daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok";
       const mark = daysLeft < 7 ? "⚠ " : "";
@@ -2265,9 +2301,10 @@
     const head = `<thead><tr>${ACCOUNT_TABLE_HEADERS.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
     const body = rows.map(row => {
       const meta = accountVerdictMeta(row.verdict) || accountVerdictMeta("unknown");
-      const label = poolDisplayLabel(row.account);
+      const label = sharedAccountLabel(row.account, row.sharedUse);
       const nameHtml = `<strong>${escapeHtml(label)}</strong>`
         + (row.watchOnly ? '<div class="acct-sub muted">watch only</div>' : "")
+        + (row.sharedUse ? '<div class="acct-sub muted">shared: Grok bot &amp; agents</div>' : "")
         + (row.ownComputerUsage ? `<div class="acct-sub muted">Own computers · 7 days<br>${escapeHtml(row.ownComputerUsage)}</div>` : "");
       const cells = [
         td(nameHtml, "acct-name"),
@@ -2500,6 +2537,7 @@
     resetsInSeconds,
     displayAgent,
     poolDisplayLabel,
+    sharedAccountLabel,
     taskAccountPool,
     signInAccount,
     signInCell,

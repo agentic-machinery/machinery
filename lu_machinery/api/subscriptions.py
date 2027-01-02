@@ -711,6 +711,114 @@ POOL_IDS = {
 
 
 GROK_POOL = POOL_IDS["Grok bot"]
+GROK_SHARED_ACCOUNT = "Grok bot & agents"
+
+
+def account_display_name(account: str) -> str:
+    """Public row name for ``account``: names both users once a Grok model is open (#3980)."""
+    return GROK_SHARED_ACCOUNT if account == "Grok bot" and grok_is_open() else account
+
+
+def grok_shared_use(
+    row: Mapping[str, Any], pool_state: Mapping[str, Any] | None, *, now: datetime,
+    tasks_dir: Path | None = None, history_points: Iterable[tuple[float, datetime, datetime]] | None = None,
+) -> dict[str, Any] | None:
+    """Shared Grok weekly breakdown using :mod:`pool_burn_attribution`, or ``None`` while Grok is closed."""
+    if not grok_is_open():
+        return None
+    owner_reserve = _number((pool_state or {}).get("owner_reserve_pct"))
+
+    def _result(status: str, total: float | None, agents: float | None, bot: float | None, reason: str | None) -> dict[str, Any]:
+        return {
+            "status": status, "account_label": GROK_SHARED_ACCOUNT,
+            "total_used_pct": None if total is None else round(total, 1),
+            "owner_reserve_pct": owner_reserve, "agents_used_pct": agents, "bot_and_others_used_pct": bot,
+            "estimated": True, "source": "pool_burn_attribution", "reason": reason,
+        }
+
+    reading, weekly = _dict(row.get("reading")), _dict(row.get("weekly"))
+    read_at = _moment(reading.get("read_at"))
+    fresh = reading.get("status") == "fresh" and read_at is not None and (now - read_at).total_seconds() <= STALE_AFTER_S
+    used = _window_used_pct(weekly) if fresh and weekly.get("status") == "ok" else None
+    reset = _moment(weekly.get("resets_at")) if fresh and weekly.get("status") == "ok" else None
+    if not fresh or used is None or reset is None or read_at is None:
+        return _result("unknown", None, None, None, "stale_reading" if reading.get("status") == "stale" else "no_reading")
+    window_start = _moment((pool_state or {}).get("window_started_at")) or (
+        reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
+    from lu_machinery.agent_identity import normalize_seat  # noqa: PLC0415
+    from lu_machinery.common.task_store_paths import listed_task_store  # noqa: PLC0415
+
+    from . import pool_burn_attribution as pba  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+    try:
+        if tasks_dir is None or not tasks_dir.is_dir():
+            return _result("unknown", used, None, None, "tasks_unavailable")
+        batch = pba.collector_task_batch(tasks_dir)
+        paths: list[Path] = []
+        if batch is not None:
+            for listing in batch.directories().values():
+                if listing.failures or listing.moving or listing.stranded or any(
+                        isinstance(v.data, str) for v in listing.files.values()):
+                    return _result("unknown", used, None, None, "tasks_unreadable")
+                paths.extend(p for p, v in listing.files.items()
+                             if isinstance(v.data, dict) and pba._in_window(v.data, window_start, read_at))
+        else:
+            with listed_task_store(tasks_dir, include_archive=True) as store_listing:
+                if store_listing.failures or store_listing.moving or store_listing.stranded:
+                    return _result("unknown", used, None, None, "tasks_unreadable")
+                for directory, (dir_fd, entries) in store_listing.directories.items():
+                    is_archive = directory.name == pba.ARCHIVE_DIR_NAME
+                    for name, inode in entries:
+                        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or info.st_ino != inode:
+                            return _result("unknown", used, None, None, "tasks_unreadable")
+                        if is_archive and info.st_mtime < window_start.timestamp():
+                            continue
+                        listed = pba.read_cached_task_record(
+                            directory / name, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
+                        if listed is not None and pba._in_window(listed, window_start, read_at):
+                            paths.append(directory / name)
+        found: dict[tuple[str, str], dict[str, Any]] = {}
+        for path in paths:
+            record = pba.read_listed_task_record(path, tasks_dir=tasks_dir)
+            if record is None:
+                return _result("unknown", used, None, None, "tasks_unreadable")
+            st = record.get("status")
+            if pba._in_window(record, window_start, read_at) and (
+                    pba._run(record) not in found or not (isinstance(st, str) and st in pba._ACTIVE)):
+                found[pba._run(record)] = record
+        records = list(found.values())
+    except (OSError, ValueError, RuntimeError):
+        return _result("unknown", used, None, None, "tasks_unreadable")
+    runs: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if normalize_seat(str(record.get("agent") or "")) not in {"grok", "cursor"} or record.get("never_started_reason") is not None:
+            continue
+        started = _moment(record.get("started_at"))
+        status = record.get("status")
+        active = isinstance(status, str) and status in pba._ACTIVE
+        finished = None if active else _moment(record.get("finished_at"))
+        if started is None or started > read_at or (finished is not None and finished <= window_start):
+            continue
+        counts = pba.usage_counts(record.get("usage"), pba._harness(record))
+        tokens = counts.total if counts is not None and counts.output is not None and (counts.total or 0) > 0 else None
+        runs[f"{record.get('task_id')}:{record.get('run_nonce')}"] = {
+            "start": started.timestamp(), "end": None if active or finished is None else finished.timestamp(), "tokens": tokens,
+        }
+    if not runs:
+        return _result("ok", used, 0.0, round(used, 1), None)
+    if any(run["end"] is None or run["tokens"] is None for run in runs.values()):
+        return _result("unknown", used, None, None, "unmeasured_runs")
+    raw_points = _quota_history(GROK_POOL) if history_points is None else list(history_points)
+    reset_ts = reset.timestamp()
+    by_ts = {pt_at.timestamp(): max(0.0, 100.0 - float(pt_used)) for pt_used, pt_reset, pt_at in raw_points
+             if window_start <= pt_at <= read_at and abs((pt_reset - reset).total_seconds()) <= _RESET_JITTER_S}
+    by_ts.setdefault(read_at.timestamp(), max(0.0, 100.0 - used))
+    costs = pba.attributed_costs([(ts, rem, reset_ts) for ts, rem in sorted(by_ts.items())], runs)
+    if set(costs) != set(runs):
+        return _result("unknown", used, None, None, "attribution_incomplete")
+    agents_pct = round(min(used, max(0.0, sum(costs.values()))), 1)
+    return _result("ok", used, agents_pct, round(max(0.0, used - agents_pct), 1), None)
 
 
 def watch_only_pools() -> frozenset[str]:

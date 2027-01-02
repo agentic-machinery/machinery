@@ -49,11 +49,12 @@
 "use strict";
 const {
   escapeHtml, toDate, validPct, pct, table, td, text, unknown, readingState, subscriptionChips,
-  PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel, accountPanel,
+  PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel, sharedAccountLabel, accountPanel,
   accountRowsFromBriefPace, fetchJson, replaceHtmlPreservingFocus,
 } = Machinery;
 
 const labelAccount = v => (typeof poolDisplayLabel === "function" ? poolDisplayLabel(v) : v);
+const rowAccountLabel = row => (typeof sharedAccountLabel === "function" ? sharedAccountLabel(row.account, row.sharedUse) : labelAccount(row.account));
 const NUM = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
 const TOKENS = new Intl.NumberFormat("en-US", {notation: "compact", maximumFractionDigits: 1});
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -135,7 +136,7 @@ function accountState(row, now) {
   const side = isSidePool(row), offset = side ? 4 : 0;
   const outServers = row.signIn?.state === "ok" && Array.isArray(row.signIn.servers)
     ? row.signIn.servers.filter(s => s.loggedIn === false || Boolean(reportedDate(s.expiresAt)?.getTime() <= now)) : [];
-  if (outServers.length) return {word: "signed out", cls: "is-signed-out", tier: side ? 0.5 : 0, sortAt: 0, outServers};
+  if (outServers.length && !row.watchOnly) return {word: "signed out", cls: "is-signed-out", tier: side ? 0.5 : 0, sortAt: 0, outServers};
   if (row.exhausted || row.verdict === "used_up") return {word: "runs out", cls: "is-runs-out", tier: 1 + offset, sortAt: 0, outServers};
   if (row.verdict === "too_fast") return {word: "runs out", cls: "is-runs-out", tier: 2 + offset, sortAt: reportedDate(row.runsOutAt)?.getTime() ?? Infinity, outServers};
   if (row.verdict === "ok" || row.verdict === "too_slow") return {word: "lasts", cls: "is-lasts", tier: 4 + offset, sortAt: Infinity, outServers};
@@ -221,17 +222,19 @@ function accountDetails(row, now, boundS, receivedAt) {
   else if (si?.state === "pending") { signInShort = "checking…"; signInLines = [{text: "Checking…", tone: "muted"}]; }
   else if (si?.state === "no_reader" || (si?.state === "ok" && !si.servers?.length)) { signInShort = "no reader"; signInLines = [{text: "No sign-in reader", tone: "muted"}]; }
   else if (si?.state === "ok") {
-    let anyOut = false, anyUnk = false;
+    let anyOut = false, anyUnk = false, anyNotChecked = false;
     signInLines = si.servers.map(s => {
       const pre = s.server ? `${serverLabel(s.server)} · ` : "", exp = reportedDate(s.expiresAt);
       const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
-      if (exp && exp.getTime() <= now) { anyOut = true; return {text: `${pre}signed out · ended ${plainRelative(s.expiresAt, now)}`, tone: "is-signed-out"}; }
-      if (s.loggedIn === false) { anyOut = true; return {text: `${pre}signed out`, tone: "is-signed-out"}; }
+      const outTone = row.watchOnly ? "muted" : "is-signed-out", unkTone = row.watchOnly ? "muted" : "is-unknown";
+      if (exp && exp.getTime() <= now) { anyOut = true; return {text: `${pre}signed out · ended ${plainRelative(s.expiresAt, now)}`, tone: outTone}; }
+      if (s.loggedIn === false) { anyOut = true; return {text: `${pre}signed out`, tone: outTone}; }
       const ends = exp ? ` · ${plainIn((exp.getTime() - now) / 1000)}` : "";
-      if (s.loggedIn !== true) { anyUnk = true; return {text: `${pre}unknown${why}${ends}`, tone: "is-unknown"}; }
+      if (s.loggedIn !== true && s.reasonCode === "not_checked") { anyNotChecked = true; return {text: `${pre}not checked`, tone: "muted"}; }
+      if (s.loggedIn !== true) { anyUnk = true; return {text: `${pre}unknown${why}${ends}`, tone: unkTone}; }
       return {text: `${pre}signed in${why}${ends}`, tone: "is-lasts"};
     });
-    signInShort = anyOut ? "signed out" : anyUnk ? "unknown" : "signed in";
+    signInShort = anyOut ? "signed out" : anyUnk ? "unknown" : anyNotChecked ? "not checked" : "signed in";
   }
   const resetIso = row.announcedResetAt || row.resetsAt, resetDt = reportedDate(resetIso), rc = row.resetCredits;
   const rcNote = rc?.count > 0 ? ` · +${unit(rc.count, "free reset", "free resets")}${rc.earliestExpiry ? ` (until ${fmtDay(rc.earliestExpiry)})` : ""}` : "";
@@ -245,7 +248,14 @@ function accountDetails(row, now, boundS, receivedAt) {
     : missing ? escapeHtml(`no reading${row.reading.reason ? ` (${plainReason(row.reading.reason)})` : ""}`)
     : old ? (aged ? `too old to show (${ageSpanHtml(row.reading.ageS, boundS, receivedAt)})` : "too old to show")
     : ageSpanHtml(row.reading.ageS, boundS, receivedAt, {withAgo: true});
-  return {leftShort, leftDetail, speed, speedShort, inUseShort, inUseDetail, fiveHour, creditShort, creditLines, plan, signInShort, signInLines, reset, checkedShort, checkedDetail};
+  const su = row.sharedUse;
+  const sharedTop = !su ? [] : [`Used in all: ${validPct(su.totalUsedPct) ? `${Math.round(su.totalUsedPct)} %` : "unknown"}`];
+  if (su && validPct(su.reservePct) && su.reservePct > 0) sharedTop.push(`Reserve for Grok bot: ${Math.round(su.reservePct)} %`);
+  const sharedLines = !su ? [] : [
+    sharedTop.join(" · "),
+    `Our agents: ${validPct(su.agentsPct) ? `${Math.round(su.agentsPct)} %` : "unknown"} · Grok bot and others (estimate): ${validPct(su.botPct) ? `~${Math.round(su.botPct)} %` : "unknown"}`,
+  ];
+  return {leftShort, leftDetail, speed, speedShort, inUseShort, inUseDetail, fiveHour, creditShort, creditLines, plan, signInShort, signInLines, reset, checkedShort, checkedDetail, sharedLines};
 }
 
 function renderAccounts(pace, reading, now, credits, creditReading) {
@@ -278,7 +288,7 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
       signIn: signInEntries(raw?.sign_in, row.signIn, model.snapshotStale)};
     return {row: enriched, state: accountState(enriched, now)};
   }).sort((a, b) => a.state.tier - b.state.tier || a.state.sortAt - b.state.sortAt
-    || String(labelAccount(a.row.account)).localeCompare(String(labelAccount(b.row.account))));
+    || String(rowAccountLabel(a.row)).localeCompare(String(rowAccountLabel(b.row))));
 
   const wholeAgeS = snapAge !== null ? snapAge : (typeof pace.age_s === "number" && Number.isFinite(pace.age_s) ? pace.age_s : null);
   const notice = wholeStale
@@ -290,11 +300,14 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
     + ["Account", "Status", "Runs out & full again", "Week left", "Speed", "In use", "5-hour", "Credit", "Plan", "Sign-in", "Checked"]
       .map(h => `<span>${escapeHtml(h)}</span>`).join("") + "</div>";
   const cards = rows.map(({row, state}) => {
-    const name = labelAccount(row.account), d = accountDetails(row, now, boundS, model.receivedAt);
+    const name = rowAccountLabel(row), d = accountDetails(row, now, boundS, model.receivedAt);
     const notes = [row.word && row.word !== "unknown" && !/\bUTC\b/.test(row.word) ? capFirst(row.word) : "",
       row.routingHeld ? `Held: ${row.routingHeld}` : "", row.planProblem ? `Plan not used: ${row.planProblem}` : "",
-      row.watchOnly ? "Watched only — no fleet work runs here" : ""].filter(Boolean);
-    return `<details class="acct-card ${state.cls}" data-pool="${escapeHtml(row.pool || "")}" data-detail-key="${escapeHtml(`acct-${row.pool || name}`)}">`
+      row.watchOnly ? "Watched only — no fleet work runs here" : "",
+      row.sharedUse ? "Shared by Grok bot and our agents" : ""].filter(Boolean);
+    const sharedDt = d.sharedLines.length
+      ? `<dt>Shared use</dt><dd>${d.sharedLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</dd>` : "";
+    return `<details class="acct-card ${state.cls}" data-pool="${escapeHtml(row.pool || "")}" data-detail-key="${escapeHtml(`acct-${row.pool || name}`)}"${row.sharedUse ? " open" : ""}>`
       + `<summary class="acct-summary"><span class="acct-s-name">${escapeHtml(name)}</span>`
       + `<span class="acct-s-word ${state.cls}">${escapeHtml(state.word)}</span>`
       + `<span class="acct-s-times">${accountTimesHtml(row, state, now, model.receivedAt, {wholeStale, wholeAgeUnknown, boundS})}</span>`
@@ -303,6 +316,7 @@ function renderAccounts(pace, reading, now, credits, creditReading) {
       + `<span class="acct-s-col">${d.checkedShort}</span></summary>`
       + `<div class="acct-card-body"><dl class="acct-detail-grid">`
       + `<dt>Week</dt><dd>${escapeHtml(d.leftDetail)}${notes.length ? `<div class="muted">${escapeHtml(notes.join(" · "))}</div>` : ""}</dd>`
+      + sharedDt
       + `<dt>Full again</dt><dd>${escapeHtml(d.reset)}</dd><dt>Speed &amp; use</dt><dd>${escapeHtml(`${d.speed} · ${d.inUseDetail}`)}</dd>`
       + `<dt>5-hour</dt><dd>${escapeHtml(d.fiveHour)}</dd><dt>Credit</dt><dd>${d.creditLines.map(l => `<div>${escapeHtml(l)}</div>`).join("")}</dd>`
       + `<dt>Plan</dt><dd>${escapeHtml(d.plan)}</dd><dt>Sign-in</dt><dd>${d.signInLines.map(l => `<div class="${escapeHtml(l.tone)}">${escapeHtml(l.text)}</div>`).join("")}</dd>`
@@ -390,7 +404,8 @@ function renderPrepaidCredits(aiAccounts, receivedAt = Date.now(), {staleAfterS 
 const RESET_SOURCES = {codexbar_oauth: "CodexBar OAuth", codex_native: "Codex", agy_cli_usage: "Gemini /usage", grok_native: "Grok", cursor_native: "Cursor"};
 const RESET_REASONS = {inventory_not_reported: "no free reset inventory", source_unavailable: "meter unavailable", inventory_invalid: "invalid inventory", meter_stale: "inventory too old to show", reset_observed: "waiting for updated inventory"};
 const BURN_REASONS = {reading_stale: "too old to show", reading_unknown: "no reading", no_baseline: "no earlier reading yet", reset_in_window: "refilled during this window"};
-const poolLabel = id => (id === "grok" ? "Grok bot" : /^(claude|codex):([a-z])$/.test(id) ? `${capFirst(id.split(":")[0])} ${id.split(":")[1]}` : labelAccount(id));
+const poolLabel = (id, grokShared = false) => (id === "grok" ? (grokShared ? "Grok bot & agents" : "Grok bot")
+  : /^(claude|codex):([a-z])$/.test(id) ? `${capFirst(id.split(":")[0])} ${id.split(":")[1]}` : labelAccount(id));
 
 function cursorUsage(budget) {
   const c = budget?.agents?.cursor, fresh = readingState(c?.freshness, c?.age_s, budget?.diagnostics?.stale_threshold_s);
@@ -419,13 +434,16 @@ function renderPoolBurn(budget) {
     return fold("budget-pool-burn", "pool-burn", "Usage now", "could not be read", '<p class="muted">Usage could not be read: the source did not answer.</p>');
   }
   const staleAfter = budget.diagnostics?.stale_threshold_s || 900, staleSnap = budget.diagnostics?.stale === true;
+  const grokShared = Boolean(budget?.subscriptions?.providers?.some(
+    p => Array.isArray(p.accounts) && p.accounts.some(a => a.plan_key === "grok" && a.watch_only === false)
+  ));
   const measured = Object.entries(budget.pools).filter(([, v]) => v?.measured_burn)
-    .map(([id, v]) => [poolLabel(id), v.measured_burn]).sort(([a], [b]) => String(a).localeCompare(String(b)));
+    .map(([id, v]) => [poolLabel(id, grokShared), v.measured_burn, id]).sort(([a], [b]) => String(a).localeCompare(String(b)));
   if (!measured.length) return fold("budget-pool-burn", "pool-burn", "Usage now", "not measured yet", '<p class="muted">Usage is unknown: the Monitor has not measured it yet.</p>');
   const burnStr = (w, l) => (typeof w?.pp_per_hour === "number" && Number.isFinite(w.pp_per_hour)
     ? `${l}: ${w.pp_per_hour.toFixed(1)} % an hour` : `${l}: unknown${BURN_REASONS[w?.reason] ? ` (${BURN_REASONS[w.reason]})` : ""}`);
   let active = 0;
-  const items = measured.map(([label, row]) => {
+  const items = measured.map(([label, row, id]) => {
     const read = toDate(row.read_at), ageS = read ? Math.max(0, (Date.now() - read.getTime()) / 1000) : null;
     const known = !staleSnap && row.reading_state === "known" && ageS !== null && ageS <= staleAfter && validPct(row.remaining_pct);
     const burn = known || row.reading_state !== "known" ? row.burn : {"15m": {reason: "reading_stale"}, "1h": {reason: "reading_stale"}};
@@ -440,10 +458,12 @@ function renderPoolBurn(budget) {
           return `<li><strong>${escapeHtml(share)}</strong> ${escapeHtml(it.task || "unknown task")} <span class="muted">${escapeHtml([who, used].filter(Boolean).join(" · "))}</span></li>`;
         }).join("")}</ol>` : '<span class="limit-meta">No measured token use in the last hour.</span>')
       + (cons.unmeasured_tasks > 0 ? `<span class="limit-meta">${escapeHtml(`${cons.unmeasured_tasks} more task(s) report no usage yet and are not in the shares.`)}</span>` : "");
+    const sharedNote = id === "grok" && grokShared
+      ? '<span class="limit-meta">Unattributed burn is Grok bot and others (estimate).</span>' : "";
     return `<li class="limit-row${known ? "" : " is-unknown"}"><div class="limit-row-head"><span class="limit-name">${escapeHtml(label)}</span>`
       + `<span class="limit-kind">${escapeHtml(known ? `${pct(row.remaining_pct)} left` : "left unknown")}</span></div>`
       + `<div class="limit-facts"><span>${escapeHtml(burnStr(burn?.["15m"], "15 minutes"))}</span><span>${escapeHtml(burnStr(burn?.["1h"], "1 hour"))}</span><span>${escapeHtml(refill)}</span></div>`
-      + `${consHtml}<span class="limit-meta">${escapeHtml(ageS === null ? "never checked" : `checked ${plainAgo(ageS)}`)}</span></li>`;
+      + `${consHtml}${sharedNote}<span class="limit-meta">${escapeHtml(ageS === null ? "never checked" : `checked ${plainAgo(ageS)}`)}</span></li>`;
   });
   const meta = staleSnap ? "too old to show" : `${unit(measured.length, "account", "accounts")}${active ? ` · ${active} in use now` : ""}`;
   return fold("budget-pool-burn", "pool-burn", "Usage now", meta,

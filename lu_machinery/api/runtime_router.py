@@ -3188,6 +3188,7 @@ _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | AGY_LOGIN_CODES | {
 } | {
     "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found",
     "agy_cli_not_found", "grok_cli_not_found", "grok_not_logged_in", "grok_unbound", "reading_too_old",
+    account_logins.GROK_NOT_CHECKED,
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",

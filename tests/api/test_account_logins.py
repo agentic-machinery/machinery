@@ -176,7 +176,8 @@ def fleet(monkeypatch, tmp_path):
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
     monkeypatch.setenv("LU_PYTHON", sys.executable)
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
-    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", []), ("_told_ends", set())):
+    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", []),
+                        ("_told_ends", set()), ("_grok_checked_at", 0.0), ("_grok_cached", None)):
         monkeypatch.setattr(account_logins, name, empty)
     state.run = run
     state.shown = lambda: [(row["server"], row["account"], row["logged_in"], row.get("expires_at"), row["reason_code"])
@@ -224,6 +225,8 @@ def _restart_collector():
     account_logins._told_ends.clear()
     account_logins._unsent.clear()
     account_logins._snapshot = None
+    account_logins._grok_checked_at = 0.0
+    account_logins._grok_cached = None
 
 
 def test_rejected_seat_login_reaches_owner_and_inbox_only_on_the_selected_server(fleet, mail):
@@ -771,7 +774,8 @@ def test_an_old_reading_is_unknown(fleet, monkeypatch):
     fleet.servers["peer-w"] = [_login()]
     fleet.run()
     shown = account_logins.logins_snapshot()
-    assert {row["logged_in"] for row in shown["accounts"] + shown["servers"]} == {True}
+    assert {row["logged_in"] for row in shown["accounts"] + shown["servers"] if row["account"] != "Grok"} == {True}
+    assert next(row for row in shown["accounts"] if row["account"] == "Grok")["error"] == "not_checked"
     old = datetime.fromtimestamp(time.time() - account_logins._OLD_S - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setattr(account_logins, "_snapshot", {**account_logins._snapshot, "read_at": old, "servers_read_at": old})
     shown = account_logins.logins_snapshot()
@@ -808,11 +812,53 @@ def test_a_stored_answer_that_nobody_renews_becomes_unknown(fleet):
         assert response.headers["etag"] == snapshot_store.compute_etag(response.body)
         return [{(row["logged_in"], row["reason_code"]) for row in data[kind]} for kind in ("accounts", "servers")]
 
-    good, old = {(True, None)}, {(None, "reading_too_old")}
-    assert served(account_logins._OLD_S - 1) == [good, good]
+    good, good_with_grok, old = {(True, None)}, {(True, None), (None, "not_checked")}, {(None, "reading_too_old")}
+    assert served(account_logins._OLD_S - 1) == [good_with_grok, good]
     assert served(account_logins._OLD_S + 1) == [old, old]
-    assert served(60, servers_read_at=stamp(read - account_logins._OLD_S)) == [good, old]
+    assert served(60, servers_read_at=stamp(read - account_logins._OLD_S)) == [good_with_grok, old]
     assert served(account_logins._OLD_S + 1, servers_read_at=None) == [old, old]  # stored by an older Monitor
+
+
+def test_grok_sign_in_skips_cli_while_closed_and_asks_at_most_hourly_when_open(fleet, monkeypatch, tmp_path):
+    """Defect class (#3980): _grok_logins calls `grok models` while closed or more than once an hour when open."""
+    from lu_machinery.api import state_router, subscription_usage, subscriptions
+
+    cache = tmp_path / "codexbar.json"
+    monkeypatch.setenv(subscriptions.CACHE_ENV, str(cache))
+    monkeypatch.setattr(subscription_usage, "get_provider_usage_data", lambda *_a, **_k: None)
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: False)
+    # Closed without a usage reading: no CLI call, no alarm, served as not_checked (non-problem).
+    assert fleet.run() == 0 and fleet.asked.count("Grok") == 0
+    pub = runtime_router._public_logins({"state": "ok", **account_logins._snapshot}, {})
+    grok = next(row for row in pub["accounts"] if row["account"] == "Grok")
+    assert (grok["logged_in"], grok["reason_code"]) == (None, "not_checked")
+    pace_si = state_router._pace_sign_in("Grok bot", grok, "ok", datetime.now(UTC))
+    assert (pace_si["status"], pace_si["problem"], pace_si["reason"]) == ("not_checked", False, "not_checked")
+    # Closed with a fresh usage cache reading: reports signed in without running `grok models`.
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache.write_text(json.dumps({"written_at": now_iso, "pools": {"Grok+Cursor": {
+        "read_at": now_iso, "usage": {"usage": {"primary": {"usedPercent": 20.0, "resetsAt": now_iso, "windowMinutes": 10080}}}}}}))
+    assert fleet.run() == 0 and fleet.asked.count("Grok") == 0
+    assert next(r for r in account_logins._snapshot["accounts"] if r["account"] == "Grok")["logged_in"] is True
+    # Open: asks `grok models` once, then caches for a full hour across 10-minute refreshes (even on error).
+    mono = [1000.0]
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: True)
+    monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: fleet.now, monotonic=lambda: mono[0]))
+    fleet.native["Grok"] = {"logged_in": None, "error": "probe_failed"}
+    for _ in range(5):
+        fleet.run()
+        mono[0] += 600.0
+    assert fleet.asked.count("Grok") == 1
+    mono[0] = 1000.0 + account_logins.GROK_TTL_S
+    fleet.native["Grok"] = {"logged_in": False}
+    fleet.run()
+    assert fleet.asked.count("Grok") == 2
+    from lu_machinery.api import orient_steering
+    _, brief_items = orient_steering._brief_sign_ins(
+        SimpleNamespace(account_logins=account_logins, sanitize=SimpleNamespace(opaque_host_id=lambda _s: True)), datetime.now(UTC))
+    assert any("Grok" in item["title"] for item in brief_items)
+    monkeypatch.setattr(account_logins, "grok_is_open", lambda: False)
+    assert not any(row["account"] == "Grok" for row in account_logins.needed_sign_ins()[1])
 
 
 def test_a_stale_pace_copy_names_no_sign_in_state():

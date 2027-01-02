@@ -390,3 +390,34 @@ def test_the_command_line_checks_the_commit_it_starts_from(sandbox, grok5_open):
     run_git(sandbox.repo, "worktree", "add", "-q", "-b", "grok/borrowed", str(tree), base)
     for mode in (("--mode", "read-only"), ("--mode", "workspace-write", "--owned-path", "scripts/audit")):
         assert "grok_borrowed_tree_refused" in sandbox.cli(*order, *mode, "--cwd", str(tree), expected=2).stderr
+
+
+@pytest.mark.usefixtures("grok5_open")
+def test_every_monitor_list_shows_an_open_grok5_run_with_model_and_effort(tmp_path):
+    """Defect class (#3980): an open Grok 5 run loses its canonical model, effort or shared account label on a page."""
+    from lu_machinery.api import ai_accounts, delegate_router, fleet_workers_collect, model_stats_rows, pool_burn_attribution, state_router
+
+    rec = {
+        "task_id": "grok5-run-1", "run_nonce": "a" * 32, "schema_version": 2,
+        "agent": "grok", "model": "made-up-selector", "resolved_model": "made-up-report",
+        "resolved_model_known": True, "observed_model": "made-up-report",
+        "effort": "medium", "mode": "workspace-write", "status": "done", "repo": "machinery",
+        "started_at": (NOW - timedelta(minutes=20)).isoformat(), "finished_at": (NOW - timedelta(minutes=5)).isoformat(),
+        "usage": {"input_tokens": 30000, "cached_input_tokens": 10000, "output_tokens": 4000},
+        "admission": {"admitted": True, "meter": "grok+cursor"},
+        "allowance": {"pool": "grok"},
+    }
+    adv = {**rec, "task_id": "grok5-adv-1", "effort": "high", "mode": "read-only", "research_role": "advisory"}
+    for item, effort in ((rec, "medium"), (adv, "high")):
+        rd = runtime_router._routing_decision(item, now=NOW)
+        assert (rd["model"], rd["effort"], rd["pool"]) == (GROK5, effort, "grok+cursor")
+        ms = model_stats_rows.summary_row(tmp_path / f"{item['task_id']}.json", item, source_mtime_ns=1)
+        assert (ms["model"], ms["effort"], ms["allowance"]["pool"]) == (GROK5, effort, "grok")
+    panel = delegate_router._panel_task(rec, lambda: {})
+    work = fleet_workers_collect._work_rows(tasks_dir=tmp_path)(rec, review=False, ended=True)
+    assert (panel["model"], panel["observed_model"], work["model"], work["observed_model"]) == (GROK5,) * 4
+    [burn_row] = pool_burn_attribution.task_rows(
+        [rec], {}, lambda a, r: state_router._in_flight_pool_key(a, r, None), now=NOW)
+    assert (burn_row["pool"], burn_row["model"], burn_row["last_hour_tokens"]) == ("grok", GROK5, 34000)
+    limit = ai_accounts._weekly_limit("Grok bot", "grok", {}, None, NOW)
+    assert limit["account"] == "Grok bot & agents"
