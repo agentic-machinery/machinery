@@ -768,11 +768,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "8640cf7f0d0116eec5bc28feaf76e1e70769ffd900775c0ba583c1b91735f6d3:1",
     ),
     (
-        _mp("orchestration/red_ci_known_failures.py"),
-        "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
-        "6fc1251070848cb64ab73fce1f4d6fbe71bda1e8ace49bd1d5c2d933895f9f64:1",
-    ),
-    (
         _mp("orchestration/run_scheduled_backup.sh"),
         "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
         "118d177d0ada209f9a9ddcfa00ebb99bfd900c07c176472d151ddc55615c246b:1 18fccc03f78bdd2232d842266ac496c5f8d25cf5b6427a8a2047bcaba19bb394:1 38cc41a12e748996c6eaa46fbf21404aa86957e9f05a3187d0a7b8bae6b7054a:1 7bf902c111b2ba180154459ba20e3e48d4ba892fb4f4cfc837af6bed6bac932d:1",

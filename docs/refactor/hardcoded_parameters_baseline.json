@@ -1819,9 +1819,6 @@
   "lu_machinery/orchestration/reaper_lifecycle.py": {
    "interval_timeout": 1
   },
-  "lu_machinery/orchestration/red_ci_known_failures.py": {
-   "limit": 2
-  },
   "lu_machinery/orchestration/release_pause.py": {
    "interval_timeout": 3,
    "limit": 9,

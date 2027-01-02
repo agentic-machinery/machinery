@@ -4434,8 +4434,6 @@ lu_machinery/orchestration/product_policy.py	198	model_id	model	claude-opus-5-5	
 lu_machinery/orchestration/product_policy.py	442	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/prompt_contracts.py	374	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/reaper_lifecycle.py	24	interval_timeout	DEFAULT_GIT_TIMEOUT_SECONDS	30.0	value		medium:split
-lu_machinery/orchestration/red_ci_known_failures.py	104	limit	max_depth	512	value		medium:split
-lu_machinery/orchestration/red_ci_known_failures.py	119	limit	max_depth	512	value		medium:split
 lu_machinery/orchestration/release_pause.py	64	recipient_channel	DEFAULT_CHANNEL	cto	value	coordinator_reporting.yaml:areas.owner; health_round.yaml:owner_sign_in_seats.main	high:shadow
 lu_machinery/orchestration/release_pause.py	68	interval_timeout	DEFAULT_SETTLE_SECONDS	900	value		low:pinned
 lu_machinery/orchestration/release_pause.py	101	limit	_MAX_RECORD_BYTES	2 * 1024 * 1024	value		low:pinned
