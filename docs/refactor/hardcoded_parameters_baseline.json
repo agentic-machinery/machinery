@@ -712,8 +712,7 @@
    "threshold": 1
   },
   "lu_machinery/ci/ci_timings.py": {
-   "interval_timeout": 2,
-   "limit": 7,
+   "interval_timeout": 1,
    "path": 1
   },
   "lu_machinery/ci/comment_issue_task_quality.py": {

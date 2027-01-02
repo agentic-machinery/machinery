@@ -893,21 +893,6 @@
       "message": "Returning Any from function declared to return \"None | int\""
     },
     {
-      "path": "lu_machinery/ci/ci_timings.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"dict[str, Any] | list[Any]\""
-    },
-    {
-      "path": "lu_machinery/ci/ci_timings.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"str\""
-    },
-    {
-      "path": "lu_machinery/ci/ci_timings.py",
-      "code": "return-value",
-      "message": "Incompatible return value type (got \"tuple[list[Mapping[Any, Any]], str]\", expected \"tuple[list[dict[str, Any]], str]\")"
-    },
-    {
       "path": "lu_machinery/ci/comment_issue_task_quality.py",
       "code": "index",
       "message": "Value of type \"Any | object\" is not indexable"
