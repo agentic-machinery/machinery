@@ -12,8 +12,3 @@ Blocker reports do not require a complete ledger, delta comparison, exact body
 format, receipt file, generation, custody inventory, or baseline publication.
 Existing private reports and receipts remain historical evidence. Do not erase
 or rewrite them.
-
-The existing inbox checkpoint still reports aged `needs_finalize` tasks through
-Fleet Comms. `LU_NEEDS_FINALIZE_MAX_AGE_MINUTES` defaults to 30 positive finite
-minutes, measured from `finished_at`. Unknown age or configuration requires
-attention. Alert deduplication and private diagnostic handling are unchanged.

@@ -217,7 +217,6 @@ tests/ai_agent_bridge/test_ask_pool.py
 tests/ai_agent_bridge/test_ask_pr_lightweight_route.py
 tests/ai_agent_bridge/test_bridge_state_roots.py
 tests/ai_agent_bridge/test_channels_discuss_idempotency.py
-tests/ai_agent_bridge/test_fleet_comms_bottleneck_alerts.py
 tests/ai_agent_bridge/test_fleet_comms_migration.py
 tests/ai_agent_bridge/test_fleet_comms_rollout_acceptance.py
 tests/ai_agent_bridge/test_fleet_taxonomy_slot_addressing.py
