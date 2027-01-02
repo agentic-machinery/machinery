@@ -29,7 +29,7 @@ import re
 import sqlite3
 import stat
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -830,6 +830,20 @@ _ROUTING_CLAUDE_ACCOUNT_SOURCES = {
 }
 
 
+type _RoutingLabelReader = Callable[[object], str | None]
+
+
+def _routing_label_reader(read: _RoutingLabelReader) -> _RoutingLabelReader:
+    """Reuse short label resolutions within one scan, even for unknown labels."""
+    cached = functools.lru_cache(maxsize=128)(read)
+
+    def resolve(value: object) -> str | None:
+        # Malformed records may contain unhashable or arbitrarily long values.
+        return cached(value) if isinstance(value, str) and len(value) <= 100 else read(value)
+
+    return resolve
+
+
 class _RoutingMalformed(ValueError):
     """A task record in the window whose identity or start time cannot be read."""
 
@@ -907,7 +921,19 @@ def _routing_load_passed(record: Mapping[str, Any], *, write: bool = False) -> s
     return None
 
 
-def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | None:
+def _routing_codex_chooser(account: object) -> str | None:
+    # Dispatch resolves an omitted account before recording it. The default
+    # label cannot distinguish an explicit choice from no choice.
+    try:
+        label = resolve_codex_account_label(account)
+    except CodexAccountRefused:
+        return None
+    return "not_recorded" if label == DEFAULT_CODEX_ACCOUNT else "helper"
+
+
+def _routing_account_by(
+    record: Mapping[str, Any], pool: str | None, codex_chooser: _RoutingLabelReader,
+) -> str | None:
     """Who chose the account: the dispatch's explicit account (the account helper), the pace choice, a default,
     or the only account."""
     agent = record.get("agent")
@@ -922,13 +948,7 @@ def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | No
         source = record.get("claude_account_source")
         return _ROUTING_CLAUDE_ACCOUNT_SOURCES.get(source) if isinstance(source, str) else None
     if agent == "codex":
-        # Dispatch resolves an omitted account to the default before it records its options, so
-        # the default label cannot tell an explicit choice from no choice: that is "not recorded".
-        try:
-            label = resolve_codex_account_label(record.get("codex_account"))
-        except CodexAccountRefused:
-            return None
-        return "not_recorded" if label == DEFAULT_CODEX_ACCOUNT else "helper"
+        return codex_chooser(record.get("codex_account"))
     if agent == "agy" and record.get("agy_account") is not None:
         # A labelled AGY run without a choice record was pinned on the command line.
         return "helper"
@@ -940,15 +960,17 @@ def _routing_same_model(left: str, right: str) -> bool:
     return (canonical_model_id(left) or left.casefold()) == (canonical_model_id(right) or right.casefold())
 
 
-def _routing_substitution(record: Mapping[str, Any], model: str | None) -> str | None:
+def _routing_substitution(
+    record: Mapping[str, Any], model: str | None, read_model: _RoutingLabelReader,
+) -> str | None:
     """Plain text when the record shows the run used another model than the one asked for."""
     substitution = record.get("substitution")
     if isinstance(substitution, Mapping) and substitution.get("substituted") is True:
-        actual = panel_values.model(substitution.get("actual_model"))
-        requested = panel_values.model(substitution.get("requested_model")) or model
+        actual = read_model(substitution.get("actual_model"))
+        requested = read_model(substitution.get("requested_model")) or model
         if actual and requested and not _routing_same_model(requested, actual):
             return f"asked for {requested}; the runtime ran {actual}"
-    observed = panel_values.model(recorded_model_accounting_fields(record).get("observed_model"))
+    observed = read_model(recorded_model_accounting_fields(record).get("observed_model"))
     if observed and model and not _routing_same_model(model, observed):
         return f"asked for {model}; the provider reported {observed}"
     return None
@@ -1004,7 +1026,7 @@ def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str |
     return {"state": "unknown", "reason": "started although its admission record did not admit it"}
 
 
-def _routing_pool(record: Mapping[str, Any], refusal: str | None, cli_record: bool) -> str | None:
+def _routing_pool(record: Mapping[str, Any], model: str | None, refusal: str | None, cli_record: bool) -> str | None:
     if refusal == _ROUTING_REFUSAL_UNKNOWN:
         return None  # the record contradicts itself: which pool it meant is unknown
     snapshot = record.get("admission")
@@ -1017,7 +1039,6 @@ def _routing_pool(record: Mapping[str, Any], refusal: str | None, cli_record: bo
     agent = record.get("agent")
     if not isinstance(agent, str):
         return None  # no agent, no meter; the row and its outcome stay readable
-    model = panel_values.model(record.get("model"))  # the catalog id, so admission's meter reads its canonical name
     # Admission splits these agents' meters by model or account (``gemini`` is AGY's older route name) and
     # defaults a missing one: here the pool is unknown instead.
     split = {"agy": model, "gemini": model, "claude": record.get("claude_account"), "codex": record.get("codex_account")}
@@ -1123,7 +1144,8 @@ def _routing_work_description(
 
 def _routing_decision(
     record: Mapping[str, Any], *, now: datetime, repos: Mapping[str, Any] | None = None,
-    monitor: MonitorProjects | None = None,
+    monitor: MonitorProjects | None = None, read_model: _RoutingLabelReader = panel_values.model,
+    codex_chooser: _RoutingLabelReader = _routing_codex_chooser,
 ) -> dict[str, Any] | None:
     """One allowlisted row, or None outside the window; raises ``_RoutingMalformed`` for an unreadable record.
 
@@ -1146,8 +1168,8 @@ def _routing_decision(
         raise _RoutingMalformed("mode unreadable")  # the kind of work, and so its admission, is unknown
     review = review_typed(dict(record))
     write = mode in dispatch_admission.WRITE_CAPABLE_MODES
-    model = panel_values.model(record.get("model"))
-    pool = _routing_pool(record, refusal, cli_record)
+    model = read_model(record.get("model"))
+    pool = _routing_pool(record, model, refusal, cli_record)
     status, live = _routing_status(record, now=now)
     raw_risk = record.get("review_risk")
     kind = "review" if review else "write" if write else "read_only"
@@ -1168,18 +1190,18 @@ def _routing_decision(
         "role": role,
         "profile": profile,
         "risk": risk,
-        "author_model": panel_values.model(record.get("review_author_model")) if review else None,
+        "author_model": read_model(record.get("review_author_model")) if review else None,
         "model": model,
         "effort": panel_values.choice(record.get("effort"), VALID_CODEX_EFFORTS),
         "pool": pool,
         "pool_label": _ROUTING_POOL_LABELS.get(pool or ""),
         # The dispatch caller names the model; a review record does not prove the resolver picked it.
         "model_by": "not_recorded" if review else "brief",
-        "account_by": _routing_account_by(record, pool),
+        "account_by": _routing_account_by(record, pool, codex_chooser),
         "admission": _routing_admission(record, write=write, refusal=refusal),
         "status": status,
         "live": live,
-        "substitution": _routing_substitution(record, model),
+        "substitution": _routing_substitution(record, model, read_model),
         "parent_task_id": panel_values.task_reference(record.get("parent_task_id")),
     }
 
@@ -1260,6 +1282,8 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
         monitor: MonitorProjects | None = monitor_projects()
     except Exception:
         monitor = None
+    read_model = _routing_label_reader(panel_values.model_reader())
+    codex_chooser = _routing_label_reader(_routing_codex_chooser)
     rows: list[dict[str, Any]] = []
     for path in candidates:
         try:
@@ -1272,7 +1296,9 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
             record = read_monitor_task(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
             if record is None:
                 continue  # a foreign file in the store, not a task record
-            row = _routing_decision(record, now=now, repos=repos, monitor=monitor)
+            row = _routing_decision(
+                record, now=now, repos=repos, monitor=monitor, read_model=read_model, codex_chooser=codex_chooser,
+            )
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             unreadable += 1
             continue

@@ -16,8 +16,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import lu_machinery.api.runtime_router as runtime_router
+from lu_machinery.agent_runtime import codex_accounts
+from lu_machinery.api import panel_values, snapshot_collector
 from lu_machinery.api.main import app
 from lu_machinery.api.state_helpers import cache_invalidate
+from lu_machinery.common.task_store_paths import CollectorTaskBatch
 
 _NOW = datetime.now(UTC)
 
@@ -76,6 +79,82 @@ def test_window_boundary_keeps_the_last_day_and_never_leaks_older_starts(tmp_pat
     assert result["counts"]["brief"]["total"] == 1
     assert result["counts"]["resolver"]["total"] == 0
     assert result["unreadable"] == 1
+
+
+def test_warm_sweep_reuses_catalog_resolution_and_sees_catalog_changes(tmp_path, monkeypatch):
+    """Unchanged collector records with a shared model need one catalog read and alias resolution per sweep."""
+    ctx = _ctx(tmp_path / "batch_state")
+    tasks = tmp_path / "batch_state" / "tasks"
+    index = snapshot_collector._SnapshotTaskIndex(tasks)
+    for name in ("third", "first", "second"):
+        _write_record(tasks, name, _write_task(name, started=_NOW, model="fixture-alias"))
+
+    loads = 0
+    resolutions = 0
+    canonical = panel_values.canonical_model_id
+    model = "gpt-6.2-sol"
+
+    def read_catalog():
+        nonlocal loads
+        loads += 1
+        return {"models": {model: {"aliases": ["fixture-alias"]}}}
+
+    def resolve_model(value, catalog):
+        nonlocal resolutions
+        resolutions += 1
+        return canonical(value, catalog)
+
+    monkeypatch.setattr(panel_values, "load_model_catalog", read_catalog)
+    monkeypatch.setattr(panel_values, "canonical_model_id", resolve_model)
+    with CollectorTaskBatch(index).use():
+        assert runtime_router.routing_decisions(ctx)["total"] == 3
+
+    loads = resolutions = 0
+    model = "gemini-4-neon"
+    with CollectorTaskBatch(index).use():
+        rows = runtime_router.routing_decisions(ctx)["decisions"]
+    assert [(row["task_id"], row["model"]) for row in rows] == [
+        ("first", model), ("second", model), ("third", model),
+    ]
+    assert (loads, resolutions) == (1, 1)
+
+
+def test_warm_sweep_reuses_codex_account_lookup_and_sees_replacements(tmp_path, monkeypatch):
+    """A repeated Codex alias needs one defaults lookup per sweep, with no labels reused across sweeps."""
+    ctx = _ctx(tmp_path / "batch_state")
+    tasks = tmp_path / "batch_state" / "tasks"
+    index = snapshot_collector._SnapshotTaskIndex(tasks)
+    for name in ("first", "second", "third"):
+        _write_record(tasks, name, _write_task(name, started=_NOW, codex_account="legacy-a"))
+
+    loads = 0
+    alias_target = "sub"
+
+    def read_defaults(*, env=None):
+        nonlocal loads
+        loads += 1
+        return {"accounts": {"codex": {"aliases": {"legacy-a": alias_target}, "bound_accounts": ["b-sub"]}}}
+
+    monkeypatch.setattr(codex_accounts, "load_agent_defaults", read_defaults)
+    with CollectorTaskBatch(index).use():
+        assert [row["account_by"] for row in runtime_router.routing_decisions(ctx)["decisions"]] == ["not_recorded"] * 3
+
+    target = tasks / "third.json"
+    before = target.stat()
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(target.read_text(encoding="utf-8").replace("legacy-a", "legacy-b"), encoding="utf-8")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert replacement.stat().st_size == before.st_size
+    replacement.replace(target)
+
+    alias_target = "b-sub"
+    loads = 0
+    with CollectorTaskBatch(index).use():
+        rows = runtime_router.routing_decisions(ctx)["decisions"]
+    assert [(row["task_id"], row["account_by"]) for row in rows] == [
+        ("first", "helper"), ("second", "helper"), ("third", None),
+    ]
+    assert loads == 2  # one per alias, including a refused label
 
 
 def test_refused_start_shows_requested_id_and_plain_reason_not_the_raw_clause(tmp_path):

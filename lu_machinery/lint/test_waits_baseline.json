@@ -65,13 +65,6 @@
       "occurrence": 0
     },
     {
-      "path": "tests/api/test_delegate_api.py",
-      "kind": "sleep",
-      "scope": "test_periodic_snapshot_refreshes_only_while_read.scenario",
-      "fingerprint": "e6ba0cb800a0c9101b990df69ca70cb409e0522ac2bd809906eb75c76709b73c",
-      "occurrence": 0
-    },
-    {
       "path": "tests/api/test_fleet_workers_unmocked.py",
       "kind": "timer-poll",
       "scope": "_snapshot_client",
@@ -79,24 +72,10 @@
       "occurrence": 0
     },
     {
-      "path": "tests/api/test_github_graphql_budget.py",
-      "kind": "sleep",
-      "scope": "test_ttl_cache_and_single_flight",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
       "path": "tests/api/test_model_stats.py",
       "kind": "sleep",
       "scope": "test_per_model_figures_survive_settlement_backfill_and_retention",
       "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_orient_ctx_isolation.py",
-      "kind": "timer-poll",
-      "scope": "test_orient_warmer_skips_sections_without_recent_reads.until",
-      "fingerprint": "8266f0295d2dc07dcb7d645ab37da68a38b87e0ab05c4b54b2cc15c29723575f",
       "occurrence": 0
     },
     {

@@ -511,40 +511,52 @@ def test_orient_warmer_skips_sections_without_recent_reads(monkeypatch, tmp_path
     ctx = fixture_context(tmp_path)
     product = _product(lambda context: {"summary": {}})
     warmer: list[list[str]] = []
+    updated: asyncio.Condition | None = None
 
     async def collect(context, layout, selected, **_options):
-        if asyncio.current_task().get_name() == "warmer":
-            warmer.append(list(selected))
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == "warmer":
+            if updated is not None:
+                async with updated:
+                    warmer.append(list(selected))
+                    updated.notify_all()
+            else:
+                warmer.append(list(selected))
         return [({}, {"generated_at": "2026-01-01T00:00:00Z"}) for _ in selected]
 
     monkeypatch.setattr(api_main, "_collect_orient_sections", collect)
     monkeypatch.setattr(api_main, "ORIENT_REFRESH_INTERVAL_S", 0.01)
     client = _local_client(api_main.create_app(ctx, product=product))
 
-    async def until(predicate):
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while not predicate():
-            assert asyncio.get_running_loop().time() < deadline, f"warmer selections: {warmer}"
-            await asyncio.sleep(0.01)
-
     assert client.get("/api/orient?sections=runtime").status_code == 200
 
     async def scenario():
+        nonlocal updated
+        updated = asyncio.Condition()
+
+        async def wait_for(predicate):
+            assert updated is not None
+            async with updated:
+                try:
+                    await asyncio.wait_for(updated.wait_for(predicate), timeout=5.0)
+                except TimeoutError as exc:
+                    raise AssertionError(f"warmer selections: {warmer}") from exc
+
         task = asyncio.create_task(api_main.refresh_orient_periodically(ctx, product), name="warmer")
         try:
-            await until(lambda: len(warmer) >= 3)
+            await wait_for(lambda: len(warmer) >= 3)
             assert sorted(warmer[0]) == ["pipeline", "runtime"]  # startup product warm + the read section
             assert warmer[1] == ["runtime"]  # product scans are not re-warmed unread
 
             now[0] += state_helpers.DEMAND_WINDOW_S  # nobody orients for a whole window
-            await until(lambda: warmer[-1] == [])
+            await wait_for(lambda: warmer[-1] == [])
             unread = len(warmer)
-            await until(lambda: len(warmer) >= unread + 3)
+            await wait_for(lambda: len(warmer) >= unread + 3)
             assert all(selected == [] for selected in warmer[unread:]), "an unread section was refreshed"
 
             response = await asyncio.to_thread(client.get, "/api/orient?sections=runtime")
             assert response.status_code == 200
-            await until(lambda: warmer[-1] == ["runtime"])  # a new read resumes warming
+            await wait_for(lambda: warmer[-1] == ["runtime"])  # a new read resumes warming
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):

@@ -794,14 +794,14 @@ def _recommend_agent(
             f"lanes resetting soon (within {reset_imminent_hours}h): {', '.join(imminent)} — defer large batches on these if possible"
         )
 
-    def select_agent(status_map, burn_map):
+    def select_agent(status_map: dict[str, str], burn_map: dict[str, float | None]) -> dict[str, Any]:
         # Share the picker's ordering; neither provider burn percentages nor a
         # separate Claude pool establish comparable code-worker headroom.
-        sub_rows = []
-        api_rows = []
+        sub_rows: list[dict[str, Any]] = []
+        api_rows: list[dict[str, Any]] = []
         for lane, status in status_map.items():
             facts = owner_facts(lane)
-            row = {
+            row: dict[str, Any] = {
                 "lane": lane,
                 "status": credit_lane.CREDIT_BALANCE_PRESENT if lane in credit_lanes else status,
                 "remaining_pct": facts.plan_remaining_pct,
@@ -884,7 +884,7 @@ def _recommend_agent(
     unhealthy_candidates = [lane for lane in status_by_agent if health_of(lane) == credit_lane.UNHEALTHY]
     unknown_candidates = [lane for lane in candidate_lanes if health_of(lane) == credit_lane.UNKNOWN]
 
-    def select_among(predicate) -> dict[str, Any]:
+    def select_among(predicate: Callable[[str], bool]) -> dict[str, Any]:
         return select_agent(
             {k: v for k, v in status_by_agent.items() if not avoid_by_lane[k] and predicate(k)},
             {k: v for k, v in burn_by_agent.items() if not avoid_by_lane[k] and predicate(k)},
@@ -970,8 +970,9 @@ def _status_from_weekly_used(
     """
     if weekly_used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT:
         return "near_cap"
+    base_status = "cool" if weekly_used < 50.0 else "warm"
     record = dict(info or {})
-    record["status"] = "cool" if weekly_used < 50.0 else "warm"
+    record["status"] = base_status
     record.setdefault("remaining_pct", 100.0 - weekly_used)
     decision = credit_lane.pace_deficit_state(
         lane,
@@ -983,7 +984,8 @@ def _status_from_weekly_used(
     )
     if decision["uncovered"] is True:
         return "hot"
-    return decision["status"]
+    resolved_status = decision.get("status")
+    return resolved_status if isinstance(resolved_status, str) else base_status
 
 
 # The default Claude lane reads account a. Named-account routing binds its own pool.
@@ -1272,10 +1274,8 @@ def _overlay_notebook_lane_usage(
         }
         sourced = True
         if lane == "claude":
-            agent_config = budgets.get("claude") if isinstance(budgets.get("claude"), dict) else {}
-            interactive_config = (
-                agent_config.get("interactive") if isinstance(agent_config.get("interactive"), dict) else {}
-            )
+            agent_config = panel_values.mapping(budgets.get("claude"))
+            interactive_config = panel_values.mapping(agent_config.get("interactive"))
             promo_through = _parse_iso_date(interactive_config.get("promo_through"))
             promo_active = bool(promo_through and current_time.date() <= promo_through)
             claude_cap = float(
@@ -1292,7 +1292,7 @@ def _overlay_notebook_lane_usage(
             agents[lane]["remaining_pct"] = 100.0 - weekly_used
             agents[lane]["resets_at"] = resets_at
         else:
-            agent_config = budgets.get(lane) if isinstance(budgets.get(lane), dict) else {}
+            agent_config = panel_values.mapping(budgets.get(lane))
             cap = float(agent_config.get("weekly_cap_usd") or 0.0) if agent_config else 0.0
             agents[lane]["burn_pct_7d"] = weekly_used
             agents[lane]["status"] = cb_status
@@ -1373,8 +1373,14 @@ def _lane_health_record(health: LaneHealthScan | Mapping[str, Any] | None, lane:
 
 def _health_rank(item: Mapping[str, Any]) -> int:
     """Ranked-view order: established healthy first, unknown next, unhealthy last."""
-    health = item.get("health") if isinstance(item.get("health"), Mapping) else {}
-    return {True: 0, False: 2}.get(health.get("healthy"), 1)
+    raw_health = item.get("health")
+    health = raw_health if isinstance(raw_health, Mapping) else {}
+    healthy = health.get("healthy")
+    if healthy is True:
+        return 0
+    if healthy is False:
+        return 2
+    return 1
 
 
 def _build_api_accounts_payload(
@@ -1408,7 +1414,7 @@ def _ranked_api_entries(
 ) -> list[dict[str, Any]]:
     ranked_apis: list[dict[str, Any]] = []
     for lane in API_LANES:
-        account = api_accounts.get(lane) if isinstance(api_accounts.get(lane), dict) else {}
+        account = panel_values.mapping(api_accounts.get(lane))
         remaining_usd = _api_account_remaining_usd(lane, account)
         ranked_apis.append(
             {
@@ -1635,9 +1641,9 @@ def _compute_dispatch_routing_budget(
 
     missing_cost_records = 0
 
-    claude_config = budgets.get("claude") if isinstance(budgets.get("claude"), dict) else {}
-    interactive_config = claude_config.get("interactive") if isinstance(claude_config.get("interactive"), dict) else {}
-    agentic_config = claude_config.get("agentic_pool") if isinstance(claude_config.get("agentic_pool"), dict) else {}
+    claude_config = panel_values.mapping(budgets.get("claude"))
+    interactive_config = panel_values.mapping(claude_config.get("interactive"))
+    agentic_config = panel_values.mapping(claude_config.get("agentic_pool"))
     promo_through = _parse_iso_date(interactive_config.get("promo_through"))
     promo_active = bool(promo_through and today <= promo_through)
     claude_cap = float(interactive_config.get("promo_weekly_cap_usd" if promo_active else "weekly_cap_usd") or 0.0)
