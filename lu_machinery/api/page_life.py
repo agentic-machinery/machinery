@@ -5343,7 +5343,7 @@ def _add_kubedojo(
                 raw if valid else None, receipt, cov_row, page_sha=page_sha,
             )
             sweep_entry = sweep_by_path.get(rel) if sweep_status == "ok" else None
-            checked = local_review_ok or (sweep_entry is not None)
+            checked = local_review_ok or bool(sweep_entry and sweep_entry["read_at"])
             lab_proven = (
                 checks["lab_execution"] == "done"
                 or (local_review_ok and receipt.get("independent_statuses", {}).get("lab_execution") == "pass")
@@ -5363,7 +5363,7 @@ def _add_kubedojo(
                 segment = "dangerous_open"
             elif ready and not any_sweep_open:
                 segment = "ready"
-            elif checked or lab_proven or stale_review:
+            elif checked or lab_proven or stale_review or any_sweep_open:
                 segment = "needs_work"
             else:
                 segment = "not_checked"

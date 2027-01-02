@@ -4207,6 +4207,118 @@ def test_kubedojo_sweep_state_reports_dangerous_findings_and_distinguishes_not_c
     assert "1 other finding not judged yet" in dash["row_states"][cka_row["row_state"]]["missing_words"]
 
 
+def test_kubedojo_unread_sweep_entry_keeps_not_checked_yet_with_needs_work_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a sweep entry with read_at null is counted as checked or loses 'Not checked yet' / 'needs_work'."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    repo_spec = telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY]
+    kd = tmp_path / repo_spec.local_name
+    docs = kd / "src/content/docs"
+    lessons = (
+        ("k8s/cka/part1/module-1.1-unread.md", "CKA Unread"),
+        ("k8s/cka/part1/module-1.2-read.md", "CKA Read"),
+        ("k8s/cka/part1/module-1.3-danger.md", "CKA Danger"),
+        ("linux/foundations/module-2.1-absent.md", "Linux Absent"),
+    )
+    for rel, title in lessons:
+        p = docs / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"---\ntitle: {title}\n---\nBody.\n", encoding="utf-8")
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+
+    zero = {"P1": 0, "P2": 0, "P3": 0}
+    _write_json(kd / "docs/content-upgrade/sweep-state.json", {
+        "schema": "kubedojo.sweep.v1",
+        "updated_at": "2026-12-30T10:00:00Z",
+        "pages": [
+            {
+                "path": "k8s/cka/part1/module-1.1-unread.md",
+                "read_at": None,
+                "read_by": [],
+                "findings": {
+                    "not_judged": {"P1": 0, "P2": 1, "P3": 0},
+                    "open": dict(zero),
+                    "repaired": dict(zero),
+                    "refuted": dict(zero),
+                },
+            },
+            {
+                "path": "k8s/cka/part1/module-1.2-read.md",
+                "read_at": "2026-12-29T10:37:00Z",
+                "read_by": ["Anthropic"],
+                "findings": {
+                    "not_judged": dict(zero),
+                    "open": dict(zero),
+                    "repaired": {"P1": 1, "P2": 0, "P3": 0},
+                    "refuted": dict(zero),
+                },
+            },
+            {
+                "path": "k8s/cka/part1/module-1.3-danger.md",
+                "read_at": None,
+                "read_by": [],
+                "findings": {
+                    "not_judged": dict(zero),
+                    "open": {"P1": 1, "P2": 0, "P3": 0},
+                    "repaired": dict(zero),
+                    "refuted": dict(zero),
+                },
+            },
+        ],
+    })
+
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=root)
+    by_title = {p["title"]: p for p in snap["pages"].values() if p["kind"] == "kubedojo-en"}
+    kd_summary = snap["kubedojo"]
+    tracks = {tr["id"]: tr for tr in kd_summary["tracks"]}
+
+    # AC-01: unread entry with one not_judged point -> segment needs_work, checked False, "Not checked yet" preserved.
+    unread = by_title["CKA Unread"]
+    assert unread["checked"] is False
+    assert unread["segment"] == "needs_work"
+    assert unread["missing_words"] == ["1 other finding not judged yet", "Not checked yet"]
+
+    # AC-02: entry with read_at behaves as today (checked True, needs_work, without "Not checked yet").
+    read = by_title["CKA Read"]
+    assert read["checked"] is True
+    assert read["segment"] == "needs_work"
+    assert "Not checked yet" not in read["missing_words"]
+    assert "Structure" in read["missing_words"]
+
+    # dangerous_open stays dangerous_open; unread still keeps checked False and "Not checked yet".
+    danger = by_title["CKA Danger"]
+    assert danger["checked"] is False
+    assert danger["segment"] == "dangerous_open"
+    assert "Not checked yet" in danger["missing_words"]
+
+    # AC-02: page without a sweep entry behaves as today (checked False, not_checked, "Not checked yet").
+    absent = by_title["Linux Absent"]
+    assert absent["checked"] is False
+    assert absent["segment"] == "not_checked"
+    assert "Not checked yet" in absent["missing_words"]
+
+    # Totals and track counts only count the lesson with read_at as checked, while segments keep unread in needs_work.
+    assert kd_summary["totals"]["checked"] == 1
+    assert kd_summary["totals"]["segments"] == {"ready": 0, "needs_work": 2, "dangerous_open": 1, "not_checked": 1}
+    assert tracks["k8s/cka"]["checked"] == 1
+    assert tracks["k8s/cka"]["segments"] == {"ready": 0, "needs_work": 2, "dangerous_open": 1, "not_checked": 0}
+    assert tracks["linux"]["checked"] == 0
+    assert tracks["linux"]["segments"] == {"ready": 0, "needs_work": 0, "dangerous_open": 0, "not_checked": 1}
+
+    # Dashboard projection preserves checked=False, segment=needs_work, and "Not checked yet".
+    dash = page_life.project_dashboard_list(snap)
+    unread_row = next(p for p in dash["pages"] if p["title"] == "CKA Unread")
+    unread_state = dash["row_states"][unread_row["row_state"]]
+    assert unread_state["checked"] is False
+    assert unread_state["segment"] == "needs_work"
+    assert "Not checked yet" in unread_state["missing_words"]
+
+
 def test_kubedojo_unknown_lab_ci_fallback_deploy_and_sidebar_comments_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
