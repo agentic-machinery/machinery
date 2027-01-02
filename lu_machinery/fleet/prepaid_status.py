@@ -37,6 +37,7 @@ MODEL_CATALOG_CONFIG = "model_catalog.yaml"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
 GEMINI_API_ESTIMATE_SOURCE = CODEX_API_ESTIMATE_SOURCE
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
+_MAX_OPENCODE_STDOUT_LOG_BYTES = 64 * 1024 * 1024  # not-a-parameter: decompressed stdout log ceiling for unmeasured-step audit
 
 
 @dataclass(frozen=True)
@@ -376,6 +377,8 @@ def _opencode_step_cost(
         return None
     uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
     total_input = uncached + cache_read + cache_write
+    if total_input + output + reasoning == 0:
+        return None  # all-zero usage (e.g. OpenCode truncated stream fallback) is unmeasured, never USD 0
     active = long_tier.rates if long_tier is not None and total_input > long_tier.threshold_input_tokens else rates
     # Gemini bills cache writes at the input rate (cache_write is None); OpenAI bills them at a separate rate.
     cache_write_rate = active.input if active.cache_write is None else active.cache_write
@@ -429,6 +432,97 @@ def _is_bounded_provider_failure(record: Mapping[str, Any]) -> bool:
     )
 
 
+def _split_opencode_step_usage(steps: object) -> tuple[list[dict[str, Any]], int | None] | None:
+    """Split ``record["step_usage"]`` into ``(measured_step_dicts, recorded_unmeasured_requests)``.
+
+    Returns ``None`` if ``steps`` is not a list, contains duplicate/malformed accounting markers,
+    or holds no step entries.
+    """
+    if not isinstance(steps, list) or not steps:
+        return None
+    measured: list[dict[str, Any]] = []
+    recorded_unmeasured: int | None = None
+    for item in steps:
+        if not isinstance(item, dict):
+            return None
+        if "unmeasured_requests" in item:
+            if recorded_unmeasured is not None or set(item) != {"unmeasured_requests"}:
+                return None
+            count = _token_count(item["unmeasured_requests"])
+            if count is None:
+                return None
+            recorded_unmeasured = count
+        else:
+            measured.append(item)
+    return (measured, recorded_unmeasured) if measured else None
+
+
+def _opencode_stdout_log_path(record: Mapping[str, Any], *, tasks_dir: Path | None) -> Path | None:
+    """Locate the task's retained stdout log from ``log_paths`` or (for projected records) ``tasks_dir/logs``."""
+    if "log_paths" in record:
+        logs = record.get("log_paths")
+        stdout = logs.get("stdout") if isinstance(logs, Mapping) else None
+        if not isinstance(stdout, str) or not stdout or not Path(stdout).is_absolute():
+            return None
+        return Path(stdout)
+    if tasks_dir is None:
+        return None
+    task_id = record.get("task_id")
+    if (
+        not isinstance(task_id, str)
+        or not task_id
+        or "/" in task_id
+        or "\\" in task_id
+        or "\x00" in task_id
+        or task_id in {".", ".."}
+    ):
+        return None
+    return tasks_dir / "logs" / f"{task_id}.stdout.log"
+
+
+def _audit_opencode_stdout_unmeasured(
+    record: Mapping[str, Any],
+    measured_steps: list[dict[str, Any]],
+    *,
+    tasks_dir: Path | None,
+) -> int | None:
+    """Prove the unmeasured-request count of a legacy failed record by re-parsing its retained stdout log.
+
+    Refuses (returns ``None``) if the log is missing, stale, corrupt, truncated/cut, oversized,
+    contains malformed JSON lines, has fewer ``step_start`` than ``step_finish`` events, or disagrees
+    with the record's saved ``step_usage`` and ``usage``.
+    """
+    from lu_machinery.common import task_log_io
+    from lu_machinery.dispatcher.providers.opencode import parse_stream_accounting
+
+    log_path = _opencode_stdout_log_path(record, tasks_dir=tasks_dir)
+    if log_path is None:
+        return None
+    try:
+        raw, truncated = task_log_io.read_task_log_bytes(
+            log_path,
+            max_bytes=_MAX_OPENCODE_STDOUT_LOG_BYTES,
+            allow_truncate=False,
+            not_before=task_log_io.run_not_before(record),
+        )
+    except (OSError, ValueError):
+        return None
+    if truncated or not raw or not raw.endswith(b"\n"):
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    rc_raw = record.get("returncode")
+    returncode = rc_raw if type(rc_raw) is int else 1
+    _, accounting = parse_stream_accounting(text, returncode=returncode)
+    if accounting.truncated_json_lines > 0 or accounting.started_steps < accounting.finished_steps:
+        return None
+    if list(accounting.measured_steps) != measured_steps or accounting.usage != record.get("usage"):
+        return None
+    return accounting.unmeasured_requests
+
+
 def _opencode_api_run_cost(
     record: Mapping[str, Any],
     entry: _ModelPrice,
@@ -436,14 +530,18 @@ def _opencode_api_run_cost(
     *,
     long_tier: _LongContextTier | None = None,
     limits: _ModelLimitsSnapshot | None = None,
+    tasks_dir: Path | None = None,
 ) -> Decimal | None:
     """Price one OpenCode API credit run from per-step usage, or safe flat usage for clean ``done`` runs.
 
-    A clean ``done`` run's usage is complete. A provider terminal failure that recorded ``step_usage``
-    counts with a proven upper bound: the list price of the finished steps plus the maximum possible
-    price of the one unfinished request (from the model's catalog limits and price table). A failed
-    run without recorded steps, with unpriceable steps, without catalog limits, or ended by a crash,
-    timeout, or kill still returns ``None`` so the estimate stays incomplete and dispatch refuses.
+    A clean ``done`` run's usage is complete unless its ``step_usage`` records unmeasured requests
+    (such as a dropped stream silently retried by OpenCode). A provider terminal failure that
+    recorded non-zero ``step_usage`` and a proven unmeasured-request count of at most 1 (either
+    recorded by ``opencode.parse`` or audited from the retained stdout log for legacy records) counts
+    with a proven upper bound: the list price of the finished steps plus the maximum possible price
+    of one unfinished request. A failed run without recorded steps, without a proven count or intact
+    retained log, with more than one unmeasured request, with unpriceable/all-zero steps, without
+    catalog limits, or ended by a crash, timeout, or kill still returns ``None`` so dispatch refuses.
     """
     clean_done = (
         record.get("status") == "done"
@@ -458,21 +556,27 @@ def _opencode_api_run_cost(
         return None
     steps = record.get("step_usage")
     if steps is not None:
-        if not isinstance(steps, list) or not steps:
+        split = _split_opencode_step_usage(steps)
+        if split is None:
             return None
+        measured_steps, unmeasured = split
         total = Decimal(0)
-        for step in steps:
+        for step in measured_steps:
             priced = _opencode_step_cost(step, rates, long_tier)
             if priced is None:
                 return None
             total += priced[0]
-        if bounded_failure:
-            snap_limits = load_opencode_model_limits() if limits is None else limits
-            limit = snap_limits.by_model.get(entry.model_id)
-            if limit is None:
-                return None
-            total += _opencode_max_step_cost(rates, long_tier, limit)
-        return total
+        if clean_done:
+            return None if unmeasured not in (None, 0) else total
+        if unmeasured is None:
+            unmeasured = _audit_opencode_stdout_unmeasured(record, measured_steps, tasks_dir=tasks_dir)
+        if unmeasured is None or unmeasured > 1:
+            return None
+        snap_limits = load_opencode_model_limits() if limits is None else limits
+        limit = snap_limits.by_model.get(entry.model_id)
+        if limit is None:
+            return None
+        return total + _opencode_max_step_cost(rates, long_tier, limit)
     if bounded_failure:
         return None
     flat = _opencode_step_cost(usage, rates)
@@ -488,6 +592,7 @@ def _gemini_api_run_cost(
     *,
     prices: _ModelPricesSnapshot | None = None,
     limits: _ModelLimitsSnapshot | None = None,
+    tasks_dir: Path | None = None,
 ) -> Decimal | None:
     if _never_started(record):
         return Decimal(0)
@@ -505,7 +610,7 @@ def _gemini_api_run_cost(
         output=entry.output,
         cache_write=entry.cache_write,
     )
-    return _opencode_api_run_cost(record, entry, rates, long_tier=None, limits=limits)
+    return _opencode_api_run_cost(record, entry, rates, long_tier=None, limits=limits, tasks_dir=tasks_dir)
 
 
 def _openai_api_run_cost(
@@ -513,14 +618,16 @@ def _openai_api_run_cost(
     *,
     prices: _ModelPricesSnapshot | None = None,
     limits: _ModelLimitsSnapshot | None = None,
+    tasks_dir: Path | None = None,
 ) -> Decimal | None:
     """Price an OpenCode OpenAI API run per request (step) before summing, honoring long-context tiers.
 
     When ``step_usage`` is recorded, each request is priced against the model's configured context threshold.
-    Provider terminal failures with recorded ``step_usage`` add one worst-case unfinished request from
-    the model's catalog limits and price table. Historical ``done`` records carrying only summed ``usage``
-    are priced only when total input is at or below that threshold; otherwise they return ``None``
-    (incomplete/unpriced) rather than undercounting spend.
+    Provider terminal failures with recorded non-zero ``step_usage`` and a proven unmeasured-request count
+    of at most 1 (recorded on the task or verified from its retained stdout log) add one worst-case
+    unfinished request from the model's catalog limits and price table. Historical ``done`` records carrying
+    only summed ``usage`` are priced only when total input is at or below that threshold; otherwise they
+    return ``None`` (incomplete/unpriced) rather than undercounting spend.
     """
     if _never_started(record):
         return Decimal(0)
@@ -534,7 +641,9 @@ def _openai_api_run_cost(
         output=entry.output,
         cache_write=entry.cache_write,
     )
-    return _opencode_api_run_cost(record, entry, rates, long_tier=entry.long_context, limits=limits)
+    return _opencode_api_run_cost(
+        record, entry, rates, long_tier=entry.long_context, limits=limits, tasks_dir=tasks_dir,
+    )
 
 
 def _metered_run(
@@ -560,6 +669,7 @@ def _codex_api_run(
     *,
     prices: _ModelPricesSnapshot | None = None,
     limits: _ModelLimitsSnapshot | None = None,
+    tasks_dir: Path | None = None,
 ) -> _CodexApiRun:
     """The run one record version contributes to account a's OpenAI API credit estimate, or None."""
     if not record:
@@ -569,7 +679,9 @@ def _codex_api_run(
     if record.get("agent") == route.agent and record.get("codex_account") in route.recorded_accounts:
         return _metered_run(path, record, _codex_api_run_cost(record, prices=snap), snap)
     if record.get("agent") == "opencode" and record.get("provider") == route.shared_opencode_provider:
-        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap, limits=limits), snap)
+        return _metered_run(
+            path, record, _openai_api_run_cost(record, prices=snap, limits=limits, tasks_dir=tasks_dir), snap,
+        )
     return None
 
 
@@ -731,7 +843,7 @@ def codex_api_credit_estimate(
         row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
         budget=budget, alert_fraction=alert_fraction,
         price_fingerprint=f"{prices.fingerprint}\0{limits.fingerprint}",
-        run_of=lambda path, record: _codex_api_run(path, record, prices=prices, limits=limits),
+        run_of=lambda path, record: _codex_api_run(path, record, prices=prices, limits=limits, tasks_dir=tasks_dir),
     )
 
 
@@ -824,7 +936,7 @@ def gemini_api_credit_estimate(
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _gemini_api_run_cost(record, prices=prices, limits=limits)
+            return True, _gemini_api_run_cost(record, prices=prices, limits=limits, tasks_dir=tasks_dir)
         return False, None
 
     return _bound_opencode_credit_estimate(
@@ -858,7 +970,7 @@ def openai_api_credit_estimate(
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _openai_api_run_cost(record, prices=prices, limits=limits)
+            return True, _openai_api_run_cost(record, prices=prices, limits=limits, tasks_dir=tasks_dir)
         if (
             account == route.shared_openai_account
             and record.get("agent") == route.agent
@@ -972,6 +1084,7 @@ def _credit_run(
     *,
     prices: _ModelPricesSnapshot | None = None,
     limits: _ModelLimitsSnapshot | None = None,
+    tasks_dir: Path | None = None,
 ) -> _CreditRun:
     """The settled API-key run one record version adds to a credit pool, or None."""
     if not record or record.get("status") not in TERMINAL:
@@ -985,7 +1098,19 @@ def _credit_run(
         if started is None or mapped is None:
             return None
         run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
-        return mapped[0], mapped[1], started, run, _openai_api_run_cost(record, prices=snap, limits=limits), False
+        resolved_tasks = (
+            tasks_dir
+            if tasks_dir is not None
+            else (path.parent.parent if path.parent.name == "archive" else path.parent)
+        )
+        return (
+            mapped[0],
+            mapped[1],
+            started,
+            run,
+            _openai_api_run_cost(record, prices=snap, limits=limits, tasks_dir=resolved_tasks),
+            False,
+        )
     accounts = snap.credit_pool_accounts.get(agent) if isinstance(agent, str) else None
     recorded = record.get(f"{agent}_account") if accounts else None
     label = next((label for label, names in (accounts or {}).items()
@@ -1049,7 +1174,7 @@ def api_credit_cycle_spends(
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
             credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
-                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices, limits=limits)
+                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices, limits=limits, tasks_dir=tasks_dir)
         except (OSError, ValueError):
             read_errors += 1
             continue

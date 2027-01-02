@@ -339,35 +339,54 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
 ) -> None:
     """Defect class (#4308 AC-06): a provider-failed OpenCode run with recorded step_usage marks the whole
     credit estimate incomplete instead of counting finished steps plus one worst-case unfinished request."""
+    import gzip
+
+    from lu_machinery.api.snapshot_collector import _SnapshotTaskIndex
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch
+
     now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
     started = now - timedelta(minutes=10)
     env = _setup_bindings(tmp_path, now - timedelta(hours=2))
     tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    logs = tasks / "logs"
+    logs.mkdir(parents=True)
 
     # OpenAI gpt-6.2-sol: 1 short step ($0.30) + 1 long step ($1.65) = $1.95 finished;
     # worst-case unfinished request: 1,050,000 * $5/M (long-context cache_write) + 128,000 * $15/M = $7.17.
     # Total upper bound = $9.12.
+    # Legacy settled record (no unmeasured_requests marker in step_usage): audited from compressed .stdout.log.gz.
     sol_steps = [
         {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
         {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
     ]
     sol_usage = {"input": 400_000, "output": 40_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    sol_log = logs / "sol-429.stdout.log"
+    sol_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": sol_steps[0]}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": sol_steps[1]}},
+        {"type": "error", "error": {"name": "APIError", "data": {"statusCode": 429}}},
+    ]
+    sol_gz = logs / "sol-429.stdout.log.gz"
+    sol_gz.write_bytes(gzip.compress(("\n".join(json.dumps(e) for e in sol_events) + "\n").encode("utf-8")))
+    os.utime(sol_gz, (now.timestamp(), now.timestamp()))
     _write_json(tasks / "sol-429.json", {
-        "task_id": "sol-429", "run_nonce": "s1", "status": "failed",
+        "task_id": "sol-429", "run_nonce": "s1", "status": "failed", "returncode": 1,
         "provider_terminal_failure": True, "provider_terminal_status": "failed",
         "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol", "mode": "read-only",
         "started_at": started.isoformat(), "finished_at": now.isoformat(),
+        "log_paths": {"stdout": str(sol_log), "stderr": str(logs / "sol-429.stderr.log"), "provider": None},
         "usage": sol_usage, "step_usage": sol_steps,
     })
-    # Rescued workspace-write provider failure (status promoted to done, flags kept) with step_usage
-    # must also include the unfinished-request upper bound, never price finished steps alone.
+    # Rescued workspace-write provider failure (status promoted to done, flags kept) with recorded
+    # unmeasured_requests=1 must also include the unfinished-request upper bound, never finished steps alone.
     _write_json(tasks / "sol-rescued.json", {
         "task_id": "sol-rescued", "run_nonce": "s2", "status": "done",
         "provider_terminal_failure": True, "provider_terminal_status": "failed",
         "agent": "opencode", "provider": "openai-a", "model": "gpt-6.2-sol", "mode": "workspace-write",
         "started_at": started.isoformat(), "finished_at": now.isoformat(),
-        "usage": sol_steps[0], "step_usage": [sol_steps[0]],
+        "usage": sol_steps[0], "step_usage": [sol_steps[0], {"unmeasured_requests": 1}],
     })
     # Gemini gemini-4-neon: 1 finished step (100k input = $0.30, 10k output = $0.15 => $0.45);
     # worst-case unfinished request: 1,048,576 * $3/M + 65,536 * $15/M = $4.128768.
@@ -378,7 +397,7 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
         "provider_terminal_failure": True, "provider_terminal_status": "failed",
         "agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high", "mode": "read-only",
         "started_at": started.isoformat(), "finished_at": now.isoformat(),
-        "usage": gem_step, "step_usage": [gem_step],
+        "usage": gem_step, "step_usage": [gem_step, {"unmeasured_requests": 1}],
     })
     ts = now.timestamp()
     for p in tasks.glob("*.json"):
@@ -389,6 +408,16 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
     assert oai_row["unpriced_runs"] == 0
     assert oai_row["usage_usd"] == pytest.approx(9.12)
     assert oai_row["estimated_remaining_usd"] == pytest.approx(490.88)
+
+    # Projected Monitor records (without log_paths) must agree via tasks_dir/logs/<task_id>.stdout.log(.gz).
+    index = _SnapshotTaskIndex(tasks)
+    with CollectorTaskBatch(index).use():
+        mon_oai = prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+        assert mon_oai["usage_usd"] == pytest.approx(9.12)
+        starts = {("opencode", "b"): date(2027, 1, 1), ("codex", "api"): date(2027, 1, 1)}
+        mon_spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
+        assert mon_spends[("opencode", "b")] == (pytest.approx(9.12), False)
+        assert mon_spends[("codex", "api")] == (pytest.approx(7.47), False)
 
     codex_row = prepaid_status.codex_api_credit_estimate(tasks, now=now, environ=env)
     assert codex_row["balance_probe_state"] == "ok"
@@ -402,7 +431,6 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
     assert gem_row["estimated_remaining_usd"] == pytest.approx(500.0 - 4.578768)
 
     # Monitor pace (api_credit_cycle_spends) counts the upper bound without marking spend_lower_bound.
-    starts = {("opencode", "b"): date(2027, 1, 1), ("codex", "api"): date(2027, 1, 1)}
     spends = prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)
     assert spends[("opencode", "b")] == (pytest.approx(9.12), False)
     assert spends[("codex", "api")] == (pytest.approx(7.47), False)
@@ -431,6 +459,16 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
 @pytest.mark.parametrize("bad_case", [
     "missing_steps",
     "empty_steps",
+    "only_unmeasured_marker",
+    "unmeasured_above_one",
+    "duplicate_unmeasured_marker",
+    "bool_unmeasured_marker",
+    "no_count_no_log",
+    "legacy_cut_raw_log",
+    "legacy_corrupt_gz_log",
+    "legacy_mismatched_log",
+    "legacy_multi_drop_log",
+    "all_zero_step",
     "unpriceable_step",
     "bool_token",
     "oom_killed",
@@ -446,30 +484,94 @@ def test_failed_opencode_run_with_step_usage_counts_with_upper_bound_and_respect
 def test_failed_opencode_run_without_valid_steps_or_killed_keeps_refusing(
     tmp_path: Path, provider: str, model: str, estimate, account: str, bad_case: str,
 ) -> None:
-    """Defect class (#4308 AC-02/AC-06): a failed run without recorded steps, with unpriceable steps,
-    killed mid-stream, or without catalog limits must stay incomplete and refuse dispatch."""
+    """Defect class (#4308 AC-02/AC-06, review F1): a failed run without recorded steps, without a
+    proven unmeasured count or intact retained stdout log, with >1 unmeasured request, with unpriceable
+    or all-zero steps, killed mid-stream, or without catalog limits must stay incomplete and refuse."""
+    import gzip
+
     now = datetime(2027, 1, 2, 6, 0, tzinfo=UTC)
     started = now - timedelta(minutes=10)
     env = _setup_bindings(tmp_path, now - timedelta(hours=2))
     tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    logs = tasks / "logs"
+    logs.mkdir(parents=True)
 
     step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
     record: dict[str, object] = {
-        "task_id": "bad-fail", "run_nonce": "b1", "status": "failed",
+        "task_id": "bad-fail", "run_nonce": "b1", "status": "failed", "returncode": 1,
         "provider_terminal_failure": True, "provider_terminal_status": "failed",
         "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
         "started_at": started.isoformat(), "finished_at": now.isoformat(),
-        "usage": step, "step_usage": [step],
+        "usage": step, "step_usage": [step, {"unmeasured_requests": 1}],
     }
+    log_path = logs / "bad-fail.stdout.log"
     if bad_case == "missing_steps":
         record.pop("step_usage")
     elif bad_case == "empty_steps":
         record["step_usage"] = []
+    elif bad_case == "only_unmeasured_marker":
+        record["step_usage"] = [{"unmeasured_requests": 1}]
+    elif bad_case == "unmeasured_above_one":
+        record["step_usage"] = [step, {"unmeasured_requests": 2}]
+    elif bad_case == "duplicate_unmeasured_marker":
+        record["step_usage"] = [step, {"unmeasured_requests": 1}, {"unmeasured_requests": 0}]
+    elif bad_case == "bool_unmeasured_marker":
+        record["step_usage"] = [step, {"unmeasured_requests": True}]
+    elif bad_case == "no_count_no_log":
+        record["step_usage"] = [step]
+    elif bad_case == "legacy_cut_raw_log":
+        record["step_usage"] = [step]
+        record["log_paths"] = {"stdout": str(log_path)}
+        # Missing trailing newline / cut JSON object.
+        log_path.write_text(
+            json.dumps({"type": "step_start"}) + "\n"
+            + json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": step}}) + "\n"
+            + '{"type": "error", "truncated": ',
+            encoding="utf-8",
+        )
+    elif bad_case == "legacy_corrupt_gz_log":
+        record["step_usage"] = [step]
+        record["log_paths"] = {"stdout": str(log_path)}
+        gz_path = logs / "bad-fail.stdout.log.gz"
+        valid_gz = gzip.compress(
+            (json.dumps({"type": "step_start"}) + "\n"
+             + json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": step}}) + "\n").encode()
+        )
+        gz_path.write_bytes(valid_gz[:-6])  # truncated gzip trailer
+        os.utime(gz_path, (now.timestamp(), now.timestamp()))
+    elif bad_case == "legacy_mismatched_log":
+        record["step_usage"] = [step]
+        record["log_paths"] = {"stdout": str(log_path)}
+        other = {"input": 50_000, "output": 5_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        log_path.write_text(
+            "\n".join([
+                json.dumps({"type": "step_start"}),
+                json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": other}}),
+                json.dumps({"type": "error", "error": {"name": "APIError"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+    elif bad_case == "legacy_multi_drop_log":
+        record["step_usage"] = [step]
+        record["log_paths"] = {"stdout": str(log_path)}
+        log_path.write_text(
+            "\n".join([
+                json.dumps({"type": "step_start"}),
+                json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": step}}),
+                json.dumps({"type": "step_start"}),
+                json.dumps({"type": "step_start"}),
+                json.dumps({"type": "error", "error": {"name": "APIError"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+    elif bad_case == "all_zero_step":
+        record["step_usage"] = [step, {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                {"unmeasured_requests": 1}]
     elif bad_case == "unpriceable_step":
-        record["step_usage"] = [step, {"input": -1, "output": 10}]
+        record["step_usage"] = [step, {"input": -1, "output": 10}, {"unmeasured_requests": 1}]
     elif bad_case == "bool_token":
-        record["step_usage"] = [{"input": True, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}]
+        record["step_usage"] = [{"input": True, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                {"unmeasured_requests": 1}]
     elif bad_case == "oom_killed":
         record["kill_reason"] = "worker_memory_cap_oom"
     elif bad_case == "not_provider_failure":

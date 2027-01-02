@@ -1241,14 +1241,65 @@ def _sum_tokens(total: Any, step: Any) -> Any:
     return step
 
 
-def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
+@dataclass(frozen=True)
+class StreamAccounting:
+    """Per-step token accounting extracted from one OpenCode JSONL stdout stream."""
+
+    measured_steps: tuple[dict[str, Any], ...]
+    usage: dict[str, Any] | None
+    started_steps: int
+    finished_steps: int
+    unmeasured_finish_steps: int
+    unmeasured_requests: int
+    truncated_json_lines: int
+    saw_error: bool
+
+
+def _is_measured_token_map(tokens: object) -> bool:
+    """Whether an OpenCode ``step_finish`` token map carries valid, non-zero token counts."""
+    if not isinstance(tokens, dict):
+        return False
+    cache = tokens.get("cache", {})
+    if not isinstance(cache, dict):
+        return False
+    counts = (
+        tokens.get("input"),
+        tokens.get("output"),
+        tokens.get("reasoning", 0),
+        cache.get("read", 0),
+        cache.get("write", 0),
+    )
+    if any(type(count) is not int or not 0 <= count < 2**53 for count in counts):
+        return False
+    return sum(counts) > 0
+
+
+def parse_stream_accounting(
+    stdout: str,
+    stderr: str = "",
+    returncode: int = 0,
+    final_text: str | None = None,
+) -> tuple[ParsedResult, StreamAccounting]:
+    """Parse one OpenCode JSONL stdout stream and return both ``ParsedResult`` and step accounting.
+
+    Counts unmatched ``step_start`` events (mid-stream drops/retries) and missing/all-zero
+    ``step_finish`` token maps (truncated streams) as unmeasured requests, plus one pre-stream
+    failure when the stream errored or exited non-zero without an unmatched ``step_start``.
+    """
     text, chunks, usage, reason = None, [], None, None
-    steps: list[dict[str, Any]] = []
+    measured_steps: list[dict[str, Any]] = []
+    started_steps = 0
+    finished_steps = 0
+    unmeasured_finish_steps = 0
+    truncated_json_lines = 0
+    saw_error = False
     error = f"opencode exited with code {returncode}" if returncode else None
     for line in jsonl_lines(stdout):
         try:
             event = json_depth.loads(line, max_depth=512)
         except ValueError:
+            if line.lstrip().startswith("{"):
+                truncated_json_lines += 1
             continue
         if not isinstance(event, dict):
             continue
@@ -1257,19 +1308,29 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
         if not isinstance(part, dict):
             part = {}
         if kind == "error" or event.get("error") is not None:
+            saw_error = True
             error = error or "opencode terminal error"
         if kind == "text" and isinstance(part.get("text"), str):
             chunks.append(part["text"])
         elif chunks and kind in ("tool", "tool_use", "step_start", "step_finish", "step-start", "step-finish"):
             text, chunks = "".join(chunks).strip(), []
+        if kind in ("step_start", "step-start") or part.get("type") in ("step_start", "step-start"):
+            started_steps += 1
         if kind in ("step_finish", "step-finish") or part.get("type") in ("step_finish", "step-finish"):
+            finished_steps += 1
             reason = part.get("reason") or event.get("reason")
             if reason not in ("stop", "completed", "tool-calls"):
                 error = error or "opencode terminal failure"
-            if isinstance(part.get("tokens"), dict):
-                # Keep per-step tokens for request-threshold pricing (e.g. >272k context tiers) and sum for totals.
-                steps.append(part["tokens"])
-                usage = part["tokens"] if usage is None else _sum_tokens(usage, part["tokens"])
+            raw_tokens = part.get("tokens")
+            if isinstance(raw_tokens, dict):
+                usage = raw_tokens if usage is None else _sum_tokens(usage, raw_tokens)
+                if _is_measured_token_map(raw_tokens):
+                    # Keep per-step tokens for request-threshold pricing (e.g. >272k context tiers).
+                    measured_steps.append(raw_tokens)
+                else:
+                    unmeasured_finish_steps += 1
+            else:
+                unmeasured_finish_steps += 1
         state = part.get("state")
         rejected = ("rejected", "cancelled", "permission_denied", "permission_rejected")
         if kind in ("tool", "tool_use") and isinstance(state, dict) and state.get("status") in rejected:
@@ -1277,7 +1338,31 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     text = "".join(chunks).strip() if chunks else text
     if reason is not None and reason not in ("stop", "completed"):
         error = error or "opencode incomplete terminal outcome"
-    return ParsedResult(
-        text or None, usage, error or (None if text else "opencode missing final response"),
-        step_usage=tuple(steps) if steps else None,
+    final_error = error or (None if text else "opencode missing final response")
+    dropped_starts = max(0, started_steps - finished_steps)
+    pre_stream_failure = 1 if (saw_error or returncode != 0) and dropped_starts == 0 else 0
+    unmeasured_requests = dropped_starts + unmeasured_finish_steps + pre_stream_failure
+    step_usage: list[dict[str, Any]] = list(measured_steps)
+    if (final_error is not None or unmeasured_requests > 0) and (step_usage or unmeasured_requests > 0):
+        step_usage.append({"unmeasured_requests": unmeasured_requests})
+    parsed = ParsedResult(
+        text or None,
+        usage,
+        final_error,
+        step_usage=tuple(step_usage) if step_usage else None,
     )
+    accounting = StreamAccounting(
+        measured_steps=tuple(measured_steps),
+        usage=usage,
+        started_steps=started_steps,
+        finished_steps=finished_steps,
+        unmeasured_finish_steps=unmeasured_finish_steps,
+        unmeasured_requests=unmeasured_requests,
+        truncated_json_lines=truncated_json_lines,
+        saw_error=saw_error,
+    )
+    return parsed, accounting
+
+
+def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
+    return parse_stream_accounting(stdout, stderr, returncode, final_text)[0]

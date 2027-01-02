@@ -1994,20 +1994,39 @@ def test_failed_openai_and_gemini_runs_with_step_usage_preserve_credit_floor_and
 ):
     """Defect class (#4308 AC-06): two 429-failed read-only runs with recorded step_usage block the whole
     API credit with balance_unknown instead of admitting further runs while still enforcing the floor."""
+    import gzip
+
     from lu_machinery.fleet import prepaid_status
     from lu_machinery.fleet.claude_account_lane import ClaudeAccount
     from lu_machinery.review import reviewer_resolver
 
     now = datetime.now(UTC)
     _bind_openai(openai_bound, budget_usd=70)
-    # Two read-only OpenAI runs fail mid-work (429) after two short steps each ($0.60 finished + $7.17 bound = $7.77 each).
+    # Two legacy read-only OpenAI runs (no unmeasured_requests marker, backed by compressed stdout.log.gz)
+    # fail mid-work (429) after two short steps each ($0.60 finished + $7.17 bound = $7.77 each).
     step = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
     summed = {"input": 200_000, "output": 20_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    oai_logs = openai_bound.tasks / "logs"
+    oai_logs.mkdir(parents=True, exist_ok=True)
+    log_payload = gzip.compress(
+        ("\n".join([
+            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+            json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": step}}),
+            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+            json.dumps({"type": "step_finish", "part": {"reason": "tool-calls", "tokens": step}}),
+            json.dumps({"type": "error", "error": {"name": "APIError", "data": {"statusCode": 429}}}),
+        ]) + "\n").encode("utf-8")
+    )
     for name in ("ro-429-1", "ro-429-2"):
+        stdout_path = oai_logs / f"{name}.stdout.log"
+        gz_path = oai_logs / f"{name}.stdout.log.gz"
+        gz_path.write_bytes(log_payload)
+        os.utime(gz_path, (now.timestamp(), now.timestamp()))
         _openai_run(
-            openai_bound.tasks, name, now, mode="read-only", status="failed",
+            openai_bound.tasks, name, now, mode="read-only", status="failed", returncode=1,
             provider_terminal_failure=True, provider_terminal_status="failed",
             error="opencode terminal error", usage=summed, step_usage=[step, step],
+            log_paths={"stdout": str(stdout_path), "stderr": str(oai_logs / f"{name}.stderr.log"), "provider": None},
         )
     # $70 - 2 * $7.77 = $54.46 left >= $5 floor + $8 read-only reserve -> admitted.
     assert opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec)) is None
@@ -2027,12 +2046,12 @@ def test_failed_openai_and_gemini_runs_with_step_usage_preserve_credit_floor_and
     refusal = opencode.endpoint_refusal("openai-b", spec=_openai_spec(spec))
     assert refusal is not None and refusal.startswith("opencode_endpoint_balance_unknown:")
 
-    # Gemini API route + reviewer_resolver consumer: failed run with step_usage counts with upper bound ($0.45 + $4.128768).
+    # Gemini API route + reviewer_resolver consumer: failed run with recorded unmeasured_requests=1 counts with upper bound ($0.45 + $4.128768).
     _bind(gemini_bound, budget_usd=20)
     _gemini_run(
         gemini_bound.tasks, "gem-429", now, mode="read-only", status="failed",
         provider_terminal_failure=True, provider_terminal_status="failed",
-        error="opencode terminal error", usage=step, step_usage=[step],
+        error="opencode terminal error", usage=step, step_usage=[step, {"unmeasured_requests": 1}],
     )
     assert opencode.endpoint_refusal("gemini-a", spec=_gemini_spec(spec, mode="read-only")) is None
     gem_row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=now, account="a")
@@ -2048,6 +2067,100 @@ def test_failed_openai_and_gemini_runs_with_step_usage_preserve_credit_floor_and
     tight_inputs = replace(inputs, routing_snapshot={"gemini_api_credit": {"a": tight_row}})
     resolver_refusal = reviewer_resolver._gemini_api_refusal("gemini-a", tight_inputs)
     assert resolver_refusal is not None and resolver_refusal.startswith("opencode_endpoint_below_floor:")
+
+
+@pytest.mark.parametrize(("provider", "model", "estimate_name", "account"), [
+    ("openai-b", "gpt-6.2-sol", "openai_api_credit_estimate", "b"),
+    ("gemini-a", "gemini-4-neon-high", "gemini_api_credit_estimate", "a"),
+])
+def test_opencode_parse_to_estimate_refuses_zero_token_unknown_steps_and_unmatched_step_starts(
+    openai_bound, gemini_bound, provider, model, estimate_name, account,
+):
+    """Defect class (review F1-multiple-unmeasured-requests): OpenCode 1.19.6 emits all-zero 'unknown'
+    step_finish events on truncated streams and unmatched step_start events on dropped-stream retries;
+    treating them as USD 0 or invisible lets multiple unmeasured paid requests pass under a single ceiling."""
+    from lu_machinery.fleet import prepaid_status
+
+    estimate = getattr(prepaid_status, estimate_name)
+
+    now = datetime.now(UTC)
+    tasks = openai_bound.tasks if provider.startswith("openai") else gemini_bound.tasks
+    measured = {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    zero = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+    def write_parsed(name: str, events: list[dict], *, returncode: int, status: str, ptf: bool, pts: str | None):
+        parsed = opencode.parse("\n".join(json.dumps(e) for e in events), "", returncode, None)
+        record = {
+            "schema_version": 2, "task_id": name, "run_nonce": f"r-{name}",
+            "agent": "opencode", "provider": provider, "model": model, "mode": "read-only",
+            "status": status, "provider_terminal_failure": ptf,
+            "started_at": now.isoformat(), "finished_at": now.isoformat(),
+            "usage": parsed.usage,
+            **({"step_usage": list(parsed.step_usage)} if parsed.step_usage is not None else {}),
+            **({"provider_terminal_status": pts} if pts is not None else {}),
+        }
+        path = tasks / f"{name}.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    # 1. Repeated all-zero "unknown" step_finish events (truncated streams) followed by recovery: must fail closed.
+    trunc_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "unknown", "tokens": zero}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "unknown", "tokens": zero}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": measured}},
+    ]
+    p1 = write_parsed("trunc-unknown", trunc_events, returncode=0, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None,
+    )
+    p1.unlink()
+
+    # 2. Repeated step_start events without step_finish (dropped-stream retries) then terminal error: must fail closed.
+    dropped_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "error", "error": {"name": "APIError"}},
+    ]
+    p2 = write_parsed("dropped-retries", dropped_events, returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None,
+    )
+    p2.unlink()
+
+    # 3. Dropped stream that recovered on retry and settled clean done: still must fail closed (unmeasured attempt).
+    recovered_drop = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": measured}},
+    ]
+    p3 = write_parsed("recovered-drop", recovered_drop, returncode=0, status="done", ptf=False, pts=None)
+    row = estimate(tasks, now=now, account=account)
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None,
+    )
+    p3.unlink()
+
+    # 4. Control: 1 finished step followed by pre-stream 429 error (no extra step_start, no zero step): counts bounded.
+    rate_limit_events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": measured}},
+        {"type": "error", "error": {"name": "APIError"}},
+    ]
+    write_parsed("clean-429", rate_limit_events, returncode=1, status="failed", ptf=True, pts="failed")
+    row = estimate(tasks, now=now, account=account)
+    assert row["balance_probe_state"] == "ok" and row["unpriced_runs"] == 0 and row["estimated_remaining_usd"] is not None
 
 
 def test_openrouter_checks_the_same_config_it_launches(spec, funded, tmp_path, monkeypatch):

@@ -132,10 +132,16 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
 - Unknown credit (`opencode_endpoint_balance_unknown`) and insufficient credit
   (`opencode_endpoint_below_floor`) both stop dispatch. A provider terminal failure (`status: failed`,
   or merged-delivery `done`, with `provider_terminal_failure: true`, `provider_terminal_status: failed`,
-  and no `kill_reason`) that recorded `step_usage` counts at the list price of its finished steps plus
-  an upper bound for the one unfinished request derived from `model_catalog.yaml` (`opencode_api.limit`)
-  and `model_prices.yaml` (USD 7.17 for `gpt-6.2-sol`: 1,050,000 input tokens at the USD 5/M long-context
-  cache-write rate plus 128,000 output tokens at USD 15/M). Failed runs without `step_usage`, with
-  unpriceable steps, without catalog limits, or ended by a crash/timeout/kill, as well as unreadable
-  records and runs spanning the billing observation, keep the balance unknown. Refresh the binding only
-  once all jobs on the account have settled and Billing has caught up.
+  and no `kill_reason`) that recorded non-zero `step_usage` counts at the list price of its finished
+  steps plus an upper bound for one unfinished request derived from `model_catalog.yaml`
+  (`opencode_api.limit`) and `model_prices.yaml` (USD 7.17 for `gpt-6.2-sol`: 1,050,000 input tokens at
+  the USD 5/M long-context cache-write rate plus 128,000 output tokens at USD 15/M) only when the run
+  has a proven unmeasured-request count of at most 1 — recorded by `opencode.parse` in `step_usage`
+  (`{"unmeasured_requests": N}`) or, for older settled records lacking that marker, proven by re-parsing
+  the intact retained stdout log (raw or `.gz`) with `opencode.parse_stream_accounting`. All-zero
+  `step_finish` maps (truncated streams) and unmatched `step_start` events (mid-stream drops/retries)
+  count as unmeasured; runs with more than one unmeasured request (or any unmeasured request on a `done`
+  run), legacy failed runs with a missing/cut/corrupt/mismatched log, failed runs without `step_usage`,
+  with unpriceable steps, without catalog limits, or ended by a crash/timeout/kill, unreadable records,
+  and runs spanning the billing observation all keep the balance unknown. Refresh the binding only once
+  all jobs on the account have settled and Billing has caught up.
