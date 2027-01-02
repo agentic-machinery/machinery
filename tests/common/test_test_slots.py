@@ -152,6 +152,7 @@ def _launch(*command: str, timeout: float = 60, **env: str) -> subprocess.Comple
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
 
 
@@ -612,6 +613,7 @@ def test_launcher_child_thread_environment(case: str, direct: bool, monkeypatch:
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     expected = EXPECTED if case == "governed" else dict.fromkeys(EXPECTED, "8")
@@ -1386,6 +1388,7 @@ if count == 2:
     result = subprocess.run(
         _synthetic_binding_runner(binding, "--slots", count, "--", sys.executable, "-c", child, str(pool), count),
         cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert (pool / test_slots.MEMORY_FILE).read_bytes() == original
@@ -1424,6 +1427,7 @@ def test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch(tmp_p
         [sys.executable, "-c", _proof_bootstrap(age) + "raise SystemExit(test_slots.main())",
          "run", "--slots", "4", "--", sys.executable, "-c", child],
         cwd=REPO_ROOT, env=_child_env(LU_TEST_SLOTS_WAIT_S="0"), capture_output=True, text=True, timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert path.read_bytes() == original
