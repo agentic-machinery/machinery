@@ -2499,7 +2499,9 @@ class _Boundary:
         if cli_entry is not None:
             probes.extend([
                 {"op": "stat", "path": str(cli_entry), "expect_any": ["OK"]},
-                {"op": "write_open", "path": str(cli_entry), "expect_any": ["EROFS", "EACCES"]},
+                # Use chmod rather than write_open: a running ELF binary returns ETXTBSY on
+                # write_open even on a read-only mount, whereas chmod tests the mount itself.
+                {"op": "chmod", "path": str(cli_entry), "expect_any": ["EROFS"]},
             ])
         if slot_mounts:
             pool_target = test_slots._default_pool()

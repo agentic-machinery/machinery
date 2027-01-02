@@ -1241,10 +1241,35 @@ def test_grok_and_cursor_2_x_binary_under_dot_grok_is_ro_bound_after_login_witho
     # Neither sibling file is bound into the sandbox.
     assert str(sibling_secret.resolve()) not in argv
     assert str(sibling_bin.resolve()) not in argv
-    # Canary probes confirm the entry point is visible and read-only inside the sandbox.
+    # Canary probes confirm the entry point is visible and read-only inside the sandbox via chmod
+    # (never write_open, which returns ETXTBSY while another agent-host process executes the binary).
     probes = captured["plan"]["probes"]
     assert {"op": "stat", "path": resolved_entry, "expect_any": ["OK"]} in probes
-    assert {"op": "write_open", "path": resolved_entry, "expect_any": ["EROFS", "EACCES"]} in probes
+    assert {"op": "chmod", "path": resolved_entry, "expect_any": ["EROFS"]} in probes
+    assert not any(p.get("op") == "write_open" and p.get("path") == resolved_entry for p in probes)
+
+
+def test_chmod_canary_distinguishes_writable_running_elf_where_write_open_hits_etxtbsy(tmp_path):
+    """Defect class (F8): write_open returns ETXTBSY on a running ELF; chmod tests the mount itself."""
+    import shutil
+
+    from lu_machinery.dispatcher import agy_canary
+
+    sleep_bin = shutil.which("sleep")
+    if sleep_bin is None:
+        pytest.skip("sleep binary not found")
+    running_copy = tmp_path / "agent-host-2.0.31-linux-x86_64"
+    shutil.copy2(sleep_bin, running_copy)
+    running_copy.chmod(0o755)
+    proc = subprocess.Popen([str(running_copy), "30"])
+    try:
+        # While the native ELF is executing on a writable filesystem, write_open fails with ETXTBSY
+        # whereas chmod succeeds (and fails with EROFS only on a read-only mount).
+        assert agy_canary._attempt("write_open", str(running_copy), None) == "ETXTBSY"
+        assert agy_canary._attempt("chmod", str(running_copy), None) == "OK"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
 
 
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])
