@@ -156,7 +156,7 @@ def test_coverage_path_does_not_grow_a_second_seat():
             denominator=("i1",), coverage=("i1",),
         )
 
-    rows = [seat("review-uk-g", "gemini-3.8-flash-high", "google"), seat("review-uk-o", "gpt-6.1-sol", "openai")]
+    rows = [seat("review-uk-g", "gemini-3.8-flash-high", "google"), seat("review-uk-a", "claude-opus-5-6", "anthropic")]
     assert sweep.lookup_verdict(rows, SHA, "fleet").state == "APPROVED"
     assert sweep.lookup_verdict(rows, SHA, "fleet", second_review=True).state == "APPROVED"
     assert sweep.lookup_verdict([*rows, carbon()], SHA, "fleet").state == "APPROVED"

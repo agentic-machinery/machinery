@@ -6,7 +6,10 @@ approval: [C-12442, C-12447, "#3980"]
 never: [claude-sonnet-5-5, grok-4.7, gemini-4-hydrogen]
 routes:
   gpt-6.2-sol: {agent: codex, effort: high}
-  gpt-6.3-astra: {agent: codex, effort: high}
+  gpt-6.3-astra:
+    agent: codex
+    effort: high
+    efforts: {kubedojo_review: medium}
   gpt-6-luna: {agent: codex, effort: high}
   claude-opus-5-6: {agent: claude, effort: high}
   claude-sonnet-5-6: {agent: claude, effort: high}
@@ -50,7 +53,7 @@ jobs:
     tiers: [[gemini-4-neon, gpt-6.3-astra, gpt-6.2-sol], [claude-opus-5-6]]
     modes: [workspace-write]
   ukrainian_review:
-    tiers: [[gemini-4-neon, gpt-6.2-sol, claude-opus-5-6]]
+    tiers: [[gemini-4-neon], [claude-opus-5-6]]
     modes: [read-only]
     review: ukrainian
   advice:
@@ -72,7 +75,7 @@ jobs:
     tiers: [[gpt-6.3-astra], [claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   kubedojo_review:
-    tiers: [[gpt-6.2-sol, gemini-4-neon, claude-opus-5-6]]
+    tiers: [[gemini-4-neon], [xai-grok5, gpt-6.3-astra], [claude-opus-5-6]]
     modes: [read-only]
     review: any
   kubedojo_research:

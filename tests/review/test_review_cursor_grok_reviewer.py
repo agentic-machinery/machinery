@@ -104,7 +104,7 @@ def test_grok_never_reviews_its_own_adapter(path):
             author_model=CURRENT_SOL, risk=risk, owned_paths=(path,), claude_account=HOST_ACCOUNT,
         ))
         assert result.resolved_risk == "critical"
-        assert result.selected.name == "claude-opus-5-6"
+        assert result.selected.name == "gemini-4-neon-high"
         grok = next(item for item in result.trace if item.name == GROK_SEAT)
         assert grok.status == "excluded"
         assert "subject exclusion" in grok.reason
@@ -148,12 +148,12 @@ def test_catalog_keeps_the_closed_grok_seat_off_every_ladder(risk):
     """Defect class: a closed Grok seat returns to a review ladder, or its old verdicts lose their seat."""
     catalog = load_model_catalog()
     ladder = catalog["review_ladders"][risk]
-    first_rung = ladder[0]
-    peers = [
-        "openai_frontier_b", "openai_frontier", "claude-opus-5-6", "gemini-4-neon-high",
-        "gemini-4-neon-high-b",
+    assert ladder == [
+        ["gemini-4-neon-high", "gemini-4-neon-high-b"],
+        ["xai-grok5-native"],
+        ["openai_astra_reviewer_b", "openai_astra_reviewer"],
+        ["claude-opus-5-6"],
     ]
-    assert first_rung == peers
     assert not [name for rung in ladder for name in rung if name in GROK_SEATS]
     assert list(catalog["models"]["grok-4.7"]["modes"]) == []
     for name in GROK_SEATS:
@@ -347,10 +347,10 @@ def test_a_grok_or_kimi_verdict_through_any_other_harness_is_refused(monkeypatch
 
 
 @pytest.mark.usefixtures("_publishing")
-@pytest.mark.parametrize("model,family", [(CURRENT_SOL, "openai"), ("claude-opus-5-6", "anthropic")])
-def test_native_primary_reviewers_are_still_recorded(monkeypatch, tmp_path, model, family):
+@pytest.mark.parametrize("model,family,effort", [("gpt-6.3-astra", "openai", "medium"), ("claude-opus-5-6", "anthropic", "high")])
+def test_native_primary_reviewers_are_still_recorded(monkeypatch, tmp_path, model, family, effort):
     agent = "codex" if family == "openai" else "claude"
-    result, comments = _record(monkeypatch, tmp_path, resolved_model=model, agent=agent, families=frozenset({"xai"}))
+    result, comments = _record(monkeypatch, tmp_path, resolved_model=model, agent=agent, effort=effort, families=frozenset({"xai"}))
     assert result["comment"] == "posted"
     assert f"model={model} family={family}" in comments[0]["body"]
 

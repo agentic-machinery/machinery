@@ -412,18 +412,31 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
             for candidate in catalog["review_candidates"].values()
         ):
             raise ValueError("UKRAINIAN_REVIEW_SEAT_REFUSED: select an eligible Sources-enabled Ukrainian reviewer")
-        if reviewed and mode == "read-only" and not is_ukrainian_review(typed):
+        if reviewed and not is_ukrainian_review(typed):
             # Use the recorder's account-aware lookup. Two routes for the same model
             # need not have the same profiles, even on the same harness.
             from lu_machinery.review.record_cf_verdict import _review_candidates
 
             profile = str(typed.get("review_profile") or "code").strip().casefold()
             candidates = _review_candidates({**typed, "agent": agent}, normalized_model)
-            if not any(profile in candidate.review_profiles for candidate in candidates):
+            profile_candidates = [candidate for candidate in candidates if profile in candidate.review_profiles]
+            if mode == "read-only" and not profile_candidates:
                 raise RefusalError(
                     RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
                     f"review_profile_refused: review profile exclusion for {agent}/{identity} ({profile})",
                 )
+            effort_candidates = profile_candidates or candidates
+            required_efforts = {candidate.required_effort for candidate in effort_candidates}
+            if effort_candidates and None not in required_efforts:
+                raw_effort = typed.get("effort")
+                actual_effort = raw_effort.strip().casefold() if isinstance(raw_effort, str) and raw_effort.strip() else None
+                if actual_effort not in required_efforts:
+                    expected = ", ".join(sorted(effort for effort in required_efforts if effort is not None))
+                    raise RefusalError(
+                        RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                        f"review_effort_refused: {agent}/{identity} formal review requires effort {expected}, "
+                        f"got {actual_effort or 'unspecified'}",
+                    )
         if identity == SAVANT_MODEL or options.get("provider") == SAVANT_PROVIDER:
             _check_savant_route(agent, model, identity, mode, options)
         elif any(options.get(field) is not None for field in ("data_class", "max_tokens")):
@@ -786,42 +799,6 @@ def _bound_lesson_writer(
     return writer, writer_task_id
 
 
-def _refuse_catalog_author_exclusion(args, facts, reviewer_model: str) -> None:
-    """Refuse a reviewer the catalog bars from the branch's author families, in every mode and tier (C-10093).
-
-    The verdict recorder qualifies every recorded verdict with the same rule, so admitting the dispatch would
-    only spend a review round whose verdict cannot be recorded. Ukrainian reviews and lesson-only changes keep
-    their seats (C-10094).
-    """
-    from lu_machinery.dispatcher.cli import ALIASES
-    from lu_machinery.fleet.claude_account_lane import account_from_record
-    from lu_machinery.review.language_lane import is_ukrainian_review
-    from lu_machinery.review.record_cf_verdict import _review_candidates
-    from lu_machinery.review.reviewer_resolver import catalog_author_exclusion
-
-    task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent)}
-    profile = (args.review_profile or "code").strip().casefold()
-    base_inputs = facts.resolver_inputs(
-        risk=args.risk or "medium", review_profile="infra" if profile == "security" else profile,
-        claude_account=account_from_record(task, agent=task["agent"]), language_lane=is_ukrainian_review(task),
-    )
-    extra_owned = tuple(getattr(args, "owned_path", None) or ())
-    merged_inputs = (
-        replace(base_inputs, owned_paths=tuple(dict.fromkeys((*base_inputs.owned_paths, *extra_owned))))
-        if extra_owned else None
-    )
-    refusals = [
-        catalog_author_exclusion(candidate, base_inputs, base_inputs.author_families)
-        or (
-            catalog_author_exclusion(candidate, merged_inputs, merged_inputs.author_families)
-            if merged_inputs is not None else None
-        )
-        for candidate in _review_candidates(task, reviewer_model)
-    ]
-    if refusals and all(refusals):
-        raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: reviewer not qualified for this branch: {refusals[0]}")
-
-
 def check_branch_author_families(
     args,
     repo: Path,
@@ -1047,8 +1024,6 @@ def check_branch_author_families(
             )
         except RecordError as exc:
             raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {exc}") from None
-    if (args.branch or args.pr) and not args.trial_role:
-        _refuse_catalog_author_exclusion(args, facts, reviewer_model)
     if red_team:
         if is_red_team_only:
             from lu_machinery.fleet import credit_lane

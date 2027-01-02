@@ -279,9 +279,15 @@ def test_same_family_refused(monkeypatch, low_review, tmp_path):
     assert comments == [] and statuses == []
 
 
-@pytest.mark.parametrize("model,family", [("claude-opus-5-6", "anthropic"), (CURRENT_SOL, "openai")])
+@pytest.mark.parametrize("model,family", [
+    ("claude-opus-5-6", "anthropic"),
+    ("gpt-6.3-astra", "openai"),
+    ("gemini-4-neon-high", "google"),
+])
 def test_formal_reviewer_still_admits_opus_and_sol(model, family):
     recorder._require_formal_reviewer(cursor=False, reported=model, model=model, family=family)
+    with pytest.raises(recorder.RecordError, match="reviewer model refused"):
+        recorder._require_formal_reviewer(cursor=False, reported=CURRENT_SOL, model=CURRENT_SOL, family="openai")
 
 
 
@@ -323,7 +329,7 @@ def test_head_and_branch_mismatch_refused(monkeypatch, low_review, tmp_path):
 
     # R08: after both code seats approve, missing learner seats keep the status pending.
     comments[0]["body"] = recorder.build_comment(**{**marker_fields, "task_id": "carbon", "second_review": True})
-    task.update(model=CURRENT_SOL, agent="codex")
+    task.update(model="gpt-6.3-astra", effort="medium", agent="codex")
     (tasks / "review-one.json").write_text(json.dumps(task))
     # This fixture's product-independent policy must be shared with the recorder as well.
     monkeypatch.setattr(
@@ -1874,7 +1880,8 @@ def test_product_content_rounds_share_code_heads_and_stop_at_six(monkeypatch, tm
 
     excerpt = 'VESUM fixture tag: "example".'
     captured_source_trace(tasks, output=excerpt)
-    write_task(tasks, repository=PRODUCT, pr=42, review_profile="ukrainian", sources_mcp_call_count=3,
+    write_task(tasks, repository=PRODUCT, pr=42, agent="claude", model="claude-opus-5-6",
+               review_profile="ukrainian", sources_mcp_call_count=3,
                reply="VERDICT: APPROVE\n\n```json\n" + json.dumps({"summary": "Correct.", "sources": excerpt}) + "\n```")
     if spent == 6:
         with pytest.raises(recorder.RecordError, match="budget is 6 rounds"):
@@ -1922,7 +1929,8 @@ def test_unproved_product_profile_cannot_open_fourth_round(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="budget is 3 rounds"):
         checks.check_review_budget(args, {"github": PRODUCT}, SHA)
     if profile in ("code", None):
-        write_task(tasks, repository=PRODUCT, pr=42, review_profile=profile, review_language_lane=profile is None,
+        write_task(tasks, repository=PRODUCT, pr=42, agent="claude", model="claude-opus-5-6",
+                   review_profile=profile, review_language_lane=profile is None,
                    reply="VERDICT: REQUEST_CHANGES\n\nThe edited example is incorrect.", sources_mcp_call_count=3)
         with pytest.raises(recorder.RecordError, match="budget is 3 rounds"):
             recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
@@ -2029,11 +2037,11 @@ def test_real_refusal_publishes_only_skeleton(scanned_recorder, tmp_path, detail
     body = comments[0]["body"]
     assert body == (
         f"### Cross-family review\nhead: {SHA}\nReviewer family: openai\nVERDICT: {verdict}\n"
-        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: absent\nAuthored by: grok-4.7\n"
+        "Reviewer model: gpt-6.3-astra\nReviewer effort: medium\nReview score: absent\nAuthored by: grok-4.7\n"
         f"Task id: review-one\n\nWithheld findings: {'0' if verdict == 'APPROVED' else 'unknown'}\n"
         "Findings are held privately.\n\n"
         f"<!-- cf-verdict v1 sha={SHA} task=review-one started=2026-09-23T12:00:00.000001+00:00 "
-        f"verdict={verdict} model={CURRENT_SOL} family=openai effort=unknown -->"
+        f"verdict={verdict} model=gpt-6.3-astra family=openai effort=medium -->"
     )
     assert sent == [body]
     assert detail not in body and "SYNTHETIC-DETAIL" not in body
@@ -2060,12 +2068,12 @@ def test_clean_publication_bytes_unchanged(scanned_recorder, tmp_path):
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     expected = (
         f"### Cross-family review\nhead: {SHA}\nReviewer family: openai\nVERDICT: APPROVED\n"
-        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: 8/10\nAuthored by: grok-4.7\n"
+        "Reviewer model: gpt-6.3-astra\nReviewer effort: medium\nReview score: 8/10\nAuthored by: grok-4.7\n"
         "Task id: review-one\n\n"
         "<details><summary>Reviewer's reply</summary>\n\n"
         + reply + "\n\n</details>\n\n"
         f"<!-- cf-verdict v1 sha={SHA} task=review-one started=2026-09-23T12:00:00.000001+00:00 "
-        f"verdict=APPROVED model={CURRENT_SOL} family=openai effort=unknown -->"
+        "verdict=APPROVED model=gpt-6.3-astra family=openai effort=medium -->"
     )
     assert comments[0]["body"].encode() == expected.encode()
     assert sent == [expected] and calls == {"posts": 1, "statuses": 1}
@@ -2145,8 +2153,8 @@ def test_published_verdict_stores_one_local_publication_marker(monkeypatch, tmp_
     assert first["publication_marker"] == second["publication_marker"] == "stored"
     assert _ledger(tmp_path) == [{
         "schema": "review-publication.v1", "task_id": "review-one", "repository": "owner/repo", "pr": 42,
-        "head": SHA, "verdict": verdict, "published_at": comments[0]["created_at"], "effort": "unknown",
-        "reviewer_model": "gpt-6.2-sol", "reviewer_family": "openai", "author_models": ["grok-4.7"],
+        "head": SHA, "verdict": verdict, "published_at": comments[0]["created_at"], "effort": "medium",
+        "reviewer_model": "gpt-6.3-astra", "reviewer_family": "openai", "author_models": ["grok-4.7"],
     }]
 
 
@@ -2242,7 +2250,7 @@ def test_historical_cursor_grok_verdict_loses_finding_outcome_or_carry_over_afte
         "id": 2,
         "body": recorder.build_comment(
             sha=OTHER, task_id="review-one", started=later_start, verdict="APPROVED",
-            model=CURRENT_SOL, family="openai", reply=attested_approval(),
+            model="gpt-6.3-astra", family="openai", reply=attested_approval(),
         ),
         "user": {"login": "fleet"}, "author_association": "MEMBER",
         "created_at": later_post, "updated_at": later_post,
@@ -2494,7 +2502,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     [requirement] = _outcomes(tmp_path)
     assert requirement["kind"] == "verdict_requirement" and requirement["finding_ids"] == ["F1"]
     recorded = label("F1", "wrong", "scripts/example.py:1 already resets the state")
-    assert recorded["status"] == "recorded" and recorded["reviewer_model"] == CURRENT_SOL
+    assert recorded["status"] == "recorded" and recorded["reviewer_model"] == "gpt-6.3-astra"
     assert label("F1", "wrong", "scripts/example.py:1 already resets the state")["status"] == "already recorded"
     assert label("F1", "wrong", "the reset runs on every call")["status"] == "already recorded"
     with pytest.raises(recorder.RecordError, match="already labelled wrong: a finding takes one label"):
@@ -2503,7 +2511,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     assert line == {
         "schema": "review-finding-outcome.v1", "kind": "label", "task_id": "review-one", "repository": "owner/repo",
         "pr": 42, "finding_id": "F1", "head": SHA, "started_at": "2026-09-23T12:00:00.000001+00:00",
-        "reviewer_model": CURRENT_SOL, "label": "wrong", "recorded_by": "author-task",
+        "reviewer_model": "gpt-6.3-astra", "label": "wrong", "recorded_by": "author-task",
         "evidence_sha256": hashlib.sha256(b"scripts/example.py:1 already resets the state").hexdigest(),
         "recorded_at": line["recorded_at"],
     }
@@ -2720,7 +2728,7 @@ def test_unknown_outcome_label_holds_its_finding_key(monkeypatch, tmp_path):
     started = "2026-09-23T12:00:00.000001+00:00"
     newer = {
         "schema": "review-finding-outcome.v1", "kind": "label", "task_id": "review-one", "repository": "owner/repo",
-        "pr": 42, "finding_id": "F1", "head": SHA, "started_at": started, "reviewer_model": CURRENT_SOL,
+        "pr": 42, "finding_id": "F1", "head": SHA, "started_at": started, "reviewer_model": "gpt-6.3-astra",
         "label": "future_label", "evidence_sha256": hashlib.sha256(b"a newer release's evidence").hexdigest(),
         "recorded_by": "author-task", "recorded_at": "2026-09-23T13:30:00+00:00",
     }
@@ -2741,7 +2749,7 @@ def test_unknown_outcome_label_holds_its_finding_key(monkeypatch, tmp_path):
     labels, _contests, counts = model_stats_rows.read_finding_outcomes(tmp_path)
     f2 = ("review-one", model_stats_rows.repository_identity("owner/repo"), 42, "F2", SHA,
           model_stats_rows.timestamp(started))
-    assert list(labels) == [f2] and labels[f2][:2] == (CURRENT_SOL, "fixed")
+    assert list(labels) == [f2] and labels[f2][:2] == ("gpt-6.3-astra", "fixed")
     assert counts == {"lines": 2, "unknown_labels": 1, "malformed_lines": 1}
 
 
@@ -3489,7 +3497,13 @@ def _security_rounds(monkeypatch, tmp_path, *, author="google", path="lu_machine
     excerpt = 'VESUM fixture tag: "example".'
     captured_source_trace(tasks, output=excerpt)
     reply = "VERDICT: APPROVE\n\n```json\n" + json.dumps({"sources": excerpt}) + "\n```\n"
-    write_task(tasks, reply=reply, review_profile="ukrainian", review_risk="medium", sources_mcp_call_count=3)
+    ukrainian_seat = (
+        dict(agent="claude", model="claude-opus-5-6")
+        if author == "google"
+        else dict(agent="agy", model="gemini-4-neon-high")
+    )
+    write_task(tasks, reply=reply, review_profile="ukrainian", review_risk="medium",
+               sources_mcp_call_count=3, **ukrainian_seat)
     return tasks, comments, calls, statuses
 
 
@@ -3500,6 +3514,7 @@ def _check_own_signoff(monkeypatch, tmp_path, path, signed, **review):
     reply = attested_approval(attestation=recorder.SECURITY_ATTESTATION if signed else None)
     write_task(tasks, schema_version=2, pr=42, review_branch=BRANCH, review_mode="cross_family",
                mode="read-only", pinned_head=SHA, run_nonce="3" * 32, sources_mcp_call_count=3,
+               agent="claude", model="claude-opus-5-6",
                reply=reply, result_sha256=hashlib.sha256(reply.encode()).hexdigest(), **review)
     if not signed:
         with pytest.raises(recorder.RecordError, match=r"SECURITY_APPROVAL_REFUSED: .*APPROVE needs"):
@@ -3538,7 +3553,8 @@ def test_language_metadata_keeps_withheld_marker_when_clean_run_was_archived(mon
         (tasks / f"origin-review.{ext}").unlink()
         (tasks / f"critical-review.{ext}").rename(tasks / f"critical-review.20260923T115500Z.archived.{ext}")
     comments.pop(0)
-    write_task(tasks, review_profile="code", language_lane=True, sources_mcp_call_count=3)
+    write_task(tasks, agent="claude", model="claude-opus-5-6", review_profile="code",
+               language_lane=True, sources_mcp_call_count=3)
     with pytest.raises(recorder.RecordError, match=r"SECURITY_APPROVAL_REFUSED: .*critical-review \(reply unavailable\)"):
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert calls["posts"] == len(statuses) == 1
@@ -3562,18 +3578,29 @@ def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_s
     assert statuses[-1]["head_sha"] == SHA
     marker = sweep.parse_marker(comments[-1]["body"])
     assert marker["review_profile"] == "ukrainian" and marker["sources_calls"] == 3
-    assert sweep.lookup_verdict(comments, SHA, "fleet").ukrainian_seats == ("openai",)
+    assert sweep.lookup_verdict(comments, SHA, "fleet").ukrainian_seats == ("anthropic",)
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize("governed", [False, True], ids=["independent", "governs-its-harness"])
-@pytest.mark.parametrize("agent", ["claude", "agy"])
-def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypatch, tmp_path, agent, governed):
-    """Defect class: moving the Claude seat voids a sign-off Opus 5.5 published, which blocks every later approval."""
+@pytest.mark.parametrize("agent,former_model,former_family", [
+    ("claude", "claude-opus-5-5", "anthropic"),
+    ("agy", "claude-opus-5-5", "anthropic"),
+    ("codex", CURRENT_SOL, "openai"),
+])
+def test_signoff_published_by_the_model_that_left_the_seat_still_counts(
+    monkeypatch, tmp_path, agent, former_model, former_family, governed,
+):
+    """Defect class: moving a review seat voids a published sign-off from Opus 5.5 or Sol, blocking later approvals."""
     tasks, comments, calls, _ = _security_rounds(monkeypatch, tmp_path)
-    comments[-1]["body"] = comments[-1]["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    comments[-1]["body"] = (
+        comments[-1]["body"]
+        .replace("claude-opus-5-6", former_model)
+        .replace("family=anthropic", f"family={former_family}")
+        .replace("Reviewer family: anthropic", f"Reviewer family: {former_family}")
+    )
     path = tasks / "critical-review.json"
-    task = {**json.loads(path.read_text()), "agent": agent, "model": "claude-opus-5-5"}
+    task = {**json.loads(path.read_text()), "agent": agent, "model": former_model}
     if governed:
         task["review_subject_seats"] = [agent]
     path.write_text(json.dumps(task))
@@ -3587,15 +3614,26 @@ def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypa
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("agent,former_model,former_family,refusal_pattern", [
+    ("claude", "claude-opus-5-5", "anthropic", "claude/claude-opus-5-5 is not a catalog review candidate"),
+    ("codex", CURRENT_SOL, "openai", "reviewer model refused"),
+], ids=["opus-5.5", "sol"])
 @pytest.mark.parametrize("case", ["posted", "never-posted", "edited", "outside-login", "other-run"])
-def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(monkeypatch, tmp_path, case):
+def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(
+    monkeypatch, tmp_path, agent, former_model, former_family, refusal_pattern, case,
+):
     """Defect class: after a seat move an interrupted publication cannot restore its commit status or receipt,
     or the exception for it admits a first publication by the former seat."""
     tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
     path = tasks / "critical-review.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "model": "claude-opus-5-5"}))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "agent": agent, "model": former_model}))
     comment = comments[-1]
-    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    comment["body"] = (
+        comment["body"]
+        .replace("claude-opus-5-6", former_model)
+        .replace("family=anthropic", f"family={former_family}")
+        .replace("Reviewer family: anthropic", f"Reviewer family: {former_family}")
+    )
     if case == "never-posted":
         comments.pop()
     elif case == "edited":
@@ -3606,7 +3644,7 @@ def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(mon
         comment["body"] = comment["body"].replace("11:40:00", "11:41:00")
     statuses.clear()
     if case != "posted":
-        with pytest.raises(recorder.RecordError, match="claude/claude-opus-5-5 is not a catalog review candidate"):
+        with pytest.raises(recorder.RecordError, match=refusal_pattern):
             recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
         assert calls["posts"] == 1 and not statuses
         return
@@ -3663,10 +3701,16 @@ def test_retry_finishes_only_a_posted_ukrainian_verdict_of_the_former_seat(
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tmp_path):
-    tasks, comments, _, statuses = _security_rounds(monkeypatch, tmp_path, author="xai")
+    tasks, comments, _, statuses = _security_rounds(
+        monkeypatch, tmp_path, author="xai", path="curriculum/l2-uk-en/a1/example.md",
+    )
+    monkeypatch.setattr(
+        sweep, "changes_learner_content", lambda paths, *_a, **_kw: any(p.startswith("curriculum/") for p in paths)
+    )
+    assert sweep.lookup_verdict(comments, SHA, "fleet", learner_content=True).state == sweep.NEEDS_SEAT
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
-    assert statuses[-1]["state"] == "pending"
-    assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
+    assert statuses[-1]["state"] == "success"
+    assert sweep.lookup_verdict(comments, SHA, "fleet", learner_content=True).state == "APPROVED"
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
@@ -3678,7 +3722,7 @@ def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tm
     ({"finished_at": None}, "SECURITY_APPROVAL_REFUSED"),
     ({"finished_at": "2026-09-23T11:39:59Z"}, "SECURITY_APPROVAL_REFUSED"),
     ({"pinned_head": "b" * 40}, "SECURITY_APPROVAL_REFUSED"),
-    ({"agent": "codex", "model": CURRENT_SOL}, "SECURITY_APPROVAL_REFUSED"),
+    ({"agent": "codex", "model": "gpt-6.3-astra", "effort": "medium"}, "SECURITY_APPROVAL_REFUSED"),
     ({"run_nonce": None}, "SECURITY_APPROVAL_REFUSED"),
     ({"result_sha256": None}, "SECURITY_APPROVAL_REFUSED"),
     ({"review_subject_families": ["anthropic"]}, "subject exclusion"),
@@ -3892,7 +3936,8 @@ def test_critical_approval_needs_one_security_attestation_line(monkeypatch, tmp_
     # Only a critical_review seat signs off.
     with pytest.raises(recorder.RecordError, match="needs a critical_review seat"):
         recorder._require_security_approval(attested_approval(), critical=True, critical_seat=False, inherited=())
-    assert recorder._critical_review_seat({"agent": "codex"}, CURRENT_SOL)
+    assert recorder._critical_review_seat({"agent": "codex"}, "gpt-6.3-astra")
+    assert not recorder._critical_review_seat({"agent": "codex"}, CURRENT_SOL)
     assert not recorder._critical_review_seat({"agent": "claude"}, "claude-sonnet-5-5")
 
 
@@ -4272,7 +4317,7 @@ def test_ukrainian_review_with_sources_calls_accepted(monkeypatch, tmp_path, cou
         + "\n```\n"
     )
     assert _receipt_failure({"schema_version": 2, "require_review_verdict": True, **classification}, reply) is None
-    write_task(tasks, reply=reply, sources_mcp_call_count=count, **classification)
+    write_task(tasks, agent="claude", model="claude-opus-5-6", reply=reply, sources_mcp_call_count=count, **classification)
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == "APPROVED"
     assert result["status"] == "posted"
@@ -4387,15 +4432,17 @@ def test_metadata_only_release_manifest_merges_without_a_ukrainian_seat(monkeypa
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_one_ukrainian_seat_leaves_the_status_pending_and_the_merge_refused(monkeypatch, tmp_path):
-    # An author outside OpenAI and Google still needs both Gemini and Sol.
+    # An unattested author needs both active Ukrainian seats (Gemini and Opus); one seat alone is refused.
     from lu_machinery.opsec import prepublish as gate
 
-    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
-    statuses = []
-    monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
-    record_seat(tasks, tmp_path, "review-one", agent="agy", model="gemini-4-neon-high")
-    assert statuses[-1]["state"] == "pending"
-    assert statuses[-1]["description"].endswith("; awaiting 1 independent Ukrainian approval(s)")
+    stamp = "2026-09-23T13:00:00Z"
+    body = recorder.build_comment(
+        sha=SHA, task_id="review-one", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
+        model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
+        review_profile="ukrainian", sources_mcp_call_count=3,
+    )
+    comments = [{"id": 1, "body": body, "user": {"login": "fleet"}, "author_association": "MEMBER",
+                 "created_at": stamp, "updated_at": stamp}]
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
     with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
         merge(monkeypatch, comments)
@@ -4425,15 +4472,34 @@ def test_code_approval_of_google_authored_learner_content_counts_one_missing_sea
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_two_eligible_ukrainian_seats_at_the_same_head_pass(monkeypatch, tmp_path):
-    # An author outside OpenAI and Google is approved once Gemini and Sol have both approved.
-    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
+    # An unattested author is approved once Gemini and Opus have both approved, and an attested OpenAI author passes on Gemini.
+    stamp = "2026-09-23T13:00:00Z"
+    gemini = recorder.build_comment(
+        sha=SHA, task_id="review-one", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
+        model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
+        review_profile="ukrainian", sources_mcp_call_count=3,
+    )
+    opus = recorder.build_comment(
+        sha=SHA, task_id="review-two", started="2026-09-23T12:00:01.000001+00:00", verdict="APPROVED",
+        model="claude-opus-5-6", family="anthropic", reply="VERDICT: APPROVE",
+        review_profile="ukrainian", sources_mcp_call_count=3,
+    )
+    comments = [
+        {"id": 1, "body": gemini, "user": {"login": "fleet"}, "author_association": "MEMBER",
+         "created_at": stamp, "updated_at": stamp},
+        {"id": 2, "body": opus, "user": {"login": "fleet"}, "author_association": "MEMBER",
+         "created_at": stamp, "updated_at": stamp},
+    ]
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+    assert len(merge(monkeypatch, comments)) == 1
+
+    tasks, attested_comments, _ = setup_record(monkeypatch, tmp_path, families={"openai"})
     statuses = []
     monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
     record_seat(tasks, tmp_path, "review-one", agent="agy", model="gemini-4-neon-high")
-    record_seat(tasks, tmp_path, "review-two", started_at="2026-09-23T12:00:01.000001+00:00")
-    assert [status["state"] for status in statuses] == ["pending", "success"]
-    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
-    assert len(merge(monkeypatch, comments)) == 1
+    assert [status["state"] for status in statuses] == ["success"]
+    assert sweep.lookup_verdict(attested_comments, SHA, "fleet").state == "APPROVED"
+    assert len(merge(monkeypatch, attested_comments)) == 1
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
@@ -4466,23 +4532,17 @@ def test_a_ukrainian_seat_approving_an_older_head_does_not_count(monkeypatch, tm
     from lu_machinery.opsec import prepublish as gate
     from tests.review.record_support import OTHER
 
-    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
-    statuses = []
-    monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
+    stamp = "2026-09-23T12:30:00Z"
     older = recorder.build_comment(
         sha=OTHER, task_id="review-old", started="2026-09-23T11:00:00.000001+00:00", verdict="APPROVED",
-        model=CURRENT_SOL, family="openai", reply="VERDICT: APPROVE",
+        model="claude-opus-5-6", family="anthropic", reply="VERDICT: APPROVE",
         review_profile="ukrainian", sources_mcp_call_count=3,
         author_models=("gemini-3.8-flash-high",),
     )
-    stamp = "2026-09-23T12:30:00Z"
-    comments.append({"id": 0, "body": older, "user": {"login": "fleet"}, "author_association": "MEMBER",
-                     "created_at": stamp, "updated_at": stamp})
-    record_seat(tasks, tmp_path, "review-one", agent="agy", model="gemini-4-neon-high")
-    assert statuses[-1]["state"] == "pending"
-    assert statuses[-1]["description"].endswith("; awaiting 1 independent Ukrainian approval(s)")
-    assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
-    with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
+    comments = [{"id": 0, "body": older, "user": {"login": "fleet"}, "author_association": "MEMBER",
+                 "created_at": stamp, "updated_at": stamp}]
+    assert sweep.lookup_verdict(comments, SHA, "fleet", learner_content=True).state != "APPROVED"
+    with pytest.raises(gate.PublishBlocked):
         merge(monkeypatch, comments)
 
 
@@ -4528,7 +4588,7 @@ def test_sol_authored_opus_approval_passes_and_gemini_author_needs_an_independen
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
     """One missing attestation is not dropped when another marker names an author."""
-    known = {"author_models": (CURRENT_SOL,)}
+    known = {"author_models": ("claude-opus-5-6",)}
     blanks = (
         {},
         {"author_models": None},
@@ -4540,7 +4600,7 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
         {"author_models": False},
     )
     for blank in blanks:
-        assert ukrainian_quorum(attested_author_families([blank, known]), {"openai", "google", "anthropic"}) == (("google",), 1)
+        assert ukrainian_quorum(attested_author_families([blank, known]), {"google", "anthropic"}) == (("google",), 1)
 
     def comment(body, number):
         stamp = "2026-09-23T13:00:00Z"
@@ -4569,41 +4629,44 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_ukrainian_quorum_denominator_and_multifamily_pairs():
-    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
-    # Single-family rules stay unchanged.
+    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable (#4322)."""
+    # Active Ukrainian seats are Google (Neon) and Anthropic (Opus 5.6); pre-#4322 published
+    # Sol approvals admitted by eligible_ukrainian_marker still satisfy recorded verdicts.
     assert ukrainian_quorum({"openai"}, {"anthropic"}) == (("anthropic",), 0)
     assert ukrainian_quorum({"openai"}, {"google"}) == (("google",), 0)
     assert ukrainian_quorum({"openai"}, {"openai"}) == ((), 1)
     assert ukrainian_quorum({"google"}, {"anthropic"}) == (("anthropic",), 0)
     assert ukrainian_quorum({"google"}, {"openai"}) == (("openai",), 0)
     assert ukrainian_quorum({"google"}, {"google"}) == ((), 1)
-    assert ukrainian_quorum({"anthropic"}, {"google"}) == (("google",), 1)
-    assert ukrainian_quorum({"anthropic"}, {"google", "openai"}) == (("google", "openai"), 0)
-    assert ukrainian_quorum({"xai"}, {"google", "openai"}) == (("google", "openai"), 0)
-    assert ukrainian_quorum({"xai"}, {"anthropic"}) == (("anthropic",), 1)
+    assert ukrainian_quorum({"anthropic"}, {"google"}) == (("google",), 0)
+    assert ukrainian_quorum({"anthropic"}, {"openai"}) == (("openai",), 0)
+    assert ukrainian_quorum({"xai"}, {"google"}) == (("google",), 0)
+    assert ukrainian_quorum({"xai"}, {"anthropic"}) == (("anthropic",), 0)
 
-    # All three two-family pairs require the single remaining eligible policy-roster family.
+    # Two-family pairs that leave one active Ukrainian seat require that remaining family.
     for pair, remaining_family in (
         (frozenset({"openai", "google"}), "anthropic"),
         (frozenset({"openai", "anthropic"}), "google"),
-        (frozenset({"google", "anthropic"}), "openai"),
     ):
         assert ukrainian_quorum_refusal(pair) is None
         assert ukrainian_quorum(pair, {remaining_family}) == ((remaining_family,), 0)
         assert ukrainian_quorum(pair, pair) == ((), 1)
         assert ukrainian_quorum(pair, set()) == ((), 1)
 
-    # Do not widen two-family quorum to pairs with >=2 remaining seats or 3-family sets.
-    assert ukrainian_quorum({"openai", "xai"}, {"anthropic"}) == (("anthropic",), 1)
-    assert ukrainian_quorum({"openai", "xai"}, {"google", "anthropic"}) == (("google", "anthropic"), 0)
-    assert ukrainian_quorum({"openai", "google", "xai"}, {"anthropic"}) == (("anthropic",), 1)
+    # Non-Ukrainian co-authors still require 1 independent active Ukrainian seat.
+    assert ukrainian_quorum({"openai", "xai"}, {"anthropic"}) == (("anthropic",), 0)
+    assert ukrainian_quorum({"openai", "xai"}, {"google"}) == (("google",), 0)
+    assert ukrainian_quorum({"openai", "google", "xai"}, {"anthropic"}) == (("anthropic",), 0)
 
-    # All-three authorship fails closed with a stated reason.
-    all_three = frozenset({"openai", "google", "anthropic"})
-    assert ukrainian_quorum_refusal(all_three) == NO_INDEPENDENT_UKRAINIAN_SEAT
-    assert ukrainian_quorum(all_three, all_three) == ((), 1)
+    # Both active Ukrainian seat families (google + anthropic, with or without openai) fail closed.
+    for exhausted in (
+        frozenset({"google", "anthropic"}),
+        frozenset({"openai", "google", "anthropic"}),
+    ):
+        assert ukrainian_quorum_refusal(exhausted) == NO_INDEPENDENT_UKRAINIAN_SEAT
+        assert ukrainian_quorum(exhausted, exhausted) == ((), 1)
 
-    # Missing/unresolved attribution is evaluated first and keeps the historical pair rule.
+    # Missing/unresolved attribution is evaluated first and keeps the two-seat rule (Neon + Opus).
     for unresolved in (
         frozenset(),
         frozenset({"unknown"}),
@@ -4613,8 +4676,11 @@ def test_ukrainian_quorum_denominator_and_multifamily_pairs():
         frozenset({"openai", "google", "anthropic", "unknown"}),
     ):
         assert ukrainian_quorum_refusal(unresolved) is None
-        assert ukrainian_quorum(unresolved, {"anthropic"}) == ((), 2)
+        expected = ((), 2) if "anthropic" in unresolved else (("anthropic",), 1)
+        assert ukrainian_quorum(unresolved, {"anthropic"}) == expected
+    assert ukrainian_quorum(frozenset({"unknown"}), {"google", "anthropic"}) == (("google", "anthropic"), 0)
     assert ukrainian_quorum(frozenset({"unknown"}), {"google", "openai"}) == (("google", "openai"), 0)
+    assert ukrainian_quorum(frozenset({"unknown"}), {"google"}) == (("google",), 1)
 
     # Policy table in ukrainian.md matches AC-01.
     policy_doc = (
@@ -4630,12 +4696,104 @@ def test_ukrainian_quorum_denominator_and_multifamily_pairs():
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.parametrize("historical_sol", ["gpt-6.1-sol", "gpt-6.2-sol"])
+def test_published_historical_sol_ukrainian_approvals_stay_valid_while_astra_and_new_sol_stay_refused(
+    historical_sol,
+):
+    """Rule 4 (#4322): already-published Sol Ukrainian verdicts stay readable and valid; Astra and new Sol do not."""
+    from lu_machinery.review.ukrainian_seats import eligible_ukrainian_seat
+
+    stamp = "2026-09-23T13:00:00Z"
+
+    def make_comment(
+        *,
+        model: str,
+        authors: tuple[str, ...],
+        task_id: str = "review-sol",
+        denominator: tuple[str, ...] | None = None,
+        coverage: tuple[str, ...] | None = None,
+        number: int = 1,
+    ) -> dict:
+        body = recorder.build_comment(
+            sha=SHA,
+            task_id=task_id,
+            started=f"2026-09-23T12:00:0{number}.000001+00:00",
+            verdict="APPROVED",
+            model=model,
+            family="openai",
+            reply="VERDICT: APPROVE",
+            review_profile="ukrainian",
+            sources_mcp_call_count=3,
+            author_models=authors,
+            denominator=denominator,
+            coverage=coverage,
+        )
+        return {
+            "id": number,
+            "url": f"https://github.com/agentic-machinery/machinery/pull/1#issuecomment-{number}",
+            "body": body,
+            "user": {"login": "fleet"},
+            "author_association": "MEMBER",
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+
+    # Complete historical Sol approval with item coverage stays APPROVED and readable by chunks.
+    complete = [
+        make_comment(
+            model=historical_sol,
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a", "item-b"),
+        )
+    ]
+    verdict = sweep.lookup_verdict(complete, SHA, "fleet", learner_content=True)
+    assert verdict.state == "APPROVED"
+    assert verdict.ukrainian_seats == ("openai",)
+    chunks = sweep.contributing_ukrainian_chunks(complete, SHA, "fleet", learner_content=True)
+    assert chunks["refused"] is None
+    assert chunks["seats"][0]["family"] == "openai"
+    assert chunks["seats"][0]["harness"] == "codex"
+
+    # Historical Sol approval on a pre-#4322 google+anthropic head also stays APPROVED.
+    two_family = [
+        make_comment(model=historical_sol, authors=("gemini-4-neon-high", "claude-opus-5-6"))
+    ]
+    assert sweep.lookup_verdict(two_family, SHA, "fleet", learner_content=True).state == "APPROVED"
+
+    # Partial item coverage still needs coverage; self-review still needs an independent seat.
+    partial = [
+        make_comment(
+            model=historical_sol,
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a",),
+        )
+    ]
+    assert sweep.lookup_verdict(partial, SHA, "fleet", learner_content=True).state == sweep.NEEDS_COVERAGE
+    self_review = [make_comment(model=historical_sol, authors=(historical_sol,))]
+    assert sweep.lookup_verdict(self_review, SHA, "fleet", learner_content=True).state == sweep.NEEDS_SEAT
+
+    # Astra never judges Ukrainian, even if a comment claims it did; new Sol seat dispatch stays refused.
+    astra = [
+        make_comment(
+            model="gpt-6.3-astra",
+            authors=("gemini-4-neon-high",),
+            denominator=("item-a", "item-b"),
+            coverage=("item-a", "item-b"),
+        )
+    ]
+    assert sweep.lookup_verdict(astra, SHA, "fleet", learner_content=True).state == "needs-CF"
+    assert eligible_ukrainian_seat("codex", "openai", historical_sol) is False
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.usefixtures("agent_runtime_roots")
 @pytest.mark.parametrize(
     ("author_models", "remaining_family", "remaining_model", "author_family", "author_model"),
     [
-        (("gpt-6.2-sol", "gemini-4-neon-high"), "anthropic", "claude-opus-5-6", "openai", CURRENT_SOL),
-        (("gpt-6.2-sol", "claude-opus-5-6"), "google", "gemini-4-neon-high", "openai", CURRENT_SOL),
-        (("gemini-4-neon-high", "claude-opus-5-6"), "openai", CURRENT_SOL, "google", "gemini-4-neon-high"),
+        (("gpt-6.2-sol", "gemini-4-neon-high"), "anthropic", "claude-opus-5-6", "google", "gemini-4-neon-high"),
+        (("gpt-6.2-sol", "claude-opus-5-6"), "google", "gemini-4-neon-high", "anthropic", "claude-opus-5-6"),
     ],
 )
 def test_publisher_verdict_reader_multifamily_ukrainian_quorum(
@@ -4734,12 +4892,20 @@ def test_publisher_verdict_reader_multifamily_ukrainian_quorum(
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")
 @pytest.mark.usefixtures("agent_runtime_roots")
 @pytest.mark.parametrize("with_denominator", [False, True])
-def test_publisher_verdict_reader_all_three_authors_fails_closed_with_reason(monkeypatch, with_denominator):
-    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
+@pytest.mark.parametrize(
+    "exhausted_models",
+    [
+        ("gemini-4-neon-high", "claude-opus-5-6"),
+        ("gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-6"),
+    ],
+)
+def test_publisher_verdict_reader_all_three_authors_fails_closed_with_reason(
+    monkeypatch, with_denominator, exhausted_models
+):
+    """Defect class: multi-family authorship exhausting active Ukrainian seats fails closed (#4322)."""
     from lu_machinery.opsec import prepublish as gate
 
     stamp = "2026-09-23T13:00:00Z"
-    all_three_models = ("gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-6")
     body = recorder.build_comment(
         sha=SHA,
         task_id="review-all-three",
@@ -4750,7 +4916,7 @@ def test_publisher_verdict_reader_all_three_authors_fails_closed_with_reason(mon
         reply="VERDICT: APPROVE",
         review_profile="ukrainian",
         sources_mcp_call_count=3,
-        author_models=all_three_models,
+        author_models=exhausted_models,
         denominator=("card-a", "card-b") if with_denominator else None,
         coverage=("card-a", "card-b") if with_denominator else None,
     )
@@ -4954,11 +5120,11 @@ def test_recorded_round_stores_score_with_reviewer_and_author_models(scanned_rec
     assert sent == [body]
     assert result["score"] == score and result["verdict"] == "CHANGES_REQUESTED"
     assert (
-        f"Reviewer family: openai\nVERDICT: CHANGES_REQUESTED\nReviewer model: {CURRENT_SOL}\n"
-        f"Reviewer effort: unknown\nReview score: {f'{score}/10' if score else 'absent'}\nAuthored by: grok-4.7\n"
+        "Reviewer family: openai\nVERDICT: CHANGES_REQUESTED\nReviewer model: gpt-6.3-astra\n"
+        f"Reviewer effort: medium\nReview score: {f'{score}/10' if score else 'absent'}\nAuthored by: grok-4.7\n"
     ) in body
     marker = sweep.parse_marker(body)
-    assert (marker["verdict"], marker["model"], marker["family"]) == ("CHANGES_REQUESTED", CURRENT_SOL, "openai")
+    assert (marker["verdict"], marker["model"], marker["family"]) == ("CHANGES_REQUESTED", "gpt-6.3-astra", "openai")
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
@@ -5713,7 +5879,7 @@ def test_mixed_family_branch_resolves_one_seat_per_family(tmp_path, monkeypatch)
     assert len(payload["quorum"]) == 2
     seats = {seat["family"]: seat for seat in payload["quorum"]}
     assert set(seats) == {"anthropic", "openai"}
-    assert {seat["concrete_model"] for seat in seats.values()} == {"claude-opus-5-6", CURRENT_SOL}
+    assert {seat["concrete_model"] for seat in seats.values()} == {"claude-opus-5-6", "gpt-6.3-astra"}
     assert seats["anthropic"]["scope"] == {
         "reviewer_family": "anthropic", "author_family": "openai", "commits": [openai], "context_head": openai,
     }
@@ -5799,7 +5965,7 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
         github._refuse_incomplete_seats(REPOSITORY, 42, moved, None, tmp_path, {})
 
     approved = list(comments)
-    for agent, model in (("claude", "claude-opus-5-6"), ("codex", CURRENT_SOL)):
+    for agent, model in (("claude", "claude-opus-5-6"), ("codex", "gpt-6.3-astra")):
         comments[:] = approved
         write_task(tasks, task_id="review-reject", agent=agent, model=model, worktree_base_sha=head,
                    review_risk="critical", reply="VERDICT: REQUEST_CHANGES\nA blocking defect remains.")
@@ -5822,7 +5988,7 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
 
     with pytest.raises(ReviewAdmissionRefused, match="SELF_REVIEW_DETECTED"):
         resolve_and_admit(
-            ("codex",), model=CURRENT_SOL, mode="read-only", review_dispatch=True,
+            ("codex",), model="gpt-6.3-astra", mode="read-only", review_dispatch=True,
             review_risk="critical", review_task_id="review-one", review_facts=facts, claude_account=HOST_ACCOUNT,
         )
     monkeypatch.setattr(recorder, "_pr", lambda *_a, **_k: {"number": 42, "headRefName": "codex/42", "headRefOid": moved})
@@ -5993,8 +6159,8 @@ def test_single_family_branch_resolution_unchanged(tmp_path, monkeypatch):
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, REPOSITORY, SOL, mini_repo
     from tests.claude_route_accounts import HOST_ACCOUNT
 
-    for trailer, model, expected in ((OPUS, "claude-opus-5-6", "openai"), (SOL, CURRENT_SOL, "anthropic")):
-        directory = tmp_path / expected
+    for trailer, model, expected in ((OPUS, "claude-opus-5-6", "google"), (SOL, CURRENT_SOL, "google")):
+        directory = tmp_path / model
         directory.mkdir()
         repo = mini_repo(directory, monkeypatch)
         head = repo.commit(trailer)
@@ -6374,13 +6540,13 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     })
     write_task(
         tasks, task_id="rev-r1", worktree_base_sha=head1, reply=blocking_reply,
-        agent="codex", model=CURRENT_SOL, effort="high",
+        agent="claude", model="claude-opus-5-6", effort="high",
         started_at="2026-09-23T12:00:00.000001+00:00",
     )
     # Publish a pre-requirement marker to exercise the existing diff fallback for historical reviews.
     recorder._post_verdict("owner/repo", 42, recorder.build_comment(
         sha=head1, task_id="rev-r1", started="2026-09-23T12:00:00.000001+00:00",
-        verdict="CHANGES_REQUESTED", model=CURRENT_SOL, family="openai", reply=blocking_reply,
+        verdict="CHANGES_REQUESTED", model="claude-opus-5-6", family="anthropic", reply=blocking_reply,
         effort="high", withheld_findings=4,
     ), "fleet")
     r1 = recorder.record("rev-r1", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
@@ -6399,7 +6565,7 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     head_state["sha"] = head2
     write_task(
         tasks, task_id="rev-r2", worktree_base_sha=head2, reply=attested_approval("LGTM."),
-        agent="codex", model=CURRENT_SOL, effort="medium",
+        agent="claude", model="claude-opus-5-6", effort="medium",
         started_at="2026-09-23T12:10:00.000001+00:00",
     )
     r2 = recorder.record("rev-r2", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
@@ -6411,7 +6577,7 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     head_state["sha"] = head3
     write_task(
         tasks, task_id="rev-r3", worktree_base_sha=head3, reply=attested_approval("Still good."),
-        agent="codex", model=CURRENT_SOL, effort="high",
+        agent="claude", model="claude-opus-5-6", effort="high",
         started_at="2026-09-23T12:20:00.000001+00:00",
     )
     r3 = recorder.record("rev-r3", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
@@ -7669,7 +7835,7 @@ def test_page_note_does_not_refuse_a_review_or_hide_invalid_evidence(monkeypatch
         defect = None if valid else fault
         tasks, comments, calls = setup_record(
             monkeypatch, root, head="b" * 40 if defect == "other-head" else SHA,
-            families={"openai" if defect == "same-family" else "google"},
+            families={"google" if defect == "same-family" else "anthropic"},
         )
         if defect != "zero-calls":
             captured_source_trace(tasks, tool="search_text", output="Contents, page 17")

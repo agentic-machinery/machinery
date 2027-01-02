@@ -160,7 +160,7 @@ def blocked_reply(*, missing=("ci-logs",), explanation="CI run 41768361838 succe
 def r3_record(reply, **updates):
     record = {
         "task_id": "r3", "repository": REPOSITORY, "review_branch": BRANCH, "schema_version": 2, "pr": 42,
-        "worktree_base_sha": H3, "pinned_head": H3, "model": CURRENT_SOL, "agent": "codex",
+        "worktree_base_sha": H3, "pinned_head": H3, "model": "gpt-6.3-astra", "effort": "medium", "agent": "codex",
         "review_mode": "cross_family", "started_at": R3_STARTED, "run_nonce": "r3-run",
         "result_sha256": hashlib.sha256(reply.encode()).hexdigest(), "status": "done", "mode": "read-only",
     }

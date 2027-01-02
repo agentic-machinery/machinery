@@ -69,6 +69,7 @@ from lu_machinery.review.model_catalog import (
     VALID_RISKS,
     invocation_model,
     load_model_catalog,
+    mode_refusal,
     resolve_catalog_model_id,
     retired_model_refusal,
     risk_reviewer_refusal,
@@ -604,7 +605,6 @@ UKRAINIAN_CONTENT_PATHS = (
     "docs/epics/fresh-build-*",
     "schemas/activities-*",
 )
-_UKRAINIAN_CONTENT_FAMILIES = frozenset({"anthropic", "openai", "google"})
 
 
 def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
@@ -727,30 +727,6 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
     return is_lesson_content_change(inputs, require_changed_paths=require_changed_paths)
 
 
-def catalog_author_exclusion(
-    candidate: ReviewerCandidate, inputs: ResolverInputs, author_families: Iterable[str]
-) -> str | None:
-    """Why the catalog bars ``candidate`` from reviewing work by ``author_families``, or None (C-10093).
-
-    ``excluded_author_families_by_profile`` is a catalog rule, not family independence, so no review mode or
-    tier waives it. Ukrainian and lesson content keep their seats whatever the requested profile (C-10094);
-    "lesson" is no catalog profile, so no route exclusion names it.
-    """
-    if not candidate.excluded_profile_author_families:
-        return None
-    # When verified changed_paths exist, caller-declared owned_paths must never
-    # turn a non-Ukrainian diff into Ukrainian content and switch off C-10093.
-    ukrainian_inputs = replace(inputs, owned_paths=()) if inputs.changed_paths else inputs
-    if is_ukrainian_content_change(ukrainian_inputs):
-        profile = "ukrainian"
-    elif is_lesson_content_change(inputs):
-        profile = "lesson"
-    else:
-        profile = inputs.review_profile.strip().casefold()
-    family = next((f for f in sorted(author_families) if (profile, f) in candidate.excluded_profile_author_families), None)
-    return f"catalog excludes this seat from {profile} review of {family}-authored work (C-10093)" if family else None
-
-
 # --- family resolution -------------------------------------------------------
 
 
@@ -832,12 +808,10 @@ class ReviewerCandidate:
     # candidate is a hard no per model-assignment.md carve-outs.
     domain_excluded_from: frozenset[str] = field(default_factory=frozenset)
     # Author families for which this candidate is advisory-only rather than
-    # hard-excluded on a same-family match (e.g. openai_frontier for an
-    # OpenAI-family author: still consulted, never the formal gate).
+    # hard-excluded on a same-family match.
     advisory_only_for_author_families: frozenset[str] = field(default_factory=frozenset)
-    # (review profile, author family) pairs this candidate never formally reviews (C-10093: Sol on Google
-    # code/infra); a frozenset of pairs keeps the frozen candidate hashable.
-    excluded_profile_author_families: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    # When set, reviews of record using this seat must run at this exact reasoning effort (#4322).
+    required_effort: str | None = None
     endpoint: str = ""
     formal_review_eligible: bool = False
     formal_review_exclusion_reason: str = ""
@@ -916,11 +890,7 @@ def _catalog_candidate(name: str, catalog: Mapping[str, Any] | None = None) -> R
         capabilities=frozenset(raw.get("capabilities", [])),
         domain_excluded_from=frozenset(raw.get("domain_excluded_from", [])),
         advisory_only_for_author_families=frozenset(raw.get("advisory_only_for_author_families", [])),
-        excluded_profile_author_families=frozenset(
-            (profile, family)
-            for profile, families in raw.get("excluded_author_families_by_profile", {}).items()
-            for family in families
-        ),
+        required_effort=raw.get("required_effort"),
         endpoint=raw["route"],
         formal_review_eligible=endpoint_formal and model_formal,
         formal_review_exclusion_reason=exclusion_reason,
@@ -1123,7 +1093,6 @@ _SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_live_scheduler_policy)
 
 if TYPE_CHECKING:
     FORMAL_CURSOR_REVIEW_MODELS: frozenset[str]
-    OPENAI_FRONTIER: ReviewerCandidate
     DEFAULT_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
     CRITICAL_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
 
@@ -1136,8 +1105,6 @@ def __getattr__(name: str) -> Any:
         return _LAZY_CONSTANTS[name]
     if name == "FORMAL_CURSOR_REVIEW_MODELS":
         value: Any = formal_cursor_review_models()
-    elif name == "OPENAI_FRONTIER":
-        value = REVIEW_CANDIDATES["openai_frontier"]
     elif name == "DEFAULT_CODE_LADDER":
         value = REVIEW_LADDERS["medium"]
     elif name == "CRITICAL_CODE_LADDER":
@@ -1368,7 +1335,7 @@ def _is_mixed_pair_candidate(inputs: ResolverInputs) -> bool:
     authors = complete_author_families(inputs, resolve_author_family(inputs.author_model, inputs.author_family))
     committed = frozenset(family for _sha, family in inputs.author_commits) - {VERIFIED_APP_BOT}
     return (
-        inputs.review_profile in {"code", "infra"} and not inputs.language_lane
+        inputs.review_profile in {"code", "infra"} and not is_ukrainian_content_change(inputs)
         and is_mixed_family_set(committed)
         and authors is not None and authors - {VERIFIED_APP_BOT} == committed
     )
@@ -2180,6 +2147,8 @@ def _evaluate_candidate(
         "unknown_history": inputs.unknown_history, "app_bot_commits": inputs.app_bot_commits,
         "requested_role": inputs.requested_role,
     })
+    if not refusal:
+        refusal = mode_refusal(candidate.concrete_model, "read-only", active_catalog)
     if (active_catalog["models"].get(resolve_catalog_model_id(candidate.concrete_model, active_catalog), {}).get("red_team_only")
             and (not inputs.formal_review or inputs.language_lane or is_ukrainian_content_change(inputs))):
         refusal = "Temporary red-team exception excludes advisory and Ukrainian review"
@@ -2205,7 +2174,7 @@ def _evaluate_candidate(
             capacity=capacity,
         )
 
-    if is_ukrainian_content_change(inputs) and candidate.family not in _UKRAINIAN_CONTENT_FAMILIES:
+    if is_ukrainian_content_change(inputs) and candidate.family not in UKRAINIAN_SEAT_FAMILIES:
         return CandidateResult(
             name=candidate.name,
             concrete_model=candidate.concrete_model,
@@ -2216,7 +2185,7 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason="Ukrainian-content language-lanes exclusion: reviewer model family must be Claude, GPT or Gemini",
+            reason="Ukrainian-content language-lanes exclusion: reviewer model family must be Claude or Gemini",
             health=health,
             capacity=capacity,
         )
@@ -2314,22 +2283,6 @@ def _evaluate_candidate(
                 "complete author family set holds an unresolved family or omits committed attribution "
                 "— independence cannot be proven"
             ),
-            health=health,
-            capacity=capacity,
-        )
-    # Not family independence: no review mode waives it (C-10093).
-    if catalog_refusal := catalog_author_exclusion(candidate, inputs, authors):
-        return CandidateResult(
-            name=candidate.name,
-            concrete_model=candidate.concrete_model,
-            family=candidate.family,
-            route=candidate.route,
-            transport=candidate.transport,
-            invocation=candidate.invocation,
-            quality_tier=candidate.quality_tier,
-            requires_silence_timeout=candidate.requires_silence_timeout,
-            status="excluded",
-            reason=catalog_refusal,
             health=health,
             capacity=capacity,
         )
@@ -2646,11 +2599,9 @@ def resolve_reviewer(
     review_mode: str = "cross_family",
     recent_review_counts: Mapping[str, int] | None = None,
 ) -> ReviewerResolution:
-    """Apply hard policy then balance the best eligible quality tier.
+    """Apply hard policy then pick the first eligible rung in ladder order.
 
-    Advisory-only candidates
-    (e.g. ``openai_frontier`` for an OpenAI-family author) are always
-    surfaced separately, regardless of which rung is selected.
+    Advisory-only candidates are always surfaced separately.
 
     Fails closed — no candidate walked, ``selected`` stays ``None`` — when
     the author's model family cannot be resolved to a concrete family (an
@@ -2962,6 +2913,7 @@ def resolve_reviewer(
         active_ladder = (*active_ladder, tuple(
             candidate for candidate in candidates_view.values() if gemini_api_provider(candidate) is not None
         ))
+    rung_by_name = {candidate.name: idx for idx, rung in enumerate(active_ladder) for candidate in rung}
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
             result = _evaluate_candidate(
@@ -2997,11 +2949,16 @@ def resolve_reviewer(
                     reason=(f"quota bucket {candidate.quota_bucket!r} is already reserved by an active formal review"),
                 )
             if result.status == "eligible":
+                effective_rung = (
+                    rung_by_name.get(candidate.transport_fallback_for, rung_index)
+                    if candidate.transport_fallback_for
+                    else rung_index
+                )
                 result = replace(
                     result,
                     selection_score=(
+                        effective_rung,
                         review_counts.get(candidate.concrete_model, 0),
-                        rung_index,
                         candidate_index,
                     ),
                 )

@@ -316,7 +316,7 @@ def test_explicit_review_risk_selected_agy_cannot_bypass_declaration(monkeypatch
     with pytest.raises(ReviewAdmissionRefused, match="explicit --review-risk"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             route=None if stage == "registry" else route,
@@ -366,9 +366,9 @@ def test_explicit_review_risk_security_floor_excludes_agy(risk, path_kind):
         ("agy", "gemini-4-neon-high", "dispatch", "ukrainian"),
         ("agy", "gemini-4-neon-high", "mode", "ukrainian"),
         ("agy", "gemini-4-neon-high", "flag", "ukrainian"),
-        ("codex", CURRENT_SOL, "dispatch", "code"),
-        ("codex", CURRENT_SOL, "mode", "code"),
-        ("codex", CURRENT_SOL, "flag", "code"),
+        ("codex", "gpt-6.3-astra", "dispatch", "code"),
+        ("codex", "gpt-6.3-astra", "mode", "code"),
+        ("codex", "gpt-6.3-astra", "flag", "code"),
         ("claude", "claude-opus-5-6", "dispatch", "code"),
         ("claude", "claude-opus-5-6", "mode", "code"),
         ("claude", "claude-opus-5-6", "flag", "code"),
@@ -563,7 +563,7 @@ def test_branch_facts_judge_scripts_paths_as_the_reviewed_repository_files(tmp_p
     assert inputs.repository == repository
     resolution = resolve_reviewer(inputs)
     excluded = {entry.name for entry in resolution.trace if "subject seat codex" in (entry.reason or "")}
-    assert ("openai_frontier" in excluded) is bool(seats)
+    assert ("openai_astra_reviewer" in excluded) is bool(seats)
 
 
 @pytest.mark.parametrize("mode", ["invalid", "red_team"])
@@ -571,7 +571,7 @@ def test_review_mode_requires_known_mode_and_complete_task_facts(mode):
     with pytest.raises(ReviewAdmissionRefused, match=r"unsupported review mode|requires branch author facts"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_author_model=CURRENT_SOL,
@@ -583,7 +583,7 @@ def test_review_mode_requires_known_mode_and_complete_task_facts(mode):
 
 def test_red_team_mode_alone_cannot_type_a_non_review_dispatch():
     with pytest.raises(ReviewAdmissionRefused, match="requires a review dispatch"):
-        resolve_and_admit(("codex",), model=CURRENT_SOL, mode="read-only", review_mode="red_team")
+        resolve_and_admit(("codex",), model="gpt-6.3-astra", mode="read-only", review_mode="red_team")
 
 
 @pytest.mark.parametrize(
@@ -602,7 +602,7 @@ def test_red_team_author_identity_refused_before_qualification(monkeypatch, revi
     with pytest.raises(ReviewAdmissionRefused, match="SELF_REVIEW_DETECTED"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_author_model=CURRENT_SOL,
@@ -659,7 +659,7 @@ def test_red_team_cross_seat_author_identity_refused(monkeypatch, seat, reviewer
     with pytest.raises(ReviewAdmissionRefused, match="SELF_REVIEW_DETECTED"):
         resolve_and_admit(
             (seat,),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_mode="red_team",
@@ -676,7 +676,7 @@ def test_red_team_language_lane_refused(scope):
     with pytest.raises(ReviewAdmissionRefused, match="RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_profile="code",
@@ -723,7 +723,7 @@ def test_red_team_author_record_own_id_refused(tmp_path, monkeypatch, archived):
     with pytest.raises(ReviewAdmissionRefused, match="SELF_REVIEW_DETECTED"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_author_model=CURRENT_SOL,
@@ -736,7 +736,7 @@ def test_red_team_author_record_own_id_refused(tmp_path, monkeypatch, archived):
 
 
 @pytest.mark.parametrize(
-    "seat,model", [("codex", CURRENT_SOL), ("cursor", CURRENT_SOL), ("claude", f"{CURRENT_SOL}[1m]")]
+    "seat,model", [("codex", "gpt-6.3-astra"), ("cursor", "gpt-6.3-astra"), ("claude", "gpt-6.3-astra[1m]")]
 )
 def test_red_team_same_model_any_harness_refused(seat, model):
     from tests.review.record_support import facts_for
@@ -749,7 +749,7 @@ def test_red_team_same_model_any_harness_refused(seat, model):
             review_dispatch=True,
             review_mode="red_team",
             review_task_id="other-task",
-            review_author_model=f"codex:{CURRENT_SOL}-high",
+            review_author_model="codex:gpt-6.3-astra-high",
             review_facts=facts_for({"openai"}),
             claude_account=HOST_ACCOUNT,
         )
@@ -765,7 +765,7 @@ def test_red_team_no_validated_author_refused_without_comparison_model():
     ):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_mode="red_team",
@@ -788,7 +788,7 @@ def test_red_team_admission_known_author_with_unknown_history(monkeypatch, expli
         ),
     )
     options = dict(
-        model=CURRENT_SOL,
+        model="gpt-6.3-astra",
         mode="read-only",
         review_dispatch=True,
         review_mode="red_team",
@@ -810,7 +810,7 @@ def test_red_team_admission_known_author_with_unknown_history(monkeypatch, expli
             resolve_and_admit(("codex",), **options, claude_account=HOST_ACCOUNT)
     else:
         (target,) = resolve_and_admit(("codex",), **options, claude_account=HOST_ACCOUNT)
-        assert target.recipient == "codex" and target.model == CURRENT_SOL
+        assert target.recipient == "codex" and target.model == "gpt-6.3-astra"
 
 
 def test_red_team_malformed_routing_diagnostics_is_typed_refusal():
@@ -819,7 +819,7 @@ def test_red_team_malformed_routing_diagnostics_is_typed_refusal():
     with pytest.raises(ReviewAdmissionRefused, match="RED_TEAM_REFUSED: routing state unavailable"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_profile="code",
@@ -1078,41 +1078,73 @@ def test_red_team_same_model_kubedojo_exam_version_baseline_admission_refusals(o
         resolve_and_admit(("agy",), **kwargs)
 
 
-def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_baseline():
-    """Defect class (#4300 follow-up, F1): target admission dropping review_owned_paths when building
-    ResolverInputs from facts (letting Sol bypass C-10093 on an unverified baseline owned_path), or
-    letting a caller-declared Ukrainian owned_path switch off C-10093 on a Google-authored code diff."""
-    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
-        resolve_and_admit(
+def test_cross_family_target_admission_refuses_sol_as_reviewer():
+    """Defect class (#4322): target admission admitting Sol as a formal reviewer in any profile or attempt."""
+    for changed, owned in (
+        (("src/content/docs/k8s/pods.md",), (_KUBEDOJO_EXAM_BASELINE,)),
+        (("scripts/tool.py",), ("curriculum/x.md",)),
+    ):
+        for attempt in (True, False):
+            with pytest.raises(ReviewAdmissionRefused, match="holds no review, critique or approval role"):
+                resolve_and_admit(
+                    ("codex",),
+                    model=CURRENT_SOL,
+                    mode="read-only",
+                    review_dispatch=True,
+                    review_attempt=attempt,
+                    review_profile="code",
+                    review_risk="medium",
+                    review_mode="cross_family",
+                    review_task_id="kd-reviewer-sol",
+                    review_author_model="gemini-4-neon-high",
+                    review_facts=_kubedojo_facts(changed_paths=changed),
+                    review_owned_paths=owned,
+                    review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+                    claude_account=HOST_ACCOUNT,
+                )
+
+
+def test_astra_target_admission_enforces_cross_family_and_excludes_ukrainian():
+    """Defect class (#4322 AC-01/AC-02/AC-03): target admission allowing Astra for OpenAI or Ukrainian
+    reviews, or refusing Astra for Google/Anthropic code/lesson reviews."""
+    for author_family, author_model in (("google", "gemini-4-neon-high"), ("anthropic", "claude-opus-5-6")):
+        (admitted,) = resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
             review_profile="code",
-            review_risk="medium",
-            review_mode="cross_family",
-            review_task_id="kd-reviewer-sol",
-            review_author_model="gemini-4-neon-high",
-            review_facts=_kubedojo_facts(changed_paths=("src/content/docs/k8s/pods.md",)),
-            review_owned_paths=(_KUBEDOJO_EXAM_BASELINE,),
-            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            review_risk="high",
+            review_author_model=author_model,
+            review_facts=_kubedojo_facts(family=author_family, model=author_model),
+            review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
             claude_account=HOST_ACCOUNT,
         )
-    # Regression (F1): declared Ukrainian owned_path must never disable C-10093 on a code-only PR.
-    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
+        assert (admitted.recipient, admitted.model) == ("codex", "gpt-6.3-astra")
+
+    for author_family, author_model in (("openai", CURRENT_SOL), ("openai", "gpt-6.3-astra")):
+        with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+            resolve_and_admit(
+                ("codex",),
+                model="gpt-6.3-astra",
+                mode="read-only",
+                review_dispatch=True,
+                review_attempt=True,
+                review_profile="code",
+                review_risk="medium",
+                review_author_model=author_model,
+                review_facts=_kubedojo_facts(family=author_family, model=author_model),
+                review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+                claude_account=HOST_ACCOUNT,
+            )
+
+    with pytest.raises(ReviewAdmissionRefused, match="ineligible for Ukrainian review"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
-            review_profile="code",
-            review_risk="medium",
-            review_mode="cross_family",
-            review_task_id="kd-reviewer-sol",
-            review_author_model="gemini-4-neon-high",
-            review_facts=_kubedojo_facts(changed_paths=("scripts/tool.py",)),
-            review_owned_paths=("curriculum/x.md",),
-            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            review_profile="ukrainian",
             claude_account=HOST_ACCOUNT,
         )
 

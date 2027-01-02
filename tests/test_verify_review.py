@@ -2251,7 +2251,7 @@ def _ukrainian_comments(head: str, *, author_models: list[str], seats: list[tupl
 @pytest.mark.parametrize(
     "case",
     [
-        "two_seat_target_freeze_both_surfaces",
+        "anthropic_author_target_freeze_both_surfaces",
         "one_seat_openai_author",
         "one_seat_google_author",
         "missing_required_seat",
@@ -2303,31 +2303,36 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
     proof = state["behavior_proof"]
     author_models = ["claude-opus-5-5"]
     seats = [
-        ("google", "gemini-3.8-flash-high", ()),
-        ("openai", "gpt-6.1-sol", ()),
+        ("google", "gemini-4-neon-high", ()),
     ]
-    if case == "one_seat_openai_author":
-        author_models = ["gpt-6.1-sol"]
-        seats = [("google", "gemini-3.8-flash-high", ())]
-    elif case == "one_seat_google_author":
-        author_models = ["gemini-3.8-flash-high"]
-        seats = [("openai", "gpt-6.1-sol", ())]
-    elif case == "missing_required_seat":
-        seats = [("google", "gemini-3.8-flash-high", ())]
-    elif case == "chunked_seat_keeps_every_contributing_comment":
-        author_models = ["gemini-3.8-flash-high"]
+    if case == "anthropic_author_target_freeze_both_surfaces":
+        author_models = ["claude-opus-5-5"]
         seats = [
-            ("openai", "gpt-6.1-sol", ("card-a",)),
-            ("openai", "gpt-6.1-sol", ("card-b",)),
+            ("google", "gemini-4-neon-high", ()),
+        ]
+    elif case == "one_seat_openai_author":
+        author_models = ["gpt-6.2-sol"]
+        seats = [("google", "gemini-4-neon-high", ())]
+    elif case == "one_seat_google_author":
+        author_models = ["gemini-4-neon-high"]
+        seats = [("anthropic", "claude-opus-5-6", ())]
+    elif case == "missing_required_seat":
+        author_models = ["gemini-4-neon-high"]
+        seats = [("google", "gemini-4-neon-high", ())]
+    elif case == "chunked_seat_keeps_every_contributing_comment":
+        author_models = ["gemini-4-neon-high"]
+        seats = [
+            ("anthropic", "claude-opus-5-6", ("card-a",)),
+            ("anthropic", "claude-opus-5-6", ("card-b",)),
         ]
     elif case == "partial_chunk_alone_not_clean":
-        author_models = ["gemini-3.8-flash-high"]
-        seats = [("openai", "gpt-6.1-sol", ("card-a",))]
+        author_models = ["gemini-4-neon-high"]
+        seats = [("anthropic", "claude-opus-5-6", ("card-a",))]
     elif case == "red_team_chunk_excluded":
-        author_models = ["gemini-3.8-flash-high"]
+        author_models = ["gemini-4-neon-high"]
         seats = [
-            ("openai", "gpt-6.1-sol", ("card-a",)),
-            ("openai", "gpt-6.1-sol", ("card-b",)),
+            ("anthropic", "claude-opus-5-6", ("card-a",)),
+            ("anthropic", "claude-opus-5-6", ("card-b",)),
         ]
     comments = _ukrainian_comments(head, author_models=author_models, seats=seats)
     if case == "red_team_chunk_excluded":
@@ -2335,11 +2340,11 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
 
         red_body = build_comment(
             sha=head,
-            task_id="seat-openai-red",
+            task_id="seat-anthropic-red",
             started="2026-07-16T09:00:00.000000Z",
             verdict="APPROVED",
-            model="gpt-6.1-sol",
-            family="openai",
+            model="claude-opus-5-6",
+            family="anthropic",
             reply="VERDICT: APPROVED\nred team",
             review_mode="red_team",
             review_profile="ukrainian",
@@ -2363,15 +2368,15 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
         for index, denominator in enumerate((("card-a",), ("card-b",))):
             body = build_comment(
                 sha=head,
-                task_id=f"seat-openai-{index}",
+                task_id=f"seat-anthropic-{index}",
                 started="2026-07-16T09:00:00.000000Z",
                 verdict="APPROVED",
-                model="gpt-6.1-sol",
-                family="openai",
-                reply="VERDICT: APPROVED\nopenai seat",
+                model="claude-opus-5-6",
+                family="anthropic",
+                reply="VERDICT: APPROVED\nanthropic seat",
                 review_profile="ukrainian",
                 sources_mcp_call_count=3,
-                author_models=["gemini-3.8-flash-high"],
+                author_models=["gemini-4-neon-high"],
                 denominator=denominator,
                 coverage=denominator,
             )
@@ -2450,21 +2455,19 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
     recorded = [chunk["comment_url"] for seat in receipt["ukrainian_seat_verdicts"] for chunk in seat["chunks"]]
     counted = [comment for comment in comments if "issuecomment-red" not in comment["url"]]
     assert recorded == [comment["url"] for comment in counted]
-    if case == "two_seat_target_freeze_both_surfaces":
-        assert {seat["family"] for seat in receipt["ukrainian_seat_verdicts"]} == {"google", "openai"}
-    elif case == "one_seat_openai_author":
+    if case in {"anthropic_author_target_freeze_both_surfaces", "one_seat_openai_author"}:
         assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == ["google"]
     elif case == "one_seat_google_author":
-        assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == ["openai"]
+        assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == ["anthropic"]
     elif case == "red_team_chunk_excluded":
-        assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == ["openai"]
+        assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == ["anthropic"]
         assert receipt["ukrainian_seat_verdicts"][0]["denominator"] == ["card-a", "card-b"]
         assert "https://github.com/org/repo/pull/77#issuecomment-red" not in recorded
     else:
         assert len(receipt["ukrainian_seat_verdicts"][0]["chunks"]) == 2
         winner = lookup_verdict(comments, head, "fleet", learner_content=True)
         assert winner.state == "APPROVED"
-        assert winner.task in {"seat-openai-0", "seat-openai-1"}
+        assert winner.task in {"seat-anthropic-0", "seat-anthropic-1"}
 
 
 @pytest.mark.parametrize(
@@ -2487,18 +2490,18 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
             None,
         ),
         (
-            "pair_google_anthropic_sol_ok",
+            "pair_google_anthropic_refused_with_reason",
             ["gemini-4-neon-high", "claude-opus-5-5"],
             ["agy", "claude"],
-            [("openai", "gpt-6.2-sol", ("card-a",)), ("openai", "gpt-6.2-sol", ("card-b",))],
-            "openai",
+            [("anthropic", "claude-opus-5-6", ("card-a",)), ("anthropic", "claude-opus-5-6", ("card-b",))],
             None,
+            "no-independent-ukrainian-seat",
         ),
         (
             "pair_author_family_approval_refused",
             ["gpt-6.2-sol", "gemini-4-neon-high"],
             ["codex", "agy"],
-            [("openai", "gpt-6.2-sol", ("card-a",)), ("openai", "gpt-6.2-sol", ("card-b",))],
+            [("google", "gemini-4-neon-high", ("card-a",)), ("google", "gemini-4-neon-high", ("card-b",))],
             None,
             "needs-seat",
         ),
@@ -2689,8 +2692,7 @@ def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, 
         head,
         author_models=["claude-opus-5-5"],
         seats=[
-            ("google", "gemini-3.8-flash-high", ()),
-            ("openai", "gpt-6.1-sol", ()),
+            ("google", "gemini-4-neon-high", ()),
         ],
     )
 
@@ -2724,10 +2726,10 @@ def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, 
     assert receipt["behavior_proof"]["source_aware"]["status"] == "pass"
     assert receipt["behavior_proof"]["source_blind"]["status"] == "pass"
     assert receipt["target"]["head_sha"] == head
-    assert {seat["family"] for seat in receipt["ukrainian_seat_verdicts"]} == {"google", "openai"}
+    assert {seat["family"] for seat in receipt["ukrainian_seat_verdicts"]} == {"google"}
 
     ledger = {**_ledger(behavior_proof=True), "author_family": "claude"}
-    for comment, family in zip(comments, ("google", "openai"), strict=True):
+    for comment, family in zip(comments, ("google",), strict=True):
         ledger, _ = task_lifecycle.add_evidence(
             ledger, ac_id="AC-REVIEW", evidence_type="review", summary="Seat approved",
             url=comment["url"], commit=head, recorded_at=NOW,

@@ -35,8 +35,7 @@ HOST_ACCOUNT = ClaudeAccount("a", "builtin")
 
 @pytest.fixture(scope="module")
 def grok_candidate() -> ReviewerCandidate:
-    (candidate,) = (candidate for candidate in REVIEW_CANDIDATES.values() if candidate.family == "xai")
-    return candidate
+    return REVIEW_CANDIDATES["xai-grok5-native"]
 
 
 @pytest.mark.parametrize(
@@ -80,7 +79,10 @@ def test_owned_path_classifies_ukrainian_content_without_changed_paths(tmp_path,
     assert "muse" not in REVIEW_CANDIDATES  # Machinery #384 retired Muse.
     result = evaluate_candidate(grok_candidate, inputs)
     assert result.status == "excluded"
-    assert "Ukrainian-content language-lanes exclusion" in result.reason
+    assert "not open yet" in result.reason or "Ukrainian-content language-lanes exclusion" in result.reason
+    astra_result = evaluate_candidate(REVIEW_CANDIDATES["openai_astra_reviewer"], inputs)
+    assert astra_result.status == "excluded"
+    assert "Ukrainian-content language-lanes exclusion" in astra_result.reason
     retired = evaluate_candidate(
         replace(grok_candidate, name="glm-5.3", concrete_model="glm-5.3", family="zhipu"), inputs
     )
@@ -104,15 +106,12 @@ def test_owned_path_classifies_ukrainian_content_without_changed_paths(tmp_path,
     )
     payload = json.loads(capsys.readouterr().out)
     assert all(
-        item["family"] in {"openai", "anthropic", "google"} or item["status"] == "excluded" for item in payload["trace"]
+        item["family"] in {"anthropic", "google"} or item["status"] == "excluded" for item in payload["trace"]
     )
     xai = [item for item in payload["trace"] if item["family"] == "xai"]
-    # A release may keep the Grok seat only to read old verdicts, on no ladder.
     ladder = REVIEW_LADDERS[payload["resolved_risk"]]
     assert [item["name"] for item in xai] == [c.name for rung in ladder for c in rung if c.family == "xai"]
-    assert all(
-        item["status"] == "excluded" and "Ukrainian-content language-lanes exclusion" in item["reason"] for item in xai
-    )
+    assert all(item["status"] == "excluded" for item in xai)
     assert "composer-2.5" not in {item["name"] for item in payload["trace"]}
 
 
@@ -127,17 +126,15 @@ def test_explicit_ukrainian_signals_are_classified(inputs):
     assert is_ukrainian_content_change(inputs)
 
 
-@pytest.mark.parametrize("author,expected_family", [("codex", "anthropic"), ("claude", "openai")])
-def test_content_code_review_uses_only_cross_family_claude_or_gpt(author, expected_family):
+@pytest.mark.parametrize("author,expected_family", [("codex", "google"), ("claude", "google"), ("gemini-4-neon-high", "anthropic")])
+def test_content_code_review_uses_only_cross_family_claude_or_gemini(author, expected_family):
     resolution = resolve_reviewer(ResolverInputs(author_model=author, changed_paths=("scripts/lexicon/word_store.py",), claude_account=HOST_ACCOUNT))
     assert resolution.fail_closed_reason is None
     assert resolution.selected is not None
     assert resolution.selected.family == expected_family
-    assert all(item.family in {"anthropic", "openai"} for item in resolution.advisory)
     for item in resolution.trace:
-        if item.family not in {"anthropic", "openai", "google"}:
+        if item.family not in {"anthropic", "google"}:
             assert item.status == "excluded"
-            assert "Ukrainian-content language-lanes exclusion" in item.reason
 
 
 def test_non_language_candidates_and_explicit_pin_are_excluded(grok_candidate):
@@ -157,7 +154,7 @@ def test_non_language_candidates_and_explicit_pin_are_excluded(grok_candidate):
         result = evaluate_candidate(candidate, inputs)
         assert result.status == "excluded", candidate.name
         if candidate is grok_candidate:
-            assert "Ukrainian-content language-lanes exclusion" in result.reason
+            assert "not open yet" in result.reason or "Ukrainian-content language-lanes exclusion" in result.reason
         else:
             assert "retired" in result.reason
     pinned = resolve_reviewer(
@@ -172,7 +169,7 @@ def test_non_language_candidates_and_explicit_pin_are_excluded(grok_candidate):
     assert pinned.selected is None
     assert "failed a hard eligibility gate" in pinned.fail_closed_reason
     assert any(
-        row.name == grok_candidate.name and "Ukrainian-content language-lanes exclusion" in row.reason
+        row.name == grok_candidate.name and row.status == "excluded"
         for row in pinned.trace
     )
     deepseek_pin = resolve_reviewer(
@@ -236,8 +233,8 @@ def test_closeout_uses_target_changed_paths_and_language_flag(tmp_path, capsys):
     repository = ["--repository", "learn-ukrainian/learn-ukrainian.github.io"]
     assert main(["--state-file", str(state_file), "resolve-reviewer", "--author-model", "codex", *repository]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["selected"]["family"] == "anthropic"
-    assert all(item["family"] in {"anthropic", "openai", "google"} or item["status"] == "excluded" for item in payload["trace"])
+    assert payload["selected"]["family"] == "google"
+    assert all(item["family"] in {"anthropic", "google"} or item["status"] == "excluded" for item in payload["trace"])
 
     state["target_args"].pop("repo_root")
     state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -261,7 +258,7 @@ def test_closeout_uses_target_changed_paths_and_language_flag(tmp_path, capsys):
         == 0
     )
     payload = json.loads(capsys.readouterr().out)
-    assert payload["selected"]["family"] == "anthropic"
+    assert payload["selected"]["family"] == "google"
 
 
 def test_ukrainian_semantic_profile_admits_only_the_opus_claude_seat():
@@ -270,7 +267,7 @@ def test_ukrainian_semantic_profile_admits_only_the_opus_claude_seat():
     Machinery admits the native Opus seat as a Ukrainian seat (CLAUDE-UK-REVIEW-1129);
     every other Claude route stays refused.
     """
-    resolution = resolve_reviewer(ResolverInputs(author_model="codex", review_profile="ukrainian", claude_account=HOST_ACCOUNT))
+    resolution = resolve_reviewer(ResolverInputs(author_model="gemini-4-neon-high", review_profile="ukrainian", claude_account=HOST_ACCOUNT))
     assert resolution.fail_closed_reason is None
     assert resolution.selected.concrete_model == OPUS
     assert resolution.selected.family == "anthropic"
@@ -279,9 +276,9 @@ def test_ukrainian_semantic_profile_admits_only_the_opus_claude_seat():
     assert all(item.status == "excluded" for item in others)
 
 
-@pytest.mark.parametrize("author,expected", [("gpt-6.2-sol", OPUS), ("claude-opus-5-5", "gpt-6.2-sol")])
-def test_critical_ukrainian_code_review_prefers_opus_and_sol(author, expected):
-    """Defect class: critical Ukrainian work goes to a weaker seat."""
+@pytest.mark.parametrize("author,expected", [("gpt-6.2-sol", "gemini-4-neon"), ("claude-opus-5-5", "gemini-4-neon"), ("gemini-4-neon-high", OPUS)])
+def test_critical_ukrainian_code_review_prefers_neon_and_opus(author, expected):
+    """Defect class: critical Ukrainian work goes to Sol, Astra, Grok, or a weaker seat."""
     resolution = resolve_reviewer(ResolverInputs(author_model=author, risk="critical", language_lane=True, claude_account=HOST_ACCOUNT))
     assert resolution.selected.concrete_model == expected
-    assert resolution.selected.family in {"anthropic", "openai"}
+    assert resolution.selected.family in {"anthropic", "google"}

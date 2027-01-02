@@ -155,7 +155,6 @@ from lu_machinery.review.reviewer_resolver import (
     UNRESOLVED_AUTHOR_FAMILIES,
     ResolverInputs,
     ReviewerResolution,
-    catalog_author_exclusion,
     evaluate_candidate,
     has_shared_author_commit,
     is_mixed_family_set,
@@ -177,6 +176,7 @@ from lu_machinery.review.target_resolution import TargetResolutionError, resolve
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
     GEMINI,
+    SOL,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_seat,
@@ -729,7 +729,7 @@ def _require_independent_signoff(
         if not _security_signals(sealed).declarations:
             continue
         task = dict(record)
-        review = _task_verdict(task, sealed)
+        review = _task_verdict(task, sealed, published_model=marker["model"])
         if (
             review.branch != branch or review.sha != facts.head_sha or review.verdict != "APPROVED"
             or (review.model, review.family) != (marker["model"], marker["family"])
@@ -2429,7 +2429,9 @@ def _superseded_seat(agent: str, model: str | None) -> list[Any]:
     row = catalog["models"].get(model) or {}
     endpoint = catalog["review_scheduler"]["endpoints"].get(agent) or {}
     transport = str(endpoint.get("catalog_transport", ""))
-    if transport not in row.get("transports", ()) or "critical_review" not in row["roles"]:
+    if transport not in row.get("transports", ()) or (
+        "critical_review" not in row["roles"] and not (isinstance(model, str) and reviews_of_record(model, recorded=True))
+    ):
         return []
     identity = {key: endpoint[key] for key in ("participant", "adapter_transport", "catalog_transport", "sealed_executable")}
     return [
@@ -2566,13 +2568,25 @@ def _require_qualified_reviewer(
     # A trusted publication by the route's former model keeps its seat (#3160).
     if is_ukrainian_review(task) and not (
         eligible_ukrainian_seat(agent, family, resolve_catalog_model_id(model) or model)
-        or (published and (agent, family) in UKRAINIAN_SEAT_ROUTES)
+        or (published and ((agent, family) in UKRAINIAN_SEAT_ROUTES or (agent, family) == ("codex", SOL)))
     ):
         raise RecordError("reviewer not qualified: Ukrainian review needs an eligible Sources-enabled seat")
     candidates = _review_candidates(task, model, published=published)
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
+    if not published:
+        required_efforts = {candidate.required_effort for candidate in candidates}
+        if None not in required_efforts:
+            actual_effort = _task_effort(task)
+            if actual_effort not in required_efforts:
+                expected = ", ".join(sorted(effort for effort in required_efforts if effort is not None))
+                raise RecordError(
+                    f"reviewer not qualified: {agent}/{model} review of record requires effort {expected}, "
+                    f"got {actual_effort}"
+                )
     if profile == "ukrainian":
+        if not published and not any("ukrainian" in candidate.review_profiles for candidate in candidates):
+            raise RecordError(f"reviewer not qualified: {agent}/{model} is not a Ukrainian review candidate")
         if _requires_code_profile(facts):
             raise RecordError("reviewer not qualified: protected scope needs a code-profile review")
         required = _task_required_capabilities(task)
@@ -2585,15 +2599,7 @@ def _require_qualified_reviewer(
     )
     if low_tier:
         # Only family independence is waived. The original facts still prove
-        # non-authorship; model, risk, subject and harness qualification bind,
-        # and so do the catalog's author-family exclusions (C-10093).
-        refusals = {
-            candidate.name: catalog_author_exclusion(candidate, inputs, inputs.author_families) for candidate in candidates
-        }
-        candidates = [candidate for candidate in candidates if not refusals[candidate.name]]
-        if not candidates:
-            reasons = "; ".join(sorted({reason for reason in refusals.values() if reason}))
-            raise RecordError(f"reviewer not qualified for this branch: {reasons}")
+        # non-authorship; model, risk, subject and harness qualification bind.
         inputs = replace(inputs, author_families=frozenset(), author_commits=(), author_model="", author_family=None)
     if (
         not low_tier and review_mode == "cross_family" and profile in {"code", "infra"}
@@ -4288,11 +4294,20 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
         raise RecordError("RED_TEAM_REFUSED: task ledger unavailable") from exc
 
 
-def _native_grok_reviewer_identity() -> tuple[str, list[str]]:
-    """Resolve the native review holder and its own runtime attestations."""
+def _native_grok_reviewer_identities() -> list[tuple[str, list[str]]]:
+    """Resolve native Grok review holders and their runtime attestations."""
     catalog = load_model_catalog()
-    holder = resolve_routing_reference({"role": "legacy_reviewers", "seat": "xai_reviewer"}, catalog)
-    return holder, catalog["models"][holder].get("runtime_model_ids", [])
+    holders: list[str] = []
+    for item in REVIEW_CANDIDATES.values():
+        if item.route == "grok" and item.concrete_model not in holders:
+            holders.append(item.concrete_model)
+    legacy = resolve_routing_reference({"role": "legacy_reviewers", "seat": "xai_reviewer"}, catalog)
+    if legacy not in holders:
+        holders.append(legacy)
+    return [
+        (holder, list(catalog["models"].get(holder, {}).get("runtime_model_ids", ())))
+        for holder in holders
+    ]
 
 
 def _require_formal_reviewer(
@@ -4314,14 +4329,22 @@ def _require_formal_reviewer(
     On every harness the model must also
     hold a catalog review role (#9583), so Fable and retired models never approve.
     """
+    from lu_machinery.review import reviewer_resolver
+
     if cursor:
         admitted = model in FORMAL_CURSOR_REVIEW_MODELS and reported != model
     else:
         admitted = family not in NATIVE_NON_REVIEWER_FAMILIES or (
-            native_grok and model == _native_grok_reviewer_identity()[0]
-            # #2133: only while the catalog's one switch (review_scheduler.endpoints.grok.formal_review_eligible)
-            # admits the grok route, which the resolver's candidates carry.
-            and any(item.route == "grok" and item.formal_review_eligible for item in REVIEW_CANDIDATES.values())
+            native_grok
+            # #2133 / #4322: native Grok requires an open, formal-review-eligible grok candidate
+            # whose model admits read-only mode (xai-grok5 once observed_name is set; grok-4.7 only if switched on).
+            and any(
+                item.route == "grok"
+                and item.concrete_model == model
+                and item.formal_review_eligible
+                and reviewer_resolver.mode_refusal(item.concrete_model, "read-only") is None
+                for item in REVIEW_CANDIDATES.values()
+            )
         )
     if not admitted:
         raise RecordError(f"reviewer model unknown: {model!r} is not a formal reviewer on this harness")
@@ -4370,10 +4393,14 @@ def reviewer_identity(
     # Only Cursor's runtime reports display names; record its catalog id.
     model = canonical_cursor_model(reported) if cursor and isinstance(reported, str) else reported
     if native_grok:
-        holder, admitted_runtime_ids = _native_grok_reviewer_identity()
-        if not isinstance(reported, str) or reported not in admitted_runtime_ids:
+        matched = [
+            holder
+            for holder, admitted_runtime_ids in _native_grok_reviewer_identities()
+            if isinstance(reported, str) and reported in admitted_runtime_ids
+        ]
+        if len(matched) != 1:
             raise RecordError("native Grok reviewer model unknown: runtime model is not admitted")
-        model = holder
+        model = matched[0]
     if not isinstance(model, str) or not model or re.search(r"\s", model):
         raise RecordError("reviewer model unknown")
     family = resolve_family(model)
@@ -4381,6 +4408,11 @@ def reviewer_identity(
         raise RecordError("reviewer family unknown")
     if cursor and reported != model and model == published_model == HISTORICAL_CURSOR_GROK_MODEL:
         return published_model, family
+    # Historical published verdicts of retired/demoted formal reviewers (e.g. gpt-6.2-sol)
+    # keep their identity for lineage verification and finding-outcome labeling, while new
+    # unpublished runs are still refused by _require_formal_reviewer below.
+    if not cursor and not native_grok and published_model is not None and model == published_model and reviews_of_record(model, recorded=True):
+        return model, family
     # A historical second-review receipt still names its model. That model is not a reviewer of record.
     if not (historical_second_review and is_second_review_only(model)):
         _require_formal_reviewer(
@@ -4421,7 +4453,7 @@ def _task_effort(task: Mapping[str, Any]) -> str:
     return model_stats_rows.comparison_effort(model_stats_rows.effective_effort(task))
 
 
-def _task_verdict(task: dict[str, Any], reply: str) -> _TaskVerdict:
+def _task_verdict(task: dict[str, Any], reply: str, *, published_model: str | None = None) -> _TaskVerdict:
     """The verdict a finished review task's record and sealed reply attest, or a refusal."""
     repository = task.get("repository")
     branch = _review_branch(task)
@@ -4432,7 +4464,7 @@ def _task_verdict(task: dict[str, Any], reply: str) -> _TaskVerdict:
         raise RecordError("reviewed SHA missing or invalid")
     if task.get("pinned_head") is not None and task["pinned_head"] != sha:
         raise RecordError("reviewed SHA conflicts with pinned head")
-    model, family = reviewer_identity(task)
+    model, family = reviewer_identity(task, published_model=published_model)
     verdict, finding_count = _item_judgments_or_review_verdict(task, reply)
     _require_sources_mcp_calls(task)
     sources_count = task.get("sources_mcp_call_count")
@@ -5031,6 +5063,10 @@ def record_finding_outcome(
             if (task.get("agent") == "cursor"
                     and canonical_cursor_model(task.get("resolved_model")) == HISTORICAL_CURSOR_GROK_MODEL):
                 published_model = _published_cursor_grok_model(task_id, started, published)
+            elif (task.get("agent") not in ("cursor", "grok", "grok-build")
+                    and isinstance(task.get("model"), str)
+                    and reviews_of_record(task["model"], recorded=True)):
+                published_model = task["model"]
             attested_model, _ = reviewer_identity(task, published_model=published_model)
             reviewer_model = model_stats_rows.model_id(attested_model)
             if reviewer_model == "unknown":
@@ -6056,7 +6092,23 @@ def record(
     completion_refusal = (
         None if is_ukrainian_review(task) else _completion_refusal(reply, allow_p3_only=True, carry_p2=carry_p2)
     )
-    review = _task_verdict(task, reply)
+    historical_refusal: RecordError | None = None
+    try:
+        review = _task_verdict(task, reply)
+    except RecordError as exc:
+        historical_model = (
+            task["model"]
+            if task.get("agent") not in ("cursor", "grok", "grok-build")
+            and isinstance(task.get("model"), str)
+            and reviews_of_record(task["model"], recorded=True)
+            else None
+        )
+        if historical_model is None:
+            raise
+        # A retry may finish a verdict already posted by a former formal reviewer (e.g. gpt-6.2-sol);
+        # _verdict_already_posted below must prove the exact trusted comment or historical_refusal is re-raised.
+        review = _task_verdict(task, reply, published_model=historical_model)
+        historical_refusal = exc
     repository, branch, sha = review.repository, review.branch, review.sha
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
     ukrainian, sources_count, started = review.ukrainian, review.sources_count, review.started
@@ -6082,6 +6134,18 @@ def record(
     number = pr.get("number")
     if not isinstance(number, int) or number < 1:
         raise RecordError("PR number unavailable")
+    if historical_refusal is not None:
+        check_adapter = GitHubAdapter(Path.cwd())
+        try:
+            already = _verdict_already_posted(
+                check_adapter.comments(github.active, number),
+                check_adapter.identity(),
+                sha=sha, task_id=task_id, started=started, model=model,
+            )
+        except SweepError as exc:
+            raise RecordError(f"comment lookup failed: {exc}") from exc
+        if not already:
+            raise historical_refusal
     from lu_machinery.review.review_lineage import (
         LineageRefused,
         lineage_member,
@@ -6846,7 +6910,14 @@ def republish_withheld(
         raise RecordError(reason)
     if not isinstance(task.get("result_sha256"), str):
         raise RecordError("republication requires the review task's sealed reply digest")
-    review = _task_verdict(task, reply)
+    historical_model = (
+        task["model"]
+        if task.get("agent") not in ("cursor", "grok", "grok-build")
+        and isinstance(task.get("model"), str)
+        and reviews_of_record(task["model"], recorded=True)
+        else None
+    )
+    review = _task_verdict(task, reply, published_model=historical_model)
     review_mode = task.get("review_mode", "cross_family")
     # Local records, locks and lineage use the registry slug; GitHub is read and written at the active slug.
     github = _review_github(review.repository)
@@ -6964,7 +7035,7 @@ def republish_withheld(
             raise RecordError("recorded verdict conflicts with the sealed reply")
         second = is_second_review(marker)
         if (second and not is_second_reviewer_model(review.model)) or (
-            not second and not reviews_of_record(review.model)
+            not second and not reviews_of_record(review.model, recorded=True)
         ):
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
         recorded_effort = marker.get("effort")

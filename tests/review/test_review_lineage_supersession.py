@@ -33,7 +33,7 @@ CURRENT_SOL = current_sol()
 EARLY = "1" * 40
 APPROVED = "2" * 40
 CANDIDATE = "3" * 40
-SEATS = {"openai": (CURRENT_SOL, "codex"), "anthropic": ("claude-opus-5-6", "claude")}
+SEATS = {"openai": ("gpt-6.3-astra", "codex"), "anthropic": ("claude-opus-5-6", "claude")}
 
 
 def started(minute):
@@ -53,6 +53,8 @@ def review(task, sha, reply, *, minute, family="openai", profile="code", status=
         "status": status,
         "review_profile": profile,
     }
+    if model == "gpt-6.3-astra":
+        record["effort"] = "medium"
     if profile == "ukrainian":
         record["sources_mcp_call_count"] = 3
     run = ReviewRun(task, record, reply)
@@ -344,7 +346,7 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
             "head": EARLY,
             "verdict": "CHANGES_REQUESTED",
             "findings": recorder._review_verdict_and_count(ORPHAN_REJECTION)[1],
-            "model": CURRENT_SOL,
+            "model": "gpt-6.3-astra",
             "family": "openai",
             "profile": "code",
             "superseded_by": {
@@ -352,7 +354,7 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
                 "started": started(2),
                 "head": APPROVED,
                 "verdict": "APPROVED",
-                "model": CURRENT_SOL,
+                "model": "gpt-6.3-astra",
             },
         }
     ]

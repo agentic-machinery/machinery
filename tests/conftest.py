@@ -4437,7 +4437,7 @@ def low_review(monkeypatch, tmp_path):
     task = {
         "task_id": "review-one", "repository": REPOSITORY,
         "worktree_branch": BRANCH, "worktree_base_sha": HEAD,
-        "model": current_sol(), "agent": "codex", "status": "done",
+        "model": "gpt-6.3-astra", "effort": "medium", "agent": "codex", "status": "done",
         "started_at": "2026-09-23T12:00:00.000001+00:00",
     }
     (tasks / "review-one.json").write_text(json.dumps(task))

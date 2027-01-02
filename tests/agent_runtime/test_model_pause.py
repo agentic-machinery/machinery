@@ -222,29 +222,29 @@ def test_a_preference_reorders_equal_candidates_and_admits_none(tmp_path, monkey
         return result.selected.name, "MODEL_PREFERRED" in (result.substitution_note or ""), admitted
 
     usual, noted, admitted = resolve()
-    assert (usual, noted) == ("openai_frontier", False)
-    assert resolve(_entry("gemini-4-neon*")) == ("gemini-4-neon-high", True, admitted)
-    assert resolve(_entry("gemini-4-neon*", days=-1)) == (usual, False, admitted)
+    assert (usual, noted) == ("gemini-4-neon-high", False)
+    assert resolve(_entry("gpt-6.3-astra*")) == ("openai_astra_reviewer", True, admitted)
+    assert resolve(_entry("gpt-6.3-astra*", days=-1)) == (usual, False, admitted)
     assert resolve(_entry("claude-*")) == (usual, False, admitted)  # the author's own family stays excluded
 
     evaluate = rr._evaluate_candidate
 
     def expires_meanwhile(*args, **kwargs):
-        path.write_text(json.dumps({"prefers": [_entry("gemini-4-neon*", days=-1)]}))
+        path.write_text(json.dumps({"prefers": [_entry("gpt-6.3-astra*", days=-1)]}))
         return evaluate(*args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(rr, "_evaluate_candidate", expires_meanwhile)
-        assert resolve(_entry("gemini-4-neon*")) == (usual, False, admitted)
+        assert resolve(_entry("gpt-6.3-astra*")) == (usual, False, admitted)
 
-    path.write_text(json.dumps({"prefers": [_entry("gemini-4-neon*")]}))  # a plan of two reviewers names it too
+    path.write_text(json.dumps({"prefers": [_entry("gpt-6.3-astra*")]}))  # a plan of two reviewers names it too
     families = ("anthropic", "openai", "google")
     pair = rr.resolve_reviewer(
         replace(inputs, author_families=frozenset(families), review_profile="infra",
                 author_commits=tuple((str(index) * 40, family) for index, family in enumerate(families, 1))),
         recent_review_counts={"gemini-4-neon": 5})
-    assert "gemini-4-neon-high" in {seat.name for seat in pair.quorum}
-    assert "MODEL_PREFERRED: gemini-4-neon-high" in (pair.substitution_note or "")
+    assert "openai_astra_reviewer" in {seat.name for seat in pair.quorum}
+    assert "MODEL_PREFERRED: openai_astra_reviewer" in (pair.substitution_note or "")
 
 
 def test_invalid_policy_shapes_are_inert() -> None:

@@ -4219,12 +4219,12 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                     return subprocess.CompletedProcess(
                         cmd, 0, json.dumps({
                             "selected": {
-                                "name": "openai_frontier_b",
-                                "concrete_model": "gpt-6.2-sol",
+                                "name": "openai_astra_reviewer_b",
+                                "concrete_model": "gpt-6.3-astra",
                                 "family": "openai",
                                 "route": "codex",
                                 "transport": "codex",
-                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.2-sol --effort high",
+                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.3-astra --effort medium",
                                 "requires_silence_timeout": True,
                             },
                             "resolved_risk": risk,
@@ -4301,7 +4301,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
     assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
     assert "resolver" in adopt_cmd[adopt_cmd.index("--account-reason") + 1]
-    assert "--model" in adopt_cmd and adopt_cmd[adopt_cmd.index("--model") + 1] == "gpt-6.2-sol"
+    assert "--model" in adopt_cmd and adopt_cmd[adopt_cmd.index("--model") + 1] == "gpt-6.3-astra"
     assert "--mode" in adopt_cmd and adopt_cmd[adopt_cmd.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in adopt_cmd
     assert "--silence-timeout" in adopt_cmd
@@ -4311,7 +4311,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert isinstance(adopt_outcome, release_cut.ReleasePrReviewOutcome)
     assert adopt_outcome.review_status == "dispatched"
     assert adopt_outcome.custody_status == "already_recorded"
-    assert adopt_outcome.reviewer_model == "gpt-6.2-sol"
+    assert adopt_outcome.reviewer_model == "gpt-6.3-astra"
 
     # 3. Post-release must also wait for the gate and supply its result inline.
     post_num = cut.post_release("### Changed\n\n- Speed up releases\n")
@@ -4381,7 +4381,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert first_receipt["review_status"] == "dispatched"
     assert first_receipt["custody_status"] == "recorded"
     assert first_receipt["head"] == infra_head_1
-    assert first_receipt["reviewer_model"] == "gpt-6.2-sol"
+    assert first_receipt["reviewer_model"] == "gpt-6.3-astra"
     assert len(dispatched_commands) == 3
     rehearsal_cmd = dispatched_commands[-1]
     brief = Path(rehearsal_cmd[rehearsal_cmd.index("--prompt-file") + 1]).read_text()
@@ -4752,9 +4752,9 @@ def test_cut_records_adoption_after_opening_post_and_recovers_without_reposting(
         elif "budget-check" in cmd:
             data = {"admitted": True}
         elif "resolve-reviewer" in cmd:
-            data = {"selected": {"family": "openai", "concrete_model": support.CURRENT_SOL,
-                                 "invocation": f"python -m lu_machinery.dispatch dispatch --agent codex "
-                                               f"--model {support.CURRENT_SOL} --effort high"}}
+            data = {"selected": {"family": "openai", "concrete_model": "gpt-6.3-astra",
+                                 "invocation": "python -m lu_machinery.dispatch dispatch --agent codex "
+                                               "--model gpt-6.3-astra --effort medium"}}
         elif "lu_machinery.dispatch" in cmd:
             args = cli.build_parser().parse_args(cmd[cmd.index("dispatch"):])
             assert args.account_reason is None and args.codex_account is None
@@ -6110,7 +6110,7 @@ def test_adopt_review_binds_committed_author_provenance_and_refuses_conflicts(tm
     # A valid outside-family running review on head_1 IS reused, and moving to head_2 sees no existing run.
     (retry_tasks / f"{same_family_tid}.json").write_text(json.dumps({
         "schema_version": 2, "task_id": same_family_tid, "run_nonce": "nonce-outside",
-        "status": "running", "agent": "codex", "model": "gpt-6.2-sol",
+        "status": "running", "agent": "codex", "model": "gpt-6.3-astra", "effort": "medium",
         "mode": "read-only", "repository": public_repo, "pr": 13901,
         "review_branch": "release/lu-machinery-0.1.126", "pinned_head": head_1,
         "require_review_verdict": True, "review_mode": "cross_family", "review_profile": "infra",

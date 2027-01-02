@@ -25,15 +25,16 @@ formal_review_eligibility_source: scripts/config/model_catalog.yaml#review_sched
 # fail-closed; retired seats are never reviewers.
 #
 # Formal CF model+effort pins (model_catalog formal_cf_defaults; review-pr removed in #8520):
-#   codex → gpt-6.2-sol @ high · claude → claude-opus-5-6 @ high
+#   codex → gpt-6.3-astra @ medium · claude → claude-opus-5-6 @ high · agy → gemini-4-neon-high
 #   GLM, Pool/Laguna, Composer and Qwen are retired, not subscribed (2026-10-23).
 #   Gemma is live for hramatka only, through OpenCode, and is not a review,
 #   consultation or Ukrainian-language seat (operator 2026-11-07).
-#   grok → closed for the fleet: no dispatch, ask or review (learn-ukrainian #14207, rule 5)
+#   grok → Grok 5 opens automatically when models.xai-grok5.observed_name is set (#3980, #4322); 4.7 stays closed.
 #   agy uses Hydrogen Medium for work and Neon High for native review and ACP consultation.
-# Codex advisory escalation: gpt-6.3-astra @ high (#2542; fallback gpt-6.2-sol @ high when unavailable, never gpt-6.2-astra); routine reviewer stays gpt-6.2-sol @ high.
-# Automatic authority Opus 5.6/Sol 6.2 selection stays on the critical ladder;
-# Fable and Astra hold no formal review role (#9583, #2542). An explicit operator pin at another risk keeps every
+# Codex advisory escalation: gpt-6.3-astra @ high (#2542; fallback gpt-6.2-sol @ high when unavailable, never gpt-6.2-astra).
+# Review rule (#4322): Neon reviews everyone except Google; Astra @ medium (or Grok 5 once open) reviews Google code/infra;
+# Opus 5.6 is the reserve and reviews Google Ukrainian; Sol 6.2 reviews nothing any more.
+# Fable holds no formal review role (#9583). An explicit operator pin at another risk keeps every
 # formal eligibility, isolation, family, capability, health, and circuit gate
 # enforced.
 #

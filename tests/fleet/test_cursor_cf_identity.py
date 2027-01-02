@@ -21,7 +21,6 @@ from lu_machinery.review import reviewer_resolver
 from lu_machinery.review.reviewer_resolver import (
     CURSOR_AUTO_MODEL_TOKENS,
     CURSOR_AUTO_UNION_FAMILY,
-    OPENAI_FRONTIER,
     REVIEW_CANDIDATES,
     UNATTESTED_AUTHOR_FAMILY,
     ResolverInputs,
@@ -159,7 +158,7 @@ def test_cursor_unattested_quorum_fail_closed_and_pin_cannot_substitute(monkeypa
     # Fewer than two eligible distinct families fails closed — no quorum.
     one_family = reviewer_resolver.resolve_reviewer(
         ResolverInputs(author_model="generic-unattested-harness", claude_account=HOST_ACCOUNT),
-        ladder=((OPENAI_FRONTIER,),),
+        ladder=((REVIEW_CANDIDATES["openai_astra_reviewer"],),),
     )
     assert one_family.selected is None
     assert one_family.quorum == ()

@@ -33,10 +33,9 @@ _STABLE_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 _SELECTORS = frozenset({"seat", "role", "select_binding", "routes"})
 _ROLE_FIELDS = _SELECTORS | {"cardinality", "order_by", "required_model_roles", "risk"}
 _ROUTE_FIELDS = frozenset({
-    "legacy_name", "effort", "route", "transport", "invocation", "review_profiles", "capabilities",
+    "legacy_name", "effort", "required_effort", "route", "transport", "invocation", "review_profiles", "capabilities",
     "suitability_roles", "transport_fallback_for", "last_resort", "health_keys", "requires_silence_timeout",
     "requires_data_egress_policy", "domain_excluded_from", "advisory_only_for_author_families",
-    "excluded_author_families_by_profile",
 })
 _BLOCKING_HEALTH: dict[str, int] = {"near_cap": 1, "unhealthy": 2}
 
@@ -250,7 +249,7 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
                     f"models.{model_id}.routing_wire_ids contains an unsupported transport or mismatched identity"
                 )
     legacy_names: set[str] = set()
-    identities: set[tuple[str, str, str, str | None]] = set()
+    identities: set[tuple[str, str, str, str | None, str]] = set()
     for name, raw in seats.items():
         if not isinstance(name, str) or not _STABLE_NAME.fullmatch(name):
             raise ModelCatalogError("seat names must be stable functional identifiers")
@@ -308,7 +307,7 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
                 account = invocation_agy_account(expanded["invocation"])
             elif route["route"] == GEMINI_API_ROUTE:
                 account = invocation_provider(expanded["invocation"])  # each provider name bills its own account
-            identity = (model_id, route["route"], transport, account)
+            identity = (model_id, route["route"], transport, account, route["effort"])
             if identity in identities:
                 raise ModelCatalogError("seats contain duplicate expanded routes")
             identities.add(identity)

@@ -78,13 +78,17 @@ def test_the_one_line_opens_every_path_under_the_observed_name(tmp_path):
 
 
 @pytest.mark.usefixtures("grok5_open")
-def test_it_runs_only_through_dispatch_and_reviews_nothing_of_record():
-    """Defect class: a second launch path skips the language lock, or a second reading becomes the review of record."""
+def test_it_runs_only_through_dispatch_and_reviews_code_never_ukrainian():
+    """Defect class: a second launch path skips the language lock, or Grok 5 fails to open for code/infra review or leaks into Ukrainian review."""
     for seat, model in (("grok", GROK5), ("grok", None), ("grok-build", GROK5), ("grok-build", None), ("cursor", GROK5)):
         with pytest.raises(ValueError, match="GROK_DISPATCH_ONLY"):
             runner.invoke(seat, "work", model=model)
-    with pytest.raises(ValueError, match="holds no review"):
-        admit("grok", GROK5, "read-only", review_profile="code", risk="low", pr="12", branch="claude/x")
+    # Once its observed name is in the catalog, Grok 5 is admitted for code/infra review at high effort (#4322), never Ukrainian.
+    admit("grok", GROK5, "read-only", review_profile="code", risk="low", pr="12", branch="claude/x", effort="high")
+    with pytest.raises(ValueError, match="review_effort_refused"):
+        admit("grok", GROK5, "read-only", review_profile="code", risk="low", pr="12", branch="claude/x", effort="medium")
+    with pytest.raises(ValueError, match="GROK_UKRAINIAN_REFUSED"):
+        admit("grok", GROK5, "read-only", review_profile="ukrainian", risk="high", pr="12", branch="claude/x", effort="high")
     admit("grok", GROK5, "read-only", research_role="advisory", pinned_head="a" * 40)  # the second reading
 
 

@@ -94,11 +94,12 @@ def _approved_comment(
     *,
     sha: str,
     task: str,
-    model: str = "gpt-6.2-sol",
+    model: str = "gpt-6.3-astra",
     family: str = "openai",
     verdict: str = "APPROVED",
     started: str = "2026-12-17T11:13:06.516939+00:00",
 ) -> dict[str, Any]:
+    effort = "medium" if model == "gpt-6.3-astra" else "high"
     body = (
         "### Cross-family review\n"
         "Sources MCP calls: 0\n"
@@ -106,11 +107,11 @@ def _approved_comment(
         f"Reviewer family: {family}\n"
         f"VERDICT: {verdict}\n"
         f"Reviewer model: {model}\n"
-        "Reviewer effort: high\n"
+        f"Reviewer effort: {effort}\n"
         "Authored by: claude-opus-5-5\n"
         f"Task id: {task}\n\n"
         f"{MARKER_PREFIX} v1 sha={sha} task={task} started={started} verdict={verdict} "
-        f"model={model} family={family} sources_calls=0 effort=high -->"
+        f"model={model} family={family} sources_calls=0 effort={effort} -->"
     )
     return {
         "id": 1001,
@@ -179,7 +180,7 @@ def _write_review_task(
     head: str,
     status: str = "done",
     agent: str = "codex",
-    model: str = "gpt-6.2-sol",
+    model: str = "gpt-6.3-astra",
     verdict: str = "APPROVE",
     nonce: str = "nonce-abc123",
     pinned_head: str | None = None,
@@ -201,7 +202,7 @@ def _write_review_task(
         "mode": "read-only",
         "agent": agent,
         "model": model,
-        "effort": "high",
+        "effort": "medium" if model == "gpt-6.3-astra" else "high",
         "repository": repository,
         "pr": pr_number,
         "review_branch": branch,

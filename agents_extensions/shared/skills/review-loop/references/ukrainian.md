@@ -12,15 +12,14 @@ learner contracts stated in the brief. The author identifies those contracts fro
 
 | Author families | Required approvals |
 | --- | --- |
-| Missing or unresolved attribution (evaluated first) | Gemini and Sol, with any attested author family excluded (historical pair rule) |
-| OpenAI alone | One from Gemini or native Opus 5.6 |
-| Google alone | One from Sol or native Opus 5.6 |
-| Anthropic alone | Gemini and Sol |
-| Two-family authorship (any pair of OpenAI, Google, Anthropic) | The one remaining eligible family (OpenAI+Google: native Opus 5.6; OpenAI+Anthropic: Gemini; Google+Anthropic: Sol), approving the entire exact head with Sources MCP evidence and full item coverage |
-| All three (OpenAI, Google, Anthropic) | Fails closed (`no-independent-ukrainian-seat`): no eligible independent Ukrainian review seat remains |
-| Other attested author families | Two independent eligible reviewer families |
+| Missing or unresolved attribution (evaluated first) | Gemini 4 Neon and native Opus 5.6, with any attested author family excluded |
+| Google alone | Native Opus 5.6 (1 approval; neither Astra nor Grok 5 judges Ukrainian) |
+| Anthropic alone | Gemini 4 Neon (1 approval) |
+| OpenAI alone or other single concrete family | Gemini 4 Neon (1 approval; native Opus 5.6 is the reserve when Neon is unavailable) |
+| Two-family authorship with one eligible seat remaining (OpenAI+Google: native Opus 5.6; OpenAI+Anthropic: Gemini 4 Neon) | That one remaining eligible family, approving the entire exact head with Sources MCP evidence and full item coverage |
+| Google + Anthropic (or all three: OpenAI, Google, Anthropic) | Fails closed (`no-independent-ukrainian-seat`): no eligible independent Ukrainian review seat remains |
 
-- Seat eligibility comes from the policy seat roster (`google`, `openai`, `anthropic`), never from live route health.
+- Seat eligibility comes from the policy seat roster (`google`, `anthropic`), never from live route health. GPT-6.2 Sol reviews nothing any more (#4322); old Sol verdicts stay readable and valid for what is merged. Neither GPT-6.3 Astra nor Grok 5 judges Ukrainian.
 
 - Every seat makes the Sources calls of rules core P2, plus the facet tools as applicable.
 - A sampled second seat excludes both the writer's and first reviewer's families.

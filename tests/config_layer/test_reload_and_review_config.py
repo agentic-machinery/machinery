@@ -237,7 +237,7 @@ def test_reviewer_resolver_derived_cache_reloads_when_codex_default_account_chan
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
 
     # Packaged default codex account is 'sub' -> quota_bucket 'codex:a'.
-    assert reviewer_resolver.REVIEW_CANDIDATES["openai_frontier"].quota_bucket == "codex:a"
+    assert reviewer_resolver.REVIEW_CANDIDATES["openai_astra_reviewer"].quota_bucket == "codex:a"
 
     # Change ONLY agent_defaults.yaml (leaving model_catalog.yaml untouched).
     override = _write_override(
@@ -245,12 +245,12 @@ def test_reviewer_resolver_derived_cache_reloads_when_codex_default_account_chan
         "agent_defaults.yaml",
         "accounts:\n  codex:\n    default: b-sub\n",
     )
-    assert reviewer_resolver.REVIEW_CANDIDATES["openai_frontier"].quota_bucket == "codex:b"
-    assert reviewer_resolver.REVIEW_CANDIDATES["openai_frontier"].credential_bucket == "codex:b"
+    assert reviewer_resolver.REVIEW_CANDIDATES["openai_astra_reviewer"].quota_bucket == "codex:b"
+    assert reviewer_resolver.REVIEW_CANDIDATES["openai_astra_reviewer"].credential_bucket == "codex:b"
 
     override.unlink()
-    assert reviewer_resolver.REVIEW_CANDIDATES["openai_frontier"].quota_bucket == "codex:a"
-    assert reviewer_resolver.REVIEW_CANDIDATES["openai_frontier"].credential_bucket == "codex:a"
+    assert reviewer_resolver.REVIEW_CANDIDATES["openai_astra_reviewer"].quota_bucket == "codex:a"
+    assert reviewer_resolver.REVIEW_CANDIDATES["openai_astra_reviewer"].credential_bucket == "codex:a"
 
 
 def test_review_tiers_override_live_reload_removal_and_fail_closed(

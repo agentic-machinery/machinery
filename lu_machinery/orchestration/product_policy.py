@@ -107,6 +107,8 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import ProductRootError, product_root
+from lu_machinery.review.ukrainian_seats import ANTHROPIC as _ANTHROPIC_FAMILY
+from lu_machinery.review.ukrainian_seats import ukrainian_receipt_floor
 
 SCHEMA = "learn-ukrainian.product-admission-policy"
 SCHEMA_VERSION = 1
@@ -155,11 +157,15 @@ _V1_LEARNER_PAYLOAD_FLOOR = frozenset({
 _V1_CONTENT_AGENT_TYPE_FLOOR = frozenset({"curriculum-orchestrator"})
 _V1_UKRAINIAN_CONTENT_FAMILY_CEILING = frozenset({"anthropic", "google", "openai"})
 _V1_REVIEW_SEAT_CEILING = frozenset({("agy", "google"), ("codex", "openai")})
-_V1_RECEIPTS_BY_AUTHOR_FLOOR: Mapping[str, frozenset[str]] = MappingProxyType({
+# Earlier (pre-#4322) written receipt floor, retained so frozen v1 policies and the
+# product's current v2 file remain readable until the product updates after release.
+_EARLIER_RECEIPTS_BY_AUTHOR_FLOOR: Mapping[str, frozenset[str]] = MappingProxyType({
     "google": frozenset({"openai"}),
     "openai": frozenset({"google"}),
 })
-_V1_RECEIPTS_DEFAULT_FLOOR = frozenset({"google", "openai"})
+_EARLIER_RECEIPTS_DEFAULT_FLOOR = frozenset({"google", "openai"})
+# Active receipt floor derived from ukrainian_seats.UKRAINIAN_SEAT_FAMILIES (#4322).
+_V1_RECEIPTS_BY_AUTHOR_FLOOR, _V1_RECEIPTS_DEFAULT_FLOOR = ukrainian_receipt_floor()
 
 # Letters from other scripts that render like Latin ones, and dash and slash
 # variants. Used only to *detect* a lookalike, never to accept one.
@@ -507,6 +513,8 @@ def _common_envelope_loosened(
     content_families: frozenset[str],
     by_author: Mapping[str, frozenset[str]],
     default: frozenset[str],
+    by_author_floor: Mapping[str, frozenset[str]],
+    default_floor: frozenset[str],
 ) -> list[str]:
     loosened: list[str] = []
     if missing := sorted(_V1_LEARNER_PAYLOAD_FLOOR - patterns):
@@ -515,12 +523,12 @@ def _common_envelope_loosened(
         loosened.append(f"content_agent_types drops {', '.join(missing)}")
     if extra := sorted(content_families - _V1_UKRAINIAN_CONTENT_FAMILY_CEILING):
         loosened.append(f"ukrainian_content_families adds {', '.join(extra)}")
-    for author in sorted(set(by_author) | set(_V1_RECEIPTS_BY_AUTHOR_FLOOR)):
+    for author in sorted(set(by_author) | set(by_author_floor)):
         required = by_author.get(author, default)
-        floor = _V1_RECEIPTS_BY_AUTHOR_FLOOR.get(author, _V1_RECEIPTS_DEFAULT_FLOOR)
+        floor = by_author_floor.get(author, default_floor)
         if missing := sorted(floor - required):
             loosened.append(f"receipts for author {author} drop {', '.join(missing)}")
-    if missing := sorted(_V1_RECEIPTS_DEFAULT_FLOOR - default):
+    if missing := sorted(default_floor - default):
         loosened.append(f"review_receipts_default drops {', '.join(missing)}")
     return loosened
 
@@ -541,6 +549,8 @@ def _require_v1_envelope(
         content_families=content_families,
         by_author=by_author,
         default=default,
+        by_author_floor=_EARLIER_RECEIPTS_BY_AUTHOR_FLOOR,
+        default_floor=_EARLIER_RECEIPTS_DEFAULT_FLOOR,
     )
     if extra_seats := sorted(review_seats - _V1_REVIEW_SEAT_CEILING):
         loosened.append(f"ukrainian_review_seats adds {', '.join(f'{r}/{f}' for r, f in extra_seats)}")
@@ -575,6 +585,8 @@ def _require_v2_envelope(
         content_families=content_families,
         by_author=by_author,
         default=default,
+        by_author_floor=_V1_RECEIPTS_BY_AUTHOR_FLOOR,
+        default_floor=_V1_RECEIPTS_DEFAULT_FLOOR,
     )
     if extra_seats := sorted(
         review_seats - _v2_review_seat_ceiling(anthropic_seat),
@@ -688,6 +700,16 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
     default = _names(receipts["review_receipts_default"], "receipts.review_receipts_default")
     if not default <= seat_families:
         raise ProductPolicyError("policy_field_invalid", "receipts.review_receipts_default names a non-seat family")
+    if (
+        version == SCHEMA_VERSION_V2
+        and _ANTHROPIC_FAMILY in seat_families
+        and by_author == _EARLIER_RECEIPTS_BY_AUTHOR_FLOOR
+        and default == _EARLIER_RECEIPTS_DEFAULT_FLOOR
+    ):
+        # Migrate an exact pre-#4322 written v2 receipt table to the current seat floor
+        # so the product's existing admission_policy.v2.json stays readable until updated.
+        by_author = dict(_V1_RECEIPTS_BY_AUTHOR_FLOOR)
+        default = _V1_RECEIPTS_DEFAULT_FLOOR
     if version == SCHEMA_VERSION:
         _require_v1_envelope(
             patterns=frozenset(patterns),

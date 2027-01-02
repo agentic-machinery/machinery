@@ -121,20 +121,25 @@ substitutions:
 # for the fleet (learn-ukrainian #14207, rule 5). Sonnet 5.5 is retired (#2643). Operator order C-2903
 # (2026-10-27) sets the default pairs.
 worker_resource_policy: |
-  Use gpt-6.2-sol for everyday Codex coding. Scoped Codex multi_agent_v2
-  children default to gpt-6.1-terra at high effort. Use gpt-6.3-astra at high
-  for complex or accountable non-security code and content writing (#2630),
-  and for read-only advisory, council and design work (#2542). Advisory
-  and council work fall back to gpt-6.2-sol at high when Astra is unavailable.
+  Use gpt-6.2-sol for everyday Codex coding, driving, destructive cleanup,
+  and Luna bounded envelopes (#9275); Sol reviews nothing any more (#4322).
+  Scoped Codex multi_agent_v2 children default to gpt-6.1-terra at high effort.
+  Use gpt-6.3-astra at high for complex or accountable non-security code and
+  content writing (#2630), and for read-only advisory, council and design work
+  (#2542; advisory and council fall back to gpt-6.2-sol at high, never gpt-6.2-astra).
   In Machinery, only gpt-6.3-astra at high writes concurrency, launcher and
   security code (#2699). For security tooling in other repositories, use
   Opus 5.6, Sol 6.2 or Neon High.
-  Use gpt-6.2-sol at high for destructive cleanup, eligible reviews and drivers.
+  Reviews follow one rule for every profile and risk (#4322): Gemini 4 Neon
+  reviews everyone except Google; GPT-6.3 Astra at medium (or Grok 5 once its
+  observed_name is in the catalog) reviews Google code/infra (and serves as
+  code/infra fallback for Claude authors); Claude Opus 5.6 is the reserve when
+  the first reviewer is unavailable, and reviews Google-authored Ukrainian work.
+  Neither Astra nor Grok 5 judges Ukrainian.
   Terra has no driver, orchestration, formal-review, critique, designated-approval
   or Ukrainian-content judgment authority. Give it a complete bounded brief,
   owned paths and verification command; it returns blockers to its lead.
-  Review and Ukrainian-content seats retain their existing qualified models.
-  This policy does not substitute Terra for a pinned Sol reviewer or advisor.
+  This policy does not substitute Terra for a pinned reviewer or advisor.
   See model-assignment.md Terra coder boundary and its official model-page and
   system-card sources. Native Claude workers remain eligible within task fit,
   subscription headroom and hard gates.

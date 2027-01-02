@@ -131,10 +131,10 @@ def test_full_flow_target_freeze_expansion_cycle_reviewer_findings(tmp_path):
     reviewer_proc = _run_cli(state_file, "resolve-reviewer", "--author-model", "claude")
     assert reviewer_proc.returncode == 0, reviewer_proc.stderr
     resolution = json.loads(reviewer_proc.stdout)
-    # The default OpenAI formal CF catalog seat resolves to Astra.
-    assert resolution["selected"]["name"] == "openai_frontier"
-    assert resolution["selected"]["concrete_model"] == CURRENT_SOL
-    assert resolution["selected"]["route"] == "codex"
+    # Non-Google authors resolve to Gemini 4 Neon first (#4322).
+    assert resolution["selected"]["name"] == "gemini-4-neon-high"
+    assert resolution["selected"]["concrete_model"] == "gemini-4-neon"
+    assert resolution["selected"]["route"] == "agy"
     assert resolution["policy_version"] == "deterministic-formal-routing.v2"
     assert resolution["resolved_risk"] == "medium"
 
@@ -196,9 +196,9 @@ def test_resolve_reviewer_persists_resolution_to_state_file(tmp_path):
     state = json.loads(state_file.read_text(encoding="utf-8"))
     resolution = state["resolved_reviewer"]
     selected = resolution["selected"]
-    assert selected["concrete_model"] == CURRENT_SOL
-    assert selected["family"] == "openai"
-    assert selected["route"] == "codex"
+    assert selected["concrete_model"] == "gemini-4-neon"
+    assert selected["family"] == "google"
+    assert selected["route"] == "agy"
     assert resolution["policy_version"] == "deterministic-formal-routing.v2"
     # On-disk receipt matches the stdout payload exactly.
     assert resolution == json.loads(proc.stdout)
@@ -242,7 +242,7 @@ def test_reviewer_with_owned_path_preserves_security_floor(tmp_path, profile, ow
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["resolved_risk"] == risk
-    assert payload["selected"]["concrete_model"] == CURRENT_SOL
+    assert payload["selected"]["concrete_model"] == "gemini-4-neon"
     assert json.loads(state.read_text(encoding="utf-8"))["resolved_reviewer"] == payload
 
 
@@ -346,11 +346,11 @@ def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk
     payload = json.loads(proc.stdout)
     assert payload["resolved_risk"] == "critical"
     grok_entries = [entry for entry in payload["trace"] if entry["family"] == "xai"]
-    [grok] = grok_entries
-    assert grok["name"] == "grok-4.7-native"
+    grok = next(entry for entry in grok_entries if entry["name"] == "grok-4.7-native")
     assert grok["status"] == "excluded"
     assert "subject exclusion" in grok["reason"]
     assert "subject seat grok" in grok["reason"]
+    assert all(entry["status"] == "excluded" for entry in grok_entries)
     assert payload["selected"] is None or payload["selected"]["family"] != "xai"
     selected = payload["selected"]
     assert selected is None or selected["family"] not in {"openai", "xai"}
@@ -905,15 +905,21 @@ def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recor
     recorder._require_qualified_reviewer(
         facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
     )
-    for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
+    for agent, model, family, extra in (
+        ("claude", "claude-opus-5-6", "anthropic", {}),
+        ("codex", "gpt-6.3-astra", "openai", {"effort": "medium"}),
+    ):
         with pytest.raises(recorder.RecordError, match="same family as author"):
             recorder._require_qualified_reviewer(
-                facts, task={"agent": agent, "review_risk": "medium"}, model=model, family=family
+                facts, task={"agent": agent, "review_risk": "medium", **extra}, model=model, family=family
             )
     no_google = replace(facts, subject_families=frozenset({"google"}))
-    for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
+    for agent, model, family, extra in (
+        ("claude", "claude-opus-5-6", "anthropic", {}),
+        ("codex", "gpt-6.3-astra", "openai", {"effort": "medium"}),
+    ):
         recorder._require_qualified_reviewer(
-            no_google, task={"agent": agent, "review_risk": "medium"}, model=model, family=family
+            no_google, task={"agent": agent, "review_risk": "medium", **extra}, model=model, family=family
         )
 
     # Adding an xAI author leaves only the Google seat at critical.
@@ -1060,7 +1066,7 @@ def test_resolve_reviewer_uses_the_configured_store_for_known_authors(tmp_path, 
     assert explicit.returncode == 0, explicit.stdout
     expected = json.loads(explicit.stdout)
     assert expected["branch_facts"]["author_families"] == ["anthropic"]
-    assert expected["selected"]["concrete_model"] == CURRENT_SOL
+    assert expected["selected"]["concrete_model"] == "gemini-4-neon"
 
     configured = _run_cli(state, *args)
     assert configured.returncode == 0, configured.stdout
@@ -1357,16 +1363,18 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # #2643 re-pins low and medium: each receipt only drops the two retired Sonnet 5.5 trace rows (native and AGY);
 # the selected seat and every other field are unchanged.
 # #3160 re-pins all three: the native Claude row names Opus 5.6 and the AGY Claude row is gone.
+# #4322 part 1 re-pins all three: adds openai_astra_reviewer_b and openai_astra_reviewer trace rows.
+# #4322 part 2 re-pins all three: removes Sol review candidates, adds xai-grok5-native, and puts Gemini 4 Neon first for non-Google authors.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "b921fd897c259c2add89b0db4bc1f6eea4fdfb28dfe69b460a3707054d3288f8"),
-        ("claude-opus-5-5", "low", "ordinary.py", "b812b97f389c5611686fe93fdcdb28e5562ecb916d0eb43230da66d21d849a2c"),
+        (CURRENT_SOL, "medium", "ordinary.py", "b966be083b36556e9dc64a1e3c82a6a18a8bd5d3fc7ada3136f33de88e6218c7"),
+        ("claude-opus-5-5", "low", "ordinary.py", "39a87e77feaeeebc6e72e3c69a8a7cd9246dc456386e1a11f762ec5a6d6d44e5"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "2cc46f6daff0f1920c34c89a45f403d24d619deb3c71122b7fbff8c9344fa140",
+            "d1361deb215ab7f4f11768fe05deba25ce2e61770fbcff6b583e6cb5d13201b7",
         ),
     ],
 )
@@ -1896,7 +1904,7 @@ def test_closeout_cli_and_resolver_defer_heavy_imports_until_needed() -> None:
         ") if m in sys.modules]; "
         "catalog_parsed_at_import = bool(mc._CATALOG_CACHE); "
         "lazy_ok = ("
-        "rr.OPENAI_FRONTIER.name == 'openai_frontier' "
+        "rr.REVIEW_CANDIDATES['openai_astra_reviewer'].name == 'openai_astra_reviewer' "
         "and len(rr.DEFAULT_CODE_LADDER) > 0 "
         "and len(rr.CRITICAL_CODE_LADDER) > 0 "
         "and isinstance(rr.FORMAL_CURSOR_REVIEW_MODELS, frozenset)"

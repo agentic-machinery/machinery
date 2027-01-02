@@ -288,13 +288,13 @@ def test_advisor_routes_pin_account_a_under_b_sub_default_and_use_project_interp
     assert sol_by_route["native"].argv[0] == str(fake_python)
     assert sol_by_route["native"].argv[sol_by_route["native"].argv.index("--codex-account") + 1] == "sub"
 
-    # F7: Standalone unpinned Sol routes (outside fallback chains) stay aligned with the configured b-sub default
-    # so health evaluation matches their unpinned dispatch command.
+    # F7: Standalone unpinned Codex review routes (outside fallback chains) stay aligned with the configured b-sub
+    # default so health evaluation matches their unpinned dispatch command.
     standalone_res = resolve_role("code_review_critical", catalog=catalog, purpose="launch", health=snap)
-    standalone_sol = {row.route_name: row for row in standalone_res.candidates if row.seat == "openai_frontier"}
-    assert standalone_sol["native"].health == "unhealthy"
-    assert standalone_sol["native"].health_provenance["normalized_key"] == "codex:b"
-    assert "--codex-account" not in standalone_sol["native"].argv
+    standalone_astra = {row.route_name: row for row in standalone_res.candidates if row.seat == "openai_astra_reviewer"}
+    assert standalone_astra["native"].health == "unhealthy"
+    assert standalone_astra["native"].health_provenance["normalized_key"] == "codex:b"
+    assert "--codex-account" not in standalone_astra["native"].argv
 
     # F5: When no project interpreter is available (unset or missing binding and no primary .venv/bin/python),
     # advisor-chain launch candidates fail closed with an explicit exclusion while inspect mode stays intact.
@@ -412,10 +412,11 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
 def test_launch_explicitly_pins_current_review_models():
     launched = resolve_role("legacy_reviewers", purpose="launch")
     assert {row.model_id for row in launched.candidates} == {
-        CURRENT_SOL,
+        "gpt-6.3-astra",
         CURRENT_OPUS,
         "gemini-4-neon",
         "grok-4.7",
+        "xai-grok5",
     }
     for row in launched.candidates:
         assert row.argv.count("--model") == 1
@@ -637,11 +638,12 @@ def test_neon_account_b_seat_counts_only_its_own_pool_in_flight():
 @pytest.mark.usefixtures("account_b_usable")
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_astra_authored_machinery_security_code_needs_an_independent_critical_seat(catalog, profile):
-    """Defect classes (#2699): Astra losing the write role its Machinery author rule needs; Astra or another OpenAI
-    seat formally reviewing an Astra-authored critical change (self-review); no qualified cross-family seat left."""
+    """Defect classes (#2699, #4322): Astra losing the write role its Machinery author rule needs; Astra or another
+    OpenAI seat formally reviewing an Astra-authored critical change (self-review); no qualified cross-family seat left."""
     astra = catalog["models"]["gpt-6.3-astra"]
     assert "implementation" in astra["roles"] and "workspace-write" in astra["modes"]
-    assert not set(astra["roles"]) & set(catalog["review_scheduler"]["activity_roles"]["review"])
+    assert {"standard_review", "critical_review"} <= set(astra["roles"])
+    assert "ukrainian_review" not in astra["roles"]
     snapshot = {
         "diagnostics": {"stale": False},
         "agents": {"gemini": {"status": "cool", "remaining_pct": 90.0, **_NEON_FRESH}},
@@ -650,7 +652,10 @@ def test_astra_authored_machinery_security_code_needs_an_independent_critical_se
     inputs = ResolverInputs(author_model="gpt-6.3-astra", review_profile=profile, domain=profile, risk="critical",
                             routing_snapshot=snapshot, claude_account=HOST_ACCOUNT)
     judged = {name: evaluate_candidate(seat, inputs) for name, seat in REVIEW_CANDIDATES.items()}
-    assert all(seat.concrete_model != "gpt-6.3-astra" for seat in REVIEW_CANDIDATES.values())
+    astra_seats = {name: seat for name, seat in REVIEW_CANDIDATES.items() if seat.concrete_model == "gpt-6.3-astra"}
+    assert set(astra_seats) == {"openai_astra_reviewer", "openai_astra_reviewer_b"}
+    assert all(seat.required_effort == "medium" for seat in astra_seats.values())
+    assert all(judged[name].status == "excluded" for name in astra_seats)
     openai = {name: result.status for name, result in judged.items() if REVIEW_CANDIDATES[name].family == "openai"}
     assert openai and set(openai.values()) <= {"advisory_only", "excluded"}, openai
     assert judged["gemini-4-neon-high-b"].status == "eligible", judged["gemini-4-neon-high-b"].reason
@@ -810,17 +815,17 @@ def test_duplicate_routes_labels_and_missing_legacy_coverage(catalog):
     with pytest.raises(ModelCatalogError, match="duplicate expanded routes"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    catalog["seats"]["openai_frontier"]["routes"]["native_b"]["legacy_name"] = "openai_frontier"
+    catalog["seats"]["openai_astra_reviewer"]["routes"]["native_b"]["legacy_name"] = "openai_astra_reviewer"
     with pytest.raises(ModelCatalogError, match="legacy receipt labels"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    del catalog["seats"]["openai_frontier"]["routes"]["native_b"]["legacy_name"]
+    del catalog["seats"]["openai_astra_reviewer"]["routes"]["native_b"]["legacy_name"]
     with pytest.raises(ModelCatalogError, match="cover every legacy"):
         validate_catalog(catalog)
 
 
 def test_moving_last_resort_or_any_legacy_routing_value_is_rejected(catalog):
-    catalog["seats"]["openai_frontier"]["routes"]["native_b"]["last_resort"] = True
+    catalog["seats"]["openai_astra_reviewer"]["routes"]["native_b"]["last_resort"] = True
     with pytest.raises(ModelCatalogError, match="changes the legacy candidate"):
         validate_catalog(catalog)
 
@@ -945,11 +950,12 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
             "codex:a": {"status": "near_cap", "remaining_pct": 3, "health": {"healthy": True}, "codexbar": {**fresh, "weekly_remaining_pct": 3}},
         },
     }
+    # With grok_review_on, rung 0 holds [gemini-4-neon-high, grok-4.7-native] ahead of Astra (rung 2) and Opus (rung 3).
     expected_cycle = {
-        "anthropic": ["openai_frontier_b", "gemini-4-neon-high", "grok-4.7-native"],
-        "openai": [CURRENT_OPUS, "gemini-4-neon-high", "grok-4.7-native"],
-        "google": [CURRENT_OPUS, "grok-4.7-native"],  # Sol never reviews Google-authored code (C-10093)
-        "xai": ["openai_frontier_b", CURRENT_OPUS, "gemini-4-neon-high"],
+        "anthropic": ["gemini-4-neon-high", "grok-4.7-native"],
+        "openai": ["gemini-4-neon-high", "grok-4.7-native"],
+        "google": ["grok-4.7-native"],
+        "xai": ["gemini-4-neon-high"],
     }
     authors = {
         "anthropic": CURRENT_OPUS,
@@ -976,7 +982,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
                     )
                     assert res.selected is not None, (risk, profile, family, res.fail_closed_reason)
                     assert res.selected.family != family
-                    assert res.selected.name != "openai_frontier"  # codex:a yields to funded codex:b
+                    assert res.selected.name != "openai_astra_reviewer"
                     if res.selected.family == "xai":
                         assert res.selected.transport == "native_grok"
                         assert candidate_dispatch_model(REVIEW_CANDIDATES[res.selected.name]) == "grok-4.7"
@@ -985,7 +991,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
                 cycle = expected_cycle[family]
                 assert picks == [cycle[i % len(cycle)] for i in range(8)], (risk, profile, family)
 
-    # Equal recent counts break strictly by catalog order even when scheduler workload/inflight differ (F2).
+    # Equal recent counts break strictly by ladder rung and catalog order even when scheduler workload/inflight differ (F2).
     unequal_load = deepcopy(snapshot)
     unequal_load["agents"]["claude"]["scheduler"] = {"completed_input_bytes": 100, "inflight": 3, "failures": 1}
     unequal_load["agents"]["agy"]["scheduler"] = {"completed_input_bytes": 10, "inflight": 1, "failures": 0}
@@ -1004,9 +1010,9 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
                 ),
                 recent_review_counts=tied_counts,
             )
-            assert tied.selected is not None and tied.selected.name == CURRENT_OPUS, (risk, profile)
+            assert tied.selected is not None and tied.selected.name == "gemini-4-neon-high", (risk, profile)
 
-    # Capped Claude pool (with AGY down so Opus-AGY cannot stand in) and excluded Codex account a are never selected.
+    # Capped Claude pool (with AGY down) and excluded Codex account a are never selected.
     capped = deepcopy(snapshot)
     # At the one Claude near-cap value (#2216): 1% remaining.
     capped["agents"]["claude"]["remaining_pct"] = 1
@@ -1021,9 +1027,9 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     assert res_capped.selected is not None and res_capped.selected.name == "grok-4.7-native"
     trace_by_name = {entry.name: entry for entry in res_capped.trace}
     assert trace_by_name[CURRENT_OPUS].status == "excluded"
-    assert trace_by_name["openai_frontier"].status == "excluded"
-    assert trace_by_name["openai_frontier_b"].status == "excluded"
-    # The same capped bench at critical retains the attested Cursor seat.
+    assert trace_by_name["openai_astra_reviewer"].status == "excluded"
+    assert trace_by_name["openai_astra_reviewer_b"].status == "excluded"
+    # The same capped bench at critical retains the native Grok seat.
     res_capped_critical = resolve_reviewer(
         ResolverInputs(author_model="gemini-4-neon", risk="critical", routing_snapshot=capped, claude_account=HOST_ACCOUNT),
         excluded_quota_buckets=frozenset({"codex:a"}),
@@ -1037,7 +1043,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
 @pytest.mark.parametrize("requested_risk", ["low", "medium", "high"])
 @pytest.mark.usefixtures("grok_review_on")
 def test_security_path_review_preserves_grok_rotation_at_critical(profile, requested_risk):
-    """Security paths raise the risk floor and still rotate the least-used eligible reviewer."""
+    """Security paths raise the risk floor and still rotate the least-used eligible reviewer in rung 0."""
     fresh = {"freshness": "fresh", "age_s": 10}
     healthy = {"status": "cool", "remaining_pct": 60, "health": {"healthy": True}}
     snapshot = {
@@ -1050,9 +1056,11 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         },
         "codex_accounts": {"codex:b": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 63}}},
     }
-    # Grok has the fewest recent reviews among the rotation peers.
-    counts = {CURRENT_SOL: 9, CURRENT_OPUS: 9, "gemini-4-neon": 9, "grok-4.7": 0}
+    # Grok has the fewest recent reviews among rung 0 peers (grok_review_on puts grok-4.7-native in rung 0).
+    counts = {CURRENT_SOL: 9, CURRENT_OPUS: 9, "gemini-4-neon": 9, "gpt-6.3-astra": 9, "grok-4.7": 0}
     for author in (CURRENT_OPUS, CURRENT_SOL, "gemini-4-neon"):
+        expected_name = "grok-4.7-native"
+        expected_family = "xai"
         res = resolve_reviewer(
             ResolverInputs(
                 author_model=author,
@@ -1067,7 +1075,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         )
         assert res.selected is not None, (author, res.fail_closed_reason)
         assert res.resolved_risk == "critical"
-        assert res.selected.name == "grok-4.7-native", (author, requested_risk)
+        assert res.selected.name == expected_name, (author, requested_risk)
         # An ordinary path retains the requested risk and picks the same peer.
         plain = resolve_reviewer(
             ResolverInputs(
@@ -1081,7 +1089,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
             ),
             recent_review_counts=counts,
         )
-        assert plain.selected is not None and plain.selected.family == "xai", (author, requested_risk)
+        assert plain.selected is not None and plain.selected.family == expected_family, (author, requested_risk)
         assert plain.resolved_risk == requested_risk
 
 

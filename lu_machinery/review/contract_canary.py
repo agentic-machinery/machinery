@@ -429,15 +429,47 @@ ACCOUNTS_CONFIG = "contract_canary_accounts.yaml"
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
 
+def _canary_effort(
+    route: str, model: str, account: str | None, *, base_path: Path | None, env: Mapping[str, str] | None,
+) -> str:
+    """Formal review effort for ``(route, model)`` from the catalog, defaulting to ``high``."""
+    from lu_machinery.dispatcher.providers.grok import REVIEW_EFFORT
+    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog, validate_catalog
+
+    catalog_path = None if base_path is None else base_path.with_name("model_catalog.yaml")
+    if catalog_path is not None and catalog_path.is_file():
+        catalog = validate_catalog(load_config_data("model_catalog.yaml", base_path=catalog_path, env=env))
+    else:
+        catalog = load_model_catalog()
+    model_id = canonical_model_id(model, catalog) or model
+    account_key = {"codex": "codex_account", "claude": "claude_account", "agy": "agy_account"}.get(route)
+    efforts = {
+        candidate.get("required_effort")
+        for candidate in catalog["review_candidates"].values()
+        if candidate.get("route") == route
+        and candidate.get("model_id") == model_id
+        and "code" in candidate.get("review_profiles", ())
+        and (account is None or account_key is None or candidate.get(account_key) in (None, account))
+    }
+    concrete = sorted(effort for effort in efforts if isinstance(effort, str) and effort)
+    if len(concrete) == 1 and None not in efforts:
+        return concrete[0]
+    return REVIEW_EFFORT
+
+
 def configured_canary_plan(
     models: Mapping[str, str], *, base_path: Path | None = None, env: Mapping[str, str] | None = None,
 ) -> dict[str, tuple[str, dict[str, str]]]:
     """Resolve the plan used by both the runner and release allowance preflight."""
     accounts = load_config_data(ACCOUNTS_CONFIG, base_path=base_path, env=env)
-    return {
-        route: (model, {f"--{route}-account": accounts[route]} if route in accounts else {})
-        for route, model in models.items()
-    }
+    plan: dict[str, tuple[str, dict[str, str]]] = {}
+    for route, model in models.items():
+        flags: dict[str, str] = {}
+        if route in accounts:
+            flags[f"--{route}-account"] = accounts[route]
+        flags["--effort"] = _canary_effort(route, model, accounts.get(route), base_path=base_path, env=env)
+        plan[route] = (model, flags)
+    return plan
 
 
 # Run inside the candidate interpreter, with the existing dispatcher and recorder.
@@ -588,8 +620,11 @@ def _run_steps(
         *MACHINERY_ENV_VARS,
     )
     unset_context = [key for key in context if not env.get(key)]
+    from lu_machinery.dispatcher.providers.grok import REVIEW_EFFORT
+
     for route, (model, options) in sorted(plan.items()):
-        account_args = [part for option in options.items() for part in option]
+        option_args = [part for option in options.items() for part in option]
+        default_args = [] if "--effort" in options else ["--effort", REVIEW_EFFORT]
         unit = f"{work.name.lstrip('.')}-{route}"
         argv = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--service-type=exec",
                 f"--unit={unit}", f"--working-directory={work}"]
@@ -600,7 +635,7 @@ def _run_steps(
         argv += [f"--setenv={key}={env[key]}" for key in context if env.get(key)]
         argv.append(f"--setenv={ENV_RELEASE_HOLD_NONCE}={hold_nonce}")
         argv += [python, "-I", "-B", "-c", _RUN_ROUTE, f"{admit_by:.3f}", "dispatch", "--repo", repo_key,
-                 "--agent", route, "--model", model, *account_args, "--effort", "high", "--mode", "read-only",
+                 "--agent", route, "--model", model, *option_args, *default_args, "--mode", "read-only",
                  "--server", placement.MAIN, "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
                  "--review-profile", "code", "--require-review-verdict", "--hard-timeout", str(hard_timeout),
                  "--prompt", prompt]

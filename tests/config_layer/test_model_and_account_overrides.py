@@ -92,7 +92,7 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
 
     override("ukrainian")
     assert "code" not in REVIEW_CANDIDATES[native].review_profiles
-    assert REVIEW_CANDIDATES["openai_frontier"].formal_review_eligible is False
+    assert REVIEW_CANDIDATES["openai_astra_reviewer"].formal_review_eligible is False
     excluded = resolve_reviewer(inputs, recent_review_counts={})
     assert excluded.selected is not None and excluded.selected.name == "gemini-4-neon-high-b"
     with pytest.raises(ValueError, match="review_profile_refused"):
@@ -107,7 +107,7 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
     override("ukrainian")
     override_path.unlink()
     assert "code" in REVIEW_CANDIDATES[native].review_profiles
-    assert REVIEW_CANDIDATES["openai_frontier"].formal_review_eligible is True
+    assert REVIEW_CANDIDATES["openai_astra_reviewer"].formal_review_eligible is True
     restored = resolve_reviewer(inputs, recent_review_counts={})
     assert restored.selected is not None and restored.selected.name == baseline.selected.name
 
@@ -265,7 +265,7 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
     }
 
     # Resolver account buckets must agree with dispatch defaults under codex/agy overrides (no divergence).
-    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_frontier"]) == "codex:b"
+    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_astra_reviewer"]) == "codex:b"
     assert reviewer_scheduler.agy_account_key(REVIEW_CANDIDATES["gemini-4-neon-high"]) == "agy:gemini:b"
 
     # Removing the file restores packaged defaults.
@@ -273,7 +273,7 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
     assert admission.default_account("claude") == ("a", "builtin")
     assert admission.default_account("codex") == ("sub", "builtin")
     assert admission.default_account("agy") == ("a", "builtin")
-    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_frontier"]) == "codex:a"
+    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_astra_reviewer"]) == "codex:a"
     assert reviewer_scheduler.agy_account_key(REVIEW_CANDIDATES["gemini-4-neon-high"]) is None
 
 

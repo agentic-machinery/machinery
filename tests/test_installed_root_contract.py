@@ -326,7 +326,7 @@ code = worker._dispatcher_code()
 head = sys.argv[2]
 record = {"status": "done", "server": "main", "mode": "read-only", "require_review_verdict": True, "schema_version": 2,
           "review_profile": "code", "worktree_start_sha": head, "head_sha": head, "agent": "codex",
-          "model": "gpt-6.2-sol", "resolved_model_known": True, "resolved_model": "gpt-6.2-sol",
+          "model": "gpt-6.3-astra", "resolved_model_known": True, "resolved_model": "gpt-6.3-astra",
           "result_sha256": hashlib.sha256(b"reply").hexdigest(), "task_id": "attest-probe",
           "dispatcher_code": code, "dispatcher_code_start": dict(code)}
 try:

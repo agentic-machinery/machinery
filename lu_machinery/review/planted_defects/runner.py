@@ -51,12 +51,12 @@ BLOCKING_PRIORITIES = frozenset({"P0", "P1", "P2"})
 STREAM_ATTESTED_AGENTS = frozenset({"grok", "agy"})
 REVIEW_ROLES = frozenset({"standard_review", "critical_review", "strong_review"})
 SEAT_ALIASES = {
-    "sol": "openai_frontier",
+    "astra": "openai_astra_reviewer",
     "opus": "anthropic_authority",
     "neon": "google_bounded",
-    "grok": "xai_reviewer",
+    "grok": "xai_frontier",
 }
-DEFAULT_JUDGE_ORDER: tuple[str, ...] = ("opus", "sol", "neon", "grok")
+DEFAULT_JUDGE_ORDER: tuple[str, ...] = ("opus", "astra", "neon", "grok")
 _ROUTE_TO_AGENT: tuple[tuple[str, str], ...] = (
     ("native_codex", "codex"),
     ("native_claude", "claude"),

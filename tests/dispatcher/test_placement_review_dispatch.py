@@ -963,10 +963,9 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     ~/.local/bin, so codex_account_env('b-sub') fails with codex_account_login_unverified when b-sub is healthy;
     and CodexAccountRefused codes collapse to opaque relay_review_dispatch_refused."""
     from lu_machinery.dispatcher import agy_sandbox, checks, headroom, host_admission, providers, runtime_context
-    from tests.helpers import current_sol
 
     repository = "agentic-machinery/machinery"
-    model = current_sol()
+    model = "gpt-6.3-astra"
     repo_root = tmp_path / "machinery"
     repo_root.mkdir()
     tasks_dir = tmp_path / "tasks"
@@ -1026,7 +1025,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     request = {
         "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
         "repo": "machinery", "branch": BRANCH, "agent": "codex", "model": model, "codex_account": "b-sub",
-        "effort": "high", "profile": "infra", "risk": "medium", "dry_run": True,
+        "effort": "medium", "profile": "infra", "risk": "medium", "dry_run": True,
     }
 
     # 1. Healthy b-sub under sshd minimal PATH succeeds via login-bin augmentation and restores PATH.
@@ -1105,10 +1104,9 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     from lu_machinery.agent_runtime.errors import RateLimitedError
     from lu_machinery.agent_runtime.model_pause import ModelPausedRefused
     from lu_machinery.dispatcher import admission, agy_sandbox, checks, headroom, host_admission, providers
-    from tests.helpers import current_sol
 
     repository = "agentic-machinery/machinery"
-    model = current_sol()
+    model = "gpt-6.3-astra"
     repo_root = tmp_path / "machinery"
     repo_root.mkdir()
     tasks_dir = tmp_path / "tasks"
@@ -1185,7 +1183,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     request = {
         "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
         "repo": "machinery", "branch": BRANCH, "agent": "codex", "model": model,
-        "effort": "high", "profile": "infra", "risk": "medium",
+        "effort": "medium", "profile": "infra", "risk": "medium",
     }
     code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
     raw_out = capsys.readouterr().out

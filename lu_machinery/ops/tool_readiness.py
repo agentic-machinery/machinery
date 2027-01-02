@@ -926,9 +926,9 @@ def targets_for(config: Config, seat: Seat, pulls: Sequence[PullRequest],
                 green: Callable[[int], bool | None]) -> Iterator[tuple[int, str | None]]:
     """The PRs a canary may read, best first, each with the author model to pass beside it for a reviewer.
 
-    A reviewer needs a PR by another family, and the dispatcher starts none on a red one. ``green`` is asked only until
-    enough are found. The dispatcher compares families only, so that family's writer seat names the model. No review
-    setting is passed, so the task is no review of record and charges no round.
+    A reviewer needs a PR by another family that the catalog admits it to review, and the dispatcher starts none on a
+    red one. ``green`` is asked only until enough are found. The dispatcher compares families only, so that family's
+    writer seat names the model. No review setting is passed, so the task is no review of record and charges no round.
     """
     if not seat.pr:
         return iter([(pull.number, None) for pull in pulls[:1]])

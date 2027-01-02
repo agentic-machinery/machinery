@@ -166,6 +166,8 @@ def test_review_uses_exact_commit_on_fresh_branch_and_cwd_reuses(sandbox):
         "sol",
         "--model",
         "echo",
+        "--effort",
+        "medium",
         "--prompt",
         "review",
         "--branch",

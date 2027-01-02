@@ -313,9 +313,14 @@ def _build_policy(schema_version: int):
         "receipts": {
             "learner_payload_paths": sorted(pp._V1_LEARNER_PAYLOAD_FLOOR),
             "review_receipts_by_author_family": {
-                author: sorted(families) for author, families in sorted(pp._V1_RECEIPTS_BY_AUTHOR_FLOOR.items())
+                author: sorted(families)
+                for author, families in sorted(
+                    (pp._EARLIER_RECEIPTS_BY_AUTHOR_FLOOR if schema_version == 1 else pp._V1_RECEIPTS_BY_AUTHOR_FLOOR).items()
+                )
             },
-            "review_receipts_default": sorted(pp._V1_RECEIPTS_DEFAULT_FLOOR),
+            "review_receipts_default": sorted(
+                pp._EARLIER_RECEIPTS_DEFAULT_FLOOR if schema_version == 1 else pp._V1_RECEIPTS_DEFAULT_FLOOR
+            ),
         },
     }
     document[pp.DIGEST_FIELD] = pp.canonical_digest(document)

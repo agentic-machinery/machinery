@@ -1031,7 +1031,7 @@ def test_comment_readers_accept_old_and_new_open_notes_comments(
         assert pr_wait._extract_trusted_verdict_comment(c, head=SHA, login="fleet", wanted_verdicts=frozenset({"APPROVED"}))[0] == "gpt-6.2-sol"
         assert sweep.parse_marker(body.replace("verdict=APPROVED", "verdict=TAMPERED")) is None
     tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path, families={"anthropic"})
-    write_task(tasks, task_id="lead12-cast2r", reply=reply, review_profile="code", pr=42, result_sha256=hashlib.sha256(reply.encode()).hexdigest())
+    write_task(tasks, task_id="lead12-cast2r", agent="codex", model="gpt-6.2-sol", reply=reply, review_profile="code", pr=42, result_sha256=hashlib.sha256(reply.encode()).hexdigest())
     comments.append({"id": 7, "body": old_body, "user": {"login": "fleet"}, "author_association": "OWNER",
                      "created_at": "2026-12-30T11:01:00Z", "updated_at": "2026-12-30T11:01:00Z"})
     assert recorder.republish_withheld("lead12-cast2r", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")["comment"] == "existing"

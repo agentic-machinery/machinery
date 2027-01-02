@@ -1,17 +1,18 @@
 """The Ukrainian review seats. Every gate reads this module and no other copy.
 
-CLAUDE-UK-REVIEW-1129 adds native Opus to the independent Sources-backed seats.
-UKQUORUM-MULTIFAMILY-1202 (C-9148) adds two-family authorship quorum: missing or
-unresolved attribution keeps the historical Gemini+Sol pair rule and is evaluated
-first; single-family rules are unchanged; any two of the three eligible seat
-families need the one remaining eligible seat family; all-three authorship fails
-closed with ``NO_INDEPENDENT_UKRAINIAN_SEAT``. Eligibility comes strictly from
-``UKRAINIAN_SEAT_FAMILIES``, never from live health.
+Owner decision 2027-01-02 (#4322): GPT-6.2 Sol reviews nothing any more, Ukrainian
+included; neither GPT-6.3 Astra nor Grok 5 judges Ukrainian. Active Ukrainian seat
+families are strictly ``google`` (Gemini 4 Neon) and ``anthropic`` (native Opus 5.6).
+Missing or unresolved attribution requires both eligible seats; any concrete author set
+leaving at least one eligible seat requires 1 approval; authorship by both ``google``
+and ``anthropic`` fails closed with ``NO_INDEPENDENT_UKRAINIAN_SEAT``. Eligibility comes
+strictly from ``UKRAINIAN_SEAT_FAMILIES``, never from live health.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
@@ -19,9 +20,30 @@ from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
-UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
-UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
+UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, ANTHROPIC})
+UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("claude", ANTHROPIC)})
+_RECORDED_UKRAINIAN_SEAT_FAMILIES = UKRAINIAN_SEAT_FAMILIES | frozenset({SOL})
+_HISTORICAL_UKRAINIAN_SOL_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"})  # not-a-parameter: pre-#4322 published Ukrainian verdicts only
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
+
+
+def ukrainian_receipt_floor() -> tuple[Mapping[str, frozenset[str]], frozenset[str]]:
+    """Minimum review-receipt families per author and for unknown authors (#4322).
+
+    Derived from ``UKRAINIAN_SEAT_FAMILIES`` so product admission policy floors
+    and the Ukrainian quorum share one seat definition:
+    - Google author -> Anthropic
+    - Anthropic or OpenAI author -> Google
+    - Unknown / other -> Google and Anthropic
+    """
+    return (
+        MappingProxyType({
+            GEMINI: UKRAINIAN_SEAT_FAMILIES - {GEMINI},
+            ANTHROPIC: UKRAINIAN_SEAT_FAMILIES - {ANTHROPIC},
+            SOL: frozenset({GEMINI}),
+        }),
+        UKRAINIAN_SEAT_FAMILIES,
+    )
 
 
 def anthropic_ukrainian_model() -> str:
@@ -48,22 +70,32 @@ def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
 def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
     """Whether a recorded Ukrainian approval counts for its seat family.
 
-    A Claude marker also counts after the seat moves on, while its model keeps a review role in the catalog.
+    Active seats are Google and Anthropic (a Claude marker also counts after the seat
+    moves on, while its model keeps a review role in the catalog). Pre-#4322 published
+    Sol approvals remain valid as recorded markers; Astra and other OpenAI models never do.
     """
     from lu_machinery.identity import resolve_author_family
     from lu_machinery.review.language_lane import is_ukrainian_review
-    from lu_machinery.review.model_catalog import REVIEW_ACTIVITY, activity_role_refusal
+    from lu_machinery.review.model_catalog import (
+        REVIEW_ACTIVITY,
+        activity_role_refusal,
+        resolve_catalog_model_id,
+    )
 
     model, family = marker.get("model"), marker.get("family")
-    return (
+    if not (
         isinstance(model, str)
         and isinstance(family, str)
-        and family in UKRAINIAN_SEAT_FAMILIES
         and resolve_author_family(model) == family
-        and (family != ANTHROPIC or activity_role_refusal(model, REVIEW_ACTIVITY) is None)
         and marker.get("review_mode", "cross_family") == "cross_family"
         and is_ukrainian_review(marker)
-    )
+    ):
+        return False
+    if family in UKRAINIAN_SEAT_FAMILIES:
+        return family != ANTHROPIC or activity_role_refusal(model, REVIEW_ACTIVITY) is None
+    if family == SOL:
+        return resolve_catalog_model_id(model) in _HISTORICAL_UKRAINIAN_SOL_MODELS
+    return False
 
 
 def _has_unresolved_attribution(authors: frozenset[str]) -> bool:
@@ -78,10 +110,10 @@ def _has_unresolved_attribution(authors: frozenset[str]) -> bool:
 
 
 def ukrainian_quorum_refusal(author_families: Iterable[str]) -> str | None:
-    """Return the stated fail-closed reason when all three eligible seat families authored the head.
+    """Return the stated fail-closed reason when all eligible seat families authored the head.
 
-    Missing or unresolved attribution is evaluated first and stays on the
-    historical pair rule rather than this refusal.
+    Missing or unresolved attribution is evaluated first and requires both eligible
+    seats rather than this refusal.
     """
     authors = frozenset(author_families)
     if _has_unresolved_attribution(authors):
@@ -94,29 +126,23 @@ def ukrainian_quorum_refusal(author_families: Iterable[str]) -> str | None:
 def ukrainian_quorum(
     author_families: Iterable[str], approving_families: Iterable[str]
 ) -> tuple[tuple[str, ...], int]:
-    """Return the contributing families and remaining approvals needed for this head."""
+    """Return the contributing families and remaining approvals needed for this head.
+
+    Active Ukrainian seats are strictly ``UKRAINIAN_SEAT_FAMILIES`` (Google and
+    Anthropic). Already-admitted pre-#4322 ``openai`` (Sol) approvals passed by
+    recorded-marker readers after ``eligible_ukrainian_marker`` still satisfy
+    historical verdicts so merged Sol Ukrainian approvals stay valid.
+    """
     authors = frozenset(author_families)
-    available = (frozenset(approving_families) & UKRAINIAN_SEAT_FAMILIES) - authors
+    available = (frozenset(approving_families) & _RECORDED_UKRAINIAN_SEAT_FAMILIES) - authors
     if _has_unresolved_attribution(authors):
-        # Missing or unresolved attribution is evaluated first and requires the
-        # historical pair. It cannot establish the independence needed for an
-        # Opus substitution.
         required = 2
-        available &= {GEMINI, SOL}
+    elif not (UKRAINIAN_SEAT_FAMILIES - authors) and SOL not in available:
+        # All active Ukrainian seat families authored this head and no historical Sol approval stands.
+        return (), 1
     else:
-        eligible = UKRAINIAN_SEAT_FAMILIES - authors
-        if not eligible:
-            # All three eligible seat families authored this head: no independent
-            # Ukrainian seat remains, so quorum fails closed.
-            return (), 1
-        if authors in (frozenset({SOL}), frozenset({GEMINI})) or (
-            len(authors) == 2 and len(eligible) == 1
-        ):
-            required = 1
-        else:
-            required = 2
-    # Prefer the previously required seats when more families approved than needed.
-    contributing = tuple(family for family in (GEMINI, SOL, ANTHROPIC) if family in available)[:required]
+        required = 1
+    contributing = tuple(family for family in (GEMINI, ANTHROPIC, SOL) if family in available)[:required]
     return contributing, required - len(contributing)
 
 
