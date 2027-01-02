@@ -9,6 +9,44 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.195"></a>
+## [0.1.195] - 2027-01-02
+
+### Added
+
+- Pack settled .artifacts files with zstd and hard-link large duplicates ([#4283](https://github.com/agentic-machinery/machinery/pull/4283))
+- Register KernelDiskError alert copy and owner ([#4292](https://github.com/agentic-machinery/machinery/pull/4292))
+- Prefer eligible outside reviewer before mixed-family pair and add Anthropic+Google fallback ([#4282](https://github.com/agentic-machinery/machinery/pull/4282))
+- Inject live worker runtime limits at launch ([#4296](https://github.com/agentic-machinery/machinery/pull/4296))
+- Prepare Monitor for shared Grok 5 subscription ([#4297](https://github.com/agentic-machinery/machinery/pull/4297))
+- Allow same-model red-team review on KubeDojo lesson pages (#4300) ([#4303](https://github.com/agentic-machinery/machinery/pull/4303))
+
+### Changed
+
+- Take software and sign-in pages only from the source ([#4287](https://github.com/agentic-machinery/machinery/pull/4287))
+- Require After the merge line in PR body template ([#4291](https://github.com/agentic-machinery/machinery/pull/4291))
+- Freeze pack.datetime in scheduled hook CLI test ([#4298](https://github.com/agentic-machinery/machinery/pull/4298))
+- Use deterministic mid-day UTC clock in handover fixture ([#4299](https://github.com/agentic-machinery/machinery/pull/4299))
+- Convert PT009 assertions in test_digest_codex_rollout ([#4302](https://github.com/agentic-machinery/machinery/pull/4302))
+- Replace timer-poll waits in claudex supervisor tests ([#4304](https://github.com/agentic-machinery/machinery/pull/4304))
+- COMPUTE WINS — reuse routing lookups within a sweep ([#4309](https://github.com/agentic-machinery/machinery/pull/4309))
+- Replace timer-poll and sleep waits in single-flight, periodic refresh, and orient warmer tests ([#4306](https://github.com/agentic-machinery/machinery/pull/4306))
+- Add AC-06 readiness-probe slot-loss regressions ([#4312](https://github.com/agentic-machinery/machinery/pull/4312))
+
+### Fixed
+
+- Disable auto-maintenance in _verification_git ([#4284](https://github.com/agentic-machinery/machinery/pull/4284))
+- Disk census works when /home is a disk of its own ([#4286](https://github.com/agentic-machinery/machinery/pull/4286))
+- Drain detached refresh threads and disable background loops in lifespan tests ([#4293](https://github.com/agentic-machinery/machinery/pull/4293))
+- Block sudo for lesson workers ([#4294](https://github.com/agentic-machinery/machinery/pull/4294))
+- Block sudo for lesson workers ([#4294](https://github.com/agentic-machinery/machinery/pull/4294))
+- Remove cross-job hard-linking from nightly packer and fix N1/N2 ([#4288](https://github.com/agentic-machinery/machinery/pull/4288))
+- Enforce core.fsync=all and core.fsyncMethod=batch across isolated Git writers ([#4290](https://github.com/agentic-machinery/machinery/pull/4290))
+- Narrow optional mappings and lists in fleet_router ([#4305](https://github.com/agentic-machinery/machinery/pull/4305))
+- Narrow optional mappings and types in state_router ([#4307](https://github.com/agentic-machinery/machinery/pull/4307))
+- Guard unhashable JSON fields in orient_steering membership checks ([#4311](https://github.com/agentic-machinery/machinery/pull/4311))
+- Reserve monthly API credit for concurrent jobs and Sol reviews ([#4310](https://github.com/agentic-machinery/machinery/pull/4310))
+
 <a id="v0.1.194"></a>
 ## [0.1.194] - 2027-01-01
 
@@ -4790,7 +4828,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.194...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.195...HEAD
+[0.1.195]: https://github.com/agentic-machinery/machinery/compare/v0.1.194...v0.1.195
 [0.1.194]: https://github.com/agentic-machinery/machinery/compare/v0.1.193...v0.1.194
 [0.1.193]: https://github.com/agentic-machinery/machinery/compare/v0.1.192...v0.1.193
 [0.1.192]: https://github.com/agentic-machinery/machinery/compare/v0.1.191...v0.1.192
