@@ -297,7 +297,8 @@ def _read_occupants_from_registry(
         state = str(row.get("state") or "")
         if state not in {"running", "queued", "submitted", "needs_finalize"}:
             continue
-        plan = row.get("plan") if isinstance(row.get("plan"), dict) else {}
+        raw_plan = row.get("plan")
+        plan = raw_plan if isinstance(raw_plan, dict) else {}
         occupant = _occupant(
             kind="job",
             agent=row.get("agent") or plan.get("agent"),
@@ -306,7 +307,7 @@ def _read_occupants_from_registry(
         )
         if occupant is None:
             continue
-        key = (occupant["kind"], occupant["task_id"] or "", occupant.get("instance_id") or "")
+        key = (occupant["kind"] or "", occupant["task_id"] or "", occupant.get("instance_id") or "")
         if key in seen:
             continue
         seen.add(key)
@@ -329,10 +330,11 @@ def _merge_occupants(*groups: list[dict[str, str | None]]) -> list[dict[str, str
     seen: set[tuple[str, ...]] = set()
     for group in groups:
         for occupant in group:
+            kind = occupant["kind"] or ""
             key = (
-                occupant["kind"],
+                kind,
                 occupant["task_id"] or "",
-                "" if occupant["kind"] == "job" else (occupant.get("epic") or ""),
+                "" if kind == "job" else (occupant.get("epic") or ""),
                 occupant.get("instance_id") or "",
                 occupant.get("session_id") or "",
                 occupant.get("agent") or "",

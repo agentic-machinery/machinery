@@ -768,21 +768,6 @@
       "message": "Unsupported operand types for < (\"int\" and \"None\")"
     },
     {
-      "path": "lu_machinery/api/fleet_workers_collect.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
-      "path": "lu_machinery/api/fleet_workers_collect.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
-      "path": "lu_machinery/api/fleet_workers_collect.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
       "path": "lu_machinery/api/launchd_supervisor.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Any | bool | list[Any]\", variable has type \"bool\")"
@@ -821,26 +806,6 @@
       "path": "lu_machinery/api/monitor_context.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"MonitorContext\""
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"add\" of \"set\" has incompatible type \"tuple[None | str, str, str, str, str, str]\"; expected \"tuple[str, ...]\""
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"add\" of \"set\" has incompatible type \"tuple[None | str, str, str]\"; expected \"tuple[str, str, str]\""
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
     },
     {
       "path": "lu_machinery/api/occupancy_local.py",
