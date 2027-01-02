@@ -15,6 +15,7 @@ from lu_machinery.ci import components as c
 from lu_machinery.ci import pytest_report
 from tests.helpers.product_tree import configured_roots as configured_roots
 from pathlib import Path
+from unittest.mock import patch
 
 @pytest.mark.parametrize("bad", ["", "   ", "not-a-time"])
 def test_check_refuses_an_explicit_empty_or_malformed_now(bad):
@@ -494,6 +495,38 @@ def test_junit_duplicate_failure_followed_by_pass_is_retained(repo, tmp_path):
     result = s.read_full_results(directory, repo, 1)
     assert result["artifact_problems"] == []
     assert result["full_junit_failing_ids"] == ["tests/test_sample.py::test_a"]
+
+
+def test_junit_cases_parse_once_per_report_and_keep_results_paired(tmp_path):
+    first = tmp_path / "first.xml"
+    first.write_text(
+        '<testsuites><testsuite><testcase classname="tests.test_sample.TestGroup" name="test_a[x&amp;y]" time="1">'
+        '<failure message="first attempt"/></testcase>'
+        '<testcase classname="tests.test_sample.TestGroup" name="test_a[x&amp;y]" time="2">'
+        '<properties><property name="flake.reruns" value="1"/></properties></testcase>'
+        '<testcase classname="tests.test_sample" name="test_skip" time="3"><skipped/></testcase>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    second = tmp_path / "second.xml"
+    second.write_text(
+        '<testsuite><testcase name="tests.test_broken" time="4"><error>collection failed</error></testcase></testsuite>',
+        encoding="utf-8",
+    )
+
+    with patch.object(ET, "parse", wraps=ET.parse) as parse:
+        batches = [s.junit_cases(path) for path in (first, second)]
+    assert parse.call_count == 2
+    assert [
+        (result.node_id, result.outcome, result.message, result.reruns, result.source, case.get("time"))
+        for results, cases in batches
+        for result, case in zip(results, cases, strict=True)
+    ] == [
+        ("tests/test_sample.py::TestGroup::test_a[x&y]", "failed", "first attempt", 0, first, "1"),
+        ("tests/test_sample.py::TestGroup::test_a[x&y]", "passed", "", 1, first, "2"),
+        ("tests/test_sample.py::test_skip", "skipped", "", 0, first, "3"),
+        ("tests/test_broken.py", "error", "collection failed", 0, second, "4"),
+    ]
 
 
 @pytest.mark.usefixtures("component_fixture_paths")

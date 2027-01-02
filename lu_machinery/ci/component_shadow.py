@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -19,7 +18,7 @@ from lu_machinery.ci import components, pytest_report
 from lu_machinery.ci import dependency_change_scope as dependency
 from lu_machinery.ci._location import checkout_relative, module_name
 from lu_machinery.ci.deploy_paths import POLICY_REL
-from lu_machinery.ci.junit_results import parse_junit
+from lu_machinery.ci.junit_results import TestResult, testcase_result
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root
 from lu_machinery.orchestration.fleet_repos import registered_repo
@@ -176,19 +175,13 @@ def read_full_results(directory: Path, root: Path, shards: int) -> dict:
             "junit_hashes": junit_hashes, "test_seconds_by_file": seconds_by_file}
 
 
-def junit_cases(path: Path) -> tuple[list, list]:
+def junit_cases(path: Path) -> tuple[list[TestResult], list[ET.Element]]:
     """Keep failing duplicate IDs (including reruns), using the common ID reader."""
     tree = ET.parse(path)
     if tree.getroot().tag not in {"testsuites", "testsuite"}:
         raise ValueError("not JUnit XML")
     cases = list(tree.iter("testcase"))
-    results = []
-    for case in cases:
-        suite = ET.Element("testsuite")
-        suite.append(case)
-        # The shared reader accepts ElementTree file objects as well as paths.
-        results.extend(parse_junit([io.StringIO(ET.tostring(suite, encoding="unicode"))]))
-    return results, cases
+    return [testcase_result(case, path) for case in cases], cases
 
 
 def oracle_failures(receipt: dict, directory: Path) -> tuple[set, set]:

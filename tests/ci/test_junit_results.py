@@ -48,6 +48,27 @@ def test_parser_rejects_unidentifiable_or_invalid_rerun(tmp_path: Path):
         parse_junit([path])
 
 
+def test_parser_keeps_last_result_for_each_node_per_file(tmp_path: Path):
+    first = tmp_path / "first.xml"
+    first.write_text(
+        '<testsuite><testcase classname="tests.test_sample" name="test_a"><failure/></testcase>'
+        '<testcase classname="tests.test_sample" name="test_b"><skipped/></testcase>'
+        '<testcase classname="tests.test_sample" name="test_a"/></testsuite>',
+        encoding="utf-8",
+    )
+    second = tmp_path / "second.xml"
+    second.write_text(
+        '<testsuite><testcase classname="tests.test_sample" name="test_a"><failure/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+
+    assert [(result.node_id, result.outcome, result.source) for result in parse_junit([first, second])] == [
+        ("tests/test_sample.py::test_a", "passed", first),
+        ("tests/test_sample.py::test_b", "skipped", first),
+        ("tests/test_sample.py::test_a", "failed", second),
+    ]
+
+
 @pytest.mark.parametrize("workers", [0, 2])
 def test_rerun_reporter_survives_real_pytest_xunit2(tmp_path: Path, workers: int, request):
     sample = _child_test_path(tmp_path, request.node.callspec.id)
