@@ -96,7 +96,7 @@ launcher_usage() {
     name="start-${LC_PROVIDER}.sh"
   fi
   case "${0##*/}" in
-    start-claude-cto.sh|start-codex-cto.sh) name="${0##*/}" ;;
+    start-claude-cto.sh|start-codex-cto.sh|start-grok-cto.sh) name="${0##*/}" ;;
   esac
   driver_mode="  driver       Validates a certified model and lane, claims its lease, runs a
                semantic canary where available (otherwise reports not run),
@@ -110,6 +110,7 @@ launcher_usage() {
     codex) provider_env='  CODEX_CC_BASE_URL, CODEX_CC_AUTH_TOKEN
                              Approved local-proxy settings for --harness claude-code.' ;;
     gemini) provider_env='  AGY_*                    AGY-managed Gemini authentication and configuration.' ;;
+    grok) provider_env='  GROK_HOME                Grok CLI home holding auth.json (outside workspace).' ;;
   esac
   case "$LC_PROVIDER:$LC_MODE" in
     gemini:interactive) example_three='./start-gemini.sh --harness agy' ;;
@@ -124,6 +125,7 @@ launcher_usage() {
                then injects the CTO binding (lu-driver-state --lane cto, cto skill)."
       ;;
     start-codex-cto.sh) example_three='./start-codex-cto.sh --epic epics' ;;
+    start-grok-cto.sh) example_three='./start-grok-cto.sh --role-file /path/to/CTO-ROLE-PROMPT.txt' ;;
   esac
   cat <<EOF
 Usage: ./${name} [OPTIONS] [PROMPT ...] [-- PROVIDER_ARGS ...]
@@ -570,6 +572,10 @@ launcher_defaults() {
       LC_MODEL="${LAUNCHER_MODEL:-}"
       LC_HARNESS="${LAUNCHER_HARNESS:-muse}"
       ;;
+    grok)
+      LC_MODEL="${LAUNCHER_MODEL:-}"
+      LC_HARNESS="${LAUNCHER_HARNESS:-grok-cli}"
+      ;;
     *) launcher_error "unknown provider '$LC_PROVIDER'"; exit 2 ;;
   esac
   LC_EFFORT="${LAUNCHER_EFFORT:-}"
@@ -698,7 +704,7 @@ launcher_parse() {
         # they always reject unknown flags; their provider flags follow `--`.
         if [ "$LC_MODE" = "driver" ] && [ -n "$LC_EPIC" ]; then
           case "${0##*/}" in
-            start-claude-cto.sh|start-codex-cto.sh) ;;
+            start-claude-cto.sh|start-codex-cto.sh|start-grok-cto.sh) ;;
             *)
               LC_FORWARD_ARGS+=("$1"); shift; continue
               ;;
@@ -773,7 +779,7 @@ launcher_configure_seat() {
 launcher_check_model() {
   local py check=()
   [ -n "$LC_MODEL" ] || return 0
-  if [ "${LC_CODEX_CTO:-0}" != 1 ] && [ "$LC_PROVIDER" != gemini ]; then
+  if [ "${LC_CODEX_CTO:-0}" != 1 ] && [ "${LC_GROK_CTO:-0}" != 1 ] && [ "$LC_PROVIDER" != gemini ]; then
     if [ "${LC_MODE:-}" = driver ]; then check=(--driver "$LC_PROVIDER"); else check=(--session "$LC_PROVIDER"); fi
     check+=(--effort "${LC_EFFORT:-}")
   fi
@@ -850,7 +856,7 @@ launcher_resolve_product_root() {
 # a physical directory outside Git so the CLI and driver state share one cwd.
 launcher_resolve_workspace_root() {
   local workspace="$LC_WORKSPACE_ROOT" physical wrapper_dir cwd
-  if [ "${LC_CODEX_CTO:-0}" != 1 ]; then
+  if [ "${LC_CODEX_CTO:-0}" != 1 ] && [ "${LC_GROK_CTO:-0}" != 1 ]; then
     if [ "${0##*/}" != start-claude-cto.sh ] || [ "${LC_PROVIDER:-}" != claude ] || [ "${LC_MODE:-}" != driver ] \
       || ! wrapper_dir="$(CDPATH='' cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" \
       || [ "$wrapper_dir" != "$LC_MACHINERY_DIR" ]; then
@@ -868,7 +874,11 @@ launcher_resolve_workspace_root() {
   fi
   if ! cwd="$(_project_physical_dir .)" || [ "$cwd" != "$physical" ]; then
     local project_provider=Claude
-    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then project_provider=Codex; fi
+    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+      project_provider=Codex
+    elif [ "${LC_GROK_CTO:-0}" = 1 ]; then
+      project_provider=Grok
+    fi
     launcher_error "LC_WORKSPACE_ROOT_CWD: run the CTO from its workspace (cd $physical first); the working directory is $project_provider's project directory."
     return 1
   fi
@@ -906,7 +916,7 @@ launcher_resolve_roots() {
       launcher_error 'invalid_workspace: the state root is inside the workspace.'
       exit 3
     fi
-    if [ "${LC_CODEX_CTO:-0}" != 1 ] && ! "$LU_PYTHON" -I -c '
+    if [ "${LC_CODEX_CTO:-0}" != 1 ] && [ "${LC_GROK_CTO:-0}" != 1 ] && ! "$LU_PYTHON" -I -c '
 import os
 import sys
 from pathlib import Path
@@ -915,6 +925,18 @@ workspace = Path(sys.argv[1])
 config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
 if config.is_relative_to(workspace):
     raise SystemExit("invalid_workspace: CLAUDE_CONFIG_DIR selects account settings inside the workspace")
+' "$LC_ROOT"; then
+      exit 3
+    fi
+    if [ "${LC_GROK_CTO:-0}" = 1 ] && ! "$LU_PYTHON" -I -c '
+import os
+import sys
+from pathlib import Path
+
+workspace = Path(sys.argv[1])
+config = Path(os.environ.get("GROK_HOME") or Path.home() / ".grok").resolve()
+if config.is_relative_to(workspace):
+    raise SystemExit("invalid_workspace: GROK_HOME selects login settings inside the workspace")
 ' "$LC_ROOT"; then
       exit 3
     fi
@@ -1084,6 +1106,7 @@ launcher_prepare_driver_identity() {
     claude) handoff="$(handoff_identity_for_epic "$LC_EPIC")"; harness="claude-code" ;;
     codex) handoff="$(handoff_identity_for_codex_epic "$LC_EPIC")"; harness="codex-cli" ;;
     gemini) handoff="$(handoff_identity_for_gemini_epic "$LC_EPIC")"; harness="agy" ;;
+    grok) handoff="$(handoff_identity_for_grok_epic "$LC_EPIC")"; harness="grok-cli" ;;
     muse) handoff="$(handoff_identity_for_muse_epic "$LC_EPIC")"; harness="muse-cli" ;;
   esac
   LC_DRIVER_HANDOFF="$handoff"
@@ -1091,7 +1114,7 @@ launcher_prepare_driver_identity() {
   export SESSION_EPIC="$LC_EPIC"
   export SESSION_HANDOFF_AGENT="$LC_DRIVER_HANDOFF"
   # SessionStart prints the CTO binding instead of the lane-driver banner (#12496).
-  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ] || [ "${LC_GROK_CTO:-0}" = 1 ]; then
     export SESSION_SEAT=cto
   else
     unset SESSION_SEAT
@@ -1141,6 +1164,9 @@ launcher_claim_driver_lease() {
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
     task_id=launcher-codex-cto
     instance_id="codex-cto-$$"
+  elif [ "${LC_GROK_CTO:-0}" = 1 ]; then
+    task_id=launcher-grok-cto
+    instance_id="grok-cto-$$"
   fi
   claim_session_supervisor_env "$stream" "$LC_PROVIDER" "$LC_DRIVER_HARNESS" "$task_id" "$instance_id" "$LC_SESSION_ROOT" "$entrypoint" "$LC_EPIC" || return 1
   LC_DRIVER_LEASE_CLAIMED=1
@@ -1687,12 +1713,12 @@ launcher_validate_provider_option_arity() {
 launcher_bind_drive_epic() {
   local fleet_clause skill_dir=.agents/skills
   # Deployment follows the launcher provider, including Codex on Claude Code.
-  if [ "${LC_PROVIDER:-}" = claude ]; then skill_dir=.claude/skills; fi
+  if [ "${LC_PROVIDER:-}" = claude ] || [ "${LC_GROK_CTO:-0}" = 1 ]; then skill_dir=.claude/skills; fi
   # The CTO seat holds the epics lease, but its state lane is cto and its entry
   # point is the cto skill, not drive-epic (#12496).
   local state_lane="$LC_EPIC" entry_skill=drive-epic
   local work_clause=' Check stream membership, Monitor projects and milestones, and GitHub issues and PRs. Include grok-bot QA-observer issues as a queue input.'
-  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ] || [ "${LC_GROK_CTO:-0}" = 1 ]; then
     state_lane=cto entry_skill=cto work_clause=''
   fi
   if [ -r "$LC_MACHINERY_DIR/lib/fleet_comms_cold_start.sh" ]; then
@@ -1722,6 +1748,8 @@ launcher_bind_drive_epic() {
   LC_DRIVER_PROMPT="First run lu-driver-state render --lane ${state_lane}, then lu-driver-state check --lane ${state_lane}. ${read_note} Load ${skill_dir}/${entry_skill}/SKILL.md from the workspace root before continuing. The launcher already claimed the ${LC_EPIC} lease; provider canary: ${canary_status}; do not claim, renew, or reopen the lease. ${fleet_clause}${work_clause} Obtain independent cross-family review. The .claude/${LC_EPIC}-epic/DRIVER-STATE.md pointer holds only pinned provider/stream facts and DB render instructions; keep it under 4 KiB and do not update it when a goal lands. After any compaction or doubt, first repeat lu-driver-state render --lane ${state_lane} and lu-driver-state check --lane ${state_lane}; use ${state_python} -m ${LC_MACHINERY_PACKAGE}.driver_state whoami only as a pinned-identity diagnostic. ${handoff}"
   if [ "${LC_PROVIDER:-}" = codex ]; then
     LC_DRIVER_PROMPT+=" Hand off after the fourth compaction and before the eighth; native automatic compaction remains enabled."
+  elif [ "${LC_GROK_CTO:-0}" = 1 ]; then
+    LC_DRIVER_PROMPT+=" Read ${skill_dir}/cto/references/grok.md. Your inbox worker ID is ${LU_INBOX_WORKER:-claude-cto-<session>} and the durable recipient is claude-cto. Never write, edit, review or judge Ukrainian-language content; route Ukrainian work to Opus 5.6, Sol 6.2 or Neon High."  # not-a-parameter: CTO seat startup binding text
   fi
   local caller arg index=0 caller_index=0 is_caller value_mode='' post_separator=999999
   if [ "${LC_POST_SEPARATOR_INDEX:--1}" -ge 0 ]; then
@@ -1871,8 +1899,11 @@ launcher_main() {
   LC_MODE="$2"
   LC_PROVIDER_CANARY_RAN=0
   LC_CODEX_CTO=0
+  LC_GROK_CTO=0
   if [ "$LC_PROVIDER:$LC_MODE:$0" = "codex:driver:$LC_MACHINERY_DIR/start-codex-cto.sh" ]; then
     LC_CODEX_CTO=1
+  elif [ "$LC_PROVIDER:$LC_MODE:$0" = "grok:driver:$LC_MACHINERY_DIR/start-grok-cto.sh" ]; then
+    LC_GROK_CTO=1
   fi
   shift 2
   # The caller's argv, without the wrapper's fixed arguments, which the
@@ -1898,6 +1929,10 @@ launcher_main() {
     LC_CTO_ACCOUNT="$2"
     # shellcheck disable=SC2034 # Read by the Codex adapter.
     LC_CTO_ROLE_FILE="$4"
+  elif [ "$LC_GROK_CTO" = 1 ]; then
+    LC_EPIC=epics
+    # shellcheck disable=SC2034 # Read by the Grok adapter.
+    LC_CTO_ROLE_FILE="$2"
   else
     launcher_parse ${LC_WRAPPER_LAUNCHER_ARGS[@]+"${LC_WRAPPER_LAUNCHER_ARGS[@]}"} "$@"
   fi
@@ -1914,7 +1949,7 @@ launcher_main() {
   launcher_resolve_roots
   # shellcheck source=scripts/lib/handoff_identity.sh
   source "$LC_MACHINERY_DIR/lib/handoff_identity.sh"
-  [ "$LC_CODEX_CTO" = 1 ] || launcher_configure_seat
+  [ "$LC_CODEX_CTO" = 1 ] || [ "$LC_GROK_CTO" = 1 ] || launcher_configure_seat
   if [ "$LC_PROVIDER" = muse ] && [ "$LC_MODEL" != "$LC_SEAT_MODEL" ]; then
     launcher_error 'MUSE_MODEL_UNCERTIFIED'
     exit 4
@@ -1931,6 +1966,12 @@ launcher_main() {
     source "$LC_MACHINERY_DIR/launchers/codex.sh"
     launcher_codex_cto_workspace_check || exit 3
     launcher_codex_cto_route || exit 4
+  elif [ "$LC_GROK_CTO" = 1 ]; then
+    # Verify the Grok 5 catalog route (observed_name open and non-fast) before
+    # scope entry or any lease side effect.
+    # shellcheck disable=SC1090
+    source "$LC_MACHINERY_DIR/launchers/grok.sh"
+    launcher_grok_cto_route || exit $?
   fi
   launcher_publication_path
   launcher_check_model
@@ -2024,6 +2065,10 @@ launcher_main() {
     if launcher_adapter_lease_exempt; then
       if [ "$LC_CODEX_CTO" = 1 ]; then
         launcher_error 'CTO_CODEX_LEASE_REQUIRED: refusing an unleased CTO session.'
+        exit 3
+      fi
+      if [ "$LC_GROK_CTO" = 1 ]; then
+        launcher_error 'CTO_GROK_LEASE_REQUIRED: refusing an unleased CTO session.'
         exit 3
       fi
       printf 'Skipping stream lease and provider canary (untrusted %s route).\n' "$LC_PROVIDER" >&2

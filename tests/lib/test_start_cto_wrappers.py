@@ -1324,3 +1324,106 @@ def test_cto_prompt_does_not_rearm_wakes_after_restart(tmp_path):
     prompt = log.read_bytes().decode().removesuffix("\0").split("\0")[-1]
     assert "cto/references/handoff.md" in prompt and "one short handoff_note" in prompt
     assert "lu-start-cto --restart as your final action" in prompt and "a wake-up armed" not in prompt
+
+
+def test_start_grok_cto_refuses_unopened_fast_ukrainian_and_runs_dry_run_when_opened(tmp_path: Path) -> None:
+    """Defect class: start-grok-cto.sh admits unopened Grok 5, a fast variant, Ukrainian content seat, --force, or in-workspace GROK_HOME, or leaks private role text in dry-run (AC-01, AC-03)."""
+    layout = build_host_layout(tmp_path / "layout")
+    workspace = (tmp_path / "cto-workspace").resolve()
+    workspace.mkdir()
+    role_file = (tmp_path / "CTO-ROLE-PROMPT.txt").resolve()
+    role_file.write_text("Private CTO role text that must stay redacted in dry-run.\n", encoding="utf-8")
+    role_file.chmod(0o600)
+    grok_home = (tmp_path / "grok-home").resolve()
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text('{"default": {"key": "stub"}}\n', encoding="utf-8")
+
+    launcher = machinery_path("start-grok-cto.sh").resolve()
+    base_env = launcher_environment(
+        tmp_path=tmp_path,
+        LU_HOST_CONTEXT=str(layout.file),
+        LU_PYTHON=str(layout.python),
+        LC_WORKSPACE_ROOT=str(workspace),
+        GROK_HOME=str(grok_home),
+        LAUNCHER_DRY_RUN="1",
+    )
+    for conflict in ("LU_TASKS_DIR", "LU_GITHUB_CACHE_DIR", "FLEET_COMMS_ROOT", "LU_MONITOR_LOOPBACK", "DELEGATE_MONITOR_API"):
+        base_env.pop(conflict, None)
+
+    # 1. --help works without side effects.
+    help_run = subprocess.run([str(launcher), "--help"], cwd=workspace, env=base_env,
+                              capture_output=True, text=True, timeout=15, check=False)
+    assert help_run.returncode == 0
+    assert "--role-file" in help_run.stdout
+
+    # 2. --force and malformed args refuse with exit 2.
+    for bad_args in (["--force"], ["--role-file", "relative/path.txt"], ["--role-file", str(role_file), "--force"]):
+        bad = subprocess.run([str(launcher), *bad_args], cwd=workspace, env=base_env,
+                             capture_output=True, text=True, timeout=15, check=False)
+        assert bad.returncode == 2
+        assert "CTO_GROK_ARGUMENTS_REFUSED" in bad.stderr
+
+    # 3. Ukrainian content seat refuses with GROK_UKRAINIAN_REFUSED (AC-03).
+    uk = subprocess.run([str(launcher), "--role-file", str(role_file)], cwd=workspace,
+                        env={**base_env, "LU_RULES_SEAT": "content"},
+                        capture_output=True, text=True, timeout=15, check=False)
+    assert uk.returncode == 2
+    assert "GROK_UKRAINIAN_REFUSED" in uk.stderr
+
+    # 4. GROK_HOME inside workspace refuses with exit 3.
+    inside_home = workspace / ".grok"
+    inside_home.mkdir()
+    inside = subprocess.run([str(launcher), "--role-file", str(role_file)], cwd=workspace,
+                            env={**base_env, "GROK_HOME": str(inside_home)},
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert inside.returncode == 3
+    assert "GROK_HOME" in inside.stderr
+
+    # 5. Default catalog (observed_name: null) refuses with one clear sentence (AC-01).
+    unopened = subprocess.run([str(launcher), "--role-file", str(role_file)], cwd=workspace, env=base_env,
+                              capture_output=True, text=True, timeout=15, check=False)
+    assert unopened.returncode == 4
+    err_lines = [line for line in unopened.stderr.splitlines() if line.strip()]
+    assert len(err_lines) == 1
+    assert err_lines[0].startswith("CTO_GROK_UNOPENED:")
+    assert "models.xai-grok5.observed_name" in err_lines[0]
+    assert "docs/runbooks/grok-5.md" in err_lines[0]
+
+    # 6. Fast variant in catalog override is refused (AC-03).
+    fast_cfg = tmp_path / "fast-cfg"
+    fast_cfg.mkdir()
+    (fast_cfg / "model_catalog.yaml").write_text(
+        "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5-fast\n      reported: grok-5-fast\n",
+        encoding="utf-8",
+    )
+    fast = subprocess.run([str(launcher), "--role-file", str(role_file)], cwd=workspace,
+                          env={**base_env, "LU_CONFIG_DIR": str(fast_cfg)},
+                          capture_output=True, text=True, timeout=15, check=False)
+    assert fast.returncode != 0
+    assert "fast" in fast.stderr.lower()
+
+    # 7. Opened non-fast catalog override succeeds in dry-run with redacted CTO policy and --no-subagents.
+    open_cfg = tmp_path / "open-cfg"
+    open_cfg.mkdir()
+    (open_cfg / "model_catalog.yaml").write_text(
+        "models:\n  xai-grok5:\n    observed_name:\n      selector: grok-5\n      reported: grok-5-build\n",
+        encoding="utf-8",
+    )
+    argv_file = tmp_path / "grok-argv.bin"
+    opened = subprocess.run([str(launcher), "--role-file", str(role_file)], cwd=workspace,
+                            env={**base_env, "LU_CONFIG_DIR": str(open_cfg),
+                                 "LAUNCHER_DRY_RUN_ARGV_FILE": str(argv_file)},
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert opened.returncode == 0, f"stdout={opened.stdout}\nstderr={opened.stderr}"
+    assert "Private CTO role text" not in opened.stdout
+    assert "Private CTO role text" not in argv_file.read_text(encoding="utf-8")
+    argv = argv_file.read_bytes().decode("utf-8").removesuffix("\0").split("\0")
+    assert argv[argv.index("-m") + 1] == "grok-5"
+    assert argv[argv.index("--effort") + 1] == "high"
+    assert "--no-subagents" in argv
+    assert "--no-plan" in argv
+    assert "--always-approve" in argv
+    assert argv[argv.index("--rules") + 1] == "<CTO policy>"
+    assert "cto/references/grok.md" in argv[-1]
+    assert "Ukrainian" in argv[-1]
+    assert f"stream={EPICS_STREAM} agent=grok harness=grok-cli" in opened.stdout

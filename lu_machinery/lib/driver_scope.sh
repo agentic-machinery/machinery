@@ -31,6 +31,7 @@ driver_scope_entrypoint() {
     "$DS_PACKAGE/start-bio-driver.sh") row='claude interactive bio' ;;
     start-claude-driver.sh|start-claude-cto.sh|"$DS_PACKAGE/start-claude-cto.sh"|"$DS_PACKAGE/start-kube-dojo-driver.sh") row='claude driver -' ;;
     start-codex-driver.sh|start-codex-cto.sh|"$DS_PACKAGE/start-codex-cto.sh") row='codex driver -' ;;
+    start-grok-cto.sh|"$DS_PACKAGE/start-grok-cto.sh") row='grok driver -' ;;
     start-gemini-driver.sh) row='gemini driver -' ;;
     start-muse-driver.sh) row='muse driver -' ;;
     *) return 1 ;;

@@ -986,6 +986,25 @@
         ]
       }
     },
+    "skills/cto/references/grok.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/cto/references/grok.md",
+          ".agents/skills/cto/references/grok.md"
+        ],
+        "claude": [
+          ".claude/skills/cto/references/grok.md"
+        ],
+        "codex": [
+          ".agents/skills/cto/references/grok.md"
+        ],
+        "cursor": [
+          ".cursor/skills/cto/references/grok.md"
+        ]
+      }
+    },
     "skills/cto/references/handoff.md": {
       "mode": 420,
       "owner": "fleet",

@@ -6,9 +6,10 @@ effort: high
 
 # CTO seat
 
-**Read the file for your harness now: [Claude](references/claude.md) or
-[Codex](references/codex.md).** It covers your turns, waits, owner messages, context and
-handover. After a compaction follow its compaction section first. This page holds for both.
+**Read the file for your harness now: [Claude](references/claude.md),
+[Codex](references/codex.md) or [Grok 5](references/grok.md).** It covers your turns, waits,
+owner messages, context and handover. After a compaction follow its compaction section first.
+This page holds for all three.
 
 ## Role
 
@@ -21,7 +22,7 @@ issue, route, owned paths and follow-up cap. Workers implement and deliver throu
 and closeout. You land only work that no brief owns. Use `drive-epic` for lane mechanics and
 `full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as they apply.
 
-Claude and Codex share one seat, one `epics` stream lease, one `cto` tracker lane and one
+Claude, Codex and Grok 5 share one seat, one `epics` stream lease, one `cto` tracker lane and one
 durable inbox, `claude-cto`. The launcher owns the lease. For a planned handover, write
 one note and run `lu-start-cto --restart`. The user service restores the seat after a restart,
 a crash or a reboot. Only the launcher may claim the stream.

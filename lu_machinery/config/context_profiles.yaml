@@ -42,6 +42,20 @@ profiles:
     # Advisory warnings precede the conditional 425k handoff in #2570.
     rollover_warning_percentages: [35.0, 38.0, 40.0]
 
+  native_grok_cto:
+    profile_id: native_grok_cto
+    required_seat: cto
+    transport: native_grok
+    main_model_id: xai-grok5
+    model_id_patterns:
+      - '^xai-grok5\Z'
+      - '^(?i:(?!.*fast))grok-?5(?:[._-][A-Za-z0-9._-]+)?\Z'
+    main_context_window_tokens: 1000000
+    auto_compact_capacity_tokens: null
+    cold_start_profile: compact
+    cold_start_budget_tokens: 100000
+    rollover_warning_percentages: [60.0, 70.0, 80.0]
+
   sol_lead:
     profile_id: sol_lead
     transport: claudex

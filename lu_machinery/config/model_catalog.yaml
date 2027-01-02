@@ -1268,11 +1268,17 @@ models:
     modes: [read-only, workspace-write]
     # Medium: all writing and coding. High: advice, council and second reviews. Low: coordination.
     efforts: [low, medium, high]
+    # Interactive CTO seat (#4323). Uses models.xai-grok5.observed_name once open.
+    cto:
+      transport: native_grok
+      effort: high
+      context_profile: native_grok_cto
     strengths: [agentic_coding, independent_model_family]
     weaknesses: [subscription_shared_with_the_bot, review_qualification_pending, no_ukrainian_work]
     notes: >-
       Decision 2027-01-01 (#3980): coding, second reviews of code and infrastructure, research, recon, advice and the
-      council. Never Ukrainian writing, review or judgment. It runs only through `dispatch --agent grok`. Every fast
+      council. Decision 2027-01-02 (#4323): native interactive CTO seat through start-grok-cto.sh once observed_name
+      is entered. Never Ukrainian writing, review or judgment. Non-CTO runs use `dispatch --agent grok`. Every fast
       variant is refused by name on the Grok program and on Cursor. It is no reviewer of record until the count of its
       first 20 second reviews is decided (review_scheduler.endpoints.grok.formal_review_eligible).
     sources:

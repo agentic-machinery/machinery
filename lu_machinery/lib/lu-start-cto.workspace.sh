@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lu-start-cto [claude|codex] [a|b] or lu-start-cto --restart
+# lu-start-cto [claude|codex|grok] [a|b] or lu-start-cto --restart
 # Render placeholder fields as one quoted shell literal each. Only the service
 # launches the provider. The package probe shares the same read-only checks.
 cto_start_codex_opt_in() {
@@ -9,6 +9,11 @@ cto_start_codex_opt_in() {
 cto_start_codex_launcher() {
   [ -n "$1" ] && [[ "$2" == /* ]] && [ -x "$2" ] && [ ! -L "$2" ] \
     || { echo CTO_CODEX_LAUNCHER_UNAVAILABLE >&2; return 4; }
+}
+
+cto_start_grok_launcher() {
+  [[ "$1" == /* ]] && [ -x "$1" ] && [ ! -L "$1" ] \
+    || { echo CTO_GROK_LAUNCHER_UNAVAILABLE >&2; return 4; }
 }
 
 cto_start_saved_account() {
@@ -55,7 +60,7 @@ while (( $# )); do
   case "$1" in
     --restart|--here|--recover) ;;
     --provider) [ "$#" -ge 2 ] || exit 2; shift; args+=(--provider "$1") ;;
-    claude|codex) args+=(--provider "$1") ;;
+    claude|codex|grok) args+=(--provider "$1") ;;
     a|b) args+=(--account "$1") ;;
     -h|--help) head -n 2 "$0" | tail -n 1; exit 0 ;;
     *) echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2 ;;

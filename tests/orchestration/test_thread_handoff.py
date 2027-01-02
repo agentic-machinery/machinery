@@ -4054,7 +4054,7 @@ def test_prepare_dry_run_never_prints_bootstrap_prompt(
     assert not (tmp_path / payload["bootstrap_file"]).exists()
 
 
-@pytest.mark.parametrize("slot", ["claude-epics", "codex-epics"])
+@pytest.mark.parametrize("slot", ["claude-epics", "codex-epics", "grok-epics"])
 def test_cto_undirected_prepare_cannot_seal_a_generic_packet(tmp_path, monkeypatch, capsys, slot):
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
