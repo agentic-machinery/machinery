@@ -801,12 +801,23 @@ def _refuse_catalog_author_exclusion(args, facts, reviewer_model: str) -> None:
 
     task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent)}
     profile = (args.review_profile or "code").strip().casefold()
-    inputs = facts.resolver_inputs(
+    base_inputs = facts.resolver_inputs(
         risk=args.risk or "medium", review_profile="infra" if profile == "security" else profile,
         claude_account=account_from_record(task, agent=task["agent"]), language_lane=is_ukrainian_review(task),
     )
-    refusals = [catalog_author_exclusion(candidate, inputs, inputs.author_families)
-                for candidate in _review_candidates(task, reviewer_model)]
+    extra_owned = tuple(getattr(args, "owned_path", None) or ())
+    merged_inputs = (
+        replace(base_inputs, owned_paths=tuple(dict.fromkeys((*base_inputs.owned_paths, *extra_owned))))
+        if extra_owned else None
+    )
+    refusals = [
+        catalog_author_exclusion(candidate, base_inputs, base_inputs.author_families)
+        or (
+            catalog_author_exclusion(candidate, merged_inputs, merged_inputs.author_families)
+            if merged_inputs is not None else None
+        )
+        for candidate in _review_candidates(task, reviewer_model)
+    ]
     if refusals and all(refusals):
         raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: reviewer not qualified for this branch: {refusals[0]}")
 

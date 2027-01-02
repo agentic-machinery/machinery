@@ -2152,6 +2152,179 @@ def test_same_model_red_team_stays_refused_outside_kubedojo_english_lesson_paths
     assert resolution.selected.family != "google"
 
 
+_KUBEDOJO_EXAM_BASELINE = "scripts/quality/exam-version-literal-baseline.yaml"
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    "lesson_paths",
+    [
+        ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE),
+        ("src/content/docs/k8s/pods.mdx", _KUBEDOJO_EXAM_BASELINE),
+        (*_KUBEDOJO_COMPLETE_LESSON_PATHS, _KUBEDOJO_EXAM_BASELINE),
+    ],
+)
+def test_kubedojo_exam_version_baseline_deletion_only_with_lesson_page_qualifies_and_keeps_short_scope_strict(
+    lesson_paths,
+):
+    """Defect class (#4300 follow-up): a KubeDojo lesson PR with a changed actual lesson page and
+    verified deletion-only exam-version-literal-baseline.yaml wrongly refused same-model red-team
+    or C-10094, or adding the baseline to lesson_content_paths weakened runtime_context.check_short_scope."""
+    from lu_machinery.dispatcher.runtime_context import check_short_scope
+    from lu_machinery.dispatcher.store import RefusalError, RefusalReason
+    from lu_machinery.review.reviewer_resolver import is_lesson_content_change, same_model_lesson_red_team_allowed
+
+    snapshot = {"agy": "healthy", "claude": "healthy", "codex": "healthy"}
+    inputs = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        author_models=("gemini-4-neon-high",),
+        author_task_models=("gemini-4-neon-high",),
+        risk="medium",
+        review_profile="code",
+        repository="kube-dojo/kube-dojo.github.io",
+        changed_paths=lesson_paths,
+        owned_paths=lesson_paths,
+        exam_version_baseline_deletion_only=True,
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot=snapshot,
+    )
+    assert is_lesson_content_change(inputs, require_changed_paths=True) is True
+    assert same_model_lesson_red_team_allowed(inputs, require_changed_paths=True) is True
+    assert evaluate_candidate(REVIEW_CANDIDATES["gemini-4-neon-high"], inputs, review_mode="cross_family").status != "eligible"
+    assert evaluate_candidate(REVIEW_CANDIDATES["gemini-4-neon-high"], inputs, review_mode="red_team").status == "eligible"
+    assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "eligible"
+
+    resolution = resolve_reviewer(inputs, review_mode="red_team")
+    own_row = next(row for row in resolution.trace if row.name == "gemini-4-neon-high")
+    assert own_row.status in {"eligible", "selected"}
+    assert own_row.reason != "eligible outside-family reviewer takes precedence"
+
+    # runtime_context.check_short_scope refuses the baseline (alone or mixed) as SHORT_CONTENT
+    # and does not widen to adjacent scripts/quality/ paths.
+    for blocked in ([_KUBEDOJO_EXAM_BASELINE], ["lu_machinery/example.py", _KUBEDOJO_EXAM_BASELINE]):
+        with pytest.raises(RefusalError) as exc_info:
+            check_short_scope(blocked)
+        assert exc_info.value.refusal_reason == RefusalReason.SHORT_CONTENT
+    with pytest.raises(RefusalError) as adjacent_yaml:
+        check_short_scope(["scripts/quality/other.yaml"])
+    assert adjacent_yaml.value.refusal_reason == RefusalReason.SHORT_SCOPE
+    check_short_scope(["scripts/quality/check.py"])
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("repository", "changed_paths", "owned_paths", "deletion_only", "review_profile", "language_lane"),
+    [
+        # Missing deletion-only proof fails closed even with an actual lesson page.
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), False, "code", False),
+        # Standalone baseline never qualifies, even with deletion-only proof.
+        ("kube-dojo/kube-dojo.github.io", (_KUBEDOJO_EXAM_BASELINE,), (), True, "code", False),
+        # Baseline with non-lesson-page companion records ONLY (no actual src/content/docs/**/*.md|mdx page).
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/page-reviews.json", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/citation-seeds/pods.json", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("docs/content-upgrade/reviews/2027-01-02-ed.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("scripts/labs/proofs/pods.json", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/data/daily/day-1.json", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        # Self-reported paths in owned_paths never satisfy the lesson-page or baseline diff requirement.
+        ("kube-dojo/kube-dojo.github.io", (_KUBEDOJO_EXAM_BASELINE,), ("src/content/docs/k8s/pods.md",), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", (), ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md",), (_KUBEDOJO_EXAM_BASELINE,), True, "code", False),
+        # Adjacent paths under scripts/quality/ never qualify.
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "scripts/quality/exam-version-literal-baseline.yml"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "scripts/quality/exam-version-literal-baseline.yaml.bak"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "scripts/quality/other-baseline.yaml"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "scripts/quality/check.py"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", f"./{_KUBEDOJO_EXAM_BASELINE}"), (), True, "code", False),
+        # Non-lesson companions alongside lesson page + deletion-only baseline never qualify.
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, "scripts/labs/run.py"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, "src/components/Quiz.astro"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, "src/data/daily/day-1.ts"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, "src/data/daily/day-1.json"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, "src/content/docs/k8s/tool.py"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE, ".github/workflows/ci.yml"), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), ("scripts/labs/run.py",), True, "code", False),
+        # Non-English lesson page, infra profile, language_lane, or other repositories never qualify.
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/uk/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "infra", False),
+        ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", True),
+        ("agentic-machinery/machinery", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        ("learn-ukrainian/learn-ukrainian.github.io", ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+        (None, ("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE), (), True, "code", False),
+    ],
+)
+def test_kubedojo_exam_version_baseline_refusals_preserve_cross_company_review(
+    repository, changed_paths, owned_paths, deletion_only, review_profile, language_lane
+):
+    """Defect class (#4300 follow-up): exam-version-literal-baseline.yaml qualifying without verified
+    deletion-only proof, without a changed actual lesson page, via self-reported owned_paths, with
+    adjacent paths or non-lesson companions, or breaking normal cross-company review fallback."""
+    from lu_machinery.review.reviewer_resolver import is_lesson_content_change, same_model_lesson_red_team_allowed
+
+    inputs = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        author_models=("gemini-4-neon-high",),
+        author_task_models=("gemini-4-neon-high",),
+        risk="medium",
+        review_profile=review_profile,
+        language_lane=language_lane,
+        repository=repository,
+        changed_paths=changed_paths,
+        owned_paths=owned_paths,
+        exam_version_baseline_deletion_only=deletion_only,
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+    )
+    assert same_model_lesson_red_team_allowed(inputs) is False
+    # Except for a Ukrainian lesson page under C-10094 or explicit language_lane/infra profile,
+    # non-qualifying baseline changes also keep is_lesson_content_change False so C-10093 binds on Sol.
+    if (
+        review_profile == "code"
+        and not language_lane
+        and not any("/uk/" in p for p in changed_paths)
+    ):
+        assert is_lesson_content_change(inputs) is False
+        sol = evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family")
+        assert sol.status == "excluded"
+        assert "C-10093" in str(sol.reason)
+
+    same_model = evaluate_candidate(REVIEW_CANDIDATES["gemini-4-neon-high"], inputs, review_mode="red_team")
+    assert same_model.status == "excluded"
+    assert "reviewer model equals a branch author model" in str(same_model.reason)
+
+    # Normal cross-company review (Anthropic Opus) remains selected on non-qualifying baseline PRs.
+    resolution = resolve_reviewer(inputs, review_mode="cross_family")
+    assert resolution.selected is not None
+    assert resolution.selected.family != "google"
+
+
+def test_resolver_inputs_rejects_non_bool_baseline_deletion_flag():
+    """Defect class (#4300 follow-up): truthy non-bool value spoofing exam_version_baseline_deletion_only."""
+    with pytest.raises(TypeError, match="exam_version_baseline_deletion_only must be a bool"):
+        ResolverInputs(
+            author_model="gemini-4-neon-high",
+            claude_account=HOST_ACCOUNT,
+            exam_version_baseline_deletion_only="true",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_declared_ukrainian_owned_path_never_disables_c10093_on_code_diff():
+    """Defect class (F1): caller-declared Ukrainian owned_paths switching off C-10093 on a verified code diff."""
+    inputs = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        risk="medium",
+        review_profile="code",
+        repository="kube-dojo/kube-dojo.github.io",
+        changed_paths=("scripts/tool.py",),
+        owned_paths=("curriculum/x.md",),
+        claude_account=HOST_ACCOUNT,
+        routing_snapshot={"codex": "healthy"},
+    )
+    sol = evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family")
+    assert sol.status == "excluded"
+    assert "C-10093" in str(sol.reason)
+
+
 _AUTHORITY_DOWN = {
     "agy": "unhealthy",
     "agy:gemini:b": "unhealthy",

@@ -44,7 +44,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 from lu_machinery.agent_runtime.agent_identity import resolve_retired_agent_alias
@@ -620,6 +620,7 @@ def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
 
 _UKRAINIAN_LOCALE_PATH = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)", re.IGNORECASE)
 _CYRILLIC_PATH = re.compile(r"[\u0400-\u04ff]")
+EXAM_VERSION_BASELINE_PATH = "scripts/quality/exam-version-literal-baseline.yaml"
 
 
 def _is_safe_lesson_path(path: object) -> bool:
@@ -632,20 +633,61 @@ def _is_safe_lesson_path(path: object) -> bool:
     )
 
 
+def lesson_content_globs(repository: str | None) -> tuple[str, ...]:
+    """Return configured ``review_scheduler.lesson_content_paths`` entries for ``repository``."""
+    lesson_paths = _scheduler_policy().get("lesson_content_paths") or {}
+    repo_key = (repository or "").casefold()
+    if not repo_key:
+        return ()
+    return next((tuple(value) for key, value in lesson_paths.items() if key.casefold() == repo_key), ())
+
+
+def _is_actual_kubedojo_lesson_page(path: object) -> bool:
+    """Whether ``path`` is an actual lesson page under ``src/content/docs/`` (``.md`` or ``.mdx``)."""
+    if not (_is_safe_lesson_path(path) and isinstance(path, str) and path.startswith("src/content/docs/")):
+        return False
+    return PurePosixPath(path).suffix.casefold() in {".md", ".mdx"}
+
+
+def _is_baseline_allowed_companion(path: object) -> bool:
+    """Non-baseline paths permitted alongside ``EXAM_VERSION_BASELINE_PATH`` in the same PR."""
+    if not (_is_safe_lesson_path(path) and isinstance(path, str)):
+        return False
+    if path.startswith("src/data/daily/"):
+        return False
+    if path.startswith("src/content/docs/"):
+        return _is_actual_kubedojo_lesson_page(path)
+    return PurePosixPath(path).suffix.casefold() in {".md", ".mdx", ".json"}
+
+
 def is_lesson_content_change(inputs: ResolverInputs, *, require_changed_paths: bool = False) -> bool:
     """Whether every changed path is lesson content of the reviewed repository (C-10094).
 
     ``review_scheduler.lesson_content_paths`` names each repository's lesson globs. No paths, an unlisted
     repository or any path outside the globs is not lesson content, so the code/infra exclusions still bind.
+    ``EXAM_VERSION_BASELINE_PATH`` qualifies only when listed verbatim for the repository, actually present
+    in verified ``changed_paths`` with verified exact-base..head deletion-only lines, paired with at least
+    one changed actual lesson page in ``changed_paths``, and accompanied by no non-lesson companions.
     """
-    lesson_paths = _scheduler_policy().get("lesson_content_paths") or {}
-    repository = (inputs.repository or "").casefold()
-    globs = next((tuple(value) for key, value in lesson_paths.items() if key.casefold() == repository), ())
+    globs = lesson_content_globs(inputs.repository)
     if require_changed_paths and not inputs.changed_paths:
         return False
     paths = (*inputs.changed_paths, *inputs.owned_paths)
-    return bool(globs and paths) and all(
-        _is_safe_lesson_path(path) and any(fnmatchcase(path, glob) for glob in globs) for path in paths
+    if not (globs and paths):
+        return False
+    if not all(_is_safe_lesson_path(path) and any(fnmatchcase(path, glob) for glob in globs) for path in paths):
+        return False
+    if EXAM_VERSION_BASELINE_PATH not in paths:
+        return True
+    return (
+        EXAM_VERSION_BASELINE_PATH in globs
+        and inputs.exam_version_baseline_deletion_only is True
+        and EXAM_VERSION_BASELINE_PATH in inputs.changed_paths
+        and any(_is_actual_kubedojo_lesson_page(path) for path in inputs.changed_paths)
+        and all(
+            path == EXAM_VERSION_BASELINE_PATH or _is_baseline_allowed_companion(path)
+            for path in paths
+        )
     )
 
 
@@ -653,10 +695,11 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
     """Whether a red-team review may use another worker of the author's model (#4300, kube-dojo #4964).
 
     Applies only to code-profile reviews of an all-lesson change in a repository listed under
-    ``review_scheduler.lesson_content_paths`` (English ``.md``/``.mdx`` lesson pages and their ``.json``/``.md``
-    lesson records and lab proofs). All ``src/data/daily/`` files, code files (``.ts``, ``.js``, ``.astro``,
-    etc.), Ukrainian content, infra or security scope, mixed changes, missing paths and unlisted repositories
-    keep the existing refusal.
+    ``review_scheduler.lesson_content_paths`` (English ``.md``/``.mdx`` lesson pages, their ``.json``/``.md``
+    lesson records and lab proofs, and ``EXAM_VERSION_BASELINE_PATH`` only with a changed actual lesson page
+    and verified exact-base..head deletion-only baseline lines). All ``src/data/daily/`` files, code files
+    (``.ts``, ``.js``, ``.astro``, etc.), Ukrainian content, infra or security scope, mixed changes, missing
+    paths and unlisted repositories keep the existing refusal.
     """
     if (inputs.review_profile or "").strip().casefold() != "code":
         return False
@@ -670,10 +713,11 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
         return False
     if any(
         isinstance(path, str)
+        and path != EXAM_VERSION_BASELINE_PATH
         and (
             path.startswith("src/data/daily/")
-            or (path.startswith("src/content/docs/") and not path.casefold().endswith((".md", ".mdx")))
-            or not path.casefold().endswith((".md", ".mdx", ".json"))
+            or (path.startswith("src/content/docs/") and not _is_actual_kubedojo_lesson_page(path))
+            or PurePosixPath(path).suffix.casefold() not in {".md", ".mdx", ".json"}
         )
         for path in paths
     ):
@@ -694,7 +738,10 @@ def catalog_author_exclusion(
     """
     if not candidate.excluded_profile_author_families:
         return None
-    if is_ukrainian_content_change(inputs):
+    # When verified changed_paths exist, caller-declared owned_paths must never
+    # turn a non-Ukrainian diff into Ukrainian content and switch off C-10093.
+    ukrainian_inputs = replace(inputs, owned_paths=()) if inputs.changed_paths else inputs
+    if is_ukrainian_content_change(ukrainian_inputs):
         profile = "ukrainian"
     elif is_lesson_content_change(inputs):
         profile = "lesson"
@@ -1269,9 +1316,15 @@ class ResolverInputs:
     # repository the fleet catalog cannot resolve, keeps the pre-extraction ``scripts/``
     # relocation (``subject_seat.legacy_scripts_layout``).
     repository: str | None = field(default=None, kw_only=True)
+    # Verified exact-base..head Git proof that EXAM_VERSION_BASELINE_PATH has strictly
+    # deletion-only line changes (no additions, modifications, mode/type changes, file
+    # add/delete, or ambiguous merge-base). Default False fails closed.
+    exam_version_baseline_deletion_only: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         require_account(self.claude_account)
+        if type(self.exam_version_baseline_deletion_only) is not bool:
+            raise TypeError("exam_version_baseline_deletion_only must be a bool")
         if isinstance(self.routing_snapshot, Mapping) and self.routing_snapshot:
             bound = bind_snapshot(self.routing_snapshot, account=self.claude_account)
             object.__setattr__(self, "routing_snapshot", bound)

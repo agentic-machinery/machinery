@@ -839,6 +839,8 @@ def _resolve_review_target(
             safety_refused_families=safety_refused_families,
             claude_account=claude_account,
         )
+        if owned_paths:
+            inputs = replace(inputs, owned_paths=tuple(dict.fromkeys((*inputs.owned_paths, *owned_paths))))
         if subject.seats or subject.families:
             inputs = replace(
                 inputs, subject_seats=inputs.subject_seats | subject.seats,

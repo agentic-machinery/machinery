@@ -839,14 +839,19 @@ _KUBEDOJO_LESSON_PATHS = (
 )
 
 
+_KUBEDOJO_EXAM_BASELINE = "scripts/quality/exam-version-literal-baseline.yaml"
+
+
 def _kubedojo_facts(*, repository="kube-dojo/kube-dojo.github.io", changed_paths=_KUBEDOJO_LESSON_PATHS,
-                    task_id="kd-writer-1", model="gemini-4-neon-high", family="google"):
+                    task_id="kd-writer-1", model="gemini-4-neon-high", family="google",
+                    exam_version_baseline_deletion_only=False):
     from lu_machinery.review.record_cf_verdict import CommitAttribution
     from tests.review.record_support import SHA, facts_for
 
     return dataclasses.replace(
         facts_for({family}, changed_paths=changed_paths),
         repository=repository,
+        exam_version_baseline_deletion_only=exam_version_baseline_deletion_only,
         commits=(
             CommitAttribution(
                 SHA,
@@ -923,6 +928,193 @@ def test_red_team_same_model_kubedojo_lesson_admission_refusals(overrides, expec
     kwargs.update(overrides)
     with pytest.raises(ReviewAdmissionRefused, match=expected):
         resolve_and_admit(("agy",), **kwargs)
+
+
+def test_red_team_same_model_kubedojo_exam_version_baseline_admitted_only_with_proof_and_lesson_page():
+    """Defect class (#4300 follow-up): target admission refusing same-model red-team on a KubeDojo
+    lesson PR with verified deletion-only exam-version-literal-baseline.yaml and a changed actual
+    lesson page, or blocking normal cross-company review when baseline proof is absent."""
+    facts_ok = _kubedojo_facts(
+        changed_paths=(*_KUBEDOJO_LESSON_PATHS, _KUBEDOJO_EXAM_BASELINE),
+        exam_version_baseline_deletion_only=True,
+    )
+    (target,) = resolve_and_admit(
+        ("agy",),
+        model="gemini-4-neon-high",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="medium",
+        review_mode="red_team",
+        review_task_id="kd-reviewer-2",
+        review_author_model="gemini-4-neon-high",
+        review_facts=facts_ok,
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    assert (target.recipient, target.model) == ("agy", "gemini-4-neon-high")
+
+    # Normal cross-company reviewer remains admitted when deletion-only proof is missing.
+    facts_no_proof = _kubedojo_facts(
+        changed_paths=("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE),
+        exam_version_baseline_deletion_only=False,
+    )
+    (cf_target,) = resolve_and_admit(
+        ("claude",),
+        model="claude-opus-5-6",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="medium",
+        review_mode="cross_family",
+        review_task_id="kd-reviewer-cf",
+        review_author_model="gemini-4-neon-high",
+        review_facts=facts_no_proof,
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    assert (cf_target.recipient, cf_target.model) == ("claude", "claude-opus-5-6")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        # Missing deletion-only proof fails closed.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE),
+                    exam_version_baseline_deletion_only=False,
+                )
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Standalone baseline fails closed even with deletion-only proof.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=(_KUBEDOJO_EXAM_BASELINE,),
+                    exam_version_baseline_deletion_only=True,
+                )
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Self-reported lesson page in review_owned_paths never qualifies a baseline-only PR.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=(_KUBEDOJO_EXAM_BASELINE,),
+                    exam_version_baseline_deletion_only=True,
+                ),
+                "review_owned_paths": ("src/content/docs/k8s/pods.md",),
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Baseline with only non-lesson companion record (no actual lesson page) fails closed.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=("docs/content-upgrade/page-reviews.json", _KUBEDOJO_EXAM_BASELINE),
+                    exam_version_baseline_deletion_only=True,
+                )
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Adjacent scripts/quality/ path fails closed.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=("src/content/docs/k8s/pods.md", "scripts/quality/other.yaml"),
+                    exam_version_baseline_deletion_only=True,
+                )
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Non-lesson companion in review_owned_paths fails closed.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=("src/content/docs/k8s/pods.md", _KUBEDOJO_EXAM_BASELINE),
+                    exam_version_baseline_deletion_only=True,
+                ),
+                "review_owned_paths": ("scripts/labs/run.py",),
+            },
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        # Baseline in review_owned_paths only with a different same-family model keeps outside-family precedence.
+        (
+            {
+                "review_facts": _kubedojo_facts(
+                    changed_paths=("src/content/docs/k8s/pods.md",),
+                    model="gemini-4-hydrogen-medium",
+                    exam_version_baseline_deletion_only=True,
+                ),
+                "review_author_model": "gemini-4-hydrogen-medium",
+                "review_owned_paths": (_KUBEDOJO_EXAM_BASELINE,),
+            },
+            "RED_TEAM_REFUSED: eligible outside-family reviewer takes precedence",
+        ),
+    ],
+)
+def test_red_team_same_model_kubedojo_exam_version_baseline_admission_refusals(overrides, expected):
+    """Defect class (#4300 follow-up): target admission leaking same-model or non-precedence red-team
+    review on missing diff proof, baseline alone, self-reported owned_paths, adjacent paths, or
+    non-lesson companions."""
+    kwargs = dict(
+        model="gemini-4-neon-high",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="medium",
+        review_mode="red_team",
+        review_task_id="kd-reviewer-2",
+        review_author_model="gemini-4-neon-high",
+        review_facts=_kubedojo_facts(),
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    kwargs.update(overrides)
+    with pytest.raises(ReviewAdmissionRefused, match=expected):
+        resolve_and_admit(("agy",), **kwargs)
+
+
+def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_baseline():
+    """Defect class (#4300 follow-up, F1): target admission dropping review_owned_paths when building
+    ResolverInputs from facts (letting Sol bypass C-10093 on an unverified baseline owned_path), or
+    letting a caller-declared Ukrainian owned_path switch off C-10093 on a Google-authored code diff."""
+    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
+        resolve_and_admit(
+            ("codex",),
+            model=CURRENT_SOL,
+            mode="read-only",
+            review_dispatch=True,
+            review_profile="code",
+            review_risk="medium",
+            review_mode="cross_family",
+            review_task_id="kd-reviewer-sol",
+            review_author_model="gemini-4-neon-high",
+            review_facts=_kubedojo_facts(changed_paths=("src/content/docs/k8s/pods.md",)),
+            review_owned_paths=(_KUBEDOJO_EXAM_BASELINE,),
+            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            claude_account=HOST_ACCOUNT,
+        )
+    # Regression (F1): declared Ukrainian owned_path must never disable C-10093 on a code-only PR.
+    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
+        resolve_and_admit(
+            ("codex",),
+            model=CURRENT_SOL,
+            mode="read-only",
+            review_dispatch=True,
+            review_profile="code",
+            review_risk="medium",
+            review_mode="cross_family",
+            review_task_id="kd-reviewer-sol",
+            review_author_model="gemini-4-neon-high",
+            review_facts=_kubedojo_facts(changed_paths=("scripts/tool.py",)),
+            review_owned_paths=("curriculum/x.md",),
+            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            claude_account=HOST_ACCOUNT,
+        )
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
