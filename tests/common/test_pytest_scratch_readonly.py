@@ -1062,6 +1062,7 @@ def test_payload(tmp_path):
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
         # A fixture suite, not a governed run: no inherited slot plugin or holder marker.
         env={"LU_SCRATCH_ROOT": str(shared), "TMPDIR": str(temp)},
     )
@@ -1228,7 +1229,7 @@ def test_a_terminated_session_removes_its_run(tmp_path, when):
             )
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=suite, env=env,
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=120, check=False,
         )
         expected = {
             "configure": pytest.ExitCode.INTERRUPTED, "ignored-hup": pytest.ExitCode.INTERRUPTED,
@@ -1243,7 +1244,7 @@ def test_a_terminated_session_removes_its_run(tmp_path, when):
         # The first nested session takes the first signal; the second nested session must not re-arm it.
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=suite, env=env,
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=120, check=False,
         )
         assert result.returncode == -signal.SIGTERM, result.stdout + result.stderr
         return
@@ -1304,7 +1305,7 @@ def test_the_session_keeps_cache_claude_config_and_bytecode_inside_its_run(tmp_p
     args = {"managed": [], "explicit-basetemp": ["--basetemp", str(caller_base)], "xdist": ["-n", "2"]}[mode]
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-s", *args], cwd=suite, env=env, capture_output=True, text=True,
-        timeout=120,
+        timeout=120, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     fixtures = Path((suite / "fixtures.txt").read_text())
@@ -1339,7 +1340,8 @@ def test_a_temp_root_outside_the_scratch_root_is_refused(tmp_path, option):
         # A root directory inside the scratch root, where an unexpanded ~ would look contained.
         args = ["-o", "cache_dir=~/escape", "--rootdir", str(shared)]
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", *args], cwd=suite, env=env, capture_output=True, text=True, timeout=120
+        [sys.executable, "-m", "pytest", "-q", *args], cwd=suite, env=env, capture_output=True, text=True,
+        timeout=120, check=False,
     )
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
     assert "outside the managed pytest scratch" in result.stderr

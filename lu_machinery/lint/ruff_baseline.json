@@ -11396,41 +11396,6 @@
     },
     {
       "path": "tests/common/test_pytest_scratch_readonly.py",
-      "code": "PLW1510",
-      "scope": "test_a_temp_root_outside_the_scratch_root_is_refused",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_pytest_scratch_readonly.py",
-      "code": "PLW1510",
-      "scope": "test_a_terminated_session_removes_its_run",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_pytest_scratch_readonly.py",
-      "code": "PLW1510",
-      "scope": "test_a_terminated_session_removes_its_run",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 1
-    },
-    {
-      "path": "tests/common/test_pytest_scratch_readonly.py",
-      "code": "PLW1510",
-      "scope": "test_real_pytest_on_readonly_shared_root_runs_to_completion",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_pytest_scratch_readonly.py",
-      "code": "PLW1510",
-      "scope": "test_the_session_keeps_cache_claude_config_and_bytecode_inside_its_run",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_pytest_scratch_readonly.py",
       "code": "PT011",
       "scope": "test_other_write_errors_on_the_shared_root_stay_loud",
       "line_fingerprint": "75dfaa95ba30b15968bcfdbf7dfd47676e896bda02aa7d90e8511064bf245c3e",
@@ -11455,34 +11420,6 @@
       "code": "PLW0108",
       "scope": "test_default_pool_size_is_half_the_cpus_with_a_floor_of_two",
       "line_fingerprint": "106e184e716e8149926264b6b7ea956ddc47fbdc99e402b52d4aa01fc75256e4",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_test_slots.py",
-      "code": "PLW1510",
-      "scope": "_launch",
-      "line_fingerprint": "13ca18bc3a83fc8ca32a3b0c9cfee255553c1003eefa3668574bdf8804e69ad9",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_test_slots.py",
-      "code": "PLW1510",
-      "scope": "test_idle_governor_refreshes_live_capacity_without_an_unrelated_launch",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_test_slots.py",
-      "code": "PLW1510",
-      "scope": "test_launcher_child_thread_environment",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_test_slots.py",
-      "code": "PLW1510",
-      "scope": "test_managed_runner_cannot_write_capacity_through_either_pool_path",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
       "occurrence": 0
     },
     {
@@ -11581,48 +11518,6 @@
       "code": "BLE001",
       "scope": "test_resolve_main_root_without_git_refuses_a_fifo_link_without_blocking.resolve",
       "line_fingerprint": "6010b98737eca28ebf293c1dd332fa281e3c66b5d1608ec4fc65b55ec39eccbc",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_agy_tool_call_shape_cannot_bypass_primary_write_guard",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_git_write_classified_by_mutated_work_tree_not_cwd.decision",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_primary_guard_keeps_configured_and_additional_primary_protection.decision",
-      "line_fingerprint": "13ca18bc3a83fc8ca32a3b0c9cfee255553c1003eefa3668574bdf8804e69ad9",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_primary_guard_refuses_invalid_mandatory_authority",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_primary_guard_rejects_cwd_repository_identity_substitution.decision",
-      "line_fingerprint": "13ca18bc3a83fc8ca32a3b0c9cfee255553c1003eefa3668574bdf8804e69ad9",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/common/test_worktree_containment.py",
-      "code": "PLW1510",
-      "scope": "test_tar_list_mode_option_word_is_not_a_primary_write.decision",
-      "line_fingerprint": "0bb8fafe2022eacf21fe2b83887b18a12e0d176180642715b5a25d288ab39d1d",
       "occurrence": 0
     },
     {

@@ -484,6 +484,7 @@ def test_git_write_classified_by_mutated_work_tree_not_cwd(layout: Layout, tmp_p
             text=True,
             env=env,
             timeout=60,
+            check=False,
         )
         return result.returncode
 
@@ -546,7 +547,7 @@ def test_primary_guard_rejects_cwd_repository_identity_substitution(layout: Layo
         return subprocess.run(
             [sys.executable, str(hook)],
             input=json.dumps({"tool_name": name, "cwd": str(layout.dispatch_wt), "tool_input": args}),
-            cwd=layout.dispatch_wt, env=env, capture_output=True, text=True, timeout=60,
+            cwd=layout.dispatch_wt, env=env, capture_output=True, text=True, timeout=60, check=False,
         )
 
     denied = decision(layout.main / "tracked.txt")
@@ -596,7 +597,7 @@ def test_primary_guard_keeps_configured_and_additional_primary_protection(layout
         return subprocess.run(
             [sys.executable, str(hook)],
             input=json.dumps({"tool_name": name, "cwd": str(cwd), "tool_input": args}),
-            cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=60, check=False,
         )
 
     readonly = decision("Bash", {"command": "ls"})
@@ -656,6 +657,7 @@ def test_tar_list_mode_option_word_is_not_a_primary_write(layout: Layout, tar_op
             text=True,
             env=env,
             timeout=60,
+            check=False,
         )
         return result.returncode
 
@@ -719,7 +721,7 @@ def test_agy_tool_call_shape_cannot_bypass_primary_write_guard(layout: Layout, s
     result = subprocess.run(
         [sys.executable, str(hook)], input=json.dumps(payload), cwd=cwd,
         env={**_clean_env(), "LU_PRODUCT_ROOT": str(layout.main)},
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     blocked = where != "worktree"
     if shape == "claude":
@@ -857,7 +859,7 @@ def test_primary_guard_refuses_invalid_mandatory_authority(layout: Layout, inval
         [sys.executable, str(hook)], cwd=layout.dispatch_wt, env=environment,
         input=json.dumps({"tool_name": "Write", "cwd": str(layout.dispatch_wt),
                           "tool_input": {"file_path": str(primary / "tracked.txt")}}),
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     assert result.returncode == 2, result.stderr
     assert "product_root_unavailable" in result.stderr
