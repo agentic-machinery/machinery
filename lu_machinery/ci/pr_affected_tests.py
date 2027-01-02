@@ -15,6 +15,7 @@ import sys
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections import defaultdict, deque
 from contextlib import chdir
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -701,9 +702,7 @@ def _admit_deferred_direct_importers(
 ) -> set[str]:
     """Direct importers the one-job fill deferred, in the order a six-shard plan can still run.
 
-    The fill stops at one job's safe budget, then the shard partition only packs what survived
-    it. An expensive test named for the changed module, and an importer with no recorded
-    duration (costed at the 95th percentile, so the fill never prefers it), stay out of PR CI
+    The one-job fill can defer expensive named tests and importers without a recorded duration
     even when a shard has room. Admit the named tests first, then unrecorded importers one
     changed module at a time (narrow fan-in first), then recorded importers the same way,
     cheapest first, and stop a module when its next file does not fit.
@@ -720,11 +719,18 @@ def _admit_deferred_direct_importers(
         for importer in importers[module]:
             narrowest.setdefault(importer, module)
 
-    def home(path: str) -> str | None:
-        named = stem_owner.get(PurePosixPath(path).stem.removeprefix("test_"))
-        if named is not None and path in importers[named]:
-            return named
-        return narrowest.get(path)
+    named: list[str] = []
+    unrecorded: dict[str, list[str]] = defaultdict(list)
+    recorded: dict[str, list[str]] = defaultdict(list)
+    for path in deferred:
+        owner = stem_owner.get(PurePosixPath(path).stem.removeprefix("test_"))
+        if owner is not None and path in importers[owner]:
+            named.append(path)
+        else:
+            owner = narrowest.get(path)
+        if owner is not None:
+            buckets = recorded if path in durations else unrecorded
+            buckets[owner].append(path)
 
     chosen = set(selected)
     admitted: set[str] = set()
@@ -736,28 +742,24 @@ def _admit_deferred_direct_importers(
         admitted.add(path)
         return True
 
-    pending = [path for path in deferred if home(path) is not None]
-    named = sorted(
-        (
-            path
-            for path in pending
-            if PurePosixPath(path).stem.removeprefix("test_") in stem_owner
-            and path in importers[stem_owner[PurePosixPath(path).stem.removeprefix("test_")]]
-        ),
-        key=lambda path: (durations.get(path, default), path),
-    )
-    for path in named:
+    def cost_key(path: str) -> tuple[float, str]:
+        return durations.get(path, default), path
+
+    for path in sorted(named, key=cost_key):
         take(path)
-    recorded = set(durations)
 
     def drain(buckets: dict[str, list[str]], *, stop_when_blocked: bool) -> None:
+        # Named paths that did not fit still belong to their owner's queue.
+        queues = [
+            deque(sorted((path for path in buckets[module] if path not in admitted), key=cost_key))
+            for module in order if module in buckets
+        ]
         while True:
             progress = False
-            for module in order:
-                queue = buckets[module]
+            for queue in queues:
                 if not queue:
                     continue
-                path = queue.pop(0)
+                path = queue.popleft()
                 if take(path):
                     progress = True
                 elif stop_when_blocked:
@@ -765,26 +767,8 @@ def _admit_deferred_direct_importers(
             if not progress:
                 return
 
-    drain(
-        {
-            module: sorted(
-                (path for path in pending if home(path) == module and path not in recorded and path not in admitted),
-                key=lambda path: (durations.get(path, default), path),
-            )
-            for module in order
-        },
-        stop_when_blocked=False,
-    )
-    drain(
-        {
-            module: sorted(
-                (path for path in pending if home(path) == module and path in recorded and path not in admitted),
-                key=lambda path: (durations.get(path, default), path),
-            )
-            for module in order
-        },
-        stop_when_blocked=True,
-    )
+    drain(unrecorded, stop_when_blocked=False)
+    drain(recorded, stop_when_blocked=True)
     return admitted
 
 
