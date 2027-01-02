@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from pathlib import Path
+from collections import Counter
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -135,6 +136,30 @@ def test_plan_selects_importers_for_every_import_form_missed_submodule_from_impo
 
     record = plan(base, head, required_tests=())
     assert importer in record["run_files"], form
+
+
+def test_deferred_importers_resolve_candidate_stems_at_most_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wide change must not repeat candidate ownership lookups for each module."""
+    from lu_machinery.ci import pr_affected_tests
+
+    modules = [f"pkg/module_{i:02}.py" for i in range(32)]
+    edges = [(f"tests/test_importer_{i:02}_{j}.py", module) for i, module in enumerate(modules) for j in range(8)]
+    deferred = [path for path, _ in edges]
+    candidates = set(deferred)
+    resolutions: Counter[str] = Counter()
+
+    def observe_stem_resolution(path: str) -> PurePosixPath:
+        if path in candidates:
+            resolutions[path] += 1
+        return PurePosixPath(path)
+
+    monkeypatch.setattr(pr_affected_tests, "PurePosixPath", observe_stem_resolution)
+    durations = {path: 405.0 for path in deferred}
+    admitted = pr_affected_tests._admit_deferred_direct_importers(
+        set(), deferred, edges, set(modules), durations, 405.0,
+    )
+    assert admitted == {f"tests/test_importer_{i:02}_0.py" for i in range(6)}
+    assert max(resolutions.values(), default=0) <= 1
 
 
 @pytest.mark.parametrize(("tools", "guards", "moved"), [
