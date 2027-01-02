@@ -21,8 +21,6 @@ if TYPE_CHECKING:
     )
     from lu_machinery.fleet_comms.contracts import AssistantSegment, CompletionState, ResponseEnvelope, new_id
     from lu_machinery.fleet_comms.message_plane import (
-        MessagePlane,
-        open_message_plane,
         read_plane_status,
         resolve_plane_mode,
     )
@@ -45,14 +43,12 @@ __all__ = [
     "CompletionState",
     "ContextRevision",
     "HistoricalImportResult",
-    "MessagePlane",
     "RequestExecutor",
     "RequestRecord",
     "ResponseEnvelope",
     "conform",
     "new_id",
     "open_authority_service",
-    "open_message_plane",
     "read_plane_status",
     "resolve_plane_mode",
 ]
@@ -74,7 +70,7 @@ def __getattr__(name: str) -> Any:
         from . import contracts
 
         value = getattr(contracts, name)
-    elif name in {"MessagePlane", "open_message_plane", "read_plane_status", "resolve_plane_mode"}:
+    elif name in {"read_plane_status", "resolve_plane_mode"}:
         from . import message_plane
 
         value = getattr(message_plane, name)

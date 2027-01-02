@@ -18,7 +18,6 @@ from lu_machinery.control_plane.storage import (
     ControlPlaneUnsupportedComponentError,
 )
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
-from lu_machinery.fleet_comms.message_plane import MessagePlane
 from lu_machinery.fleet_comms.request_executor import (
     RequestExecutor,
     RequestExecutorError,
@@ -190,23 +189,6 @@ def test_expired_request_expires_on_claim(pg_authority: str, tmp_path: Path) -> 
 
 
 @pytest.mark.postgres
-def test_message_plane_open_ask_load_and_parity(pg_authority: str, tmp_path: Path) -> None:
-    with MessagePlane(mode="shadow", root=tmp_path / "plane") as plane:
-        rec = plane.open_ask(recipient="codex", body="ping from plane")
-        assert rec is not None
-
-        loaded = plane.load_request(rec.request_id)
-        assert loaded.request_id == rec.request_id
-
-        parity = plane.compute_parity(rec.request_id)
-        assert parity.parity_ok
-        assert parity.request_state == "queued"
-
-        # shadow mode: the plane never controls legacy writes.
-        assert plane.may_mark_legacy_replied(rec.request_id)
-
-
-@pytest.mark.postgres
 def test_injected_pg_store_refused_when_authority_flips_back_to_sqlite(
     pg_authority: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -219,18 +201,3 @@ def test_injected_pg_store_refused_when_authority_flips_back_to_sqlite(
             RequestExecutor(store=store)
     finally:
         store.close()
-
-
-@pytest.mark.postgres
-def test_injected_pg_executor_refused_by_message_plane_under_sqlite(
-    pg_authority: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Mismatch guard on MessagePlane (#605): injected pg executor vs
-    sqlite-resolved authority refuses at construction."""
-    executor = RequestExecutor(root=tmp_path / "plane")
-    try:
-        monkeypatch.setenv(_AUTHORITY_ENV, "sqlite")
-        with pytest.raises(ControlPlaneUnsupportedComponentError, match="does not match"):
-            MessagePlane(mode="shadow", executor=executor)
-    finally:
-        executor.close()

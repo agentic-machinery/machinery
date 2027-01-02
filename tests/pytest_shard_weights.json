@@ -466,7 +466,6 @@
   "tests/fleet_comms/test_fleet_comms_fleet_progress.py": 0.222,
   "tests/fleet_comms/test_fleet_comms_formal_review_jobs.py": 0.085,
   "tests/fleet_comms/test_fleet_comms_message_plane.py": 0.433,
-  "tests/fleet_comms/test_fleet_comms_message_plane_e2e.py": 0.179,
   "tests/fleet_comms/test_fleet_comms_review_publication.py": 1.181,
   "tests/fleet_comms/test_fleet_comms_routing_reservations.py": 2.5,
   "tests/fleet_comms/test_fleet_comms_wave1.py": 0.841,

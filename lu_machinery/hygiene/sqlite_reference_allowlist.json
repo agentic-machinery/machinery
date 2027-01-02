@@ -41,16 +41,6 @@
     ]
   },
   {
-    "path": "lu_machinery/fleet_comms/message_plane.py",
-    "reference_count": 1,
-    "kind": "writer",
-    "target_db": "Fleet Comms plane DB",
-    "reason": "initializes/migrates durable message plane",
-    "calls": [
-      "sqlite3.connect(str(path))"
-    ]
-  },
-  {
     "path": "lu_machinery/hygiene/codex_rollout_reconcile.py",
     "reference_count": 10,
     "kind": "writer",
