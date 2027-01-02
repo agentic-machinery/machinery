@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"<workdir>/w4","session_id":"session-2-0-31-cursor","model":"grok-4.7","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with exactly: OK-4"}]},"session_id":"session-2-0-31-cursor"}
+{"type":"thinking","subtype":"delta","text":"The","session_id":"session-2-0-31-cursor","timestamp_ms":1798886255880}
+{"type":"thinking","subtype":"delta","text":" user","session_id":"session-2-0-31-cursor","timestamp_ms":1798886255880}
+{"type":"thinking","subtype":"delta","text":" wants","session_id":"session-2-0-31-cursor","timestamp_ms":1798886255968}
+{"type":"thinking","subtype":"delta","text":" me to reply with exactly: OK-4","session_id":"session-2-0-31-cursor","timestamp_ms":1798886256374}
+{"type":"thinking","subtype":"completed","session_id":"session-2-0-31-cursor","timestamp_ms":1798886256416}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK-4"}]},"session_id":"session-2-0-31-cursor"}
+{"type":"result","subtype":"success","duration_ms":3830,"duration_api_ms":3830,"is_error":false,"result":"OK-4","session_id":"session-2-0-31-cursor","request_id":"uuid-placeholder-1","usage":{"inputTokens":12761,"outputTokens":30,"cacheReadTokens":8064,"cacheWriteTokens":0,"reasoningTokens":27}}

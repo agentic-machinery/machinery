@@ -3653,13 +3653,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/dispatcher/providers/grok.py",
-      "code": "S310",
-      "scope": "verify_login",
-      "line_fingerprint": "20567d0e7885a4bd9e266ad095951774f58b42df5f14fa014298ae6bcf7c3ec8",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/dispatcher/providers/opencode.py",
       "code": "BLE001",
       "scope": "gemini_credit_refusal",
@@ -12155,13 +12148,6 @@
       "code": "PT011",
       "scope": "test_grok_read_only_review_invocation_refused_at_setup.refusal",
       "line_fingerprint": "7a7c3f3da95ab27035f5ae438190529c272c361508b30daaacbe0fc40dcf0d92",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/dispatcher/test_providers_c.py",
-      "code": "RUF043",
-      "scope": "test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart",
-      "line_fingerprint": "82ef53f7ccbbb21e3f819f042dcc188f3573bff5f4d826846f34e99674f81e47",
       "occurrence": 0
     },
     {

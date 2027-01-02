@@ -404,8 +404,8 @@ def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
     A login directory is bound from a task-local copy and its login file saved back after the run (``_save_login``).
     """
     home = Path(env.get("HOME") or Path.home())
-    if agent in {"cursor", "grok"}:  # the CLI's own login; Cursor's API key reaches it through the environment
-        login = home / ".config" / "cursor" if agent == "cursor" else home / ".grok"
+    if agent in {"cursor", "grok"}:  # unified Grok Build 2.x stores the Cursor sign-in under ~/.grok
+        login = home / ".grok"
         auth = login / "auth.json"
         return [login] if auth.is_file() and not login.is_symlink() and not auth.is_symlink() else []
     if agent == "claude":
@@ -3096,16 +3096,10 @@ class _Boundary:
         return home / _CURSOR_MCP_HOME
 
     def _cursor_build(self, executable: str) -> str:
-        """Identify the ``cursor-agent`` build this run starts, record it, refuse one the run may not use, and return
-        the executable to start.
-
-        ``--cursor-build legacy`` (a run that can become a review of record) admits only the legacy build;
-        ``any`` admits each recognised build. An unknown or ambiguous build is refused either way. A legacy build
-        starts from its identified entry point, never the alias, so a repointed alias cannot start another build;
-        the launcher's name and directory are the alias's. A unified build keeps the alias's name, which it may
-        read; it never reviews, and the exit check still binds it.
+        """Identify the unified Grok Build 2.x binary behind ``cursor-agent``, record it, refuse formal reviews or
+        unrecognised builds, and return the identified entry point so a repointed alias cannot start another binary.
         """
-        from lu_machinery.dispatcher.providers.cursor import LEGACY, CliBuildError, admit_build, cli_build
+        from lu_machinery.dispatcher.providers.cursor import CliBuildError, admit_build, cli_build
 
         try:
             build = cli_build(executable, self.args.provider_env)
@@ -3113,7 +3107,7 @@ class _Boundary:
             admit_build(build, formal=self.args.cursor_build == "legacy")
         except CliBuildError as exc:
             raise Refused(str(exc)) from None
-        return build["entry_point"] if build["channel"] == LEGACY else executable
+        return build["entry_point"]
 
     def _grok_build(self, command: list[str]) -> str:
         """Identify the native ``grok`` build this run starts and record it with the model and effort the run requests,

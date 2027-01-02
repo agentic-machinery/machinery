@@ -21,12 +21,23 @@ from tests.review.conftest import grok_review_off, grok_review_on  # noqa: F401 
 
 
 LEGACY_BANNER = "2026.12.01-2cce722"
-UNIFIED_BANNER = "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]"
+UNIFIED_BANNER = "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"
 
 
-def _cursor_cli(directory, banner=LEGACY_BANNER, name="cursor-agent", *, status=0):
-    """A cursor-agent stand-in that prints ``banner`` for --version; returns the directory to put on PATH."""
+def _cursor_cli(directory, banner=UNIFIED_BANNER, name="cursor-agent", *, status=0, target_name=None):
+    """A Grok Build 2.x stand-in on PATH; defaults to a unified agent-host symlink."""
     directory.mkdir(parents=True, exist_ok=True)
+    if target_name is None and banner == UNIFIED_BANNER and name in {"cursor-agent", "grok"}:
+        downloads = directory.parent / f"{directory.name}-downloads"
+        downloads.mkdir(parents=True, exist_ok=True)
+        entry = downloads / "agent-host-2.0.31-linux-x86_64"
+        entry.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && printf '%s\\n' {shlex.quote(banner)}\n"
+                         f"exit {status}\n")
+        entry.chmod(0o755)
+        alias = directory / name
+        alias.unlink(missing_ok=True)
+        alias.symlink_to(entry)
+        return directory
     (directory / name).write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && printf '%s\\n' {shlex.quote(banner)}\n"
                                   f"exit {status}\n")
     (directory / name).chmod(0o755)
@@ -542,7 +553,7 @@ def _cursor_read_only_profile(tmp_path):
 def test_cursor_read_only_runs_the_read_only_shell_commands_ask_mode_refused(tmp_path, command):
     """Defect class: read-only Cursor refuses every shell command, so a Grok review cannot read the diff."""
     argv, permissions, shell = _cursor_read_only_profile(tmp_path)
-    assert "--mode" not in argv and "--disable-project-configs" in argv
+    assert "--mode" not in argv and "--disable-project-configs" not in argv
     assert any(_cursor_shell_rule_matches(rule, command) for rule in shell["allow"])
     assert not any(_cursor_shell_rule_matches(rule, command) for rule in shell["deny"])
     assert "Mcp(sources-relay:verify_word)" in permissions["allow"]
@@ -906,21 +917,22 @@ def _layout(tmp_path, kind):
         (bin_dir / "cursor-agent").symlink_to(target)
         return bin_dir, target, ""
     if kind == "repointed-while-read":  # an update moves the alias while --version runs
-        other = _cursor_cli(home / "other", UNIFIED_BANNER, "agent-host") / "agent-host"
-        directory = home / ".local/share/cursor-agent/versions" / LEGACY_BANNER
+        other = _cursor_cli(home / "other", "grok 2.0.32 (945b2101f8a1) [unified]", "agent-host",
+                            target_name="agent-host") / "agent-host"
+        directory = home / ".grok/bin"
         directory.mkdir(parents=True)
-        (directory / "cursor-agent").write_text(
+        (directory / "agent-host").write_text(
             f"#!/bin/sh\nln -sfn {shlex.quote(str(other))} {shlex.quote(str(bin_dir / 'cursor-agent'))}\n"
-            f"echo {LEGACY_BANNER}\n")
-        (directory / "cursor-agent").chmod(0o755)
-        (bin_dir / "cursor-agent").symlink_to(directory / "cursor-agent")
-        return bin_dir, directory / "cursor-agent", LEGACY_BANNER
+            f"echo {shlex.quote(UNIFIED_BANNER)}\n")
+        (directory / "agent-host").chmod(0o755)
+        (bin_dir / "cursor-agent").symlink_to(directory / "agent-host")
+        return bin_dir, directory / "agent-host", UNIFIED_BANNER
     target = {
         "legacy": (home / ".local/share/cursor-agent/versions" / LEGACY_BANNER, "cursor-agent", LEGACY_BANNER),
         "unified": (home / ".grok/bin", "agent-host", UNIFIED_BANNER),
-        "unified-versioned": (home / ".grok/bin", "agent-host-2.0.6", UNIFIED_BANNER),
+        "unified-versioned": (home / ".grok/bin", "agent-host-2.0.31", UNIFIED_BANNER),
+        "unified-platform": (home / ".grok/downloads", "agent-host-2.0.31-linux-x86_64", UNIFIED_BANNER),
         "unified-no-public": (home / ".grok/bin", "agent-host", "grok 2.1.0 (945b2101f8a1) [unified]"),
-        # A versions directory that names another build than the banner reports.
         "stale-versions-dir": (home / ".local/share/cursor-agent/versions/2026.11.30-6facbbb", "cursor-agent",
                                LEGACY_BANNER),
         "legacy-banner-from-agent-host": (home / ".grok/bin", "agent-host", LEGACY_BANNER),
@@ -928,24 +940,24 @@ def _layout(tmp_path, kind):
                                              "cursor-agent", UNIFIED_BANNER),
         "unified-other-version": (home / ".grok/bin", "agent-host-2.0.5", UNIFIED_BANNER),
         "native-grok": (home / ".grok/bin", "grok-1.0.97", "grok 1.0.97 (945b2101f8a1)"),
-        "unified-unmarked": (home / ".grok/bin", "agent-host", "grok 2.0.6 (945b2101f8a1, public 1.0.97)"),
-        "two-lines": (home / "x", "cursor-agent", f"{LEGACY_BANNER}\n{LEGACY_BANNER}"),
-        "empty": (home / "x", "cursor-agent", ""),
+        "unified-unmarked": (home / ".grok/bin", "agent-host", "grok 2.0.31 (945b2101f8a1, public 1.0.122)"),
+        "two-lines": (home / "x", "agent-host", f"{UNIFIED_BANNER}\n{UNIFIED_BANNER}"),
+        "empty": (home / "x", "agent-host", ""),
     }[kind]
     directory, name, banner = target
-    _cursor_cli(directory, banner, name)
+    _cursor_cli(directory, banner, name, target_name=name)
     (bin_dir / "cursor-agent").symlink_to(directory / name)
     return bin_dir, directory / name, banner
 
 
 @pytest.mark.parametrize(("kind", "expected"), [
-    ("plain", ("legacy", LEGACY_BANNER)),
-    ("legacy", ("legacy", LEGACY_BANNER)),
-    ("unified", ("unified", "2.0.6")),
-    ("unified-versioned", ("unified", "2.0.6")),
+    ("unified", ("unified", "2.0.31")),
+    ("unified-versioned", ("unified", "2.0.31")),
+    ("unified-platform", ("unified", "2.0.31")),
     ("unified-no-public", ("unified", "2.1.0")),
-    ("stale-versions-dir", "cursor_cli_build_ambiguous"),
-    ("legacy-banner-from-agent-host", "cursor_cli_build_ambiguous"),
+    ("legacy", "cursor_cli_build_unknown"),
+    ("stale-versions-dir", "cursor_cli_build_unknown"),
+    ("legacy-banner-from-agent-host", "cursor_cli_build_unknown"),
     ("unified-banner-from-cursor-agent", "cursor_cli_build_ambiguous"),
     ("unified-other-version", "cursor_cli_build_ambiguous"),
     ("native-grok", "cursor_cli_build_unknown"),
@@ -959,8 +971,8 @@ def _layout(tmp_path, kind):
     ("repointed-while-read", "cursor_cli_build_ambiguous"),
 ])
 def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, kind, expected):
-    """Defect class (#1777): a unified Grok Build 2.x binary behind the cursor-agent alias is treated as the legacy
-    Cursor CLI (or the reverse), or a banner and entry point that disagree still run as one of them."""
+    """Defect class (Grok Build 2.x): cursor.cli_build admits only unified Grok Build 2.x agent-host binaries and
+    rejects legacy Cursor builds, 1.x Grok builds, and mismatched entry points."""
     import hashlib
 
     bin_dir, entry, banner = _layout(tmp_path, kind)
@@ -971,18 +983,10 @@ def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, ki
         assert refused.value.code == expected
         return
     build = cursor.cli_build(str(bin_dir / "cursor-agent"), env)
-    assert (build["channel"], build["version"]) == expected
+    assert (build["channel"], build["version"], build["app"]) == (*expected, "Grok Build")
     assert build["entry_point"] == str(entry.resolve())
     assert build["banner"] == banner
-    if entry.parent.parent.name != "versions":
-        assert build["sha256"] == hashlib.sha256(entry.read_bytes()).hexdigest()
-        return
-    # A legacy launcher runs the node and JavaScript beside it: the build digest binds that payload too (#1777 F5).
-    (entry.parent / "index.js").write_text("payload\n")
-    assert cursor.cli_build(str(bin_dir / "cursor-agent"), env)["sha256"] != build["sha256"]
-    (entry.parent / "payload-link").symlink_to(entry.parent / "index.js")
-    with pytest.raises(cursor.CliBuildError, match="^cursor_cli_build_unknown: "):
-        cursor.cli_build(str(bin_dir / "cursor-agent"), env)
+    assert build["sha256"] == hashlib.sha256(entry.read_bytes()).hexdigest()
 
 
 def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):
@@ -990,95 +994,6 @@ def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):
     bin_dir = _cursor_cli(tmp_path / "bin", status=3)
     with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: --version exited with status 3"):
         cursor.cli_build(str(bin_dir / "cursor-agent"), {"PATH": str(bin_dir)})
-
-
-def test_cursor_cli_build_ignores_version_dir_running_state(tmp_path):
-    """Defect class (#1930): markers created during --version invalidate build identification."""
-    bin_dir, entry, _ = _layout(tmp_path, "legacy")
-    version_dir = entry.parent
-    (version_dir / "index.js").write_text("shipped\n", encoding="utf-8")
-    env = {"PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")), "HOME": str(tmp_path / "home")}
-    alias = str(bin_dir / "cursor-agent")
-
-    # Baseline digest before .running exists.
-    baseline = cursor.cli_build(alias, env)
-
-    # Simulate cursor-agent creating and updating .running/<pid> during --version (between the two digests).
-    entry.write_text(
-        f"#!/bin/sh\n"
-        f"mkdir -p {shlex.quote(str(version_dir / '.running'))}\n"
-        f"printf 'node|1\\n' > {shlex.quote(str(version_dir / '.running' / '424242'))}\n"
-        f"[ \"$1\" = --version ] && printf '%s\\n' {shlex.quote(LEGACY_BANNER)}\n",
-        encoding="utf-8",
-    )
-    entry.chmod(0o755)
-    after_launcher_update = cursor.cli_build(alias, env)
-    assert after_launcher_update["channel"] == "legacy"
-    assert after_launcher_update["version"] == LEGACY_BANNER
-    assert after_launcher_update["sha256"] != baseline["sha256"]
-
-    (version_dir / ".running" / "424242").unlink()
-    (version_dir / ".running").rmdir()
-    outside = tmp_path / "outside-running"
-    outside.mkdir()
-    (version_dir / ".running").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: "):
-        cursor.entry_point_digest(alias)
-    (version_dir / ".running").unlink()
-    (version_dir / ".running").symlink_to(version_dir / "index.js")
-    with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: "):
-        cursor.entry_point_digest(alias)
-
-
-def test_cursor_entry_point_digest_ignores_only_top_level_pid_markers(tmp_path):
-    """Defect class: concurrent run markers void build attestation."""
-    bin_dir, entry, _ = _layout(tmp_path, "legacy")
-    alias = str(bin_dir / "cursor-agent")
-    version_dir = entry.parent
-    payloads = [entry, version_dir / "node", version_dir / "index.js", version_dir / "pty.node",
-                version_dir / "node_modules" / "pkg" / ".running" / "payload.js"]
-    for payload in payloads[1:]:
-        payload.parent.mkdir(parents=True, exist_ok=True)
-        payload.write_bytes(b"shipped\n")
-    baseline = cursor.entry_point_digest(alias)
-
-    marker = version_dir / ".running" / "424242"
-    marker.parent.mkdir()
-    marker.write_text("node|", encoding="utf-8")
-    assert cursor.entry_point_digest(alias) == baseline
-    marker.write_text("node|1234", encoding="utf-8")
-    assert cursor.entry_point_digest(alias) == baseline
-    marker.unlink()
-    assert cursor.entry_point_digest(alias) == baseline
-
-    for payload in payloads:
-        original = payload.read_bytes()
-        payload.write_bytes(original + b"changed\n")
-        assert cursor.entry_point_digest(alias)[1] != baseline[1], payload
-        payload.write_bytes(original)
-
-
-def test_cursor_entry_point_digest_refuses_invalid_run_markers(tmp_path):
-    """Defect class: the excluded directory can hold unhashed content disguised as runtime state."""
-    bin_dir, entry, _ = _layout(tmp_path, "legacy")
-    alias = str(bin_dir / "cursor-agent")
-    marker = entry.parent / ".running" / "424242"
-    marker.parent.mkdir()
-    refusal = r"^cursor_cli_build_unknown: .*\.running.*PID marker"
-
-    for create in (lambda: marker.symlink_to(entry), lambda: os.link(entry, marker), lambda: os.mkfifo(marker)):
-        create()
-        with pytest.raises(cursor.CliBuildError, match=refusal):
-            cursor.entry_point_digest(alias)
-        marker.unlink()
-
-    marker.mkdir()
-    with pytest.raises(cursor.CliBuildError, match=refusal):
-        cursor.entry_point_digest(alias)
-    marker.rmdir()
-    marker.with_name("payload.js").write_bytes(b"unexpected\n")
-    with pytest.raises(cursor.CliBuildError, match=refusal):
-        cursor.entry_point_digest(alias)
 
 
 @pytest.mark.parametrize(("mode", "options", "refused"), [
@@ -1099,84 +1014,24 @@ def test_unified_build_is_refused_for_formal_review_before_start(tmp_path, monke
     prompt.write_text("review\n", encoding="utf-8")
     spec = TaskSpec("cursor-unified", "cursor", "grok-4.7-high", None, mode, tmp_path, prompt, tmp_path / "final",
                     options=options)
-    for kind, admitted in (("unified", not refused), ("legacy", True)):
-        bin_dir, _, _ = _layout(tmp_path / kind, kind)
-        env = {"PATH": str(bin_dir), "HOME": str(tmp_path / kind / "home"), "LU_TASK_SCRATCH": str(tmp_path)}
-        if admitted:
-            assert provider.build(spec, env).argv[0] == "cursor-agent"
-            continue
-        with pytest.raises(provider.CliBuildError, match=r"^cursor_cli_build_unqualified: unified build 2\.0\.6 ") as exc:
+    bin_dir, _, _ = _layout(tmp_path / "unified", "unified")
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "unified" / "home"), "LU_TASK_SCRATCH": str(tmp_path)}
+    if not refused:
+        assert provider.build(spec, env).argv[0] == "cursor-agent"
+    else:
+        with pytest.raises(provider.CliBuildError, match=r"^cursor_cli_build_unqualified: unified build 2\.0\.31 ") as exc:
             provider.build(spec, env)
         assert exc.value.code == "cursor_cli_build_unqualified"
+    legacy_dir, _, _ = _layout(tmp_path / "legacy", "legacy")
+    with pytest.raises(provider.CliBuildError, match=r"^cursor_cli_build_unknown: "):
+        provider.build(spec, {"PATH": str(legacy_dir), "HOME": str(tmp_path / "legacy" / "home"),
+                              "LU_TASK_SCRATCH": str(tmp_path)})
     with pytest.raises(provider.CliBuildError, match=r"^cursor_cli_build_unknown: cursor-agent is not on PATH"):
         provider.build(spec, {"PATH": str(tmp_path / "empty")})
 
 
-def test_cursor_formal_review_passes_single_turn_only_on_verified_legacy_builds(tmp_path, monkeypatch):
-    """Defect class: Cursor formal review runs post-turn background continuation that glues text onto the verdict."""
-    from lu_machinery.dispatcher.providers import cursor as provider
-
-    monkeypatch.setattr(provider, "_workspace_config_dir", lambda *args, **kwargs: None)
-    prompt = tmp_path / "prompt.txt"
-    prompt.write_text("review\n", encoding="utf-8")
-
-    # Legacy build whose index.js registers --single-turn (matches cursor-agent 2026.11.30..2026.12.02).
-    bin_dir, entry, _ = _layout(tmp_path / "verified", "legacy")
-    index_js = entry.parent / "index.js"
-    index_js.write_text(
-        'program.addOption(new Option("--single-turn","Finish after the initial user turn").default(false));\n',
-        encoding="utf-8",
-    )
-    env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "verified" / "home"), "LU_TASK_SCRATCH": str(tmp_path)}
-
-    for options in (
-        {"pr": "4024", "require_review_verdict": "True"},
-        {"branch": "claude/turn-kd-10-ckad44-opus"},
-        {"review_attempt": "/manifest.json", "review_id": "r1", "attempt_id": "a1"},
-    ):
-        spec = TaskSpec("cursor-formal", "cursor", "grok-4.7-high", None, "read-only", tmp_path, prompt,
-                        tmp_path / "final", options=options)
-        assert "--single-turn" in provider.build(spec, env).argv
-
-    # Non-formal runs (contract canary, plain read-only, write worker, dry-run) do not pass --single-turn.
-    for mode, options in (
-        ("read-only", {"pinned_head": "a" * 40, "require_review_verdict": "True"}),
-        ("read-only", {}),
-        ("workspace-write", {"branch": "claude/x"}),
-        ("read-only", {"pr": "4024", "dry_run": "True"}),
-    ):
-        spec = TaskSpec("cursor-nonformal", "cursor", "grok-4.7-high", None, mode, tmp_path, prompt,
-                        tmp_path / "final", options=options)
-        assert "--single-turn" not in provider.build(spec, env).argv
-
-    formal_spec = TaskSpec("cursor-formal", "cursor", "grok-4.7-high", None, "read-only", tmp_path, prompt,
-                           tmp_path / "final", options={"pr": "4024", "require_review_verdict": "True"})
-
-    # A legacy build whose index.js lacks --single-turn or is absent keeps today's argv without --single-turn.
-    index_js.write_text('program.addOption(new Option("--print","Print responses"));\n', encoding="utf-8")
-    assert "--single-turn" not in provider.build(formal_spec, env).argv
-    index_js.unlink()
-    assert "--single-turn" not in provider.build(formal_spec, env).argv
-
-    # A plain standalone cursor-agent (outside versions/<version>/) does not verify --single-turn.
-    plain_bin, _, _ = _layout(tmp_path / "plain", "plain")
-    plain_env = {"PATH": str(plain_bin), "HOME": str(tmp_path / "plain" / "home")}
-    assert "--single-turn" not in provider.build(formal_spec, plain_env).argv
-
-    # A symlinked index.js fails closed (never followed).
-    outside = tmp_path / "outside.js"
-    outside.write_text('new Option("--single-turn")', encoding="utf-8")
-    index_js.symlink_to(outside)
-    assert not provider.supports_single_turn(
-        {"channel": provider.LEGACY, "entry_point": str(entry.resolve())}
-    )
-    assert not provider.supports_single_turn(
-        {"channel": provider.UNIFIED, "entry_point": str(entry.resolve())}
-    )
-
-
 GROK_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/grok"
-NATIVE_GROK_BANNER = "grok 1.0.104 (c886b8920efa) [stable]"
+NATIVE_GROK_BANNER = UNIFIED_BANNER
 
 
 def test_grok_attests_only_the_runtime_reported_model_of_a_finished_turn(tmp_path):
@@ -1238,11 +1093,9 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
     assert argv[argv.index("--effort") + 1] == effort and argv[argv.index("-m") + 1] == "xai-grok5"
     assert argv[argv.index("--prompt-file") + 1] == str(prompt) and invocation.stdin is None
     assert "ask_user_question" in argv[argv.index("--disallowed-tools") + 1].split(",")
-    # The update channel is printed only when the user's configuration names one.
-    plain = {"PATH": str(_cursor_cli(tmp_path / "plain", NATIVE_GROK_BANNER.removesuffix(" [stable]"), "grok"))}
-    assert grok.build(spec, plain).argv == argv
-    for banner in (UNIFIED_BANNER, LEGACY_BANNER):
-        other = {"PATH": str(_cursor_cli(tmp_path / banner[:4], banner, "grok"))}
+    # Legacy 1.x grok and legacy Cursor banners are refused.
+    for tag, banner in (("legacy-grok", "grok 1.0.122 (6601fc1d2a9d) [stable]"), ("legacy-cursor", LEGACY_BANNER)):
+        other = {"PATH": str(_cursor_cli(tmp_path / tag, banner, "grok", target_name="grok"))}
         with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: "):
             grok.build(spec, other)
     with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: grok is not on PATH"):
@@ -1346,3 +1199,44 @@ def test_grok_review_reply_keeps_narration_before_a_tool_call_and_fails_the_rece
     unanswered = grok.parse("".join(json.dumps(event) + "\n" for event in (*events[:3], {**events[4], "result": ""})),
                             "", 0, None)
     assert (unanswered.text, unanswered.error) == (None, "grok: missing final text")
+
+
+def test_unified_2_0_31_cli_build_accepts_platform_agent_host_and_rejects_legacy(tmp_path):
+    """Defect class (Grok Build 2.0.31): providers reject real agent-host-2.0.31-linux-x86_64 or accept legacy 1.x."""
+    from lu_machinery.dispatcher.providers import cursor, grok
+
+    banner = "grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]"
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    entry = downloads / "agent-host-2.0.31-linux-x86_64"
+    entry.write_text(f"#!/bin/sh\nprintf '%s\\n' '{banner}'\n", encoding="utf-8")
+    entry.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    grok_alias = bin_dir / "grok"
+    cursor_alias = bin_dir / "cursor-agent"
+    grok_alias.symlink_to(entry)
+    cursor_alias.symlink_to(entry)
+
+    env = {"PATH": str(bin_dir)}
+    grok_build = grok.cli_build(str(grok_alias), env, ["grok", "-m", "xai-grok5", "--effort", "high"])
+    assert (grok_build["channel"], grok_build["version"], grok_build["entry_point"]) == (
+        "unified", "2.0.31", str(entry.resolve()),
+    )
+    cursor_build = cursor.cli_build(str(cursor_alias), env)
+    assert (cursor_build["channel"], cursor_build["version"], cursor_build["entry_point"]) == (
+        "unified", "2.0.31", str(entry.resolve()),
+    )
+
+    # Read-only cursor build must not pass --disable-project-configs (rejected by 2.0.31)
+    # and must refuse non-Grok/non-Composer paid third-party models.
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("inspect\n", encoding="utf-8")
+    spec = TaskSpec("c-ro", "cursor", "grok-4.7-high", "high", "read-only", tmp_path, prompt, tmp_path / "final")
+    inv = cursor.build(spec, env)
+    assert "--disable-project-configs" not in inv.argv
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
+        cursor.build(replace(spec, model="claude-opus-5-6"), env)
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
+        grok.build(replace(spec, agent="grok", model="gpt-6.2-sol"), env)
+

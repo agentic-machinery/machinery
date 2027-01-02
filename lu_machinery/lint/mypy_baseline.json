@@ -254,11 +254,6 @@
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/grok_build.py",
-      "code": "operator",
-      "message": "Unsupported right operand type for in (\"object\")"
-    },
-    {
-      "path": "lu_machinery/agent_runtime/adapters/grok_build.py",
       "code": "union-attr",
       "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
     },

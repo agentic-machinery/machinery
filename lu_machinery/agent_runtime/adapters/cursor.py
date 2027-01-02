@@ -27,7 +27,6 @@ import http.client
 import json
 import logging
 import os
-import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -45,12 +44,9 @@ from lu_machinery.config_layer.agent_defaults import (
     agent_default_model as _agent_default_model,
 )
 from lu_machinery.review.model_catalog import (
-    CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE,
     ModelCatalogError,
     apply_cursor_model_pins,
-    cursor_pinned_models,
     fast_variant_refusal,
-    is_cursor_auto_selector,
 )
 
 from ..binary_resolve import resolve_agent_binary
@@ -59,6 +55,13 @@ from ..failure_codes import provider_failure_code, provider_stderr_error
 from ..result import ParseResult
 from ..tool_calls import normalize_tool_calls, parse_json_events
 from .base import InvocationPlan
+from .grok_build import (
+    GROK_APP_NAME,
+    extract_usage_tokens,
+    grok_app_third_party_grant_state,
+    parse_grok_build_version,
+    refuse_paid_third_party_model,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -184,26 +187,22 @@ class CursorAdapter:
         """
         if effort:
             _logger.debug("cursor adapter ignoring effort (not supported by CLI)")
-        try:
-            model = apply_cursor_model_pins(model) or self.default_model
-        except ModelCatalogError as exc:
-            raise ValueError(f"Cursor adapter: {exc}") from exc
+        grant_state = grok_app_third_party_grant_state(model)
+        if grant_state == "active" and isinstance(model, str):
+            if refusal := fast_variant_refusal("cursor", model):
+                raise ValueError(f"Cursor adapter: CURSOR_MODEL_NOT_APPROVED: {refusal}")
+        elif grant_state == "expired":
+            if refusal := refuse_paid_third_party_model(model):
+                raise ValueError(f"Cursor adapter: {refusal}")
+        else:
+            try:
+                model = apply_cursor_model_pins(model) or self.default_model
+            except ModelCatalogError as exc:
+                raise ValueError(f"Cursor adapter: {exc}") from exc
+        if refusal := refuse_paid_third_party_model(model):
+            raise ValueError(f"Cursor adapter: {refusal}")
         config = tool_config or {}
         cursor_mode = _effective_cursor_mode(mode, config)
-        # Auto needs delegate's admission and agent execution: plan and ask
-        # runs are not implementation, with or without ``force``.
-        if is_cursor_auto_selector(model) and not (
-            mode in {"workspace-write", "danger"}
-            and cursor_mode is None
-            and config.get(CURSOR_AUTO_ADMITTED_KEY) is True
-        ):
-            pins = " or ".join(cursor_pinned_models())
-            run = f"a --mode {cursor_mode} run" if cursor_mode else f"a {mode} run without delegate's admission"
-            raise ValueError(
-                f"Cursor adapter: model {model!r} runs only a delegate-admitted write implementation dispatch "
-                f"in agent mode, not {run} ({CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE}); pin {pins} "
-                f"(operator decision 2026-09-30, #9274)"
-            )
 
         # ``cursor-agent`` only. A generic ``agent`` on PATH can be a different
         # tool and must not receive Cursor arguments (#9322).
@@ -213,13 +212,9 @@ class CursorAdapter:
         workspace = config.get("cursor_workspace") or str(cwd)
         self._ensure_workspace_mcp_config(workspace, config)
 
-        # Snapshot pre-existing transcripts to detect a new one generated during this run
-        self._workspace = workspace
-        self._transcripts_snapshot = self._snapshot_preexisting_transcripts(workspace)
-
         # Resume only when the runner explicitly passes a session_id. Auto-
-        # selecting the newest transcript on disk bypasses runner resume-policy
-        # enforcement and can attach a fresh review to an unrelated chat.
+        # selecting a transcript on disk bypasses runner resume-policy
+        # enforcement and can attach a fresh run to an unrelated chat.
         resolved_session_id = session_id
 
         # Base argv common to all paths.
@@ -392,43 +387,6 @@ class CursorAdapter:
             return out
         return None
 
-    def _encode_workspace_path(self, workspace_path: str) -> str:
-        """Encode workspace path into the encoded folder name used by Cursor."""
-        cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", workspace_path)
-        return cleaned.strip("-")
-
-    def _snapshot_preexisting_transcripts(self, workspace_path: str) -> set[str]:
-        """Snapshot the transcript directories that exist before the run starts."""
-        encoded = self._encode_workspace_path(workspace_path)
-        path = Path.home() / ".cursor" / "projects" / encoded / "agent-transcripts"
-        preexisting: set[str] = set()
-        if path.exists():
-            try:
-                for entry in path.iterdir():
-                    if entry.is_dir():
-                        preexisting.add(entry.name)
-            except OSError:
-                pass
-        return preexisting
-
-    def _find_session_id_on_disk(self, workspace_path: str) -> str | None:
-        """Find the newest session directory on disk for this workspace."""
-        encoded = self._encode_workspace_path(workspace_path)
-        path = Path.home() / ".cursor" / "projects" / encoded / "agent-transcripts"
-        if not path.exists():
-            return None
-        try:
-            entries = []
-            for entry in path.iterdir():
-                if entry.is_dir():
-                    entries.append(entry)
-            if entries:
-                newest = max(entries, key=lambda p: p.stat().st_mtime)
-                return newest.name
-        except OSError:
-            pass
-        return None
-
     def parse_response(
         self,
         *,
@@ -439,89 +397,36 @@ class CursorAdapter:
         plan: InvocationPlan | None = None,
         call_start_time: float | None = None,
     ) -> ParseResult:
-        """Parse cursor-agent JSONL output into a ParseResult."""
+        """Parse Grok Build 2.x ``cursor-agent`` stream-json output into a ParseResult."""
         _ = output_file
         _ = call_start_time
 
-        # Parse JSONL events
         events = parse_json_events(stdout, source="cursor", logger=_logger)
         tool_calls = normalize_tool_calls(events)
 
-        # Detect the session ID of the current run
         session_id = None
-        session_id_source: str | None = None
         for event in events:
             if "sessionId" in event or "session_id" in event:
                 session_id = str(event.get("sessionId") or event.get("session_id"))
-                session_id_source = "cursor-stream-json"
                 break
 
-        # If not found in stdout events, scan the filesystem for a new transcript
-        if not session_id and getattr(self, "_workspace", None):
-            encoded = self._encode_workspace_path(self._workspace)
-            path = Path.home() / ".cursor" / "projects" / encoded / "agent-transcripts"
-            if path.exists():
-                try:
-                    snapshot = getattr(self, "_transcripts_snapshot", None) or set()
-                    candidates = []
-                    for entry in path.iterdir():
-                        if entry.is_dir() and entry.name not in snapshot:
-                            candidates.append(entry)
-                    if candidates:
-                        newest = max(candidates, key=lambda p: p.stat().st_mtime)
-                        session_id = newest.name
-                        session_id_source = "cursor-new-transcript"
-                except OSError:
-                    pass
-
-        # If still not found, check the disk generally for the newest one
-        if not session_id and getattr(self, "_workspace", None):
-            session_id = self._find_session_id_on_disk(self._workspace)
-            if session_id:
-                # This may be an older, unrelated session. It can preserve the
-                # adapter's existing response fallback, but it is not evidence
-                # for the model used by this invocation.
-                session_id_source = "cursor-existing-transcript"
-
-        # The final response is usually the last 'content' or 'text' event
-        # in the stream. parse_json_events + normalize_tool_calls handles
-        # most of this, but we need to extract the assistant's final prose.
         response = _extract_response_from_events(events)
         resolved_model = _extract_concrete_model_from_events(events)
         resolved_model_source = "cursor-stream-json" if resolved_model else None
-        transcript_events: list[dict] = []
-        if session_id and getattr(self, "_workspace", None) and (not response or not resolved_model):
-            transcript_events = self._read_session_transcript_events(self._workspace, session_id)
-            transcript_response = _extract_response_from_events(transcript_events)
-            if not response and transcript_response:
-                response = transcript_response
-                tool_calls = normalize_tool_calls(transcript_events)
-            if not resolved_model and session_id_source in {
-                "cursor-stream-json",
-                "cursor-new-transcript",
-            }:
-                resolved_model = _extract_concrete_model_from_events(transcript_events)
-                if resolved_model:
-                    resolved_model_source = "cursor-transcript"
 
-        # Some Cursor versions put structured metadata on stderr while the
-        # assistant stream remains on stdout. Parse only JSON events here;
-        # never infer a model from free-form diagnostics.
+        tokens: int | None = None
+        for event in reversed(events):
+            if event.get("type") == "result":
+                tokens = extract_usage_tokens(event.get("usage"), event.get("modelUsage"))
+                if tokens is not None:
+                    break
+
         stderr_events = parse_json_events(stderr, source="cursor-stderr", logger=_logger) if stderr else []
         if not resolved_model and stderr_events:
             resolved_model = _extract_concrete_model_from_events(stderr_events)
             if resolved_model:
                 resolved_model_source = "cursor-stderr-json"
 
-        # Cursor's stream-json stdout contains much more than the assistant's
-        # response: it can echo the user prompt and tool output verbatim. Those
-        # successful payloads routinely mention rate-limit state or files such
-        # as ``test_agent_runtime_rate_limit.py``. Treating any matching stdout
-        # token as a provider failure discards completed work and poisons the
-        # lane's cooldown history. Cursor does not document a dedicated rate-
-        # limit exit code, so follow the same conservative boundary as the
-        # Claude adapter: only a failed/empty-response call with a matching
-        # stderr diagnostic is rate-limited.
         usable_response = bool(response)
         failed_call = returncode != 0 or not usable_response
         provider_error = provider_stderr_error(stderr or "")
@@ -530,11 +435,7 @@ class CursorAdapter:
             failure_code = provider_failure_code(provider_error)
         rate_limited = failed_call and failure_code == "rate_limited"
 
-        # Every report counts, not only the first: Cursor may change the model during the run. A transcript of an
-        # older session says nothing about this one.
         reported = [*events, *stderr_events]
-        if session_id_source != "cursor-existing-transcript":
-            reported += transcript_events
         fast = next((name for event in reported for name in _structured_models(event)
                      if fast_variant_refusal("cursor", name)), None)
         ok = returncode == 0 and bool(response) and not rate_limited and fast is None
@@ -550,9 +451,6 @@ class CursorAdapter:
             "requested_provider": "cursor",  # not-a-parameter: provider identity in launch receipt
             "requested_model": requested_model,
             "actual_provider": "cursor",  # not-a-parameter: provider identity in launch receipt
-            # Keep the raw actual value empty when no trusted model was
-            # reported. The dispatch layer records the explicit
-            # ``resolved_model: unattested-harness`` companion field (#6953).
             "actual_model": resolved_model,
             "actual_model_known": bool(resolved_model),
             "substituted": bool(resolved_model and resolved_model != requested_model),
@@ -568,24 +466,10 @@ class CursorAdapter:
             failure_code=failure_code,
             provider_error_text=provider_error,
             session_id=session_id,
+            tokens=tokens,
             tool_calls=tool_calls,
             substitution=model_attribution,
         )
-
-    def _read_session_transcript_events(
-        self,
-        workspace_path: str,
-        session_id: str,
-    ) -> list[dict]:
-        encoded = self._encode_workspace_path(workspace_path)
-        transcript = (
-            Path.home() / ".cursor" / "projects" / encoded / "agent-transcripts" / session_id / f"{session_id}.jsonl"
-        )
-        try:
-            text = transcript.read_text(encoding="utf-8")
-        except OSError:
-            return []
-        return parse_json_events(text, source="cursor-transcript", logger=_logger)
 
     def liveness_signal_paths(self, plan: InvocationPlan) -> tuple[Path, ...]:
         """Cursor writes to stdout; no separate liveness files."""
@@ -611,20 +495,26 @@ def _extract_response_from_events(events: list[dict]) -> str:
         response_parts.append(text)
 
     for event in events:
-        # Typical cursor event shape: {"type": "text", "content": "..."}
-        # or {"type": "message", "role": "assistant", "content": "..."}
         if event.get("type") == "text":
             stream_chunks.append(str(event.get("content", "")))
         elif event.get("type") == "message" and event.get("role") == "assistant":
             append_message_content(event.get("content", ""))
-        elif event.get("role") == "assistant" and isinstance(event.get("message"), dict):
-            # Cursor Agent v2026.05.27+ transcript shape:
-            # {"role": "assistant", "message": {"content": [{"type": "text", ...}]}}
+        elif (event.get("type") == "assistant" or event.get("role") == "assistant") and isinstance(
+            event.get("message"), dict
+        ):
             append_message_content(event["message"].get("content", ""))
 
     flush_stream_chunks()
 
-    return "\n\n".join(part.strip() for part in response_parts if part.strip())
+    joined = "\n\n".join(part.strip() for part in response_parts if part.strip())
+    if joined:
+        return joined
+    for event in reversed(events):
+        if event.get("type") == "result" and not event.get("is_error"):
+            result_text = event.get("result")
+            if isinstance(result_text, str) and result_text.strip():
+                return result_text.strip()
+    return ""
 
 
 def _extract_text_content(content: object) -> str:
@@ -734,6 +624,24 @@ def _cursor_env_or_file_authenticated() -> bool:
     return _load_cursor_api_key_from_env_file() is not None
 
 
+def _probe_cursor_app_version(binary: str, *, timeout_s: float) -> tuple[str | None, str | None]:
+    """Return ``(app, version)`` from ``binary --version``, or ``(None, None)``."""
+    try:
+        res = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None, None
+    if res.returncode != 0:
+        return None, None
+    version = parse_grok_build_version(res.stdout or "")
+    return (GROK_APP_NAME, version) if version is not None else (None, None)
+
+
 def _cursor_login_probe_failure(exc: BaseException, fetched_at: str) -> dict[str, Any]:
     """Map a pre-spawn or spawn failure to a login probe result.
 
@@ -754,6 +662,9 @@ def _cursor_login_probe_failure(exc: BaseException, fetched_at: str) -> dict[str
     return {
         "lane": "cursor",
         "source": "cursor_cli",
+        "app": GROK_APP_NAME,
+        "version": "unknown",
+        "auth_provider": "cursor",  # not-a-parameter: fixed auth provider label
         "login_state": "authenticated" if is_auth else "NEED_LOGIN",
         "is_authenticated": is_auth,
         "status": "authenticated" if is_auth else "need_login",
@@ -763,14 +674,11 @@ def _cursor_login_probe_failure(exc: BaseException, fetched_at: str) -> dict[str
 
 
 def probe_cursor_login(*, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Preflight Cursor CLI auth without printing secrets.
+    """Preflight Grok Build 2.x Cursor sign-in without printing keys or addresses.
 
-    Returns ``login_state`` of ``authenticated`` or ``NEED_LOGIN``. A usable
-    ``CURSOR_API_KEY`` (env or on-disk key file) counts as authenticated even
-    when the CLI's own session state says otherwise — see
-    ``_cursor_env_or_file_authenticated``. A missing ``cursor-agent`` is
-    ``error_kind=missing_binary`` regardless of those credentials, and the
-    probe does not spawn when the resolver cannot find the executable.
+    Returns ``app``, ``version``, ``auth_provider`` (``"cursor"``), and
+    ``login_state`` of ``authenticated`` or ``NEED_LOGIN``. Never reads or
+    forwards ``userInfo`` fields (email, name, userId) or tokens.
     """
     fetched_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
@@ -788,6 +696,7 @@ def probe_cursor_login(*, timeout_s: float = 5.0) -> dict[str, Any]:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return _cursor_login_probe_failure(exc, fetched_at)
 
+    app, version = _probe_cursor_app_version(binary, timeout_s=timeout_s)
     try:
         parsed = json_depth.loads(res.stdout or "{}", max_depth=512)
     except json.JSONDecodeError:
@@ -803,6 +712,9 @@ def probe_cursor_login(*, timeout_s: float = 5.0) -> dict[str, Any]:
     return {
         "lane": "cursor",
         "source": "cursor_cli",
+        "app": app or GROK_APP_NAME,
+        "version": version or "unknown",
+        "auth_provider": "cursor",  # not-a-parameter: fixed auth provider label
         "login_state": "authenticated" if is_auth else "NEED_LOGIN",
         "is_authenticated": is_auth,
         "status": "authenticated" if is_auth else "need_login",

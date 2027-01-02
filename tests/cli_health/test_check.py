@@ -252,20 +252,20 @@ LEGACY_GROK = "grok 1.0.97 (945b2101f8a1) [stable]"
 @pytest.mark.parametrize(
     ("banner", "channel", "installed", "behind", "version_reason"),
     [
-        (LEGACY_CURSOR, "legacy", LEGACY_CURSOR, 0, "ok"),
+        (LEGACY_CURSOR, "unknown", "unknown", "unknown", "unknown_build"),
         (UNIFIED, "unified", "2.0.6", 0, "ok"),
         ("grok 2.0.5 (945b2101f8a1) [unified]", "unified", "2.0.5", 1, "ok"),
         ("grok 2.0.6 (945b2101f8a1) [unified-alpha]", "unknown", "unknown", "unknown", "unknown_build"),
         (LEGACY_GROK, "unknown", "unknown", "unknown", "unknown_build"),
         ("cursor-agent 2026.12.01", "unknown", "unknown", "unknown", "unknown_build"),
-        (f"{LEGACY_CURSOR}\nextra", "unknown", "unknown", "unknown", "unknown_build"),
+        (f"{UNIFIED}\nextra", "unknown", "unknown", "unknown", "unknown_build"),
     ],
 )
 def test_channel_banner_selects_its_own_release_source(
     tmp_path: Path, banner: str, channel: str, installed: str, behind: object, version_reason: str
 ) -> None:
-    """Defect class (#1777): a unified Grok Build 2.x behind the cursor-agent alias is compared with legacy releases
-    (a false "behind") or a legacy build with unified ones (a false "current"), or an unknown build scores green."""
+    """Defect class (#1777): only the unified Grok Build 2.x banner selects a release source; legacy 1.x, legacy Cursor,
+    and unknown banners fail closed as unknown_build."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_fake_cli(
@@ -273,7 +273,6 @@ def test_channel_banner_selects_its_own_release_source(
         "cursor-agent",
         'case "$1" in\n'
         f"  --version) printf '%s\\n' '{banner}' ;;\n"
-        f"  legacy-latest) echo {LEGACY_CURSOR} ;;\n"
         "  unified-latest) echo 2.0.6 ;;\n"
         "esac\n",
     )
@@ -308,7 +307,7 @@ def test_channel_banner_selects_its_own_release_source(
 
 
 def test_default_channels_tell_every_known_banner_apart() -> None:
-    """Defect class (#1777): the shipped channel patterns let one banner select two builds, or none, on either alias."""
+    """Defect class (#1777): shipped channel patterns admit only unified Grok Build 2.x on both grok and cursor-agent."""
     import re
 
     specs = {spec.cli: spec for spec in load_cli_specs()}
@@ -319,15 +318,16 @@ def test_default_channels_tell_every_known_banner_apart() -> None:
                        "grok 2.0.6 (945b2101f8a1) [stable]")
     }
     assert selected == {
-        ("cursor-agent", LEGACY_CURSOR): ["legacy"], ("cursor-agent", UNIFIED): ["unified"],
+        ("cursor-agent", LEGACY_CURSOR): [], ("cursor-agent", UNIFIED): ["unified"],
         ("cursor-agent", LEGACY_GROK): [], ("cursor-agent", "grok 1.0.97 (945b2101f8a1)"): [],
         ("grok", LEGACY_CURSOR): [], ("grok", UNIFIED): ["unified"],
-        ("grok", LEGACY_GROK): ["legacy"], ("grok", "grok 1.0.97 (945b2101f8a1)"): ["legacy"],
-        # A 2.x banner without the unified marker is no known build, never the legacy 1.x family (#1777 F6).
+        ("grok", LEGACY_GROK): [], ("grok", "grok 1.0.97 (945b2101f8a1)"): [],
         ("cursor-agent", "grok 2.0.6 (945b2101f8a1) [stable]"): [], ("grok", "grok 2.0.6 (945b2101f8a1) [stable]"): [],
     }
     assert {c.name: c.latest.target for c in specs["cursor-agent"].channels} == {
-        "legacy": "https://cursor.com/install", "unified": "https://x.ai/cli/unified/latest"}
+        "unified": "https://x.ai/cli/unified/latest"}
+    assert {c.name: c.latest.target for c in specs["grok"].channels} == {
+        "unified": "https://x.ai/cli/unified/latest"}
 
 
 @pytest.mark.parametrize(
@@ -348,3 +348,48 @@ def test_malformed_channels_are_refused(tmp_path: Path, entry: dict[str, Any]) -
     config = _write_config(tmp_path, [{"cli": "x", "version_argv": ["x", "--version"], **entry}])
     with pytest.raises(CliHealthConfigError):
         load_cli_specs(config)
+
+
+def test_cli_health_grok_build_2_x_names_app_version_cursor_sign_in_and_rejects_legacy(tmp_path: Path) -> None:
+    """Defect class (AC-03 / Grok Build 2.0.31): health check still admits legacy 1.x/Cursor builds, omits app/auth_provider, or leaks status userInfo."""
+    fixture = Path(__file__).resolve().parents[1] / "agent_runtime" / "fixtures" / "grok" / "status_authenticated_2_0_31.json"
+    status_json = fixture.read_text(encoding="utf-8")
+    specs = {spec.cli: spec for spec in load_cli_specs()}
+    for cli in ("grok", "cursor-agent"):
+        spec = specs[cli]
+        assert [c.name for c in spec.channels] == ["unified"]
+        assert spec.app == "Grok Build"
+        assert spec.auth.provider == "cursor"
+        assert spec.auth.argv == (cli, "status", "--format", "json")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for cli in ("grok", "cursor-agent"):
+        _write_fake_cli(
+            bin_dir,
+            cli,
+            'case "$1" in\n'
+            "  --version) printf '%s\\n' 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]' ;;\n"
+            f"  status) cat <<'EOF'\n{status_json}EOF\n;;\n"
+            "esac\n",
+        )
+
+    def fake_latest(request, *, timeout: float):
+        import io
+
+        del request, timeout
+        return io.BytesIO(b"2.0.31\n")
+
+    report = check_all(
+        [specs["grok"], specs["cursor-agent"]],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        opener=fake_latest,
+    )
+    rendered = json.dumps(report)
+    assert "redacted@example.invalid" not in rendered
+    assert "Redacted" not in rendered
+    for row in report["clis"]:
+        assert (row["app"], row["installed"], row["latest"], row["signed_in"], row["auth_provider"], row["check_ok"]) == (
+            "Grok Build", "2.0.31", "2.0.31", 1, "cursor", 1,
+        )
+

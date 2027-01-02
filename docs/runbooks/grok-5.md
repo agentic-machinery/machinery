@@ -49,6 +49,7 @@ To close it again, set `observed_name: null`. Everything above goes back to the 
 | Refusal | When |
 | --- | --- |
 | `FAST_MODEL_REFUSED` | The model name has `fast` in it, on the Grok program or on Cursor. Dispatch, the older runner and the provider each check it. The catalog, the agent defaults and a Cursor pin cannot name one. |
+| `PAID_THIRD_PARTY_MODEL_REFUSED` | A model outside Grok and Composer is requested on the unified Grok Build 2.x app (`grok` or `cursor-agent`) without an active `policy.grok_app_third_party_grant` entry before its `until` date. |
 | `fast_model_reported` | The run's own record names a fast variant, on the Grok program or on Cursor. The run has failed, whatever it replied, and a merged pull request does not change that. |
 | `GROK_UKRAINIAN_REFUSED` | The job kind, the review profile, the language lane, the research family or track, a page or a path is Ukrainian, or the commit it starts from, or the landed commit it is asked to read, changes Ukrainian content. A folder or a glob that reaches such content counts too, and so does a writing order without `--owned-path` in the product or the KubeDojo repository. A path granted during the run is judged the same way. |
 | `grok_borrowed_tree_refused` | A run, reading or writing, is sent into an existing tree with `--cwd`. Name the commit with `--pinned-head` or `--branch`. |

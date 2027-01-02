@@ -22,15 +22,13 @@ def adapter():
     return CursorAdapter()
 
 
-# Cursor has no approved model pin while Grok is retired (GROK-CANCEL-1110). Mechanism tests
-# that need an admitted concrete pin install this stand-in as the only approved pin.
-STAND_IN_PIN = "stand-in-cursor-pin-high"
+# Stand-in Grok pin for mechanism tests (only Grok and Composer models are permitted on Grok Build 2.x).
+STAND_IN_PIN = "grok-5-stand-in-high"
 
 
 @pytest.fixture
 def stand_in_pin(monkeypatch):
     monkeypatch.setattr("lu_machinery.review.model_catalog.CURSOR_APPROVED_WIRE_PINS", frozenset({STAND_IN_PIN}))
-    monkeypatch.setattr("lu_machinery.agent_runtime.adapters.cursor.cursor_pinned_models", lambda: (STAND_IN_PIN,))
     return STAND_IN_PIN
 
 
@@ -153,16 +151,16 @@ def test_cursor_adapter_forwards_active_explicit_model(adapter, tmp_path, model,
         ("read-only", None),
         ("read-only", {CURSOR_AUTO_ADMITTED_KEY: True}),
         ("workspace-write", None),
-        ("workspace-write", {CURSOR_AUTO_ADMITTED_KEY: "true"}),
-        ("danger", {}),
+        ("workspace-write", {CURSOR_AUTO_ADMITTED_KEY: True}),
+        ("danger", {CURSOR_AUTO_ADMITTED_KEY: True}),
     ],
 )
-def test_cursor_adapter_refuses_auto_without_delegate_admission(
+def test_cursor_adapter_refuses_auto_on_unified_app(
     adapter, tmp_path, monkeypatch, model, mode, tool_config, stand_in_pin
 ):
-    """#9274: Auto runs only a write dispatch delegate admitted as a well-defined coding task."""
+    """On Grok Build 2.x, Auto/default can route to paid third-party models and is always refused."""
     monkeypatch.setattr(adapter, "_ensure_workspace_mcp_config", lambda *a: pytest.fail("Auto reached workspace setup"))
-    with pytest.raises(ValueError, match=rf"cursor_auto_outside_coding_task.*pin {stand_in_pin}"):
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
         adapter.build_invocation(
             prompt="implement",
             mode=mode,
@@ -172,20 +170,6 @@ def test_cursor_adapter_refuses_auto_without_delegate_admission(
             session_id=None,
             tool_config=tool_config,
         )
-
-
-@pytest.mark.parametrize("mode", ["workspace-write", "danger"])
-def test_cursor_adapter_runs_auto_for_an_admitted_write_dispatch(adapter, tmp_path, mode):
-    plan = adapter.build_invocation(
-        prompt="implement",
-        mode=mode,
-        cwd=tmp_path,
-        model="auto",
-        task_id="auto-admitted",
-        session_id=None,
-        tool_config={CURSOR_AUTO_ADMITTED_KEY: True},
-    )
-    assert plan.cmd[plan.cmd.index("--model") + 1] == "auto"
 
 
 def test_cursor_adapter_build_invocation_read_only(adapter, tmp_path):
@@ -317,17 +301,17 @@ def test_cursor_adapter_build_invocation_workspace_write(adapter, tmp_path, stan
     assert "--yolo" not in plan.cmd
 
 
-def test_cursor_adapter_workspace_write_allows_edits_by_default(adapter, tmp_path, monkeypatch):
+def test_cursor_adapter_workspace_write_allows_edits_by_default(adapter, tmp_path, monkeypatch, stand_in_pin):
     """#6469 regression: write mode must not emit --mode plan."""
     monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/cursor-agent")
     plan = adapter.build_invocation(
         prompt="edit the file",
         mode="workspace-write",
-        model="auto",
+        model=stand_in_pin,
         cwd=tmp_path,
         task_id="task-6469",
         session_id=None,
-        tool_config={"cursor_workspace": str(tmp_path), CURSOR_AUTO_ADMITTED_KEY: True},
+        tool_config={"cursor_workspace": str(tmp_path)},
     )
     assert "--mode" not in plan.cmd
     assert "--force" in plan.cmd
@@ -351,36 +335,16 @@ def test_cursor_adapter_workspace_write_explicit_plan_still_allowed(adapter, tmp
     assert "--force" not in plan.cmd
 
 
-@pytest.mark.parametrize("cursor_mode", ["plan", "ask"])
-@pytest.mark.parametrize("force", [None, True, False])
-def test_cursor_adapter_refuses_admitted_auto_in_plan_or_ask_mode(adapter, tmp_path, monkeypatch, cursor_mode, force):
-    """#9274: an admitted write dispatch still refuses Auto when the effective mode is plan or ask."""
-    monkeypatch.setattr(adapter, "_ensure_workspace_mcp_config", lambda *a: pytest.fail("Auto reached workspace setup"))
-    tool_config = {"cursor_mode": cursor_mode, "cursor_workspace": str(tmp_path), CURSOR_AUTO_ADMITTED_KEY: True}
-    if force is not None:
-        tool_config["force"] = force
-    with pytest.raises(ValueError, match=rf"not a --mode {cursor_mode} run \(cursor_auto_outside_coding_task\)"):
-        adapter.build_invocation(
-            prompt="only plan",
-            mode="workspace-write",
-            model="auto",
-            cwd=tmp_path,
-            task_id="auto-plan-refused",
-            session_id=None,
-            tool_config=tool_config,
-        )
-
-
-def test_cursor_adapter_danger_auto_ignores_plan_mode_request(adapter, tmp_path):
-    """Danger never passes --mode, so an admitted Auto dispatch runs the agent regardless of cursor_mode."""
+def test_cursor_adapter_danger_ignores_plan_mode_request(adapter, tmp_path, stand_in_pin):
+    """Danger never passes --mode regardless of cursor_mode."""
     plan = adapter.build_invocation(
         prompt="implement",
         mode="danger",
         cwd=tmp_path,
-        model="auto",
-        task_id="auto-danger",
+        model=stand_in_pin,
+        task_id="pin-danger",
         session_id=None,
-        tool_config={"cursor_mode": "plan", CURSOR_AUTO_ADMITTED_KEY: True},
+        tool_config={"cursor_mode": "plan"},
     )
     assert "--mode" not in plan.cmd
     assert "--force" in plan.cmd
@@ -513,57 +477,6 @@ def test_cursor_adapter_does_not_infer_model_from_assistant_text(adapter):
     )
 
     assert result.ok is True
-    assert result.substitution is not None
-    assert result.substitution["actual_model"] is None
-    assert result.substitution["actual_model_known"] is False
-    assert result.substitution["source"] == "unattested-harness"
-
-
-def test_cursor_adapter_reads_concrete_model_from_session_transcript(adapter, monkeypatch):
-    adapter._workspace = "/tmp/cursor-model-test"
-    monkeypatch.setattr(
-        adapter,
-        "_read_session_transcript_events",
-        lambda _workspace, _session_id: [
-            {"type": "result", "model_id": "claude-sonnet-4-5"},
-        ],
-    )
-    stdout = "\n".join(
-        [
-            json.dumps({"type": "system", "session_id": "cursor-session-transcript"}),
-            json.dumps({"type": "text", "content": "Completed."}),
-        ]
-    )
-
-    result = adapter.parse_response(
-        stdout=stdout,
-        stderr="",
-        returncode=0,
-        output_file=None,
-    )
-
-    assert result.substitution is not None
-    assert result.substitution["actual_model"] == "claude-sonnet-4-5"
-    assert result.substitution["actual_model_known"] is True
-    assert result.substitution["source"] == "cursor-transcript"
-
-
-def test_cursor_adapter_does_not_use_unrelated_existing_transcript_model(adapter, monkeypatch):
-    adapter._workspace = "/tmp/cursor-model-test"
-    monkeypatch.setattr(adapter, "_find_session_id_on_disk", lambda _workspace: "old-session")
-    monkeypatch.setattr(
-        adapter,
-        "_read_session_transcript_events",
-        lambda _workspace, _session_id: [{"type": "result", "model": "composer-2.5"}],
-    )
-
-    result = adapter.parse_response(
-        stdout=json.dumps({"type": "text", "content": "Completed."}),
-        stderr="",
-        returncode=0,
-        output_file=None,
-    )
-
     assert result.substitution is not None
     assert result.substitution["actual_model"] is None
     assert result.substitution["actual_model_known"] is False
@@ -752,3 +665,83 @@ def test_cursor_adapter_plan_is_headless_and_passes_the_requested_model(
         )
         assert "-p" in plan.cmd
         assert stand_in_pin in plan.cmd
+
+
+@pytest.mark.parametrize("model", [
+    "claude-opus-5-6", "gpt-6.2-sol", "gemini-4-neon", "deepseek-v41-flash-1017", "kimi-k3", "auto", "default",
+])
+def test_cursor_2_x_refuses_paid_third_party_and_non_grok_composer_models(
+    adapter, tmp_path, monkeypatch, model,
+):
+    """Defect class (Ultra plan billing): Cursor/Grok Build 2.x must refuse every model outside Grok and Composer."""
+    monkeypatch.setattr("lu_machinery.agent_runtime.adapters.cursor.apply_cursor_model_pins", lambda m: m)
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
+        adapter.build_invocation(
+            prompt="work",
+            mode="workspace-write",
+            cwd=tmp_path,
+            model=model,
+            task_id="paid-refusal",
+            session_id=None,
+            tool_config={CURSOR_AUTO_ADMITTED_KEY: True},
+        )
+
+
+def test_cursor_2_x_extracts_tokens_and_model_from_real_stream_json_sample(adapter):
+    """Defect class (Grok Build 2.0.31): CursorAdapter discards token usage reported by 2.0.31 stream-json."""
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "grok" / "cursor_stream_2_0_31.jsonl"
+    result = adapter.parse_response(
+        stdout=fixture.read_text(encoding="utf-8"),
+        stderr="",
+        returncode=0,
+        output_file=None,
+    )
+    assert result.ok is True
+    assert result.response == "OK-4"
+    assert result.session_id == "session-2-0-31-cursor"
+    assert result.substitution["actual_model"] == "grok-4.7"
+    assert result.tokens == 20855
+
+
+def test_cursor_2_x_allows_third_party_model_only_under_active_config_grant(adapter, tmp_path, monkeypatch):
+    """Defect class: CursorAdapter must honor active policy.grok_app_third_party_grant and refuse after expiry."""
+    from datetime import UTC, datetime, timedelta
+
+    today = datetime.now(UTC).date()
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    override = cfg / "model_catalog.yaml"
+    override.write_text(
+        f"policy:\n  grok_app_third_party_grant:\n    models: [claude-opus-5-6]\n    until: {(today + timedelta(days=5)).isoformat()!r}\n",
+        encoding="utf-8",
+    )
+    override.chmod(0o600)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(cfg))
+
+    plan = adapter.build_invocation(
+        prompt="work",
+        mode="workspace-write",
+        cwd=tmp_path,
+        model="claude-opus-5-6",
+        task_id="grant-active",
+        session_id=None,
+        tool_config=None,
+    )
+    assert "--model" in plan.cmd
+    assert plan.cmd[plan.cmd.index("--model") + 1] == "claude-opus-5-6"
+
+    override.write_text(
+        f"policy:\n  grok_app_third_party_grant:\n    models: [claude-opus-5-6]\n    until: {(today - timedelta(days=1)).isoformat()!r}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
+        adapter.build_invocation(
+            prompt="work",
+            mode="workspace-write",
+            cwd=tmp_path,
+            model="claude-opus-5-6",
+            task_id="grant-expired",
+            session_id=None,
+            tool_config=None,
+        )
+

@@ -251,31 +251,13 @@ def _assert_hook_command_hides_no_read_command(hook_command: str, read_commands:
 
 
 def test_reviewer_opt_in_denies_bash_and_guards_all_tracked_reads(tmp_path: Path) -> None:
-    # Seed a path containing "pwd" (as in CI tmp root pytest.pwds69p6) so a raw
-    # substring assertion over the definition cannot silently pass on lucky tmp dirs.
     review_root = tmp_path / "pytest.pwds69p6"
     review_root.mkdir()
     adapter = GrokBuildAdapter()
     baseline = _plan(review_root, None)
     reviewer = _plan(review_root, {"reviewer_tools": True})
     try:
-        agent_path = Path(reviewer.cmd[reviewer.cmd.index("--agent") + 1])
-        definition = agent_path.read_text(encoding="utf-8")
-        frontmatter, body = _split_agent_definition(definition)
-        assert definition.count("type: command") == 11
-        for name in (
-            "enforce-venv.sh",
-            "heal-core-bare.py",
-            "guard-branch-switch-in-main.py",
-            "guard-admin-merge.py",
-            "guard-pr-merge.py",
-            "guard-secret-print.py",
-            "guard-primary-checkout-write.py",
-            "guard-public-github-text.py",
-            "guard-reviewer-publish.py",
-        ):
-            assert str(machinery_path("agents_extensions/shared/hooks") / name) in definition
-        assert "-I -m lu_machinery.agent_runtime.grok_hook_bridge" in definition
+        assert "--agent" not in reviewer.cmd
         assert reviewer.cmd[reviewer.cmd.index("--permission-mode") + 1] == "auto"
         assert "--always-approve" not in reviewer.cmd
         allows = [reviewer.cmd[i + 1] for i, arg in enumerate(reviewer.cmd) if arg == "--allow"]
@@ -283,59 +265,6 @@ def test_reviewer_opt_in_denies_bash_and_guards_all_tracked_reads(tmp_path: Path
         tools = reviewer.cmd[reviewer.cmd.index("--tools") + 1].split(",")
         assert tools == ["read_file", "list_dir", "grep"]
         assert allows == ["Read", "Grep"]
-        assert "grok_reviewer_permissions.py" in definition
-        assert "Approval-requiring tools are denied without prompting" in body
-        assert "using tracked-file reads only" in body
-        assert "Report any execution evidence you could not obtain" in body
-        assert "literal read commands" not in body
-        from lu_machinery.agent_runtime.grok_reviewer_permissions import (
-            GROK_REVIEWER_READ_COMMANDS,
-        )
-
-        # Check the prompt body, non-command frontmatter fields, and each hook
-        # command. Shell punctuation is split, but a quoted --review-root path
-        # stays one word, so pytest.pwds69p6 does not match. A compound script
-        # quoted for sh -c or eval is split again and must hide no read command.
-        assert all(command not in body for command in GROK_REVIEWER_READ_COMMANDS)
-        non_hook_text = json.dumps(
-            {key: value for key, value in frontmatter.items() if key != "hooks"},
-            sort_keys=True,
-            default=str,
-        )
-        assert all(command not in non_hook_text for command in GROK_REVIEWER_READ_COMMANDS)
-        hooks_by_event = frontmatter.get("hooks")
-        assert isinstance(hooks_by_event, dict) and hooks_by_event
-        parsed_hook_commands: list[list[str]] = []
-        for groups in hooks_by_event.values():
-            assert isinstance(groups, list)
-            for group in groups:
-                assert isinstance(group, dict)
-                group_meta = json.dumps(
-                    {key: value for key, value in group.items() if key != "hooks"},
-                    sort_keys=True,
-                    default=str,
-                )
-                assert all(command not in group_meta for command in GROK_REVIEWER_READ_COMMANDS)
-                group_hooks = group.get("hooks")
-                assert isinstance(group_hooks, list)
-                for hook in group_hooks:
-                    assert isinstance(hook, dict)
-                    hook_meta = json.dumps(
-                        {key: value for key, value in hook.items() if key != "command"},
-                        sort_keys=True,
-                        default=str,
-                    )
-                    assert all(command not in hook_meta for command in GROK_REVIEWER_READ_COMMANDS)
-                    hook_command = hook.get("command")
-                    assert isinstance(hook_command, str)
-                    hook_tokens = shlex.split(hook_command)
-                    parsed_hook_commands.append(hook_tokens)
-                    _assert_hook_command_hides_no_read_command(hook_command, GROK_REVIEWER_READ_COMMANDS)
-        assert len(parsed_hook_commands) == 11
-        assert any(
-            len(tokens) >= 2 and tokens[-2:] == ["--review-root", str(review_root)]
-            for tokens in parsed_hook_commands
-        )
         assert "--no-subagents" in reviewer.cmd and "--disable-web-search" in reviewer.cmd
         denies = [reviewer.cmd[i + 1] for i, arg in enumerate(reviewer.cmd) if arg == "--deny"]
         assert set(denies) == {"Write", "Edit", "Bash", "MCPTool", "WebFetch", "WebSearch"}
@@ -350,7 +279,6 @@ def test_reviewer_opt_in_denies_bash_and_guards_all_tracked_reads(tmp_path: Path
         )
     finally:
         adapter.cleanup_invocation(reviewer)
-    assert not agent_path.exists()
 
 
 @pytest.mark.parametrize(
@@ -595,15 +523,8 @@ _FLEET_GUARD_NAMES = (
 
 @pytest.mark.parametrize("mode", ["workspace-write", "danger"])
 def test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewrite(tmp_path: Path, mode: str) -> None:
-    """Write sessions load the fleet PreToolUse guards and can still push (#8965).
-
-    Grok 1.0.41 leaves yolo off when ``--permission-mode auto`` is set, and the
-    auto classifier then refuses ``git push`` before execution. Write mode uses
-    ``bypassPermissions`` plus the tracked worker guards. The agent is the write
-    worker, not the read-only reviewer: no publish guard and no push rewrite.
-    """
+    """Write sessions use bypassPermissions and omit unsupported --agent and push rewrites (#8965)."""
     adapter = GrokBuildAdapter()
-    agent_path: Path | None = None
     with patch("lu_machinery.agent_runtime.adapters.grok_build.shutil.which", return_value="/usr/bin/grok"):
         write_plan = adapter.build_invocation(
             prompt="push the dispatch branch",
@@ -618,21 +539,10 @@ def test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewri
     try:
         assert write_plan.cmd[write_plan.cmd.index("--permission-mode") + 1] == "bypassPermissions"
         assert "--always-approve" in write_plan.cmd
+        assert "--agent" not in write_plan.cmd
         assert "--deny" not in write_plan.cmd
         assert "--tools" not in write_plan.cmd
         assert "reviewer_agent_file" not in write_plan.metadata
-        agent_path = Path(write_plan.cmd[write_plan.cmd.index("--agent") + 1])
-        assert agent_path.name.endswith(".grok-write-agent.md")
-        definition = agent_path.read_text(encoding="utf-8")
-        assert "name: lu-write-worker" in definition
-        assert "lu-read-only-reviewer" not in definition
-        assert definition.count("type: command") == 9
-        for name in _FLEET_GUARD_NAMES:
-            assert str(machinery_path("agents_extensions/shared/hooks") / name) in definition
-        assert "guard-reviewer-publish.py" not in definition
-        assert "run_terminal_command" in definition
-        assert "search_replace" in definition
-        assert "-I -m lu_machinery.agent_runtime.grok_hook_bridge" in definition
         assert write_plan.env_overrides == {}
         env = build_agent_env(provider="grok", overrides=write_plan.env_overrides)
         assert not any(
@@ -642,8 +552,6 @@ def test_write_mode_installs_fleet_guards_without_reviewer_publish_or_push_rewri
         )
     finally:
         adapter.cleanup_invocation(write_plan)
-        if agent_path is not None:
-            assert not agent_path.exists()
 
     event = {
         "hook_event_name": "PreToolUse",

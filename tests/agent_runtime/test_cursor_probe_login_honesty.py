@@ -167,3 +167,31 @@ def test_path_missing_binary_and_no_key_is_need_login_missing_binary(tmp_path, m
     assert result["is_authenticated"] is False
     assert result["login_state"] == "NEED_LOGIN"
     assert result["error_kind"] == "missing_binary"
+
+
+def test_probe_cursor_login_reports_grok_build_app_version_and_hides_address(monkeypatch):
+    """Defect class (AC-03): Cursor login probe omits Grok Build app/version or leaks email from status JSON."""
+    fixture = Path(__file__).resolve().parent / "fixtures" / "grok" / "status_authenticated_2_0_31.json"
+    status_stdout = fixture.read_text(encoding="utf-8")
+
+    def fake_run(argv, **_kwargs):
+        if argv[1:] == ["--version"]:
+            return SimpleNamespace(stdout="grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]\n", stderr="", returncode=0)
+        if argv[1:] == ["status", "--format", "json"]:
+            return SimpleNamespace(stdout=status_stdout, stderr="", returncode=0)
+        raise AssertionError(argv)
+
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.setattr(cursor_mod, "_load_cursor_api_key_from_env_file", lambda: None)
+    monkeypatch.setattr(cursor_mod, "_cursor_cli_binary", lambda: "/usr/local/bin/cursor-agent")
+    monkeypatch.setattr(cursor_mod.subprocess, "run", fake_run)
+
+    result = cursor_mod.probe_cursor_login()
+    rendered = json.dumps(result)
+    assert result["app"] == "Grok Build"
+    assert result["version"] == "2.0.31"
+    assert result["auth_provider"] == "cursor"
+    assert result["is_authenticated"] is True
+    assert "redacted@example.invalid" not in rendered
+    assert "Redacted" not in rendered
+

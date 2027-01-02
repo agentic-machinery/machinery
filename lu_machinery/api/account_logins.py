@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery import state_paths
+from lu_machinery.agent_runtime.adapters.grok_build import GROK_APP_NAME, parse_grok_build_version
 from lu_machinery.agent_runtime.agy_accounts import (
     AGY_ACCOUNT_LABELS,
     AGY_NOT_HERE_CODES,
@@ -348,8 +349,15 @@ def _login_row(login: Mapping[str, Any]) -> dict[str, Any]:
     if label in _CODEX_NAMES:
         return _codex_row(login)
     if label not in _CLAUDE_NAMES:  # neither AGY nor Grok tells an end
-        return {"account": _LOGIN_NAMES[label], "provider": label.partition(":")[0],
-                "logged_in": True if code is None else False if code in _NATIVE_SIGNED_OUT else None, "error": code}
+        row: dict[str, Any] = {
+            "account": _LOGIN_NAMES[label], "provider": label.partition(":")[0],
+            "logged_in": True if code is None else False if code in _NATIVE_SIGNED_OUT else None, "error": code,
+        }
+        if label == "grok":
+            row["app"] = login.get("app") or GROK_APP_NAME
+            row["version"] = login.get("version") or "unknown"
+            row["auth_provider"] = login.get("auth_provider") or "cursor"  # not-a-parameter: fixed auth provider label
+        return row
     works = code is None or (code.startswith("claude_account_renewal_") and login["ends_at"] is not None)
     return {**_claude_fields(label),
             "logged_in": True if works else False if code in _CLAUDE_SIGNED_OUT else None,
@@ -375,7 +383,7 @@ def _agy_login(returncode: int, output: bytes) -> bool | None:
     if returncode != 0:
         return None
     try:
-        payload = json_depth.loads(output, max_depth=64)
+        payload = json_depth.loads(output, max_depth=64)  # not-a-parameter: JSON parse safety bound
     except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS" or payload.get("error"):
@@ -395,12 +403,44 @@ def _agy_login(returncode: int, output: bytes) -> bool | None:
 
 
 def _grok_login(returncode: int, output: bytes) -> bool | None:
+    """Parse Grok Build 2.x Cursor sign-in from ``grok status --format json`` or ``grok models``.
+
+    Extracts only the boolean sign-in state and discards every other field
+    (userInfo, email, name, userId, tokens) immediately.
+    """
+    try:
+        payload = json_depth.loads(output, max_depth=64)  # not-a-parameter: JSON parse safety bound
+    except (ValueError, RecursionError):
+        payload = None
+    if isinstance(payload, dict):
+        is_auth = payload.get("isAuthenticated")
+        if isinstance(is_auth, bool):
+            if returncode == 0:
+                return is_auth
+            return False if is_auth is False else None
     lines = output.splitlines()
-    signed_in = b"You are logged in with grok.com." in lines
+    signed_in = b"You are logged in with cursor.com." in lines
     signed_out = b"You are not authenticated." in lines
     if returncode == 0 and signed_in != signed_out:
         return signed_in
     return None
+
+
+def _grok_app_version(home: str) -> tuple[str, str]:
+    """Read Grok Build 2.x app name and version locally via ``grok --version``."""
+    cli = _cli("grok")
+    if cli is None:
+        return GROK_APP_NAME, "unknown"
+    try:
+        env = _child_env({"GROK_HOME": home, "LC_ALL": "C"})
+        with tempfile.TemporaryDirectory(prefix="lu-login-", dir=ensure_scratch_root()) as cwd:
+            result = _run([cli, "--version"], env, Path(cwd), with_stderr=False)
+    except (OSError, AttributeError):
+        result = None
+    if result is None or result[0] != 0:
+        return GROK_APP_NAME, "unknown"
+    version = parse_grok_build_version(result[1].decode("utf-8", "replace"))
+    return GROK_APP_NAME, version or "unknown"
 
 
 def _native_row(
@@ -492,8 +532,14 @@ def _grok_logins(label: str) -> list[dict[str, Any]]:
     with _lock:
         if _grok_cached is not None and now_mono - _grok_checked_at < GROK_TTL_S:
             return [dict(item) for item in _grok_cached]
-    row = _native_row(_LOGIN_NAMES[label], ("grok", "models"), {"GROK_HOME": home}, _grok_login)
-    answer = [_login_problem(label, row.get("error") or ("grok_not_logged_in" if row.get("logged_in") is False else None))]
+    app, version = _grok_app_version(home)
+    row = _native_row(_LOGIN_NAMES[label], ("grok", "status", "--format", "json"), {"GROK_HOME": home}, _grok_login)
+    answer = [{
+        **_login_problem(label, row.get("error") or ("grok_not_logged_in" if row.get("logged_in") is False else None)),
+        "app": app,
+        "version": version,
+        "auth_provider": "cursor",  # not-a-parameter: fixed auth provider label
+    }]
     with _lock:
         _grok_checked_at = now_mono
         _grok_cached = answer

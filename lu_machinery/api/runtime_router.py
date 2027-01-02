@@ -3338,6 +3338,18 @@ def _public_logins(raw: object, ends: object) -> dict[str, Any]:
             mail_error = panel_values.choice(row.get("owner_email_error"), account_logins.OWNER_EMAIL_ERRORS)
             if mail_error:
                 shown["owner_email_error"] = mail_error
+            if name == "Grok":
+                app = panel_values.choice(row.get("app"), {"Grok Build"})
+                if app:
+                    shown["app"] = app
+                raw_version = row.get("version")
+                if isinstance(raw_version, str) and (
+                    raw_version == "unknown" or re.fullmatch(r"2\.[0-9]{1,4}\.[0-9]{1,4}", raw_version)
+                ):
+                    shown["version"] = raw_version
+                auth_provider = panel_values.choice(row.get("auth_provider"), {"cursor"})
+                if auth_provider:
+                    shown["auth_provider"] = auth_provider
             rows[kind].append({
                 "account": name, "provider": names[name], **shown,
                 **panel_values.scalars(row, flags=("logged_in", "expiry_reported"), times=("expires_at",)),

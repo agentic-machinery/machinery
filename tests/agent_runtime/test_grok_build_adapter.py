@@ -161,12 +161,11 @@ def test_exact_argv_per_mode(tmp_path):
         "search_replace",
     ]
 
-    # workspace-write: bypassPermissions, always-approve, no default deny rules.
-    # auto would leave yolo off and the classifier would refuse git push (#8965).
-    # The fleet guard agent is asserted in test_grok_reviewer_tools.
+    # workspace-write: bypassPermissions, always-approve, no default deny rules,
+    # and no --agent (rejected by Grok Build 2.x agent-host).
     ww_plan = _build("edit code", tmp_path, mode="workspace-write", model="xai-grok5", effort="high")
-    assert "--agent" in ww_plan.cmd
-    assert _without_guard_agent(ww_plan.cmd) == [
+    assert "--agent" not in ww_plan.cmd
+    assert ww_plan.cmd == [
         FAKE_GROK,
         "-p",
         "edit code",
@@ -187,8 +186,8 @@ def test_exact_argv_per_mode(tmp_path):
     # danger shares the workspace-write argv (#9008). The equality pin is
     # test_danger_argv_matches_workspace_write.
     danger_plan = _build("danger task", tmp_path, mode="danger", model="xai-grok5", effort="high")
-    assert "--agent" in danger_plan.cmd
-    assert _without_guard_agent(danger_plan.cmd) == [
+    assert "--agent" not in danger_plan.cmd
+    assert danger_plan.cmd == [
         FAKE_GROK,
         "-p",
         "danger task",
@@ -208,29 +207,14 @@ def test_exact_argv_per_mode(tmp_path):
 
 
 def test_danger_argv_matches_workspace_write(tmp_path):
-    """Pin the #9008 decision: danger and workspace-write are one argv.
-
-    Both use bypassPermissions, --always-approve, and the same
-    lu-write-worker agent. Grok has no --dangerously-skip-permissions flag.
-    dontAsk and auto do not let a headless worker push, so danger keeps the
-    fleet guard agent instead of dropping it.
-    """
+    """Pin the #9008 decision: danger and workspace-write are one argv without --agent."""
     workspace = _build("edit code", tmp_path, mode="workspace-write", model="xai-grok5", effort="high")
     danger = _build("danger task", tmp_path, mode="danger", model="xai-grok5", effort="high")
     try:
-        workspace_agent = Path(_val(workspace.cmd, "--agent"))
-        danger_agent = Path(_val(danger.cmd, "--agent"))
-        assert workspace_agent.name.endswith(".grok-write-agent.md")
-        assert danger_agent.name.endswith(".grok-write-agent.md")
-        body = workspace_agent.read_text(encoding="utf-8")
-        assert body == danger_agent.read_text(encoding="utf-8")
-        assert "name: lu-write-worker" in body
-        assert "search_replace" in body
-        assert "hashline_edit" in body
-        assert "guard-reviewer-publish.py" not in body
-
-        workspace_argv = _without_guard_agent(workspace.cmd)
-        danger_argv = _without_guard_agent(danger.cmd)
+        assert "--agent" not in workspace.cmd
+        assert "--agent" not in danger.cmd
+        workspace_argv = list(workspace.cmd)
+        danger_argv = list(danger.cmd)
         workspace_argv[workspace_argv.index("-p") + 1] = "PROMPT"
         danger_argv[danger_argv.index("-p") + 1] = "PROMPT"
         assert danger_argv == workspace_argv == [
@@ -459,27 +443,36 @@ def test_grok_build_rejects_retired_or_expensive_pins(tmp_path, model, refusal):
         _build("x", tmp_path, model=model, effort="high")
 
 
-def test_liveness_signal_paths_returns_tuple(tmp_path, monkeypatch):
-    from urllib.parse import quote
+def _write_2x_session(session_dir: Path, cwd: Path) -> None:
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "meta.json").write_text(
+        json.dumps({"schemaVersion": 1, "sessionId": session_dir.name, "workspacePaths": [str(cwd.resolve())]}),
+        encoding="utf-8",
+    )
+    (session_dir / "usage.json").write_text("{}", encoding="utf-8")
 
+
+def _expected_2x_paths(session_dir: Path) -> tuple[Path, ...]:
+    return (
+        session_dir,
+        session_dir / "usage.json",
+        session_dir / "grok-last-active-at",
+        session_dir / "session.sqlite",
+    )
+
+
+def test_liveness_signal_paths_returns_tuple(tmp_path, monkeypatch):
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.delenv("GROK_HOME", raising=False)
     paths = GrokBuildAdapter().liveness_signal_paths(InvocationPlan(cmd=[], cwd=tmp_path))
     assert isinstance(paths, tuple)
-    # Always cwd-scoped sessions root — never the shared ~/.grok home (#6933).
-    assert paths == (fake_home / ".grok" / "sessions" / quote(str(tmp_path.resolve()), safe=""),)
+    assert paths == (fake_home / ".grok" / "agent-host" / "sessions",)
 
 
 def test_liveness_signal_paths_ignore_peer_session_and_shared_home(tmp_path, monkeypatch):
-    """Two sessions under the same cwd: only OUR session is a liveness path.
-
-    Mutation check (#6933): reverting ``_liveness_paths_for_cwd`` to return the
-    shared ``GROK_HOME`` root makes ``assert grok_home not in paths`` fail.
-    """
-    from urllib.parse import quote
-
+    """Two sessions under the same cwd: only OUR post-snapshot session is a liveness path (#6933)."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -489,10 +482,7 @@ def test_liveness_signal_paths_ignore_peer_session_and_shared_home(tmp_path, mon
     project.mkdir()
     grok_home = resolve_grok_home()
     peer = grok_session_dir(grok_home, project, "peer-session-aaaa")
-    peer.mkdir(parents=True)
-    peer_events = peer / "events.jsonl"
-    peer_events.write_text("{}\n", encoding="utf-8")
-    # Shared-home contaminants from the #6921 campaign.
+    _write_2x_session(peer, project)
     (grok_home / "logs").mkdir(parents=True)
     (grok_home / "logs" / "unified.jsonl").write_text("peer\n", encoding="utf-8")
     (grok_home / "active_sessions.json").write_text("[]\n", encoding="utf-8")
@@ -508,30 +498,26 @@ def test_liveness_signal_paths_ignore_peer_session_and_shared_home(tmp_path, mon
             session_id=None,
             tool_config=None,
         )
-    # Peer was snapshotted at build_invocation — must not bind as ours.
     assert peer in adapter._session_dir_snapshot
     assert "peer-session-aaaa" in plan.metadata["liveness_session_dir_snapshot"]
 
     ours = grok_session_dir(grok_home, project, "our-session-bbbb")
-    ours.mkdir(parents=True)
-    our_events = ours / "events.jsonl"
-    our_events.write_text("{}\n", encoding="utf-8")
+    _write_2x_session(ours, project)
 
-    # Peer + shared home keep moving while ours is the only new session.
-    peer_events.write_text("{}\n{}\n", encoding="utf-8")
+    (peer / "usage.json").write_text('{"n":1}\n', encoding="utf-8")
     (grok_home / "logs" / "unified.jsonl").write_text("peer\nmore\n", encoding="utf-8")
     grok_home.touch()
 
     paths = adapter.liveness_signal_paths(plan)
-    sessions_root = grok_home / "sessions" / quote(str(project.resolve()), safe="")
+    sessions_root = grok_home / "agent-host" / "sessions"
 
     assert grok_home not in paths
     assert (grok_home / "logs" / "unified.jsonl") not in paths
     assert peer not in paths
-    assert peer_events not in paths
+    assert (peer / "usage.json") not in paths
     assert sessions_root in paths
     assert ours in paths
-    assert our_events in paths
+    assert (ours / "usage.json") in paths
     assert plan.metadata["liveness_session_id"] == "our-session-bbbb"
 
 
@@ -545,11 +531,9 @@ def test_liveness_signal_paths_resume_binds_exact_session(tmp_path, monkeypatch)
     project.mkdir()
     grok_home = resolve_grok_home()
     peer = grok_session_dir(grok_home, project, "peer-session")
-    peer.mkdir(parents=True)
-    (peer / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(peer, project)
     target = grok_session_dir(grok_home, project, "resume-me")
-    target.mkdir(parents=True)
-    (target / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(target, project)
 
     plan = _build(
         "continue",
@@ -558,18 +542,13 @@ def test_liveness_signal_paths_resume_binds_exact_session(tmp_path, monkeypatch)
         tool_config={"resume": True},
     )
     paths = GrokBuildAdapter().liveness_signal_paths(plan)
-    # Fresh adapter instance: resume id comes from plan.metadata.
-    assert paths == (target, target / "events.jsonl")
+    assert paths == _expected_2x_paths(target)
     assert grok_home not in paths
     assert peer not in paths
 
 
 def test_liveness_newest_post_snapshot_cannot_steal_bound_session(tmp_path, monkeypatch):
-    """#6935: pin the first post-snapshot child; a later sibling must not steal.
-
-    Mutation check: clearing ``liveness_session_id`` and re-picking newest on
-    every poll makes ``assert later not in paths_after`` fail.
-    """
+    """#6935: pin the first post-snapshot child; a later sibling must not steal."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -592,34 +571,24 @@ def test_liveness_newest_post_snapshot_cannot_steal_bound_session(tmp_path, monk
         )
 
     ours = grok_session_dir(grok_home, project, "bound-first")
-    ours.mkdir(parents=True)
-    (ours / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(ours, project)
 
     paths_first = adapter.liveness_signal_paths(plan)
     assert ours in paths_first
     assert plan.metadata["liveness_session_id"] == "bound-first"
 
-    # Later same-cwd peer is newer; unpinned re-pick would bind it.
     later = grok_session_dir(grok_home, project, "later-peer")
-    later.mkdir(parents=True)
-    (later / "events.jsonl").write_text("{}\n", encoding="utf-8")
-    # Ensure later wins a pure-mtime newest contest.
+    _write_2x_session(later, project)
     later.touch()
 
     paths_after = adapter.liveness_signal_paths(plan)
-    assert paths_after == (ours, ours / "events.jsonl")
+    assert paths_after == _expected_2x_paths(ours)
     assert later not in paths_after
     assert plan.metadata["liveness_session_id"] == "bound-first"
 
 
 def test_liveness_split_instance_non_resume_uses_plan_snapshot(tmp_path, monkeypatch):
-    """#6935: plan-only poller must not treat pre-existing peers as new.
-
-    Mutation check: dropping ``liveness_session_dir_snapshot`` from metadata
-    makes a fresh adapter bind the pre-existing peer before ours appears.
-    """
-    from urllib.parse import quote
-
+    """#6935: plan-only poller must not treat pre-existing peers as new."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -629,8 +598,7 @@ def test_liveness_split_instance_non_resume_uses_plan_snapshot(tmp_path, monkeyp
     project.mkdir()
     grok_home = resolve_grok_home()
     peer = grok_session_dir(grok_home, project, "preexisting-peer")
-    peer.mkdir(parents=True)
-    (peer / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(peer, project)
 
     builder = GrokBuildAdapter()
     with patch("lu_machinery.agent_runtime.adapters.grok_build.shutil.which", return_value=FAKE_GROK):
@@ -646,35 +614,30 @@ def test_liveness_split_instance_non_resume_uses_plan_snapshot(tmp_path, monkeyp
     assert "preexisting-peer" in plan.metadata["liveness_session_dir_snapshot"]
 
     poller = GrokBuildAdapter()
-    sessions_root = grok_home / "sessions" / quote(str(project.resolve()), safe="")
+    sessions_root = grok_home / "agent-host" / "sessions"
     before = poller.liveness_signal_paths(plan)
     assert before == (sessions_root,)
     assert peer not in before
     assert "liveness_session_id" not in plan.metadata
 
     ours = grok_session_dir(grok_home, project, "ours-after-build")
-    ours.mkdir(parents=True)
-    (ours / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(ours, project)
 
     after = poller.liveness_signal_paths(plan)
     assert peer not in after
     assert ours in after
     assert plan.metadata["liveness_session_id"] == "ours-after-build"
 
-    # Pin must survive yet another fresh instance + a newer sibling.
     later = grok_session_dir(grok_home, project, "even-later")
-    later.mkdir(parents=True)
-    (later / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(later, project)
     later.touch()
     pinned = GrokBuildAdapter().liveness_signal_paths(plan)
-    assert pinned == (ours, ours / "events.jsonl")
+    assert pinned == _expected_2x_paths(ours)
     assert later not in pinned
 
 
 def test_liveness_respects_grok_home_override(tmp_path, monkeypatch):
     """#6935: liveness paths follow GROK_HOME (env and plan.env_overrides)."""
-    from urllib.parse import quote
-
     default_home = tmp_path / "default-home"
     default_home.mkdir()
     monkeypatch.setenv("HOME", str(default_home))
@@ -697,13 +660,13 @@ def test_liveness_respects_grok_home_override(tmp_path, monkeypatch):
             session_id=None,
             tool_config=None,
         )
-    sessions_root = custom / "sessions" / quote(str(project.resolve()), safe="")
+    sessions_root = custom / "agent-host" / "sessions"
     assert adapter.liveness_signal_paths(plan) == (sessions_root,)
     assert not str(sessions_root).startswith(str(default_home / ".grok"))
 
     override_home = tmp_path / "override-grok-home"
     override_home.mkdir()
-    override_root = override_home / "sessions" / quote(str(project.resolve()), safe="")
+    override_root = override_home / "agent-host" / "sessions"
     plan_override = InvocationPlan(
         cmd=[],
         cwd=project,
@@ -714,19 +677,7 @@ def test_liveness_respects_grok_home_override(tmp_path, monkeypatch):
 
 
 def test_liveness_shared_adapter_two_plans_no_cross_pin(tmp_path, monkeypatch):
-    """#6935 delta: shared adapter must not hand plan A's pin to unpinned plan B.
-
-    Fleet shape: both plans already built, then interleaved polls. Plan B's
-    snapshot is stamped to exclude A's session as "new" so the only way B
-    can watch A's dir is via the forbidden instance bind.
-
-    Mutation check: restoring instance ``_liveness_session_id`` /
-    ``_resume_session_id`` fallback in ``_bound_liveness_session_id`` plus
-    writing the discover pin onto ``self._liveness_session_id`` makes plan B
-    resolve to A's session id (false-LIVE contamination).
-    """
-    from urllib.parse import quote
-
+    """#6935 delta: shared adapter must not hand plan A's pin to unpinned plan B."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -735,7 +686,7 @@ def test_liveness_shared_adapter_two_plans_no_cross_pin(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     grok_home = resolve_grok_home()
-    sessions_root = grok_home / "sessions" / quote(str(project.resolve()), safe="")
+    sessions_root = grok_home / "agent-host" / "sessions"
 
     adapter = GrokBuildAdapter()
     with patch("lu_machinery.agent_runtime.adapters.grok_build.shutil.which", return_value=FAKE_GROK):
@@ -758,46 +709,31 @@ def test_liveness_shared_adapter_two_plans_no_cross_pin(tmp_path, monkeypatch):
             tool_config=None,
         )
 
-    # Treat A's forthcoming session as already known to B (peer / prior run),
-    # so unpinned B correctly stays on sessions_root unless instance-bound.
     plan_b.metadata["liveness_session_dir_snapshot"] = ["plan-a-session"]
 
     session_a = grok_session_dir(grok_home, project, "plan-a-session")
-    session_a.mkdir(parents=True)
-    (session_a / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(session_a, project)
     assert session_a in adapter.liveness_signal_paths(plan_a)
     assert plan_a.metadata["liveness_session_id"] == "plan-a-session"
-    assert adapter.liveness_signal_paths(plan_a) == (
-        session_a,
-        session_a / "events.jsonl",
-    )
+    assert adapter.liveness_signal_paths(plan_a) == _expected_2x_paths(session_a)
 
-    # Instance bind would hand B A's id here.
     paths_b = adapter.liveness_signal_paths(plan_b)
     assert paths_b == (sessions_root,)
     assert session_a not in paths_b
     assert "liveness_session_id" not in plan_b.metadata
 
     session_b = grok_session_dir(grok_home, project, "plan-b-session")
-    session_b.mkdir(parents=True)
-    (session_b / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(session_b, project)
     paths_b_bound = adapter.liveness_signal_paths(plan_b)
     assert session_b in paths_b_bound
     assert plan_b.metadata["liveness_session_id"] == "plan-b-session"
     assert session_a not in paths_b_bound
-    assert adapter.liveness_signal_paths(plan_b) == (
-        session_b,
-        session_b / "events.jsonl",
-    )
+    assert adapter.liveness_signal_paths(plan_b) == _expected_2x_paths(session_b)
     assert plan_a.metadata["liveness_session_id"] == "plan-a-session"
 
 
 def test_liveness_pinned_dir_deleted_mid_run_stays_bound(tmp_path, monkeypatch):
-    """#6935: deleted pinned session dir stays bound (false-dead OK).
-
-    Watching the missing path is preferred over re-picking a peer and going
-    false-LIVE — the stall timer will correctly treat the deleted pin as dead.
-    """
+    """#6935: deleted pinned session dir stays bound (false-dead OK)."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -820,20 +756,18 @@ def test_liveness_pinned_dir_deleted_mid_run_stays_bound(tmp_path, monkeypatch):
         )
 
     pinned = grok_session_dir(grok_home, project, "pinned-then-gone")
-    pinned.mkdir(parents=True)
-    (pinned / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(pinned, project)
     assert pinned in adapter.liveness_signal_paths(plan)
     assert plan.metadata["liveness_session_id"] == "pinned-then-gone"
-    assert adapter.liveness_signal_paths(plan) == (pinned, pinned / "events.jsonl")
+    assert adapter.liveness_signal_paths(plan) == _expected_2x_paths(pinned)
 
     shutil.rmtree(pinned)
     peer = grok_session_dir(grok_home, project, "alive-peer")
-    peer.mkdir(parents=True)
-    (peer / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    _write_2x_session(peer, project)
     peer.touch()
 
     after = adapter.liveness_signal_paths(plan)
-    assert after == (pinned, pinned / "events.jsonl")
+    assert after == _expected_2x_paths(pinned)
     assert peer not in after
     assert plan.metadata["liveness_session_id"] == "pinned-then-gone"
 
@@ -846,3 +780,135 @@ def test_runtime_identity_survives_invocation_plan_and_structured_output(tmp_pat
     assert result.substitution["requested_model"] == "grok-4.7"
     assert result.substitution["actual_model"] == "grok-4.7-build"
     assert result.substitution["source"] == "grok-model-usage"
+
+
+_GROK_2_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "grok"
+
+
+@pytest.mark.parametrize("mode,tool_config", [
+    ("workspace-write", None),
+    ("danger", None),
+    ("read-only", {"reviewer_tools": True}),
+])
+def test_grok_2_x_omits_unsupported_agent_flag(tmp_path, mode, tool_config):
+    """Defect class (Grok Build 2.0.31): passing --agent fails immediately on the unified background service."""
+    plan = _build("run check", tmp_path, mode=mode, tool_config=tool_config)
+    try:
+        assert "--agent" not in plan.cmd
+    finally:
+        GrokBuildAdapter().cleanup_invocation(plan)
+
+
+def test_grok_2_x_parses_real_streaming_messages_and_json_resume_tokens(tmp_path):
+    """Defect class (Grok Build 2.0.31): parse_response leaves tokens=None even though 2.0.31 reports usage."""
+    plan = InvocationPlan(cmd=["grok", "-m", "grok-4.7"], cwd=tmp_path)
+    stream_stdout = (_GROK_2_FIXTURES / "streaming_messages_2_0_31.jsonl").read_text(encoding="utf-8")
+    stream_res = GrokBuildAdapter().parse_response(
+        stdout=stream_stdout, stderr="", returncode=0, output_file=None, plan=plan,
+    )
+    assert stream_res.ok
+    assert stream_res.session_id == "session-2-0-31-sample"
+    assert stream_res.substitution["actual_model"] == "grok-4.7"
+    assert stream_res.tokens == 34727
+
+    json_stdout = (_GROK_2_FIXTURES / "json_resume_2_0_31.json").read_text(encoding="utf-8")
+    json_res = GrokBuildAdapter().parse_response(
+        stdout=json_stdout, stderr="", returncode=0, output_file=None, plan=plan,
+    )
+    assert json_res.ok
+    assert json_res.response == "OK-1"
+    assert json_res.session_id == "session-2-0-31-resumed"
+    assert json_res.substitution["actual_model"] == "grok-4.7"
+    assert json_res.tokens == 17769
+
+
+def test_grok_2_x_session_dir_and_liveness_use_agent_host_sessions(tmp_path, monkeypatch):
+    """Defect class (Grok Build 2.0.31): sessions moved to ~/.grok/agent-host/sessions/<id>/ without events.jsonl."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("GROK_HOME", raising=False)
+    project = (tmp_path / "project").resolve()
+    project.mkdir()
+    other = (tmp_path / "other").resolve()
+    other.mkdir()
+
+    grok_home = resolve_grok_home()
+    assert grok_session_dir(grok_home, project, "sid-1") == grok_home / "agent-host" / "sessions" / "sid-1"
+
+    adapter = GrokBuildAdapter()
+    with patch("lu_machinery.agent_runtime.adapters.grok_build.shutil.which", return_value=FAKE_GROK):
+        plan = adapter.build_invocation(
+            prompt="work", mode="workspace-write", cwd=project, model=None,
+            task_id=None, session_id=None, tool_config=None,
+        )
+
+    other_dir = grok_session_dir(grok_home, other, "other-cwd-session")
+    other_dir.mkdir(parents=True)
+    (other_dir / "meta.json").write_text(json.dumps({"workspacePaths": [str(other)]}), encoding="utf-8")
+    assert other_dir not in adapter.liveness_signal_paths(plan)
+
+    ours = grok_session_dir(grok_home, project, "our-2x-session")
+    ours.mkdir(parents=True)
+    (ours / "meta.json").write_text(json.dumps({"workspacePaths": [str(project)]}), encoding="utf-8")
+    (ours / "usage.json").write_text("{}", encoding="utf-8")
+    paths = adapter.liveness_signal_paths(plan)
+    assert ours in paths
+    assert (ours / "usage.json") in paths
+    assert (ours / "grok-last-active-at") in paths
+    assert (ours / "events.jsonl") not in paths
+
+
+@pytest.mark.parametrize("model", [
+    "claude-opus-5-6", "gpt-6.2-sol", "gemini-4-neon", "deepseek-v41-flash-1017", "kimi-k3", "auto", "default",
+])
+def test_grok_2_x_refuses_paid_third_party_models(tmp_path, monkeypatch, model):
+    """Defect class (Ultra plan billing): third-party models on Grok Build 2.x are refused by default."""
+    monkeypatch.setattr(
+        "lu_machinery.agent_runtime.adapters.grok_build._grok_allowed_models",
+        lambda: frozenset({model}),
+    )
+    with pytest.raises(ValueError, match="PAID_THIRD_PARTY_MODEL_REFUSED"):
+        _build("work", tmp_path, mode="workspace-write", model=model)
+
+
+def test_grok_2_x_third_party_grant_allows_listed_models_only_until_end_date(tmp_path, monkeypatch):
+    """Defect class: third-party credit-grant config must allow listed models before end date and refuse after or absent."""
+    from datetime import UTC, date, datetime, timedelta
+
+    from lu_machinery.agent_runtime.adapters.grok_build import refuse_paid_third_party_model
+
+    today = datetime.now(UTC).date()
+    end_date = today + timedelta(days=10)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    override = cfg / "model_catalog.yaml"
+    override.write_text(
+        f"policy:\n  grok_app_third_party_grant:\n    models: [claude-opus-5-6]\n    until: {end_date.isoformat()!r}\n",
+        encoding="utf-8",
+    )
+    override.chmod(0o600)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(cfg))
+
+    assert refuse_paid_third_party_model("claude-opus-5-6", today=today) is None
+    assert refuse_paid_third_party_model("claude-opus-5-6", today=end_date) is None
+    assert refuse_paid_third_party_model("cursor:claude-opus-5-6", today=today) is None
+    # Unlisted third-party models and auto remain refused even while the grant is active.
+    unlisted = refuse_paid_third_party_model("gpt-6.2-sol", today=today)
+    assert unlisted is not None and "PAID_THIRD_PARTY_MODEL_REFUSED" in unlisted
+    auto_err = refuse_paid_third_party_model("auto", today=today)
+    assert auto_err is not None and "PAID_THIRD_PARTY_MODEL_REFUSED" in auto_err
+    # After the end date, previously granted models are refused with a sentence naming the date.
+    expired = refuse_paid_third_party_model("claude-opus-5-6", today=end_date + timedelta(days=1))
+    assert expired is not None
+    assert "PAID_THIRD_PARTY_MODEL_REFUSED" in expired
+    assert end_date.isoformat() in expired
+    # Grok and Composer remain allowed regardless of grant expiry.
+    assert refuse_paid_third_party_model("grok-4.7", today=end_date + timedelta(days=1)) is None
+    assert refuse_paid_third_party_model("composer-2", today=date(2030, 1, 1)) is None
+
+    # Missing or malformed grant fails closed.
+    override.write_text("policy:\n  grok_app_third_party_grant:\n    models: [claude-opus-5-6]\n    until: not-a-date\n", encoding="utf-8")
+    malformed = refuse_paid_third_party_model("claude-opus-5-6", today=today)
+    assert malformed is not None and "PAID_THIRD_PARTY_MODEL_REFUSED" in malformed
+
