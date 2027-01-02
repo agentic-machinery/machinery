@@ -786,17 +786,14 @@ lu_machinery/ai_agent_bridge/_opencode.py	306	limit	max_depth	512	value		medium:
 lu_machinery/ai_agent_bridge/_opencode.py	326	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_opencode.py	438	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_opencode.py	455	limit	max_depth	512	value		medium:split
-lu_machinery/ai_agent_bridge/_opencode.py	647	effort	effort	max	value	model_catalog.yaml:models.gpt-6.3-astra.efforts; model_catalog.yaml:models.subq-savant-1.4.efforts	high:shadow
 lu_machinery/ai_agent_bridge/_opencode.py	700	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_opencode.py	708	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_opencode.py	725	interval_timeout	lease_seconds	86400	value		low:pinned
 lu_machinery/ai_agent_bridge/_opencode.py	739	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_opencode.py	1112	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_review_safety.py	29	limit	MAX_ASK_CONTENT_BYTES	12 * 1024	value		low:pinned
-lu_machinery/ai_agent_bridge/_review_safety.py	30	limit	MAX_ASK_ATTACHMENT_BYTES	64 * 1024	value		low:pinned
 lu_machinery/ai_agent_bridge/_review_safety.py	31	limit	MAX_REVIEW_REQUEST_BYTES	4 * 1024	value		low:pinned
 lu_machinery/ai_agent_bridge/_review_safety.py	33	limit	MAX_VERDICT_SUMMARY_BYTES	2 * 1024	value		low:pinned
-lu_machinery/ai_agent_bridge/_review_safety.py	97	interval_timeout	DEFAULT_GIT_TIMEOUT_SECONDS	15.0	value		low:pinned
 lu_machinery/ai_agent_bridge/_ui_agy.py	75	interval_timeout	DEFAULT_TIMEOUT_S	1800	value		medium:split
 lu_machinery/ai_agent_bridge/_ui_agy.py	129	limit	max_depth	512	value		medium:split
 lu_machinery/ai_agent_bridge/_ui_agy.py	145	limit	max_depth	512	value		medium:split

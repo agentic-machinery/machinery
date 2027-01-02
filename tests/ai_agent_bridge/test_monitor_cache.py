@@ -2,7 +2,7 @@
 
 The persistent cache is the thing that makes the manifest hash useful
 — without it, every cold start re-downloads everything. These tests
-exercise the round-trip + invalidation contract.
+exercise the round-trip contract.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 
 import pytest
+
 from lu_machinery.ai_agent_bridge import _monitor_cache as cache
 
 
@@ -44,14 +45,3 @@ def test_get_with_empty_hash_returns_none(tmp_cache):
     body = "v"
     cache.put("rules", body, body_hash=_h(body), url="/api/rules")
     assert cache.get("rules", "") is None
-
-
-def test_invalidate_one_key(tmp_cache):
-    cache.put("rules", "rules body", body_hash="h1", url="/api/rules")
-    cache.put("session", "session body", body_hash="h2", url="/api/session/current")
-
-    assert cache.invalidate("rules") == 1
-
-    # Rules gone, session still there.
-    assert cache.get("rules", "h1") is None
-    assert cache.get("session", "h2") == "session body"

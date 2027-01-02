@@ -159,7 +159,6 @@ ai_llm:
 # Effort defaults of the ai_agent_bridge commands that do not use their agent's default.
 bridge:
   deep_review_effort: xhigh
-  glm_advisory_effort: max
 
 # What deploy_codex_home.py writes to config.toml, and the only profile roles it deploys.
 # The product's agents_extensions/codex-home must match, or the deployment is refused.

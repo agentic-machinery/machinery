@@ -37,7 +37,6 @@ from ._dispatch_wrappers import (
 )
 from ._model import check_model
 from ._opencode import (
-    POOL_DEFAULT_VARIANT,
     gemma_model,
     glm_model,
     pool_model,
@@ -500,9 +499,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--from", dest="from_llm", help="Sender agent family. Default: inferred from environment"
     )
     ask_gemini_parser.add_argument(
-        "--async", dest="async_mode", action="store_true", help="Queue only; legacy no-op for AGY shim"
-    )
-    ask_gemini_parser.add_argument(
         "--stdout-only",
         dest="stdout_only",
         action="store_true",
@@ -633,12 +629,6 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_pool_parser.add_argument("--task-id", required=True, help="Task ID")
     ask_pool_parser.add_argument("--type", default="query", help="Message type")
     ask_pool_parser.add_argument("--data", help="Path to data file to attach")
-    ask_pool_parser.add_argument(
-        "--variant",
-        default=None,
-        choices=["minimal", "high", "max"],
-        help=f"Reasoning effort (default {POOL_DEFAULT_VARIANT}; use high/max for harder tasks)",
-    )
     ask_pool_parser.add_argument(
         "--model", default=None, help=f"Deprecated alias for --to-model (default {pool_model()})"
     )

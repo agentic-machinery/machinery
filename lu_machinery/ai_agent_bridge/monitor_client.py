@@ -520,21 +520,6 @@ class MonitorClient:
             idempotency_key=idempotency_key,
         )
 
-    def cluster_readiness(self) -> dict[str, Any]:
-        """Fetch the cluster readiness status."""
-        status, body, _ = self._get("/api/cluster/readiness")
-        if status == 200 and body:
-            try:
-                return json_depth.loads(body, max_depth=512)
-            except Exception:
-                pass
-        return {
-            "status": "unavailable",
-            "ready": False,
-            "can_serve_cluster_reads": False,
-            "ha_claimed": False,
-        }
-
     # -- high-level API --------------------------------------------
 
     def manifest(self) -> dict[str, Any]:
@@ -599,10 +584,9 @@ class MonitorClient:
             )
 
         # Cache miss. Use If-None-Match so the server can 304 when the
-        # ETag matches what we had on disk (useful after a
-        # ``cache.invalidate`` or when the manifest hash advertised an
-        # empty string because the rule files were momentarily
-        # unreadable).
+        # ETag matches what we had on disk (useful after local cache
+        # eviction or when the manifest hash advertised an empty string
+        # because the rule files were momentarily unreadable).
         headers: dict[str, str] = {}
         if expected_hash:
             headers["If-None-Match"] = f'"{expected_hash}"'

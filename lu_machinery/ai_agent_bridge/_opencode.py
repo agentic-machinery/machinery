@@ -14,44 +14,26 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines as split_jsonl_lines
-from lu_machinery.common.repo_root import project_interpreter, state_root
-from lu_machinery.config_layer.agent_defaults import agent_default_model, bridge_effort, opencode_settings, wire_models
+from lu_machinery.config_layer.agent_defaults import agent_default_model, wire_models
 from lu_machinery.contracts import new_id
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
-from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.orchestration.dispatch_isolation import DispatchIsolationError, spawn_detached_worker
-from lu_machinery.review.model_catalog import activity_role_refusal, load_model_catalog, resolve_catalog_model_id
-from lu_machinery.secret_redactor import redact_text, redact_value
+from lu_machinery.secret_redactor import redact_text
 
-from ._ask_contract import (
-    resolve_model_selection,
-    response_provenance,
-)
-from ._prompts import require_core_or_exit, with_core_or_exit
-from ._review_safety import (
-    ReviewSafetyError,
-    assert_formal_review_ask_payload,
-    is_formal_review_ask,
-    warn_missing_review_target,
-)
+from ._ask_contract import response_provenance
+from ._prompts import with_core_or_exit
 
 OPENCODE_DEFAULT_TIMEOUT_S = 900
 
 # Historical named helpers remain subject to catalog admission.
-POOL_DEFAULT_VARIANT = "high"  # reasoning effort: minimal | high | max
 POOL_DEFAULT_TIMEOUT_S = 1800  # browsing + high-effort reasoning runs long
-POOL_VARIANTS = frozenset({"minimal", "high", "max"})
 
-GLM_DEFAULT_VARIANT = "high"  # default effort when --effort omitted (operator 2026-08-14)
 GLM_DEFAULT_TIMEOUT_S = 1800
 # Env vars whose presence indicates an automated/CI context where the
 # China-egress constraint forbids invoking GLM.
@@ -96,28 +78,6 @@ def glm_model() -> str:
 def gemma_model() -> str:
     """The configured hramatka model, used toolless through OpenCode."""
     return agent_default_model("acpx-gemma-shadow")
-
-
-def _resolve_opencode_effort(
-    *, lane: str, effort: str | None, variant: str | None = None
-) -> tuple[str | None, str | None]:
-    """Map the uniform contract to opencode's three native variants visibly."""
-    requested_variant = (variant or "").strip().lower() or None
-    if requested_variant and requested_variant not in POOL_VARIANTS:
-        raise SystemExit(f"{lane}: invalid --variant {variant!r} (choose one of {sorted(POOL_VARIANTS)})")
-    if not effort:
-        return requested_variant, None
-    applied = opencode_settings()["effort_variants"][effort]
-    if requested_variant and requested_variant != applied:
-        raise ValueError(
-            f"{lane}: --effort {effort} maps to opencode --variant {applied}, "
-            f"which conflicts with --variant {requested_variant}"
-        )
-    reason = None
-    if applied != effort:
-        reason = f"opencode exposes variants minimal/high/max; requested {effort} maps to {applied}"
-        print(f"NOTE: {lane} {reason}")
-    return applied, reason
 
 
 STANDING_TOOLLESS_NOTICE = "answer from the attached content; shell/tools are unavailable in this mode"
@@ -456,139 +416,6 @@ def print_authority_asks(task_id: str | None = None) -> None:
             print(f"{row['job_id']}  {metadata.get('task_id', '-')}  {payload['recipient']}  {row['state']}  {row['created_at']}")
 
 
-def _enqueue_opencode_ask(
-    content: str, task_id: str, target: str, *, model: str, variant: str | None,
-    effort: str | None, effort_reason: str | None, data: str | None,
-    msg_type: str, from_llm: str, from_model: str | None,
-    no_timeout: bool, background: bool,
-    on_message_created: Callable[[str], None] | None = None,
-) -> str:
-    """Use one Fleet request job as the durable OpenCode lifecycle.
-
-    The job ID replaces the broker's integer message ID. Repeating the same
-    task and inputs replays its result; a running lease cannot be stolen.
-    Background workers re-enter through process-ask and read only the job.
-    """
-    activity = "review" if is_formal_review_ask(msg_type=msg_type, task_id=task_id) else (
-        "consult" if msg_type.strip().lower() in {"advisory", "consult", "discussion"} else None
-    )
-    if activity:
-        catalog = load_model_catalog()
-        if resolve_catalog_model_id(model, catalog) is None:
-            raise ValueError(f"ask-{target}: model is not catalogued for {activity}")
-        if refusal := activity_role_refusal(model, activity, catalog):
-            raise ValueError(f"ask-{target}: {refusal}")
-    content = redact_text(content) or ""
-    attachment = Path(data).resolve() if data else None
-    metadata = {
-        "transport": "opencode", "target": target, "task_id": task_id,
-        "requested_model": model, "from_model": from_model, "effort": effort,
-        "variant": variant, "effort_reason": effort_reason,
-        "msg_type": msg_type, "no_timeout": no_timeout,
-    }
-    metadata = redact_value(metadata)
-    # Resolved file locators and generated integrity data must remain usable.
-    metadata["data"] = str(attachment) if attachment is not None else None
-    metadata["attachment_sha256"] = hashlib.sha256(attachment.read_bytes()).hexdigest() if attachment is not None else None
-    digest = hashlib.sha256(json.dumps(
-        {"sender": from_llm, "body": content, "metadata": metadata}, sort_keys=True,
-    ).encode("utf-8")).hexdigest()
-    with AuthorityService() as authority:
-        job = authority.enqueue_request(
-            recipient=target, sender=from_llm, body=content,
-            metadata=metadata, idempotency_key=f"opencode-ask:{digest}",
-        )
-    if on_message_created is not None:
-        on_message_created(job.job_id)
-    if background and job.state == "queued":
-        log_dir = default_plane_root() / "opencode-logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with (log_dir / f"{job.job_id}.log").open("a", encoding="utf-8") as log:
-                # This allowlisted argv is never shell text or provider output.
-                command = [
-                    str(project_interpreter()), "-I", "-u", "-m", "lu_machinery.ai_agent_bridge",
-                    "process-ask", job.job_id, target,
-                ]
-                spawn_detached_worker(
-                    command, task_id=job.job_id, run_nonce=new_id("opencode-launch"),
-                    popen=partial(subprocess.Popen, cwd=str(state_root())),
-                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    stderr_log=log_dir / f"{job.job_id}.log", env=os.environ.copy(),
-                )
-        except (OSError, DispatchIsolationError) as exc:
-            # Leave the durable request queued for explicit process-ask recovery.
-            raise AuthorityServiceError("opencode_worker_launch_failed_job_queued") from exc
-        print(f"OpenCode job queued: {job.job_id}")
-    elif not background:
-        process_for_opencode(job.job_id, target=target)
-    else:
-        print(f"OpenCode job {job.job_id}: {job.state}")
-    return job.job_id
-
-
-def ask_opencode(
-    content: str,
-    task_id: str,
-    msg_type: str = "query",
-    data: str | None = None,
-    model: str | None = None,
-    from_llm: str = "claude",
-    from_model: str | None = None,
-    to_model: str | None = None,
-    effort: str | None = None,
-    no_timeout: bool = False,
-    background: bool = False,
-) -> str:
-    """Queue an explicit OpenCode provider/model request through Fleet Comms."""
-    require_core_or_exit("ask-opencode")
-
-    effective_model = resolve_model_selection(
-        lane="ask-opencode",
-        to_model=to_model,
-        model=model,
-        default=agent_default_model("opencode"),
-    )
-    effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-opencode", effort=effort)
-    return _enqueue_opencode_ask(
-        content, task_id, 'opencode', model=effective_model, variant=effective_variant,
-        effort=effort, effort_reason=effort_reason, data=data, msg_type=msg_type,
-        from_llm=from_llm, from_model=from_model, no_timeout=no_timeout,
-        background=background, on_message_created=None,
-    )
-
-def ask_pool(
-    content: str,
-    task_id: str,
-    msg_type: str = "query",
-    data: str | None = None,
-    variant: str | None = None,
-    model: str | None = None,
-    to_model: str | None = None,
-    effort: str | None = None,
-    from_llm: str = "claude",
-    from_model: str | None = None,
-    no_timeout: bool = False,
-    background: bool = False,
-    on_message_created: Callable[[str], None] | None = None,
-    review_pr_lifecycle: bool = False,
-) -> str:
-    """Retain the historical named helper, subject to catalog admission."""
-    require_core_or_exit("ask-pool")
-    effective_variant, effort_reason = _resolve_opencode_effort(
-        lane="ask-pool", effort=effort, variant=variant
-    )
-    effective_variant = effective_variant or POOL_DEFAULT_VARIANT
-    effective_model = resolve_model_selection(
-        lane="ask-pool", to_model=to_model, model=model, default=pool_model()
-    )
-    return _enqueue_opencode_ask(
-        content, task_id, 'pool', model=effective_model, variant=effective_variant,
-        effort=effort, effort_reason=effort_reason, data=data, msg_type=msg_type,
-        from_llm=from_llm, from_model=from_model, no_timeout=no_timeout,
-        background=background, on_message_created=on_message_created,
-    )
-
 def _assert_glm_egress_allowed(verb: str = "ask-glm") -> None:
     """Refuse to run China-hosted GLM in a CI / automated context (data egress).
 
@@ -606,80 +433,6 @@ def _assert_glm_egress_allowed(verb: str = "ask-glm") -> None:
                 "is LOCAL-ONLY and must never run in CI / automated pipelines."
             )
 
-
-def ask_glm(
-    content: str,
-    task_id: str,
-    msg_type: str = "query",
-    data: str | None = None,
-    model: str | None = None,
-    to_model: str | None = None,
-    effort: str | None = None,
-    from_llm: str = "claude",
-    from_model: str | None = None,
-    no_timeout: bool = False,
-    background: bool = False,
-    on_message_created: Callable[[str], None] | None = None,
-    review_pr_lifecycle: bool = False,
-) -> str:
-    """Retain the historical GLM helper and its egress and catalog guards."""
-    require_core_or_exit("ask-glm")
-    try:
-        formal_review = assert_formal_review_ask_payload(
-            content,
-            msg_type=msg_type,
-            task_id=task_id,
-            attachment=data,
-            has_target=False,
-        )
-    except ReviewSafetyError as exc:
-        raise SystemExit(f"ask-glm: {exc}") from exc
-    warn_missing_review_target(formal_review=formal_review, has_target=False)
-    _assert_glm_egress_allowed()
-    effective_model = resolve_model_selection(
-        lane="ask-glm", to_model=to_model, model=model, default=glm_model()
-    )
-    # Advisory consultations have their own configured default; everyday/query uses
-    # GLM_DEFAULT_VARIANT. Explicit --effort always wins (operator 2026-08-14).
-    if effort is None and str(msg_type or "").strip().lower() == "advisory":
-        effort = bridge_effort("glm_advisory_effort")
-    effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-glm", effort=effort)
-    effective_variant = effective_variant or GLM_DEFAULT_VARIANT
-    return _enqueue_opencode_ask(
-        content, task_id, 'glm', model=effective_model, variant=effective_variant,
-        effort=effort, effort_reason=effort_reason, data=data, msg_type=msg_type,
-        from_llm=from_llm, from_model=from_model, no_timeout=no_timeout,
-        background=background, on_message_created=on_message_created,
-    )
-
-def ask_gemma(
-    content: str,
-    task_id: str,
-    msg_type: str = "query",
-    data: str | None = None,
-    model: str | None = None,
-    to_model: str | None = None,
-    effort: str | None = None,
-    from_llm: str = "claude",
-    from_model: str | None = None,
-    no_timeout: bool = False,
-    background: bool = False,
-) -> str:
-    """Queue a toolless hramatka Gemma request through Fleet Comms.
-
-    An explicit model selects an available OpenCode route; no provider
-    fallback changes the requested model or its attribution."""
-    require_core_or_exit("ask-gemma")
-    effective_model = resolve_model_selection(
-        lane="ask-gemma", to_model=to_model, model=model, default=gemma_model()
-    )
-    effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-gemma", effort=effort)
-    return _enqueue_opencode_ask(
-        content, task_id, 'gemma', model=effective_model, variant=effective_variant,
-        effort=effort, effort_reason=effort_reason, data=data, msg_type=msg_type,
-        from_llm=from_llm, from_model=from_model, no_timeout=no_timeout,
-        background=background, on_message_created=None,
-    )
 
 def process_for_opencode(
     message_id: str, *, target: str, no_timeout: bool | None = None,
@@ -1157,8 +910,7 @@ def _parse_opencode_ndjson(stdout: str) -> str:
     from opencode ``--format json`` output.
 
     Thin ``.text`` wrapper over :func:`_parse_opencode_stream` — signature kept
-    ``-> str`` because ~8 bridge call sites (ask_gemma/ask_pool/ask_glm/ask-opencode
-    and process-ask paths) and their tests assume a plain string.
+    ``-> str`` because bridge callers and process-ask paths assume a plain string.
 
     The selection of LAST (not first) message is the fix for the capture
     defect in the opencode ask lane. See _parse_opencode_stream and #5091.

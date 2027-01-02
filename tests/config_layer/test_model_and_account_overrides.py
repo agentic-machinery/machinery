@@ -577,7 +577,7 @@ def test_bridge_and_ai_llm_defaults_follow_overrides_live(tmp_path: Path, monkey
             "opencode:\n"
             "  effort_variants: {low: high}\n"
             "ai_llm: {claude_effort: medium, agy_gemini_model: gemini-4-neon-high}\n"
-            "bridge: {deep_review_effort: low, glm_advisory_effort: low}\n"
+            "bridge: {deep_review_effort: low}\n"
         ),
     )
 
@@ -590,7 +590,6 @@ def test_bridge_and_ai_llm_defaults_follow_overrides_live(tmp_path: Path, monkey
     assert _opencode.pool_model() == "poolside/poolside/laguna-xs-2.1"
     assert _opencode.glm_model() == "zai/glm-5.3-flash"
     assert _opencode.gemma_model() == "google-ais/gemma-test"
-    assert _opencode._resolve_opencode_effort(lane="ask-gemma", effort="low")[0] == "high"
     with monkeypatch.context() as patched:
         # The catalog refuses every GLM name first; reach the guard's own hint.
         patched.setattr("lu_machinery.review.model_catalog.retired_model_refusal", lambda *_args, **_kwargs: None)
@@ -611,34 +610,10 @@ def test_bridge_and_ai_llm_defaults_follow_overrides_live(tmp_path: Path, monkey
     assert efforts == {"claude": "medium", "codex": "low"}
 
 
-def test_glm_advisory_ask_uses_the_configured_effort(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: the GLM advisory default is a literal, or it leaks into ordinary asks."""
-    from lu_machinery.ai_agent_bridge import _opencode
-    from lu_machinery.config_layer import agent_defaults
-
-    config = agent_defaults.load_agent_defaults()
-    monkeypatch.setattr(
-        agent_defaults,
-        "load_agent_defaults",
-        lambda: {**config, "bridge": {**config["bridge"], "glm_advisory_effort": "low"}},
-    )
-    monkeypatch.setattr(_opencode, "require_core_or_exit", lambda _verb: None)
-    monkeypatch.setattr(_opencode, "_assert_glm_egress_allowed", lambda: None)
-    monkeypatch.setattr(_opencode, "resolve_model_selection", lambda **_kwargs: "admitted-model")
-    variants: list[str] = []
-    monkeypatch.setattr(
-        _opencode, "_enqueue_opencode_ask", lambda *_args, variant, **_kwargs: variants.append(variant) or "job"
-    )
-    for msg_type in ("advisory", "query"):
-        _opencode.ask_glm("question", "t", msg_type=msg_type)
-    assert variants == ["minimal", _opencode.GLM_DEFAULT_VARIANT]
-
-
 @pytest.mark.parametrize(
     "key",
     [
         "bridge.deep_review_effort",
-        "bridge.glm_advisory_effort",
         "ai_llm.claude_effort",
         "codex_home.config.model",
         "codex_home.config.agents.default_subagent_reasoning_effort",

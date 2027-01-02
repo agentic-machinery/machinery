@@ -1826,7 +1826,7 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
     require_effort(ai_llm["claude_effort"], "ai_llm.claude_effort")
 
     bridge = _require_dict(root["bridge"], file_path, "bridge")
-    bridge_keys = frozenset({"deep_review_effort", "glm_advisory_effort"})
+    bridge_keys = frozenset({"deep_review_effort"})
     _check_keys(bridge, file_path, "bridge", required=bridge_keys, allowed=bridge_keys)
     for key in sorted(bridge_keys):
         require_effort(bridge[key], f"bridge.{key}")

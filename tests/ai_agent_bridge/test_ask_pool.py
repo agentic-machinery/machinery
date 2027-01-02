@@ -13,8 +13,6 @@ from lu_machinery.ai_agent_bridge._opencode import (
     _assert_glm_egress_allowed,
     _invoke_opencode,
     _parse_opencode_ndjson,
-    ask_glm,
-    ask_pool,
     glm_model,
     pool_model,
 )
@@ -110,21 +108,6 @@ def test_assert_glm_egress_refusal_names_the_variable_never_its_value(monkeypatc
     assert sentinel not in str(refused.value)
 
 
-def test_ask_glm_refuses_under_ci_before_any_egress(monkeypatch):
-    # Guard must fire before send_message / subprocess — i.e. no DB or network.
-    for other in _CI_ENV_VARS:
-        monkeypatch.delenv(other, raising=False)
-    monkeypatch.setenv("CI", "true")
-    with (
-        patch("lu_machinery.ai_agent_bridge._opencode._enqueue_opencode_ask") as send_mock,
-        patch("lu_machinery.ai_agent_bridge._opencode.subprocess.run") as run_mock,
-    ):
-        with pytest.raises(SystemExit, match="LOCAL-ONLY"):
-            ask_glm("audit this", task_id="t")
-        send_mock.assert_not_called()
-        run_mock.assert_not_called()
-
-
 def test_assert_glm_egress_allowed_raises_on_empty_ci_value(monkeypatch):
     # A set-but-empty CI var must STILL refuse (presence check, not truthiness).
     for other in _CI_ENV_VARS:
@@ -147,30 +130,6 @@ def test_invoke_opencode_always_separates_content_with_dashdash():
         prompt = rules_core.with_core("--- a/tricky diff line")
         assert prompt not in argv
         assert run_mock.call_args.kwargs["input"] == prompt
-
-
-# --- model override (churn-resistance; tags drift per model-assignment.md) --
-
-
-def test_retired_pool_override_is_refused_before_message_creation():
-    with patch("lu_machinery.ai_agent_bridge._opencode._enqueue_opencode_ask") as send:
-        with pytest.raises(ValueError, match="is retired in the model catalog"):
-            ask_pool("hi", task_id="t", model="openrouter/poolside/laguna-s-2.1")
-        send.assert_not_called()
-
-
-def test_ask_glm_refuses_openrouter_glm_before_subprocess(monkeypatch):
-    """GLM via OpenRouter must fail at the routing guard inside _run_opencode."""
-    for var in _CI_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
-    with (
-        patch("lu_machinery.ai_agent_bridge._opencode._enqueue_opencode_ask", return_value=1),
-        patch(
-            "lu_machinery.ai_agent_bridge._opencode.subprocess.run",
-            side_effect=AssertionError("subprocess must not run for refused GLM route"),
-        ),pytest.raises(ValueError, match="is retired in the model catalog")
-    ):
-        ask_glm("hi", task_id="t", model="openrouter/z-ai/glm-5.3")
 
 
 # --- capture fix for multi-message streams (first vs last assistant msg) ---
@@ -237,18 +196,3 @@ def test_retired_glm_pool_cannot_spawn_with_token_budget_overrides(monkeypatch):
             with pytest.raises(RoutingGuardError, match="is retired in the model catalog"):
                 _invoke_opencode("review code", model, output_format="json")
         run.assert_not_called()
-
-
-# --- #5911 lifecycle callback wiring (CI catch) ---
-
-
-def test_retired_glm_and_pool_create_no_messages_or_callbacks(monkeypatch):
-    for var in _CI_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
-    for fn in (ask_glm, ask_pool):
-        seen = []
-        with patch("lu_machinery.ai_agent_bridge._opencode._enqueue_opencode_ask") as send:
-            with pytest.raises(ValueError, match="is retired in the model catalog"):
-                fn("hi", task_id="t", on_message_created=seen.append)
-            send.assert_not_called()
-        assert seen == []

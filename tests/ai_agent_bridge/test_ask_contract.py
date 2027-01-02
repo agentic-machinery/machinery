@@ -16,10 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from lu_machinery.ai_agent_bridge import _acp_compat, _cli
-from lu_machinery.ai_agent_bridge._ask_contract import (
-    resolve_model_selection,
-    response_provenance,
-)
+from lu_machinery.ai_agent_bridge._ask_contract import response_provenance
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -692,25 +689,6 @@ def test_compat_ask_fails_before_provider_invocation_when_provider_binary_is_mis
     assert "opencode binary not found on PATH" in message
     assert "docs/runbooks/agent-seat-onboarding.md" in message
     assert invoke.call_count == 0
-
-
-def test_to_model_wins_only_when_legacy_alias_agrees() -> None:
-    assert (
-        resolve_model_selection(
-            lane="ask-cursor",
-            to_model="requested",
-            model="requested",
-            default="default",
-        )
-        == "requested"
-    )
-    with pytest.raises(ValueError, match="conflicts with deprecated --model"):
-        resolve_model_selection(
-            lane="ask-cursor",
-            to_model="requested",
-            model="legacy",
-            default="default",
-        )
 
 
 @pytest.mark.parametrize(

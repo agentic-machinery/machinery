@@ -342,8 +342,7 @@
    "limit": 11
   },
   "lu_machinery/ai_agent_bridge/_review_safety.py": {
-   "interval_timeout": 1,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/ai_agent_bridge/_ui_agy.py": {
    "interval_timeout": 1,
