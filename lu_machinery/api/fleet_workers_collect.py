@@ -576,7 +576,7 @@ def collect_job_workers(
         if local_only and not atlas.is_self_host(canonical):
             continue
         job_id = _worker_id_token(item.get("id"), tally=tally)
-        plan = item.get("plan") if isinstance(item.get("plan"), dict) else {}
+        plan = panel_values.mapping(item.get("plan"))
         agent = _agent_token(item.get("agent") or plan.get("agent"))
         if job_id is None or agent is None:
             continue
