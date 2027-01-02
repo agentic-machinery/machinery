@@ -4122,6 +4122,12 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                     or task.get("review_risk")
                     or task.get("type") == "review"
                 )
+                verdict_record = task.get("verdict_record")
+                pending_verdict = (
+                    task.get("status") == "done"
+                    and isinstance(verdict_record, dict)
+                    and verdict_record.get("state") == "pending"
+                )
                 if (
                     (review or prep_matches)
                     and (
@@ -4134,7 +4140,7 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                         )
                         or (prep_matches and task.get("repository") is None)
                     )
-                    and task.get("status") in {"spawning", "running", "queued"}
+                    and (task.get("status") in {"spawning", "running", "queued"} or (review and pending_verdict))
                     and task.get("review_mode", "cross_family") != "red_team"
                     and (
                         prep_matches
@@ -4152,6 +4158,10 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
                         }
                     )
                 ):
+                    if pending_verdict:
+                        raise RecordError(
+                            "RED_TEAM_REFUSED: outside-family review verdict pending publication for this head"
+                        )
                     raise RecordError("RED_TEAM_REFUSED: outside-family review in flight for this head")
     except (OSError, ValueError, TypeError) as exc:
         raise RecordError("RED_TEAM_REFUSED: task ledger unavailable") from exc
@@ -6179,16 +6189,15 @@ def record(
             if not isinstance(body, str):
                 raise RecordError("comment lookup partial")
             if MARKER_PREFIX in body:
+                if not (
+                    _author_login(item, rest_only=True) == login
+                    and item.get("author_association") in TRUSTED_ASSOCIATIONS
+                ):
+                    continue
                 marker = parse_marker(body)
                 if marker is None and f"sha={sha}" in body:
                     raise RecordError("unparseable marker on reviewed SHA")
-                if (
-                    marker
-                    and marker["sha"] == sha
-                    and marker["task"] == task_id
-                    and _author_login(item, rest_only=True) == login
-                    and item.get("author_association") in TRUSTED_ASSOCIATIONS
-                ):
+                if marker and marker["sha"] == sha and marker["task"] == task_id:
                     if (
                         marker["started"] != started
                         or marker["model"] != model

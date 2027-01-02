@@ -620,6 +620,21 @@ def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
 
 _UKRAINIAN_LOCALE_PATH = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)", re.IGNORECASE)
 _CYRILLIC_PATH = re.compile(r"[\u0400-\u04ff]")
+_DAILY_APPROVED_REGISTRY_FILES = frozenset({"registry.ts", "withdrawn.ts"})
+_DAILY_PACK_PATTERNS = (
+    "*-module-[0-9]*.ts",
+    "git-deep-dive-*.ts",
+    "philosophy-*.ts",
+)
+
+
+def _is_allowed_daily_lesson_path(path: str) -> bool:
+    rel = path.removeprefix("src/data/daily/")
+    if not rel or "/" in rel or not rel[0].isalnum():
+        return False
+    if rel.casefold().endswith(".json") or rel in _DAILY_APPROVED_REGISTRY_FILES:
+        return True
+    return any(fnmatchcase(rel, pattern) for pattern in _DAILY_PACK_PATTERNS)
 
 
 def _is_safe_lesson_path(path: object) -> bool:
@@ -670,10 +685,7 @@ def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_change
         isinstance(path, str)
         and (
             (path.startswith("src/content/docs/") and not path.casefold().endswith((".md", ".mdx")))
-            or (
-                path.startswith("src/data/daily/")
-                and ("/" in path.removeprefix("src/data/daily/") or not path.casefold().endswith((".ts", ".json")))
-            )
+            or (path.startswith("src/data/daily/") and not _is_allowed_daily_lesson_path(path))
         )
         for path in paths
     ):

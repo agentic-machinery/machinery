@@ -2114,7 +2114,7 @@ def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
     from lu_machinery.orchestration import integration_sweep as sweep
 
     tasks, comments, statuses, prompt, sha = _record_kubedojo_setup(monkeypatch, tmp_path, synthetic_opsec)
-    # Untrusted commenter forging a CHANGES_REQUESTED marker must be ignored.
+    # Untrusted commenters forging a CHANGES_REQUESTED marker or a malformed marker on sha must be ignored.
     from tests.review.record_support import recorded_verdict
 
     forged = {
@@ -2122,7 +2122,15 @@ def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
         "user": {"login": "untrusted-outsider"},
         "author_association": "NONE",
     }
-    comments.append(forged)
+    malformed_untrusted = {
+        "id": 9901,
+        "body": f"<!-- cf-verdict v1 sha={sha} broken -->",
+        "user": {"login": "untrusted-outsider"},
+        "author_association": "NONE",
+        "created_at": "2027-01-01T00:00:00Z",
+        "updated_at": "2027-01-01T00:00:00Z",
+    }
+    comments.extend([forged, malformed_untrusted])
     result = recorder.record(
         "kd-reviewer-2",
         pr_number=42,
@@ -2137,7 +2145,7 @@ def test_record_same_model_kubedojo_lesson_red_team_verdict_and_truthful_labels(
     assert result["task"] == "kd-reviewer-2"
     assert result["verdict"] == "APPROVED"
 
-    assert len(comments) == 2
+    assert len(comments) == 3
     body = comments[-1]["body"]
     assert body.startswith("### Adversarial red-team review\nReview mode: red_team\n")
     assert "Reviewer model: gemini-4-neon-high\n" in body
@@ -2218,6 +2226,14 @@ def test_record_red_team_holds_review_budget_lock_across_in_flight_scan_and_post
         ({"changed_paths": ()}, "RED_TEAM_REFUSED: reviewer model equals a branch author model"),
         (
             {"changed_paths": (*_KUBEDOJO_LESSON_PATHS, "scripts/labs/run.py")},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": ("src/data/daily/packs.ts",)},
+            "RED_TEAM_REFUSED: reviewer model equals a branch author model",
+        ),
+        (
+            {"changed_paths": ("src/data/daily/types.ts",)},
             "RED_TEAM_REFUSED: reviewer model equals a branch author model",
         ),
         (
@@ -2302,6 +2318,91 @@ def test_record_same_model_kubedojo_lesson_red_team_blocked_by_outside_rejection
         )
     assert comments_live == []
     assert statuses_live == []
+
+    # Trusted malformed marker on reviewed SHA still refuses (fail closed on damaged trusted evidence).
+    malformed_trusted = {
+        "id": 9902,
+        "body": f"<!-- cf-verdict v1 sha={SHA} broken -->",
+        "user": {"login": "fleet"},
+        "author_association": "OWNER",
+        "created_at": "2027-01-01T00:00:00Z",
+        "updated_at": "2027-01-01T00:00:00Z",
+    }
+    tasks_bad, comments_bad, statuses_bad, prompt_bad, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "bad-marker", synthetic_opsec, extra_comments=(malformed_trusted,),
+    )
+    with pytest.raises(recorder.RecordError, match="verdict marker data unavailable"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_bad,
+            lock_root=tmp_path / "bad-marker" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_bad,
+        )
+    assert len(comments_bad) == 1
+    assert statuses_bad == []
+
+    # Same fail-closed check on the duplicate-verdict scan in cross_family mode (trusted malformed refuses, untrusted ignored).
+    tasks_cf_bad, comments_cf_bad, statuses_cf_bad, _prompt_cf, _ = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "cf-bad-marker", synthetic_opsec, extra_comments=(malformed_trusted,),
+    )
+    cf_rec_path = tasks_cf_bad / "kd-reviewer-2.json"
+    cf_rec = json.loads(cf_rec_path.read_text(encoding="utf-8"))
+    cf_rec.update(agent="claude", model="claude-opus-5-6", resolved_model="claude-opus-5-6", review_mode="cross_family")
+    cf_rec_path.write_text(json.dumps(cf_rec), encoding="utf-8")
+    with pytest.raises(recorder.RecordError, match="unparseable marker on reviewed SHA"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_cf_bad,
+            lock_root=tmp_path / "cf-bad-marker" / "locks",
+        )
+    assert len(comments_cf_bad) == 1
+    assert statuses_cf_bad == []
+
+    # Finished outside review awaiting verdict publication (status=done, verdict_record.state=pending) still blocks.
+    tasks_pend, comments_pend, statuses_pend, prompt_pend, sha_pend = _record_kubedojo_setup(
+        monkeypatch, tmp_path / "pending-settle", synthetic_opsec,
+    )
+    write_task(
+        tasks_pend,
+        task_id="outside-settling",
+        repository=_KUBEDOJO_REPO,
+        agent="claude",
+        model="claude-opus-5-6",
+        status="done",
+        review_mode="cross_family",
+        pinned_head=sha_pend,
+        pr=42,
+        schema_version=2,
+        verdict_record={"state": "pending"},
+    )
+    with pytest.raises(recorder.RecordError, match="outside-family review verdict pending publication for this head"):
+        recorder.record(
+            "kd-reviewer-2",
+            pr_number=42,
+            task_root=tasks_pend,
+            lock_root=tmp_path / "pending-settle" / "locks",
+            review_mode="red_team",
+            red_team_prompt=prompt_pend,
+        )
+    assert comments_pend == []
+    assert statuses_pend == []
+    # Once the outside review's verdict settlement is no longer pending (e.g. recorded and approved), it does not block.
+    settling_path = tasks_pend / "outside-settling.json"
+    settling_data = json.loads(settling_path.read_text(encoding="utf-8"))
+    settling_data["verdict_record"] = {"state": "recorded"}
+    settling_path.write_text(json.dumps(settling_data), encoding="utf-8")
+    settled_result = recorder.record(
+        "kd-reviewer-2",
+        pr_number=42,
+        task_root=tasks_pend,
+        lock_root=tmp_path / "pending-settle" / "locks",
+        review_mode="red_team",
+        red_team_prompt=prompt_pend,
+    )
+    assert settled_result["verdict"] == "APPROVED"
 
     # Resumed/continued sessions stay refused under the fresh-session red-team rule.
     tasks_cont, comments_cont, statuses_cont, prompt_cont, _ = _record_kubedojo_setup(
@@ -2482,6 +2583,34 @@ def test_dispatcher_checks_same_model_kubedojo_lesson_red_team_admission_and_bou
     monkeypatch.setattr(recorder, "dispatch_budget_check", lambda *a, **k: None)
     with pytest.raises(RefusalError, match="outside-family review in flight for this head"):
         checks.check_review_budget(make_args(), kd_repo, head)
+    # Finished outside review awaiting verdict publication (status=done, verdict_record.state=pending) also blocks.
+    (tasks / "outside-live.json").write_text(json.dumps({
+        "task_id": "outside-live",
+        "repository": _KUBEDOJO_REPO,
+        "agent": "claude",
+        "model": "claude-opus-5-6",
+        "status": "done",
+        "review_mode": "cross_family",
+        "pinned_head": head,
+        "pr": 5207,
+        "verdict_record": {"state": "pending"},
+    }))
+    with pytest.raises(RefusalError, match="outside-family review verdict pending publication for this head"):
+        checks.check_branch_author_families(make_args(), repo, kd_repo, head, "gemini-4-neon-high")
+    with pytest.raises(RefusalError, match="outside-family review verdict pending publication for this head"):
+        checks.check_review_budget(make_args(), kd_repo, head)
+    (tasks / "outside-live.json").write_text(json.dumps({
+        "task_id": "outside-live",
+        "repository": _KUBEDOJO_REPO,
+        "agent": "claude",
+        "model": "claude-opus-5-6",
+        "status": "done",
+        "review_mode": "cross_family",
+        "pinned_head": head,
+        "pr": 5207,
+        "verdict_record": {"state": "recorded"},
+    }))
+    checks.check_review_budget(make_args(), kd_repo, head)
     (tasks / "outside-live.json").unlink()
     checks.check_review_budget(make_args(), kd_repo, head)
 
