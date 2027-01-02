@@ -29,7 +29,7 @@ from lu_machinery.config_layer.loader import (
     read_runtime_yaml,
     resolve_override_dir,
 )
-from lu_machinery.dispatcher.store import TERMINAL, parse_utc_timestamp
+from lu_machinery.dispatcher.store import ACTIVE, TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
 MODEL_PRICES_CONFIG = "model_prices.yaml"
@@ -85,6 +85,7 @@ class _ModelPricesSnapshot:
     by_name: Mapping[str, _ModelPrice]
     claude_speed: Mapping[str, Decimal]
     claude_geo: Mapping[str, Decimal]
+    reserve_usd: Mapping[str, Decimal]
     codex_grant_date: str
     codex_alert_fraction: Decimal
     gemini_alert_fraction: Decimal
@@ -180,6 +181,7 @@ def _parse_model_prices(data: Mapping[str, Any], cache_key: tuple[Any, ...]) -> 
         by_name=by_name,
         claude_speed={str(k): _dec(v) for k, v in mult["speed"].items()},
         claude_geo={str(k): _dec(v) for k, v in mult["geo"].items()},
+        reserve_usd={mode: _dec(amount) for mode, amount in est["reserve_usd"].items()},
         codex_grant_date=str(est["codex_grant_date"]),
         codex_alert_fraction=_dec(est["codex_alert_fraction"]),
         gemini_alert_fraction=_dec(est["gemini_alert_fraction"]),
@@ -232,9 +234,15 @@ class _LiveCreditPoolAccounts(Mapping[str, Mapping[str, frozenset[str]]]):
 # records carry, read live from model_prices.yaml.
 CREDIT_POOL_ACCOUNTS: Mapping[str, Mapping[str, frozenset[str]]] = _LiveCreditPoolAccounts()
 
+
+@dataclass(frozen=True)
+class _Reserve:
+    usd: Decimal
+
+
 # What one task-record file version contributes: its start, run identity and cost, or None
 # when that version is no run of the metered route. Keyed by path and the version's stat stamp.
-_CodexApiRun = tuple[datetime | None, tuple[str, str] | None, Decimal | None] | None
+_CodexApiRun = tuple[datetime | None, tuple[str, str] | None, Decimal | _Reserve | None] | None
 _Stamp = tuple[int, int, int, int, int]
 # The last scan's runs by path, per meter and (tasks directory, price table fingerprint). Each scan
 # publishes a new map holding only the files it saw since the grant, so vanished and rewritten
@@ -405,13 +413,20 @@ def _openai_api_run_cost(
     return flat[0]
 
 
-def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) -> _CodexApiRun:
+def _metered_run(
+    path: Path, record: Mapping[str, Any], cost: Decimal | None, prices: _ModelPricesSnapshot,
+) -> _CodexApiRun:
     started = parse_utc_timestamp(record.get("started_at"))
     if started is None:
         return None, None, None
     # Restore and archive can expose the same run twice. Re-dispatch of a
     # task ID has a separate nonce and must still count as another run.
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
+    mode = record.get("mode")
+    status = record.get("status")
+    if (cost is None and isinstance(status, str) and status in ACTIVE and record.get("usage") is None
+            and record.get("finished_at") is None and isinstance(mode, str) and mode in prices.reserve_usd):
+        return started, run, _Reserve(prices.reserve_usd[mode])
     return started, run, cost
 
 
@@ -424,9 +439,9 @@ def _codex_api_run(
     snap = load_model_prices() if prices is None else prices
     route = snap.codex_route
     if record.get("agent") == route.agent and record.get("codex_account") in route.recorded_accounts:
-        return _metered_run(path, record, _codex_api_run_cost(record, prices=snap))
+        return _metered_run(path, record, _codex_api_run_cost(record, prices=snap), snap)
     if record.get("agent") == "opencode" and record.get("provider") == route.shared_opencode_provider:
-        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap))
+        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap), snap)
     return None
 
 
@@ -468,7 +483,7 @@ def _estimate_spend(
         return row
 
     grant_mtime = since.timestamp()
-    total = today = Decimal(0)
+    total = today = reserved = Decimal(0)
     unknown = unknown_today = read_errors = 0
     seen: set[tuple[str, str]] = set()
 
@@ -477,7 +492,7 @@ def _estimate_spend(
         read_errors += 1
 
     def count(metered: _CodexApiRun) -> None:
-        nonlocal total, today, unknown, unknown_today
+        nonlocal total, today, reserved, unknown, unknown_today
         if metered is None:
             return
         started, run, cost = metered
@@ -489,7 +504,9 @@ def _estimate_spend(
             return
         seen.add(cast("tuple[str, str]", run))
         is_today = started.date() == now.date()
-        if cost is None:
+        if isinstance(cost, _Reserve):
+            reserved += cost.usd
+        elif cost is None:
             unknown += 1
             unknown_today += int(is_today)
         else:
@@ -541,7 +558,7 @@ def _estimate_spend(
         status="near_cap" if total >= budget * alert_fraction else "unknown" if incomplete else "cool",
         usage_daily_usd=None if unknown_today or read_errors else float(today),
         usage_usd=None if incomplete else float(total),
-        estimated_remaining_usd=None if incomplete else float(max(Decimal(0), budget - total)),
+        estimated_remaining_usd=None if incomplete else float(max(Decimal(0), budget - total - reserved)),
         unpriced_runs=unknown,
         unreadable_records=read_errors,
     )
@@ -595,7 +612,7 @@ def _bound_opencode_credit_estimate(
     account: str,
     meter_prefix: str,
     price_date: str | None,
-    price_fingerprint: str,
+    prices: _ModelPricesSnapshot,
     alert_fraction: Decimal,
     load_binding: Callable[[str, Mapping[str, str] | None], Any],
     match_cost: Callable[[Mapping[str, Any]], tuple[bool, Decimal | None]],
@@ -625,7 +642,7 @@ def _bound_opencode_credit_estimate(
         if (launching_task_id is not None and record.get("task_id") == launching_task_id
                 and record.get("status") == "spawning" and record.get("usage") is None):
             return None
-        metered = _metered_run(path, record, cost)
+        metered = _metered_run(path, record, cost, prices)
         if metered is not None and metered[0] is not None and metered[0] < since:
             finished = parse_utc_timestamp(record.get("finished_at"))
             if finished is None or finished > since:
@@ -640,7 +657,7 @@ def _bound_opencode_credit_estimate(
         meter += f":launch:{launching_task_id}"
     return _estimate_spend(
         row, meter, tasks_dir, now=now, since=since,
-        budget=binding.budget_usd, alert_fraction=alert_fraction, price_fingerprint=price_fingerprint,
+        budget=binding.budget_usd, alert_fraction=alert_fraction, price_fingerprint=prices.fingerprint,
         run_of=run_of, always_read=lambda: _active_records(tasks_dir),
     )
 
@@ -658,7 +675,8 @@ def gemini_api_credit_estimate(
     once the credit is used up the same key bills the paid balance, so anything unknown reads unknown.
     Past the binding's ``valid_until`` the oldest included grant may have expired: the row reads unknown.
     ``launching_task_id`` leaves out that task's own pre-launch record (``spawning``, no usage yet) for the
-    spawn-time check of that run; every other run without usage keeps the estimate incomplete.
+    spawn-time check, which charges the incoming reserve separately. Live reserves reduce the available
+    balance without adding to reported spend. Missing settlement usage still makes the estimate incomplete.
     """
     from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
 
@@ -678,7 +696,7 @@ def gemini_api_credit_estimate(
 
     return _bound_opencode_credit_estimate(
         tasks_dir, now=now, account=account, meter_prefix="gemini", price_date=price_date,
-        price_fingerprint=prices.fingerprint, alert_fraction=prices.gemini_alert_fraction,
+        prices=prices, alert_fraction=prices.gemini_alert_fraction,
         load_binding=gemini_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 
@@ -717,7 +735,7 @@ def openai_api_credit_estimate(
 
     return _bound_opencode_credit_estimate(
         tasks_dir, now=now, account=account, meter_prefix="openai", price_date=price_date,
-        price_fingerprint=prices.fingerprint, alert_fraction=prices.gemini_alert_fraction,
+        prices=prices, alert_fraction=prices.gemini_alert_fraction,
         load_binding=openai_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 

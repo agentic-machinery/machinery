@@ -472,8 +472,8 @@ models:
       scouting and bounded-work seat. Owner 2026-12-11 (#2549): also served
       through OpenCode API-key endpoints (--agent opencode --provider
       openai-a|openai-b) to spend monthly OpenAI API credits that Codex CLI
-      refuses; not eligible for review of record, advice or driving until a
-      measured canary. API id gpt-6.2-sol (official model page): "our go-to
+      refuses. On those endpoints Sol can review and advise in read-only
+      mode only and cannot drive (#4308). API id gpt-6.2-sol (official model page): "our go-to
       model for everyday work, from coding to powering agents at scale". Context
       window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
       cutoff 2026-06-01; reasoning effort none is rejected. Standard price $2

@@ -1506,6 +1506,20 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         repo, paths, _ = write_scope
                         if checks.owned_path_overlap(paths, task_id, repo)[0]:
                             raise ValueError("owned_path_overlap_refused: live writer acquired scope during admission")
+                    # Two preflights can see the same last reserve. Recheck under the admission lock
+                    # and publish the endpoint on the hold before the next start can count it.
+                    credit_provider = None
+                    if agent == "opencode" and spec is not None:
+                        from lu_machinery.dispatcher.providers import opencode
+
+                        if spec.provider in opencode.OPENAI_ENDPOINTS:
+                            credit_provider = spec.provider
+                            if reason := opencode.openai_credit_refusal(credit_provider, mode=mode):
+                                raise ValueError(reason)
+                        elif spec.provider in opencode.GEMINI_ENDPOINTS:
+                            credit_provider = spec.provider
+                            if reason := opencode.gemini_credit_refusal(credit_provider, mode=mode):
+                                raise ValueError(reason)
                     if capacity_pool is not None:
                         _publish_capacity(capacity_pool, current, sampled_ns)
                     locked = current
@@ -1513,6 +1527,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold = dict(schema_version=2, task_id=task_id, agent=agent, run_nonce=nonce, status="spawning", pid=None,
                                 mode=mode, started_at=owner["admitted_at"], finished_at=None, admission_hold=owner,
                                 **(linkage or {}))
+                    if credit_provider is not None:
+                        hold["provider"] = credit_provider
                     if priority_fields:
                         hold.update(priority_fields)
                     if write_scope is not None:

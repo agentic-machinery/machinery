@@ -1981,6 +1981,7 @@ def _validate_model_prices(data: Any, file_path: Path) -> None:
 
     estimates = _require_dict(root["credit_estimates"], file_path, "credit_estimates")
     est_keys = frozenset({
+        "reserve_usd",
         "codex_grant_date",
         "codex_alert_fraction",
         "gemini_alert_fraction",
@@ -1989,6 +1990,11 @@ def _validate_model_prices(data: Any, file_path: Path) -> None:
         "credit_pool_accounts",
     })
     _check_keys(estimates, file_path, "credit_estimates", required=est_keys, allowed=est_keys)
+    reserves = _require_dict(estimates["reserve_usd"], file_path, "credit_estimates.reserve_usd")
+    modes = frozenset({"read-only", "workspace-write"})
+    _check_keys(reserves, file_path, "credit_estimates.reserve_usd", required=modes, allowed=modes)
+    for mode, amount in reserves.items():
+        _require_number(amount, file_path, f"credit_estimates.reserve_usd.{mode}", exclusive_min=0)
     _require_iso_date(estimates["codex_grant_date"], file_path, "credit_estimates.codex_grant_date")
     for frac_key in ("codex_alert_fraction", "gemini_alert_fraction"):
         val = _require_number(estimates[frac_key], file_path, f"credit_estimates.{frac_key}", exclusive_min=0)

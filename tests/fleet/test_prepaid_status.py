@@ -266,3 +266,37 @@ def test_damaged_or_untrusted_price_override_refuses_cold_start(
     bad.chmod(0o666)
     with pytest.raises(ConfigTrustError):
         prepaid_status.load_model_prices()
+
+
+def test_live_reserves_reduce_available_credit_without_inflating_settled_pace(tmp_path, monkeypatch):
+    """A live hold is neither unknown nor spend. Repricing and settlement replace it exactly once."""
+    now = datetime.now(UTC)
+    env = _setup_bindings(tmp_path, now - timedelta(hours=2))
+    tasks = tmp_path / "tasks"
+    started = (now - timedelta(minutes=1)).isoformat()
+    base = dict(schema_version=2, agent="opencode", provider="openai-b", started_at=started, model="gpt-6.2-sol")
+    reader = dict(base, task_id="reader", mode="read-only", status="spawning")
+    _write_json(tasks / "reader.json", reader)
+    _write_json(tasks / "writer.json", dict(base, task_id="writer", mode="workspace-write", status="running"))
+
+    def estimate():
+        return prepaid_status.openai_api_credit_estimate(tasks, now=now, account="b", environ=env)
+
+    route = ("opencode", "b")
+    starts = {route: now.date() - timedelta(days=1)}
+    row = estimate()
+    assert (row["estimated_remaining_usd"], row["usage_usd"], row["usage_daily_usd"]) == (462, 0, 0)
+    assert prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)[route] == (0, False)
+    overrides = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(overrides))
+    _write_override(overrides, "credit_estimates: {reserve_usd: {read-only: 9, workspace-write: 32}}")
+    assert estimate()["estimated_remaining_usd"] == 459
+    _write_json(tasks / "reader.json", dict(reader, status="done", provider_terminal_failure=False,
+                                           usage={"input": 0, "output": 100_000}))
+    row = estimate()
+    assert (row["estimated_remaining_usd"], row["usage_usd"]) == (467, 1)
+    assert prepaid_status.api_credit_cycle_spends(tasks, starts, now=now)[route] == (1, False)
+    (tasks / "writer.json").write_text("{", encoding="utf-8")
+    assert estimate()["estimated_remaining_usd"] is None
+    _write_json(tasks / "writer.json", dict(base, task_id="writer", mode="workspace-write", status=[]))
+    assert estimate()["estimated_remaining_usd"] is None

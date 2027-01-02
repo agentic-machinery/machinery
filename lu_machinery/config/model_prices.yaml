@@ -19,6 +19,8 @@ claude_multipliers:
 
 # Settings for dispatch-token API credit estimates (lu_machinery/fleet/prepaid_status.py).
 credit_estimates:
+  # Per live job, above the observed Sol maxima of $5.30 and $21 respectively (#4308).
+  reserve_usd: {read-only: 8, workspace-write: 30}
   codex_grant_date: "2026-12-02"
   codex_alert_fraction: 0.8
   gemini_alert_fraction: 0.8
