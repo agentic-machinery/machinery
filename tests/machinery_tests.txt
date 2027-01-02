@@ -987,7 +987,6 @@ tests/fixtures/agy/duplicate_intents_transcript.jsonl
 tests/fixtures/agy/generic_results_transcript.jsonl
 tests/fixtures/agy/verify_words_stdout.txt
 tests/fixtures/agy/verify_words_transcript.jsonl
-tests/fixtures/ci_timings/sample_ci_runs.json
 tests/fixtures/claude_default_account_plan.json
 tests/fixtures/claude_login/credentials-with-plan.template.json
 tests/fixtures/driver_tracker/schema.sql

@@ -6,7 +6,6 @@ Hermetic, offline test suite verifying:
 - Deterministic summary line generation across all queue and PR states.
 - Accurate merge queue status evaluation from recorded GraphQL and Actions API fixtures.
 - CLI output modes: default (JSON + line), --json (pure JSON), and --line (single line).
-- Integration with scripts/ci/ci_timings.py via --pr flag.
 - Error handling for invalid inputs and non-existent pull requests.
 """
 
@@ -19,7 +18,6 @@ from typing import Any
 
 import pytest
 
-from lu_machinery.ci.ci_timings import main as ci_timings_main
 from lu_machinery.gh_merge_queue_status import (
     build_summary_line,
     evaluate_status_data,
@@ -391,29 +389,6 @@ def test_cli_main_pr_not_found_in_fixture(capsys: pytest.CaptureFixture[str]) ->
     assert exit_code == 1
     _out, err = capsys.readouterr()
     assert "Error: Pull request #999999 not found in repository." in err
-
-
-def test_ci_timings_pr_flag_integration(capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify ci_timings.py --pr delegates to gh_merge_queue_status."""
-    exit_code = ci_timings_main(["--pr", "7814", "--fixture", str(_QUEUED_IN_PROGRESS_FIXTURE), "--json"])
-    assert exit_code == 0
-    out, err = capsys.readouterr()
-    assert not err
-    data = json.loads(out)
-    assert data["queued"] is True
-    assert data["position"] == 2
-
-
-def test_ci_timings_pr_line_flag_integration(capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify ci_timings.py --pr --line delegates and emits single line."""
-    exit_code = ci_timings_main(["--pr", "7814", "--fixture", str(_QUEUED_IN_PROGRESS_FIXTURE), "--line"])
-    assert exit_code == 0
-    out, err = capsys.readouterr()
-    assert not err
-    assert (
-        out.strip()
-        == "PR #7814: queued=yes, position=2 (QUEUED, ~10 min ETA), run=https://github.com/learn-ukrainian/learn-ukrainian.github.io/actions/runs/12345678"
-    )
 
 
 def test_fetch_live_status_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:

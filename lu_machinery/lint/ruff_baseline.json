@@ -2521,13 +2521,6 @@
     {
       "path": "lu_machinery/ci/ci_timings.py",
       "code": "BLE001",
-      "scope": "main",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ci/ci_timings.py",
-      "code": "BLE001",
       "scope": "resolve_repository",
       "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
       "occurrence": 0

@@ -1990,17 +1990,8 @@ lu_machinery/ci/check_large_files.py	23	threshold	THRESHOLD_BYTES	5 * 1024 * 102
 lu_machinery/ci/check_large_files.py	60	interval_timeout	timeout	30	value		medium:split
 lu_machinery/ci/check_large_files.py	72	interval_timeout	timeout	30	value		medium:split
 lu_machinery/ci/check_large_files.py	121	interval_timeout	timeout	60	value		medium:split
-lu_machinery/ci/ci_timings.py	43	repository	DEFAULT_REPO	learn-ukrainian/learn-ukrainian.github.io	value	fleet_repos.yaml:repos.public.github	high:shadow
-lu_machinery/ci/ci_timings.py	44	interval_timeout	DEFAULT_SUBPROCESS_TIMEOUT	60	value		low:pinned
-lu_machinery/ci/ci_timings.py	45	limit	DEFAULT_MAX_WORKERS	8	value	admission_limits.json:admission.max_live_write_workers_per_meter	medium:shadow
-lu_machinery/ci/ci_timings.py	46	limit	MAX_PAGINATION_PAGES	10	value		low:pinned
-lu_machinery/ci/ci_timings.py	47	limit	EMPTY_PAGE_ATTEMPTS	3	value		low:pinned
-lu_machinery/ci/ci_timings.py	276	path		~/.config/gh	value		low:pinned
-lu_machinery/ci/ci_timings.py	310	limit	max_depth	512	value		medium:split
-lu_machinery/ci/ci_timings.py	347	interval_timeout	timeout	10	value		medium:split
-lu_machinery/ci/ci_timings.py	371	limit	max_depth	512	value		medium:split
-lu_machinery/ci/ci_timings.py	411	limit	per_page	100	value		medium:split
-lu_machinery/ci/ci_timings.py	486	limit	per_page	100	value		medium:split
+lu_machinery/ci/ci_timings.py	36	path		~/.config/gh	value		low:pinned
+lu_machinery/ci/ci_timings.py	59	interval_timeout	timeout	10	value		medium:split
 lu_machinery/ci/comment_issue_task_quality.py	94	limit	max_depth	512	value		medium:split
 lu_machinery/ci/component_shadow.py	43	model_id	REVIEW_EDGE_CENSUS.source	claude-opus-5-5	text	agent_defaults.yaml:agents.claude.default_model; agent_defaults.yaml:agents.claude-desktop.default_model; agent_defaults.yaml:agents.claude-infra.default_model; +31 more	low:text
 lu_machinery/ci/component_shadow.py	113	interval_timeout	timeout	30	value		medium:split
