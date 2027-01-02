@@ -6,7 +6,10 @@ import os
 import shutil
 import stat
 from collections.abc import Mapping
+from math import inf
 from pathlib import Path
+
+from lu_machinery.dispatcher import site_deps
 
 HEADER = "Runtime limits (live at start):"
 TOOLS = ("python", "pytest", "ruff", "node", "npm", "docker", "podman", "kubectl", "gh")
@@ -27,6 +30,28 @@ def own_cgroup_path(*, cgroup_mount: Path | None = None, proc_cgroup: Path | Non
     if len(paths) != 1 or not paths[0].startswith("/") or ".." in paths[0].split("/"):
         return None
     return mount / paths[0].lstrip("/") if paths[0] != "/" else mount
+
+
+def _cpu_quota(cg: Path, mount: Path) -> float | None:
+    """Tightest CPU quota of ``cg`` and every cgroup above it: ``inf`` when none caps it, ``None`` when unknown."""
+    quotas: list[float] = []
+    for level in (cg, *cg.parents):
+        if not level.is_relative_to(mount):
+            break
+        try:
+            parts = (level / "cpu.max").read_text(encoding="ascii").split()
+        except FileNotFoundError:
+            if level.is_dir():  # no cpu controller at this level: only the quotas above it apply
+                continue
+            return None
+        except (OSError, UnicodeError):
+            return None
+        if len(parts) != 2 or not parts[1].isdecimal() or int(parts[1]) == 0:
+            return None
+        if parts[0] != "max" and not (parts[0].isdecimal() and int(parts[0]) > 0):
+            return None
+        quotas.append(inf if parts[0] == "max" else int(parts[0]) / int(parts[1]))
+    return min(quotas, default=None)
 
 
 def _disk(path: Path | str | None) -> str:
@@ -67,19 +92,13 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                     mem = f"{_fmt_exact(cap)} scope limit, {free} free now"
             except (OSError, UnicodeError):
                 pass
-            try:
-                parts = (cg / "cpu.max").read_text(encoding="ascii").strip().split()
-                valid = len(parts) == 2 and parts[1].isdecimal() and int(parts[1]) > 0
-                cpu_ok = valid and (parts[0] == "max" or (parts[0].isdecimal() and int(parts[0]) > 0))
-                quota = int(parts[0]) / int(parts[1]) if cpu_ok and parts[0] != "max" else None
-            except (OSError, UnicodeError):
-                cpu_ok, quota = False, None
-            if cpu_ok:
+            quota = _cpu_quota(cg, cgroup_mount or DEFAULT_CGROUP_MOUNT)
+            if quota is not None:
                 try:
                     aff: int | None = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-                    eff = min(float(aff), quota) if aff and quota else (quota or (float(aff) if aff else None))
-                    if eff:
-                        cpus = str(int(eff)) if eff.is_integer() else (f"{eff:.2f}".rstrip("0").rstrip(".") if eff >= 0.01 else f"{eff:.6f}".rstrip("0").rstrip(".") or f"{eff:g}")
+                    eff = min(float(aff), quota) if aff else quota
+                    if eff != inf:
+                        cpus = str(int(eff)) if eff.is_integer() else f"{eff:.{2 if eff >= 0.01 else 6}f}".rstrip("0").rstrip(".")
                 except OSError:
                     cpus = "unknown"
         if probe_tools:
@@ -89,7 +108,8 @@ def format_limits(worktree: Path | str | None = None, env: Mapping[str, str] | N
                 if not abs_entries:
                     tools = "none"
                 elif not any(_entry_denied(e) for e in abs_entries):
-                    abs_path = os.pathsep.join(abs_entries)
+                    # A shim is there whether or not the program behind it is installed.
+                    abs_path = os.pathsep.join(e for e in abs_entries if not site_deps._is_shim_dir(e))
                     tools = ", ".join(name for name in TOOLS if shutil.which(name, path=abs_path) is not None) or "none"
             except (OSError, ValueError, TypeError):
                 tools = "unknown"
