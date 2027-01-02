@@ -724,6 +724,7 @@ def _resolve_review_target(
         resolve_family,
         resolve_reviewer,
         review_task_id_comparison_keys,
+        same_model_lesson_red_team_allowed,
     )
     from lu_machinery.review.security_paths import effective_review_risk
     from lu_machinery.review.subject_seat import prepare_subject_exclusion, subject_exclusion_reason
@@ -745,12 +746,30 @@ def _resolve_review_target(
         risk = risk or "medium"
     _require_agy_code_review_risk(seat, risk, profile)
     requested_model = model or review_default_model(seat) or ""
+    allow_same_model = False
     if review_mode == "red_team":
+        from lu_machinery.review.record_cf_verdict import missing_same_model_author_task
+
+        lesson_inputs = facts.resolver_inputs(
+            risk=risk,
+            review_profile=profile,
+            author_model=author_model or "",
+            language_lane=ukrainian_review,
+            claude_account=claude_account,
+        )
+        if owned_paths:
+            lesson_inputs = replace(lesson_inputs, owned_paths=(*lesson_inputs.owned_paths, *owned_paths))
+        allow_same_model = same_model_lesson_red_team_allowed(lesson_inputs, require_changed_paths=True)
+        if allow_same_model and missing_same_model_author_task(facts, (requested_model,)):
+            raise ReviewAdmissionRefused(
+                "AUTHOR_IDENTITY_UNRESOLVED: same-model red-team review needs attributed author task identities"
+            )
         refusal = red_team_seat_refusal(
             (requested_model,),
             author_models=facts.author_models,
             author_model=author_model,
             author_task_models=facts.author_task_models,
+            allow_same_model=allow_same_model,
         )
         if refusal:
             raise ReviewAdmissionRefused(refusal)
@@ -933,9 +952,15 @@ def _resolve_review_target(
             and evaluate_candidate(candidate, inputs, author_family=author_family).status == "eligible"
             for candidate in REVIEW_CANDIDATES.values()
         )
-        if not requested_cross_family and resolve_reviewer(inputs).selected is not None:
+        if not requested_cross_family and not allow_same_model and resolve_reviewer(inputs).selected is not None:
             raise ReviewAdmissionRefused("RED_TEAM_REFUSED: eligible outside-family reviewer takes precedence")
-    if eligible and (snapshot is None or not budget_seat or not trusted or attempt):
+    if eligible and (
+        snapshot is None
+        or not budget_seat
+        or not trusted
+        or attempt
+        or (review_mode == "red_team" and allow_same_model and seat == budget_seat)
+    ):
         return seat, model
     if not trusted:
         hint = (

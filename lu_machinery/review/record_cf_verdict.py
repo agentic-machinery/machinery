@@ -166,6 +166,7 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_family,
     resolve_reviewer,
     review_task_id_comparison_keys,
+    same_model_lesson_red_team_allowed,
 )
 from lu_machinery.review.role_resolution import invocation_provider, resolve_routing_reference
 from lu_machinery.review.security_paths import git_changed_paths, is_security_sensitive_change
@@ -2378,6 +2379,23 @@ def _verdict_already_posted(
         (marker["sha"], marker["task"], marker["started"], marker["model"]) == (sha, task_id, started, model)
         and comments[index].get("created_at") == comments[index].get("updated_at")
         for index, marker in _trusted_markers(comments, login)
+    )
+
+
+def missing_same_model_author_task(facts: BranchReviewFacts, reviewer_models: Iterable[object]) -> bool:
+    """Whether any commit authored by a reviewer's model lacks an attributed author task id (#4300)."""
+    reviewer_ids = {resolved for model in reviewer_models if (resolved := resolve_catalog_model_id(model)) is not None}
+    if not reviewer_ids:
+        return False
+    reviewer_families = {resolve_family(model) for model in reviewer_ids} - {"unknown"}
+    return any(
+        commit.source != VERIFIED_APP_BOT
+        and not (commit.task_id or commit.record_task_id)
+        and (
+            any(resolve_catalog_model_id(model) in reviewer_ids for model in commit.author_models)
+            or (not commit.author_models and commit.family in reviewer_families)
+        )
+        for commit in facts.commits
     )
 
 
@@ -6023,11 +6041,19 @@ def record(
         if reviewer_ids & author_ids:
             raise RecordError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if review_mode == "red_team":
+        allow_same_model = same_model_lesson_red_team_allowed(
+            _qualification_inputs(facts, task=task, review_mode=review_mode, safety_refused_families=safety_refused),
+            require_changed_paths=True,
+        )
+        reviewer_models = (task.get("model"), task.get("resolved_model"), model)
+        if allow_same_model and missing_same_model_author_task(facts, reviewer_models):
+            raise RecordError("AUTHOR_IDENTITY_UNRESOLVED: same-model red-team review needs attributed author task identities")
         refusal = red_team_seat_refusal(
-            (task.get("model"), task.get("resolved_model"), model),
+            reviewer_models,
             author_models=facts.author_models,
             author_model=task.get("review_author_model"),
             author_task_models=facts.author_task_models,
+            allow_same_model=allow_same_model,
         )
         if refusal:
             raise RecordError(refusal)

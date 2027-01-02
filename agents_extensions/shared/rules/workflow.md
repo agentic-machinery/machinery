@@ -313,6 +313,17 @@ and the task record. Label it `review_mode=red_team` in the PR comment,
 the commit status text and the task record; never call or count it
 cross-family.
 
+**Lesson-page same-model exception (owner 2027-01-02, #4300, kube-dojo #4964).**
+For a repository listed in `review_scheduler.lesson_content_paths` (KubeDojo),
+when every changed path is an English lesson page or its lesson records and lab
+proof, a separate-task, fresh-session `red_team` review may use another worker
+of the author's model without waiting for outside-family reviewers to be
+unavailable. The writer task itself stays refused (`SELF_REVIEW_DETECTED`); any
+non-lesson path, Ukrainian content or unlisted repository keeps the ordinary
+rule; outside-family rejections or in-flight reviews on the same head still
+block; and the task record, PR comment and commit status carry
+`review_mode=red_team` (never cross-family).
+
 ### Enqueue cleanup
 
 The shared publisher returns after authenticated enqueue or already-queued

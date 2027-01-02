@@ -660,7 +660,11 @@ def check_review_family(author_model: str | None, reviewer_model: str, *, review
         return  # The scoped admission and complete branch facts both still bind.
     families = _model_families()
     author, reviewer = families.get(author_model), families.get(reviewer_model)
-    if not author or not reviewer or author == reviewer:
+    if not author or not reviewer:
+        raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, "review independence requires two known, different model families")
+    if review_mode == "red_team":
+        return  # Complete branch facts and red-team seat rules bind in check_branch_author_families.
+    if author == reviewer:
         raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, "review independence requires two known, different model families")
 
 
@@ -936,6 +940,56 @@ def check_branch_author_families(
             f"review admission: provider safety filter already refused this pull request for family {reviewer}; "
             "choose a reviewer from another family",
         )
+    if red_team:
+        from dataclasses import replace
+
+        from lu_machinery.dispatcher.cli import ALIASES
+        from lu_machinery.fleet import claude_account_lane
+        from lu_machinery.review.language_lane import is_ukrainian_review
+        from lu_machinery.review.record_cf_verdict import missing_same_model_author_task
+        from lu_machinery.review.reviewer_resolver import (
+            red_team_seat_refusal,
+            same_model_lesson_red_team_allowed,
+        )
+
+        rt_task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent)}
+        if is_ukrainian_review(rt_task) or str(getattr(args, "research_track", "") or "").strip().casefold().startswith("l2-uk"):
+            raise RefusalError(
+                RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                "RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family",
+            )
+        if (args.review_profile or "code").strip().casefold() != "code":
+            raise RefusalError(
+                RefusalReason.REVIEW_REVIEWER_INELIGIBLE,
+                "RED_TEAM_REFUSED: code review requires review_profile=code",
+            )
+        reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
+        if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
+            raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
+        rt_inputs = facts.resolver_inputs(
+            risk=args.risk or "medium",
+            review_profile=(args.review_profile or "code").strip().casefold(),
+            author_model=args.review_author_model or "",
+            claude_account=claude_account_lane.account_from_record(rt_task, agent=rt_task["agent"]),
+            language_lane=is_ukrainian_review(rt_task),
+        )
+        if getattr(args, "owned_path", None):
+            rt_inputs = replace(rt_inputs, owned_paths=(*rt_inputs.owned_paths, *args.owned_path))
+        allow_same_model = same_model_lesson_red_team_allowed(rt_inputs, require_changed_paths=True)
+        if allow_same_model and missing_same_model_author_task(facts, (reviewer_model,)):
+            raise RefusalError(
+                RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE,
+                "AUTHOR_IDENTITY_UNRESOLVED: same-model red-team review needs attributed author task identities",
+            )
+        refusal = red_team_seat_refusal(
+            (reviewer_model,),
+            author_models=facts.author_models,
+            author_model=args.review_author_model,
+            author_task_models=facts.author_task_models,
+            allow_same_model=allow_same_model,
+        )
+        if refusal:
+            raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {refusal}")
     required_capabilities = list(getattr(args, "required_capability", None) or ())
     task_extra = {"review_required_capabilities": required_capabilities} if required_capabilities else {}
     if (args.branch or args.pr) and not args.trial_role and (
@@ -958,36 +1012,32 @@ def check_branch_author_families(
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
     if red_team:
+        from lu_machinery.orchestration.integration_sweep import SweepError
+        from lu_machinery.review.record_cf_verdict import (
+            GitHubAdapter,
+            require_no_outside_rejection,
+            require_no_outside_review_in_flight,
+        )
+
         if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
-            from lu_machinery.fleet import claude_account_lane, credit_lane
-            from lu_machinery.review.record_cf_verdict import (
-                GitHubAdapter,
-                require_no_outside_rejection,
-                require_no_outside_review_in_flight,
-            )
+            from lu_machinery.fleet import credit_lane
             from lu_machinery.review.reviewer_resolver import resolve_reviewer
 
-            reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
-            if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
-                raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
-            inputs = facts.resolver_inputs(
-                risk=args.risk, review_profile=args.review_profile, author_model=args.review_author_model,
+            inputs = replace(
+                rt_inputs,
                 routing_snapshot=credit_lane.read_routing_budget(),
                 required_capabilities=frozenset(required_capabilities),
-                claude_account=claude_account_lane.account_from_record(vars(args), agent=args.agent),
             )
-            from dataclasses import replace
-
-            inputs = replace(inputs, language_lane=args.language_lane, owned_paths=(*inputs.owned_paths, *args.owned_path))
             resolution = resolve_reviewer(inputs, review_mode="red_team")
             if resolution.selected is None or resolution.selected.concrete_model != canonical_model_id(reviewer_model):
                 raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
-            try:
+        try:
+            if args.pr is not None:
                 active, _ = git_credentials.active_slug(repository)
                 require_no_outside_rejection(GitHubAdapter(repo).comments(active, args.pr), head_sha)
-                require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
-            except RecordError as exc:
-                raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
+            require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
+        except (RecordError, SweepError) as exc:
+            raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
         return author_task_id
     if low_tier:
         return author_task_id

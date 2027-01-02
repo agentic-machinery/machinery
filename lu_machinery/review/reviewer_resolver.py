@@ -567,6 +567,7 @@ def red_team_seat_refusal(
     author_models: Iterable[object] = (),
     author_model: object = None,
     author_task_models: Iterable[object] = (),
+    allow_same_model: bool = False,
 ) -> str | None:
     """Compare all known authors; an explicit model adds identity and never replaces evidence."""
     explicit = resolve_catalog_model_id(author_model)
@@ -581,7 +582,7 @@ def red_team_seat_refusal(
         authors.add(explicit)
     if not authors:
         return "RED_TEAM_REFUSED: no validated author model; supply --review-author-model"
-    if any(resolve_catalog_model_id(model) in authors for model in reviewer_models):
+    if not allow_same_model and any(resolve_catalog_model_id(model) in authors for model in reviewer_models):
         return "RED_TEAM_REFUSED: reviewer model equals a branch author model"
     return None
 
@@ -617,7 +618,21 @@ def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
     )
 
 
-def is_lesson_content_change(inputs: ResolverInputs) -> bool:
+_UKRAINIAN_LOCALE_PATH = re.compile(r"(?:^|[/._-])uk(?:[/._-]|$)", re.IGNORECASE)
+_CYRILLIC_PATH = re.compile(r"[\u0400-\u04ff]")
+
+
+def _is_safe_lesson_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and bool(path)
+        and not path.startswith("/")
+        and "\\" not in path
+        and ".." not in path.split("/")
+    )
+
+
+def is_lesson_content_change(inputs: ResolverInputs, *, require_changed_paths: bool = False) -> bool:
     """Whether every changed path is lesson content of the reviewed repository (C-10094).
 
     ``review_scheduler.lesson_content_paths`` names each repository's lesson globs. No paths, an unlisted
@@ -626,8 +641,34 @@ def is_lesson_content_change(inputs: ResolverInputs) -> bool:
     lesson_paths = _scheduler_policy().get("lesson_content_paths") or {}
     repository = (inputs.repository or "").casefold()
     globs = next((tuple(value) for key, value in lesson_paths.items() if key.casefold() == repository), ())
+    if require_changed_paths and not inputs.changed_paths:
+        return False
     paths = (*inputs.changed_paths, *inputs.owned_paths)
-    return bool(globs and paths) and all(any(fnmatchcase(path, glob) for glob in globs) for path in paths)
+    return bool(globs and paths) and all(
+        _is_safe_lesson_path(path) and any(fnmatchcase(path, glob) for glob in globs) for path in paths
+    )
+
+
+def same_model_lesson_red_team_allowed(inputs: ResolverInputs, *, require_changed_paths: bool = False) -> bool:
+    """Whether a red-team review may use another worker of the author's model (#4300, kube-dojo #4964).
+
+    Applies only to code-profile reviews of an all-lesson change in a repository listed under
+    ``review_scheduler.lesson_content_paths``. Ukrainian content, infra or security scope, mixed changes,
+    missing paths and unlisted repositories keep the existing refusal.
+    """
+    if (inputs.review_profile or "").strip().casefold() != "code":
+        return False
+    if is_ukrainian_content_change(inputs):
+        return False
+    paths = (*inputs.changed_paths, *inputs.owned_paths)
+    if any(
+        isinstance(path, str) and (_UKRAINIAN_LOCALE_PATH.search(path) or _CYRILLIC_PATH.search(path))
+        for path in paths
+    ):
+        return False
+    if is_security_sensitive_change(inputs.changed_paths, inputs.owned_paths):
+        return False
+    return is_lesson_content_change(inputs, require_changed_paths=require_changed_paths)
 
 
 def catalog_author_exclusion(
@@ -2031,6 +2072,7 @@ def _evaluate_candidate(
             author_models=inputs.author_models,
             author_model=inputs.author_model,
             author_task_models=inputs.author_task_models,
+            allow_same_model=same_model_lesson_red_team_allowed(inputs),
         )
         if refusal:
             return CandidateResult(
@@ -2934,7 +2976,7 @@ def resolve_reviewer(
             replace(row, status="excluded", reason=_AGY_POOL_SPENT) if row.name in spent else row for row in trace
         ]
 
-    if review_mode == "red_team":
+    if review_mode == "red_team" and not same_model_lesson_red_team_allowed(inputs):
         outside_family = {
             candidate.name
             for entries in eligible_by_fit_and_tier.values()
