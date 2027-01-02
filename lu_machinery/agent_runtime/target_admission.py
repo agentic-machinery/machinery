@@ -473,7 +473,7 @@ def resolve_and_admit(
                 ukrainian_review=ukrainian_review,
                 attempt=review_attempt,
                 snapshot=snapshot if snapshot is not None else initial_snapshot,
-                budget_seat=budget_seat,
+                budget_seat=budget_seat if snapshot is not None else "",
                 budget_model=admitted_models.get(budget_seat),
                 budget_substitute=fallbacks.get(budget_seat),
                 owned_paths=review_owned_paths,

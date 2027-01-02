@@ -8,17 +8,20 @@ Fable (5.1, 5.2) is not routed.
 `review_scheduler.endpoints.grok.formal_review_eligible` stays false. Recorded Grok work keeps its xAI attribution, and recorded Grok verdicts still resolve.
 Cursor pins no formal reviewer.
 Use `cursor-agent` only on the designated primary host. `cursor:auto` is never a formal-review identity.
-**Review rotation (REVIEW-ROTATION-GROK-1127, extended by the operator on 2026-11-28).**
-Sol 6.2, Opus 5.6 and native AGY Gemini 4 Neon High are the rotation's code and infra review peers
-at every risk, including critical and security sign-off. The resolver applies the catalog's
-eligibility settings before ranking the rotation. Sol 6.2 never reviews Google-authored code or infra
-(C-10093); Ukrainian and KubeDojo lesson content keep Sol.
+**Review rotation (REVIEW-ROTATION-GROK-1127, extended 2026-11-28; #4322 owner order 2027-01-02).**
+For Google-authored code, infra and English lesson pages, the resolver selects **GPT-6.3 Astra**
+(`gpt-6.3-astra`) at `medium` effort (`openai_astra_reviewer`, carried by both Codex accounts) first at
+every risk level; the other allowed seats follow when Astra has no capacity or is unhealthy. A review
+of record by Astra at any other effort, or of work by an OpenAI or other non-Google author, is refused.
+Sol 6.2 never reviews Google-authored work in any profile except `ukrainian` (C-10093, #4322).
+For authors of other families, Sol 6.2, Opus 5.6 and native AGY Gemini 4 Neon High remain the rotation's
+code and infra review peers at every risk, including critical and security sign-off. The resolver applies
+the catalog's eligibility settings before ranking the rotation.
 At every risk the resolver applies its hard filters and cross-family exclusions, then compares fit
-(primary before last resort, then profile suitability, then quality tier). The group's seats tie on
-fit, so among them the eligible seat with the fewest recent reviews of record wins, and catalog order
-breaks remaining ties; no seat is ranked first. When no rotation peer is eligible the
-resolver refuses with a reason. Critical review requires the
-catalog's `critical_review` role.
+(primary before last resort, then dedicated author-family seat, then profile suitability, then quality tier).
+Among equal-fit peers the eligible seat with the fewest recent reviews of record wins, and catalog order
+breaks remaining ties. When no eligible seat remains the resolver refuses with a reason. Critical review
+requires the catalog's `critical_review` role.
 Designated approval is the council of Opus 5.6, GPT-6.3 Astra and Neon High (`operator-expectations.md` item 12; #2542). Kimi models are retired (OO-58, #11327).
 Operator decision MUSE-RETIRE-1112 (2026-11-12, C-5321) retires `muse-wonder-full-1.0`: lifecycle retired, no transport, and no review-ladder row, so the resolver never selects it. The 2026-11-01 admission of Muse Wonder Full as the low-risk and medium-risk formal reviewer, and operator order MUSE-REVIEW-1110 (2026-11-10) which admitted a healthy Muse lane at low and medium risk, are superseded. `muse-spark-1.3` stays on hold and is not a reviewer. Muse has no high, critical, security-final, Ukrainian, design or driver authority (AC-02).
 Private inputs require contributor mode off (operator order C-2401).
@@ -287,10 +290,12 @@ Dispatch admits it only in `read-only` mode (catalog `models.gpt-6.2-astra.modes
     --mode read-only --base <head sha> --repo <repo key> --task-id <task>-astra --prompt-file <review brief>
 ```
 
-An Astra review is never the review of record: it is OpenAI-family and has no measured review
-qualification yet. Promotion to a review seat goes through a `docs/review-eval/protocol.yaml` seat
-and its measured results. Each Astra run is a dispatch task record under its own model id, so
-model stats report it as its own row.
+A `gpt-6.2-astra` review is never the review of record: it is request-only and holds no review
+role. By contrast, `gpt-6.3-astra` at `medium` effort (`openai_astra_reviewer`, #4322) IS the
+reviewer of record selected first for Google-authored code, infra and English lesson pages across all
+risk levels (refused at other efforts or for non-Google/OpenAI authors); `openai_advisor` and the
+council stay on `gpt-6.3-astra` at `high` effort. Each Astra run is a dispatch task record under its
+own model id, so model stats report it as its own row.
 Token prices under
 272K are Sol $2/$10, Astra $8/$40 and Luna $0.10/$0.50 per million input/output tokens.
 Cost never lowers the quality floor. An `unhealthy` route is unavailable. Review selection
@@ -944,8 +949,8 @@ seats rotate — operator wording; the catalog-refresh contract §above owns nam
 | Long-context sweeps & harness infra | Gemini for sweeps and recon · Neon and Savant for hard-problem advice | [Neon](#gemini-4-neon-advisory-routing) and [Savant](#subq-savant-test-routing) routing |
 
 Historical Terra findings support the evidence record, not a current routing choice.
-The ordinary Codex advisor-panel participant is GPT-6.3 Astra (`gpt-6.3-astra`, #2542). Routine Codex code review
-uses Sol high; legacy results do not establish either model's qualification.
+The ordinary Codex advisor-panel participant is GPT-6.3 Astra (`gpt-6.3-astra` @ `high`, #2542). Routine non-Google and Ukrainian Codex code review
+uses Sol high; Google-authored code, infra and English lesson reviews use GPT-6.3 Astra @ `medium` (`openai_astra_reviewer`, #4322).
 
 **Modifiers (compose in this order; semantics 2a-2c are DRAFTED DEFAULTS — the operator's
 sign-off on this section approves them):**
@@ -1175,7 +1180,8 @@ account's own login. It does not block standard PR reviews.
 | Default driver and everyday code worker | `gpt-6.2-sol` | `high` |
 | Complex or accountable code and content writing (#2630) | `gpt-6.3-astra` | `high` |
 | Read-only recon/classification and bounded coding (driver brief allowed); broader scouting (Sol envelope required) | `gpt-6-luna` | `high` |
-| Adversarial code review | `gpt-6.2-sol` | `high` |
+| Adversarial code review (non-Google authors) | `gpt-6.2-sol` | `high` |
+| Review of record for Google-authored code, infra and English lessons (#4322) | `gpt-6.3-astra` | `medium` |
 | Ukrainian content authoring | `gpt-6.3-astra` or `gpt-6.2-sol` | `high` |
 | Difficult Ukrainian adjudication | `gpt-6.2-sol` | `high` |
 | Consequential advisor and approval-council member (#2542) | `gpt-6.3-astra` | `high` |

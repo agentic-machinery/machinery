@@ -1079,11 +1079,33 @@ def test_red_team_same_model_kubedojo_exam_version_baseline_admission_refusals(o
 
 
 def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_baseline():
-    """Defect class (#4300 follow-up, F1): target admission dropping review_owned_paths when building
-    ResolverInputs from facts (letting Sol bypass C-10093 on an unverified baseline owned_path), or
-    letting a caller-declared Ukrainian owned_path switch off C-10093 on a Google-authored code diff."""
-    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
-        resolve_and_admit(
+    """Defect class (#4300 follow-up, F1, #4322): target admission letting Sol bypass C-10093 on a
+    Google-authored KubeDojo lesson or code PR, or letting a caller-declared Ukrainian owned_path
+    switch off C-10093 on a Google-authored code diff."""
+    for changed, owned in (
+        (("src/content/docs/k8s/pods.md",), (_KUBEDOJO_EXAM_BASELINE,)),
+        (("scripts/tool.py",), ("curriculum/x.md",)),
+    ):
+        # Attempting to pin Sol directly for a Google-authored PR is refused; without attempt pinning,
+        # healthy Codex substitutes Sol to GPT-6.3 Astra (#4322).
+        with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+            resolve_and_admit(
+                ("codex",),
+                model=CURRENT_SOL,
+                mode="read-only",
+                review_dispatch=True,
+                review_attempt=True,
+                review_profile="code",
+                review_risk="medium",
+                review_mode="cross_family",
+                review_task_id="kd-reviewer-sol",
+                review_author_model="gemini-4-neon-high",
+                review_facts=_kubedojo_facts(changed_paths=changed),
+                review_owned_paths=owned,
+                review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+                claude_account=HOST_ACCOUNT,
+            )
+        (substituted,) = resolve_and_admit(
             ("codex",),
             model=CURRENT_SOL,
             mode="read-only",
@@ -1093,26 +1115,55 @@ def test_cross_family_target_admission_merges_review_owned_paths_for_c10093_on_b
             review_mode="cross_family",
             review_task_id="kd-reviewer-sol",
             review_author_model="gemini-4-neon-high",
-            review_facts=_kubedojo_facts(changed_paths=("src/content/docs/k8s/pods.md",)),
-            review_owned_paths=(_KUBEDOJO_EXAM_BASELINE,),
+            review_facts=_kubedojo_facts(changed_paths=changed),
+            review_owned_paths=owned,
             review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            route=lambda req: (*req.review_select({"agy": "healthy", "claude": "unhealthy", "codex": "healthy"}, req.seat), "route"),
             claude_account=HOST_ACCOUNT,
         )
-    # Regression (F1): declared Ukrainian owned_path must never disable C-10093 on a code-only PR.
-    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ROUTE_REFUSED: no resolver-selected eligible substitute"):
+        assert (substituted.recipient, substituted.model) == ("codex", "gpt-6.3-astra")
+
+
+def test_astra_target_admission_enforces_google_author_and_excludes_ukrainian():
+    """Defect class (#4322 AC-01/AC-03): target admission allowing Astra for OpenAI/Anthropic/Ukrainian
+    reviews, or refusing Astra for Google-authored code/lesson reviews."""
+    (admitted,) = resolve_and_admit(
+        ("codex",),
+        model="gpt-6.3-astra",
+        mode="read-only",
+        review_dispatch=True,
+        review_profile="code",
+        review_risk="high",
+        review_author_model="gemini-4-neon-high",
+        review_facts=_kubedojo_facts(),
+        review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+        claude_account=HOST_ACCOUNT,
+    )
+    assert (admitted.recipient, admitted.model) == ("codex", "gpt-6.3-astra")
+
+    for author_family, author_model in (("openai", CURRENT_SOL), ("openai", "gpt-6.3-astra"), ("anthropic", "claude-opus-5-6")):
+        with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+            resolve_and_admit(
+                ("codex",),
+                model="gpt-6.3-astra",
+                mode="read-only",
+                review_dispatch=True,
+                review_attempt=True,
+                review_profile="code",
+                review_risk="medium",
+                review_author_model=author_model,
+                review_facts=_kubedojo_facts(family=author_family, model=author_model),
+                review_initial_snapshot={"agy": "healthy", "claude": "healthy", "codex": "healthy"},
+                claude_account=HOST_ACCOUNT,
+            )
+
+    with pytest.raises(ReviewAdmissionRefused, match="ineligible for Ukrainian review"):
         resolve_and_admit(
             ("codex",),
-            model=CURRENT_SOL,
+            model="gpt-6.3-astra",
             mode="read-only",
             review_dispatch=True,
-            review_profile="code",
-            review_risk="medium",
-            review_mode="cross_family",
-            review_task_id="kd-reviewer-sol",
-            review_author_model="gemini-4-neon-high",
-            review_facts=_kubedojo_facts(changed_paths=("scripts/tool.py",)),
-            review_owned_paths=("curriculum/x.md",),
-            review_initial_snapshot={"agy": "healthy", "claude": "unhealthy", "codex": "healthy"},
+            review_profile="ukrainian",
             claude_account=HOST_ACCOUNT,
         )
 

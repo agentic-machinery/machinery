@@ -34,17 +34,20 @@ and ≥2 tiers for 14 consecutive days. A review does not expire the standing ru
 | **Heap / volume** | `economical` / strong_efficient | Bounded routine implementation, scouting, and recon | **GPT-6 Luna @ high**, Flash-class, other volume seats |
 
 **Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) handles everyday coding,
-review, Ukrainian work and bounded envelopes. GPT-6.3 Astra (`gpt-6.3-astra`) @ `high`
-uses workspace-write for complex or accountable code and content (#2630), and read-only
-for OpenAI advisory, design and council work (#2542). Astra has no formal review role.
+non-Google reviews, Ukrainian work (including Google-authored Ukrainian lessons) and bounded envelopes;
+Sol never reviews Google authors outside `ukrainian` (#4322). GPT-6.3 Astra (`gpt-6.3-astra`) @ `medium`
+(`openai_astra_reviewer`, #4322) is the reviewer of record selected first for Google-authored code, infra
+and English lesson pages across all risk levels (refused at other efforts or for non-Google authors).
+GPT-6.3 Astra @ `high` uses workspace-write for complex or accountable code and content (#2630), and read-only
+for OpenAI advisory, design and council work (#2542).
 Its advisory and council fallback is `gpt-6.2-sol` @ `high`. Ordinary advice and design input use Opus 5.6 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
 and pin-only `gpt-6.2-astra` hold no advisory or council role (#9583, #2542).
 Luna @ `high` handles routine bounded work and scouting under the driver-brief or Sol-envelope contract (§2).
 `gpt-6-sol` remains retired and is not routable. Astra (`gpt-6-astra`) is retired and not routable. Designated approval remains separate
 from ordinary advice; do not spend advisory turns on ordinary implementation or review.
 
-**Standing routing preference (#9583, #2542):** advice and design input use Opus 5.6 / GPT-6.3 Astra;
-formal review stays on the review rotation (Opus 5.6 / Sol 6.2 / Neon High). Designated approval is given by the operator, or by
+**Standing routing preference (#9583, #2542, #4322):** advice and design input use Opus 5.6 / GPT-6.3 Astra @ `high`;
+formal review uses GPT-6.3 Astra @ `medium` first for Google-authored code/infra/English lessons and stays on the review rotation (Opus 5.6 / Sol 6.2 / Neon High) otherwise. Designated approval is given by the operator, or by
 the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12) (#9616, #2391, #2542). Fable, retired `gpt-6-astra` and pin-only `gpt-6.2-astra` are not a last resort for any of these.
 
 Do **not** use an advisory seat on lockfiles, pointer publishes, rsync gates, or smoke

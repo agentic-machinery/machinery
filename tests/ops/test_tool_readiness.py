@@ -285,7 +285,7 @@ def test_a_task_that_never_started_tries_the_next_pr_and_keeps_its_reason(tmp_pa
     good = {"status": "done", "log_paths": {"stdout": str(tmp_path / "log")}}
 
     def cell(records: dict[str, dict]) -> dict:
-        return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "agy"), tr.PullRequest(8, "claude")],
+        return tr.run_seat(config, seat, "server-2", "peer", "t", slug="o/r", pulls=[tr.PullRequest(9, "claude"), tr.PullRequest(8, "claude")],
                            command=lambda argv, _timeout: GREEN_PR if argv[0] == "gh" else CommandResult(0, "", ""),
                            read_record=records.__getitem__,
                            settings=tr.RunSettings())["tools"]["github"]
@@ -1053,6 +1053,11 @@ def test_a_reviewer_canary_reads_another_familys_pr_and_spends_no_round() -> Non
     argv = tr._launch_args(config, seat, "main", "t", Path("p"), (8, "gpt-6.2-sol"))
     assert [word for word in argv if word.startswith("--review") or word == "--pr"] == ["--pr", "--review-author-model"]
     assert list(tr.targets_for(config, seat, pulls[:1], lambda _number: True)) == []
+    # #4322 / C-10093: Sol (reviewer-codex) never reviews Google-authored PRs, so it skips agy PRs and picks claude.
+    codex_reviewer = next(seat for seat in config.seats if seat.id == "reviewer-codex")
+    assert list(tr.targets_for(config, codex_reviewer, [tr.PullRequest(10, "agy"), tr.PullRequest(9, "claude")],
+                               lambda _number: True)) == [(9, "claude-haiku-5-5")]
+    assert list(tr.targets_for(config, codex_reviewer, [tr.PullRequest(10, "agy")], lambda _number: True)) == []
 
 
 def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path) -> None:

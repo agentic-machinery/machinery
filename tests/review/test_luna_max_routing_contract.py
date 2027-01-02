@@ -1951,9 +1951,9 @@ _AUTHOR_MODELS = {
 @pytest.mark.parametrize("risk", ["critical", "high", "medium", "low"])
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_every_author_family_risk_profile_pick(family, author, risk, profile):
-    # REVIEW-ROTATION-GROK-1127: equal peer row at every risk; tied zero counts break by catalog order.
-    # Sol never reviews Google-authored code or infra (C-10093).
-    expected = CURRENT_OPUS if family in {"openai", "google"} else CURRENT_SOL
+    # REVIEW-ROTATION-GROK-1127 / #4322: GPT-6.3 Astra @ medium is first for Google authors at every risk;
+    # Sol never reviews Google-authored code or infra (C-10093); other families tie on fit and break by catalog order.
+    expected = "gpt-6.3-astra" if family == "google" else (CURRENT_OPUS if family == "openai" else CURRENT_SOL)
     resolution = resolve_reviewer(ResolverInputs(author_model=author, risk=risk, review_profile=profile, claude_account=HOST_ACCOUNT))
     assert resolution.fail_closed_reason is None
     assert resolution.selected.concrete_model == expected
@@ -1961,23 +1961,29 @@ def test_every_author_family_risk_profile_pick(family, author, risk, profile):
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("repository,paths,waived", [
-    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/data/daily/day-1.json"), True),
-    ("Kube-Dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md",), True),
-    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/components/Quiz.astro"), False),
-    ("kube-dojo/kube-dojo.github.io", (), False),
-    ("agentic-machinery/machinery", ("src/content/docs/k8s/pods.md",), False),
+@pytest.mark.parametrize("repository,paths", [
+    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/data/daily/day-1.json")),
+    ("Kube-Dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md",)),
+    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/components/Quiz.astro")),
+    ("kube-dojo/kube-dojo.github.io", ()),
+    ("agentic-machinery/machinery", ("src/content/docs/k8s/pods.md",)),
 ])
-def test_lesson_waiver_of_sol_google_exclusion_never_leaks_to_code(repository, paths, waived):
-    """Defect class: the KubeDojo lesson waiver (C-10094) leaking to mixed, path-less or other-repo changes, or
-    failing to keep Sol on an all-lesson change, which reopens or wrongly closes Sol on Google-authored code."""
-    result = evaluate_candidate(OPENAI_FRONTIER, ResolverInputs(
+def test_lesson_waiver_of_sol_google_exclusion_never_leaks_to_code(repository, paths):
+    """Defect class (#4322 AC-01/AC-02): Sol reviewing Google-authored English lesson or code changes, or
+    Astra @ medium failing to be selected first for Google authors on KubeDojo English lesson pages."""
+    inputs = ResolverInputs(
         author_model="gemini-4-neon-high", risk="medium", review_profile="code", changed_paths=paths,
         repository=repository, claude_account=HOST_ACCOUNT, routing_snapshot={"codex": "healthy"},
-    ))
-    assert (result.status == "eligible") is waived
-    if not waived:
-        assert "code review of google-authored work" in result.reason
+    )
+    sol_result = evaluate_candidate(OPENAI_FRONTIER, inputs)
+    assert sol_result.status == "excluded"
+    assert "code review of google-authored work" in str(sol_result.reason)
+    astra_result = evaluate_candidate(REVIEW_CANDIDATES["openai_astra_reviewer"], inputs)
+    assert astra_result.status == "eligible"
+    resolved = resolve_reviewer(inputs, recent_review_counts={})
+    assert resolved.selected is not None
+    assert resolved.selected.concrete_model == "gpt-6.3-astra"
+    assert "--effort medium" in resolved.selected.invocation
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -2064,9 +2070,10 @@ def test_kubedojo_complete_lesson_page_allows_same_model_red_team_and_keeps_shor
     assert pinned.selected.concrete_model == candidate.concrete_model
     assert pinned.review_mode == "red_team"
 
-    # C-10094 reader: Sol remains eligible to review a Google-authored complete KubeDojo lesson PR.
+    # #4322 AC-01/AC-02: Sol no longer reviews Google-authored KubeDojo lessons; Astra @ medium takes them.
     if author_model == "gemini-4-neon-high":
-        assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "eligible"
+        assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "excluded"
+        assert evaluate_candidate(REVIEW_CANDIDATES["openai_astra_reviewer"], inputs, review_mode="cross_family").status == "eligible"
 
     # runtime_context.check_short_scope reader: every widened lesson record/proof path is refused as SHORT_CONTENT.
     for path in (
@@ -2192,7 +2199,8 @@ def test_kubedojo_exam_version_baseline_deletion_only_with_lesson_page_qualifies
     assert same_model_lesson_red_team_allowed(inputs, require_changed_paths=True) is True
     assert evaluate_candidate(REVIEW_CANDIDATES["gemini-4-neon-high"], inputs, review_mode="cross_family").status != "eligible"
     assert evaluate_candidate(REVIEW_CANDIDATES["gemini-4-neon-high"], inputs, review_mode="red_team").status == "eligible"
-    assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "eligible"
+    assert evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode="cross_family").status == "excluded"
+    assert evaluate_candidate(REVIEW_CANDIDATES["openai_astra_reviewer"], inputs, review_mode="cross_family").status == "eligible"
 
     resolution = resolve_reviewer(inputs, review_mode="red_team")
     own_row = next(row for row in resolution.trace if row.name == "gemini-4-neon-high")
@@ -2420,6 +2428,8 @@ _SOL_OPUS = {CURRENT_SOL, CURRENT_OPUS}
 _HIGH_SEATS = {
     "openai_frontier_b",
     "openai_frontier",
+    "openai_astra_reviewer_b",
+    "openai_astra_reviewer",
     CURRENT_OPUS,
     "gemini-4-neon-high",
     "grok-4.7-native",
@@ -2471,7 +2481,7 @@ def test_high_risk_resolves_to_sol_or_opus(key):
     assert resolution.selected.transport in {"native_codex", "native_claude", "agy", "cursor"}
 
 
-_HIGH_RISK_RULE = f"a formal review at high risk is performed only by {CURRENT_SOL}, {CURRENT_OPUS}, gemini-4-neon, grok-4.7"
+_HIGH_RISK_RULE = f"a formal review at high risk is performed only by {CURRENT_SOL}, gpt-6.3-astra, {CURRENT_OPUS}, gemini-4-neon, grok-4.7"
 # No catalog seat is outside the high-risk list, so the gate is driven with a synthetic one.
 OUTSIDE_HIGH_RISK = replace(OPENAI_FRONTIER, name="synthetic-terra", concrete_model="gpt-6.1-terra")
 
@@ -2564,6 +2574,8 @@ def test_critical_ladder_admits_neon_for_non_google_authors_and_excludes_google_
     assert high_names == [
         "openai_frontier_b",
         "openai_frontier",
+        "openai_astra_reviewer_b",
+        "openai_astra_reviewer",
         CURRENT_OPUS,
         "gemini-4-neon-high",
         "grok-4.7-native",

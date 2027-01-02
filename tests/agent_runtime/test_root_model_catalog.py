@@ -145,7 +145,7 @@ def test_execution_default_resolves_active_selector_and_rejects_hold():
     for activity in ("review", "consult"):
         assert activity_role_refusal("gpt-6.1-terra", activity, catalog=catalog)
     assert all(row["model_id"] != "gpt-6.1-terra" for row in catalog["review_candidates"].values())
-    assert catalog["review_scheduler"]["endpoints"]["codex"]["models"] == [CURRENT_SOL]
+    assert catalog["review_scheduler"]["endpoints"]["codex"]["models"] == [CURRENT_SOL, "gpt-6.3-astra"]
     assert catalog["orchestrator_seats"]["codex"]["model_id"] == CURRENT_SOL
     assert require_execution_model("gemini-4-hydrogen-low", transport="agy", catalog=catalog) == "gemini-4-hydrogen"
     catalog["models"]["gemini-4-hydrogen"]["lifecycle"] = "hold"
@@ -333,12 +333,12 @@ def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
 
 
 def test_recon_models_consult_but_never_review():
-    """Defect class (#2630): Astra loses write admission or gains ordinary driver or review authority."""
+    """Defect class (#2630, #4322): Astra loses write/medium-review admission or gains ordinary driver/high-effort review authority."""
 
     assert activity_role_refusal("gpt-6-luna", "consult") is None
     assert activity_role_refusal("gemini-4-neon-high", "consult") is None
     assert activity_role_refusal("gpt-6.3-astra", "consult") is None
-    assert "holds no review" in activity_role_refusal("gpt-6.3-astra", "review")
+    assert activity_role_refusal("gpt-6.3-astra", "review") is None
     assert "holds no review" in activity_role_refusal("gemini-4-hydrogen-medium", "review")
     assert "is retired" in activity_role_refusal("gemini-3.8-flash-high", "review")
     assert "is retired" in activity_role_refusal("gemini-4-carbon-medium", "consult")
@@ -365,14 +365,19 @@ def test_recon_models_consult_but_never_review():
     assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
     assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]
     assert astra63["modes"] == ["read-only", "workspace-write"]
-    assert {"implementation", "document_authoring"} <= set(astra63["roles"])
-    assert all(c["model_id"] != "gpt-6.3-astra" for c in catalog["review_candidates"].values())
+    assert {"implementation", "document_authoring", "standard_review", "critical_review"} <= set(astra63["roles"])
+    assert "ukrainian_review" not in astra63["roles"]
+    assert {name for name, c in catalog["review_candidates"].items() if c["model_id"] == "gpt-6.3-astra"} == {
+        "openai_astra_reviewer",
+        "openai_astra_reviewer_b",
+    }
     assert catalog["execution_routing"]["sol_advised_bounded"]["advisor"]["model_id"] == CURRENT_SOL
     for mode in ("read-only", "workspace-write"):
         for effort in ("low", "medium", "high", "xhigh", "max", None):
             checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": effort}, b"")
-        with pytest.raises(ValueError, match="holds no review"):
+        with pytest.raises(ValueError, match="review_effort_refused"):
             checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high", "risk": "medium"}, b"")
+    checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": "medium", "risk": "medium"}, b"")
     with pytest.raises(ValueError, match="does not run in mode"):
         checks.check_model_admission("codex", "gpt-6.3-astra", "danger", {"effort": "high"}, b"")
 
@@ -486,16 +491,17 @@ def test_catalog_rejects_a_high_ladder_seat_outside_risk_reviewer_models():
     broken = deepcopy(load_model_catalog())
     broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("gemini-4-neon")
     with pytest.raises(
-        ModelCatalogError, match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by {re.escape(CURRENT_SOL)}, {CURRENT_OPUS}"
+        ModelCatalogError,
+        match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by {re.escape(CURRENT_SOL)}, gpt-6\.3-astra, {CURRENT_OPUS}",
     ):
         validate_catalog(broken)
 
 
 def test_risk_reviewer_models_names_sol_and_opus_at_high():
-    """The high-risk model allowlist contains all four rotation peers."""
+    """The high-risk model allowlist contains all active review peers."""
     catalog = load_model_catalog()
     assert catalog["review_scheduler"]["risk_reviewer_models"] == {
-        "high": [CURRENT_SOL, CURRENT_OPUS, "gemini-4-neon", "grok-4.7"],
+        "high": [CURRENT_SOL, "gpt-6.3-astra", CURRENT_OPUS, "gemini-4-neon", "grok-4.7"],
     }
     assert risk_reviewer_refusal("gemini-4-neon-high", "high", catalog) is None
     assert risk_reviewer_refusal("grok-4.7", "high", catalog) is None
