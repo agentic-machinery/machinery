@@ -469,6 +469,9 @@ def tokens(usage: object) -> tuple[tuple[int, int, int], bool]:
     elif isinstance(cache := u.get("cache"), Mapping):  # OpenCode
         counts = (n(u, "input") + n(cache, "write", optional=True), n(cache, "read"),
                   n(u, "output") + n(u, "reasoning", optional=True))
+    elif u and all(isinstance(m, Mapping) and "cacheReadInputTokens" in m for m in u.values()):  # Grok: one entry per model
+        counts = (sum(n(m, "inputTokens") + n(m, "cacheCreationInputTokens", optional=True) for m in u.values()),
+                  sum(n(m, "cacheReadInputTokens") for m in u.values()), sum(n(m, "outputTokens") for m in u.values()))
     else:
         return (0, 0, 0), False
     if not all(_count_value(value) for value in counts):

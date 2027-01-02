@@ -1915,6 +1915,13 @@ def _forecast_over(now: float, read_at: object, reset: object, deadline: object)
     return "stale" if too_old or _sample_age(deadline, now) is not None else None
 
 
+def _withdraw_shared_use(row: dict[str, Any], reason: object) -> None:
+    """Withdraw who used how much of a shared account, with the reading that it was worked out from."""
+    if isinstance(shared := row.get("shared_use"), dict):
+        row["shared_use"] = {**shared, "status": "unknown", "total_used_pct": None, "agents_used_pct": None,
+                             "bot_and_others_used_pct": None, "reason": reason}
+
+
 def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
     """Withdraw the forecasts of a current pace copy that no longer hold; whether there was one."""
     from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
@@ -1933,6 +1940,7 @@ def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
                        burn_pp_per_h=None, affordable_pp_per_h=None, headroom_pp_per_h=None, headroom_workers=None,
                        projected_at_reset_pct=None, projected_unused_pct=None, runs_out_at=None, runs_out_before_reset_s=None,
                        forecast=subscriptions._headroom("unknown", reason)["text"])
+            _withdraw_shared_use(row, row["status_reason"])
     return changed
 
 
@@ -2186,6 +2194,7 @@ def _apply_dynamic_aging(
                 if isinstance(rd.get("age_s"), (int, float)):
                     rd["age_s"] = round(float(rd["age_s"]) + max(0.0, now - record.collected_at), 1)
                 row["reading"] = rd
+                _withdraw_shared_use(row, "stale_reading")
                 withdrawn_accounts.append(row)
             data["accounts"] = withdrawn_accounts
         if isinstance(data.get("credit_pools"), list):

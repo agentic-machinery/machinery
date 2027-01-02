@@ -198,7 +198,8 @@ AGY is Google's app. Each server has its own sign-in for account a (`AGY` on the
   kept anything in the home of the user, for account b that there is no binding. An account that the Monitor has seen on a
   server and that is gone is a fault.
 - **Alarm and page.** As for Codex, below. A lost Grok sign-in is told too. It is on the Monitor's first line only
-  while the catalog opens a Grok model.
+  while the catalog opens a Grok model. Grok is then asked once an hour and its answer is kept until the next check, so
+  a check without an answer is an alarm after 90 minutes, not 30: one failed check alone rings none.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
