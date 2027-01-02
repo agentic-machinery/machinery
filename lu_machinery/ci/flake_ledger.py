@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -78,17 +79,25 @@ def make_ledger(
     today: date, missing_runs: list[int] | None = None,
 ) -> dict:
     """Count distinct queue runs, recovered reruns, and nightly failures."""
-    nightly = parse_junit(nightly_junit)
-    queue_results = {run: parse_junit(paths) for run, paths in queue_junit.items()}
+    tracked_nodes = {entry["node_id"] for entry in entries}
+    nightly_failures: dict[str, list[str]] = defaultdict(list)
+    nightly_result_count = 0
+    for result in parse_junit(nightly_junit):
+        nightly_result_count += 1
+        if result.outcome in ("failed", "error") and result.node_id in tracked_nodes:
+            nightly_failures[result.node_id].append(result.message)
+
+    recovered_runs: dict[str, set[int]] = defaultdict(set)
+    for run, paths in queue_junit.items():
+        for result in parse_junit(paths):
+            if result.outcome == "passed" and result.reruns and result.node_id in tracked_nodes:
+                recovered_runs[result.node_id].add(run)
+
     queue_count = len(queue_junit) + len(missing_runs or [])
     rows = []
     for entry in entries:
         node_id = entry["node_id"]
-        recovered = sorted(
-            run for run, results in queue_results.items()
-            if any(result.node_id == node_id and result.outcome == "passed" and result.reruns for result in results)
-        )
-        nightly_failures = [result.message for result in nightly if result.node_id == node_id and result.outcome in ("failed", "error")]
+        recovered = sorted(recovered_runs[node_id])
         percent = round(100 * len(recovered) / queue_count, 2) if queue_count else 0.0
         rows.append({
             "node_id": node_id,
@@ -99,13 +108,13 @@ def make_ledger(
             "recovered_queue_run_ids": recovered,
             "queue_rerun_percent": percent,
             "escalate": percent > 5,
-            "nightly_failures": nightly_failures,
+            "nightly_failures": nightly_failures[node_id].copy(),
         })
     return {
         "generated_on": today.isoformat(),
         "queue_run_count": queue_count,
         "queue_missing_junit_run_ids": sorted(missing_runs or []),
-        "nightly_result_count": len(nightly),
+        "nightly_result_count": nightly_result_count,
         "entries": rows,
     }
 
