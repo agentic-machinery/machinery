@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import sqlite3
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -173,71 +175,149 @@ def test_transition_rejects_task_identity_title_mismatch(tmp_path: Path) -> None
         )
 
 
+def _read_child_line(child: subprocess.Popen[bytes], *, timeout: float = 30.0) -> str:
+    """Read one newline-terminated readiness line from child.stdout using PollSelector."""
+    assert child.stdout is not None
+    fd = child.stdout.fileno()
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    with selectors.PollSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise AssertionError(
+                    f"child did not signal readiness within {timeout}s "
+                    f"(returncode={child.poll()}, stdout={bytes(buf)!r})"
+                )
+            chunk = os.read(fd, 1)
+            if not chunk:
+                try:
+                    _, stderr = child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stderr = b"<timed out collecting stderr>"
+                raise AssertionError(
+                    f"child exited before signaling readiness "
+                    f"(returncode={child.poll()}, stdout={bytes(buf)!r}, stderr={stderr!r})"
+                )
+            buf.extend(chunk)
+            if chunk == b"\n":
+                return buf.decode("utf-8").strip()
+
+
+def _cleanup_child(child: subprocess.Popen[bytes]) -> None:
+    if child.stdin is not None:
+        with suppress(OSError):
+            child.stdin.close()
+    try:
+        if child.poll() is None:
+            if child.stdin is not None:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.terminate()
+            else:
+                child.terminate()
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+    finally:
+        for stream in (child.stdout, child.stderr):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+
+
 def test_advisory_lock_blocks_a_second_process_until_release(tmp_path: Path) -> None:
     lock_path = tmp_path / "lineage" / ".native-intent.lock"
-    ready_path = tmp_path / "child-ready"
     acquired_path = tmp_path / "child-acquired"
     code = (
-        "import sys\n"
+        "import fcntl, os, sys\n"
         "from pathlib import Path\n"
         "from lu_machinery.orchestration.task_family.storage import advisory_lock\n"
-        "lock_path, ready_path, acquired_path = map(Path, sys.argv[1:])\n"
-        "ready_path.write_text('ready', encoding='utf-8')\n"
+        "lock_path, acquired_path = map(Path, sys.argv[1:])\n"
+        "os.environ['LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS'] = '0'\n"
+        "try:\n"
+        "    with advisory_lock(lock_path):\n"
+        "        raise SystemExit('unexpectedly acquired contended lock')\n"
+        "except TimeoutError:\n"
+        "    pass\n"
+        "with lock_path.open('a+', encoding='utf-8') as probe:\n"
+        "    try:\n"
+        "        fcntl.flock(probe.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+        "    except BlockingIOError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        fcntl.flock(probe.fileno(), fcntl.LOCK_UN)\n"
+        "        raise SystemExit('parent lock is not exclusive')\n"
+        "os.environ.pop('LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS', None)\n"
+        "sys.stdout.write('ready\\n')\n"
+        "sys.stdout.flush()\n"
         "with advisory_lock(lock_path):\n"
         "    acquired_path.write_text('acquired', encoding='utf-8')\n"
+        "    sys.stdout.write('acquired\\n')\n"
+        "    sys.stdout.flush()\n"
     )
     repo_root = Path(__file__).resolve().parents[3]
-    with advisory_lock(lock_path):
-        child = subprocess.Popen(
-            [str(project_python()), "-c", code, str(lock_path), str(ready_path), str(acquired_path)],
-            cwd=repo_root,
-        )
-        deadline = time.monotonic() + 60
-        while not ready_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready_path.exists()
-        assert acquired_path.exists() is False
-        assert child.poll() is None
-    stdout, stderr = child.communicate(timeout=5)
-    assert child.returncode == 0, (stdout, stderr)
-    assert acquired_path.read_text(encoding="utf-8") == "acquired"
+    environment = os.environ.copy()
+    environment.pop("LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS", None)
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        with advisory_lock(lock_path):
+            child = subprocess.Popen(
+                [str(project_python()), "-c", code, str(lock_path), str(acquired_path)],
+                cwd=repo_root,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert _read_child_line(child) == "ready"
+            assert acquired_path.exists() is False
+            assert child.poll() is None
+        assert child is not None
+        stdout, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (stdout, stderr)
+        assert stdout.decode("utf-8").strip() == "acquired"
+        assert acquired_path.read_text(encoding="utf-8") == "acquired"
+    finally:
+        if child is not None:
+            _cleanup_child(child)
 
 
 def test_advisory_lock_honors_hook_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lock_path = tmp_path / "lineage" / ".native-intent.lock"
-    ready_path = tmp_path / "child-ready"
     code = (
-        "import sys,time\n"
+        "import sys\n"
         "from pathlib import Path\n"
         "from lu_machinery.orchestration.task_family.storage import advisory_lock\n"
-        "lock_path, ready_path = map(Path, sys.argv[1:])\n"
+        "lock_path = Path(sys.argv[1])\n"
         "with advisory_lock(lock_path):\n"
-        "    ready_path.write_text('ready', encoding='utf-8')\n"
+        "    sys.stdout.write('ready\\n')\n"
+        "    sys.stdout.flush()\n"
         "    sys.stdin.read()\n"
     )
     repo_root = Path(__file__).resolve().parents[3]
     environment = os.environ.copy()
     environment.pop("LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS", None)
     child = subprocess.Popen(
-        [str(project_python()), "-c", code, str(lock_path), str(ready_path)],
+        [str(project_python()), "-c", code, str(lock_path)],
         cwd=repo_root,
         env=environment,
         stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
     try:
-        deadline = time.monotonic() + 60
-        while not ready_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready_path.exists()
+        assert _read_child_line(child) == "ready"
         monkeypatch.setenv("LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS", "0.05")
 
-        with pytest.raises(TimeoutError, match="waiting for local state lock"):
-            with advisory_lock(lock_path):
-                pass
+        with pytest.raises(TimeoutError, match="waiting for local state lock"), advisory_lock(lock_path):
+            pass
     finally:
-        child.terminate()
-        child.wait(timeout=5)
-        child.stdin.close()
+        _cleanup_child(child)
 
 
 def test_pristine_transition_supersession_is_durable_idempotent_and_blocks_old_create(tmp_path: Path) -> None:

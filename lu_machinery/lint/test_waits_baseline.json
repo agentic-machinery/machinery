@@ -254,20 +254,6 @@
       "occurrence": 0
     },
     {
-      "path": "tests/orchestration/task_family/test_rollover.py",
-      "kind": "timer-poll",
-      "scope": "test_advisory_lock_blocks_a_second_process_until_release",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/task_family/test_rollover.py",
-      "kind": "timer-poll",
-      "scope": "test_advisory_lock_honors_hook_deadline",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
       "path": "tests/orchestration/test_scheduled_worktree_cleanup.py",
       "kind": "timer-poll",
       "scope": "test_maintenance_timeout_terminates_git_tree_and_recovers",
@@ -300,20 +286,6 @@
       "kind": "timer-poll",
       "scope": "test_typed_publisher_cleans_snapshots_and_child_on_sigterm",
       "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/tools/test_detach_session_task.py",
-      "kind": "timer-poll",
-      "scope": "_stop_process",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/tools/test_detach_session_task.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_text",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
       "occurrence": 0
     },
     {
